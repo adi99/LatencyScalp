@@ -1,0 +1,1945 @@
+"""Trade execution logic using official Kalshi async SDK with batch operations."""
+
+import asyncio
+import uuid
+import time
+import logging
+from datetime import datetime
+from typing import Optional, List, Dict, Any, Tuple
+from ..kalshi.async_client import KalshiAsyncClient
+from .position_manager import PositionManager
+from ..utils.logger import get_logger
+from ..utils.metrics_tracker import MetricsTracker
+
+logger = get_logger(__name__)
+
+
+class TradeExecutor:
+    """
+    Execute trades on Kalshi using official async SDK with batch operations.
+    
+    Uses asyncio.Queue as a buffer to prevent WebSocket blocking:
+    - WebSocket handler puts orders in queue (non-blocking)
+    - Background worker processes queue and makes HTTP calls
+    - Ensures WebSocket never waits for HTTP latency
+    
+    Duplicate Prevention:
+    - Uses UUID4 client_order_ids to prevent duplicate fills
+    - Tracks pending orders with timestamps
+    - Automatic cleanup after 60s timeout
+    - Retries use same client_order_id (idempotent)
+    """
+    
+    # Timeout for pending client_order_ids (60 seconds)
+    PENDING_ORDER_TIMEOUT_SECONDS = 60
+    ORDER_FILL_TIMEOUT_SECONDS = 60
+    
+    def __init__(
+        self,
+        kalshi_client: KalshiAsyncClient,
+        position_manager: PositionManager,
+        dry_run: bool = True,
+        use_batch: bool = False,
+        metrics_file: str = "logs/metrics.json",
+        max_queue_size: int = 1000,
+        max_concurrent_orders: Optional[int] = None
+    ):
+        """
+        Initialize trade executor.
+        
+        Args:
+            kalshi_client: Kalshi async client
+            position_manager: Position manager
+            dry_run: If True, log trades without executing
+            use_batch: If True, queue orders for batch execution
+            metrics_file: Path to metrics tracking file
+            max_queue_size: Maximum order queue size (prevents memory overflow)
+            max_concurrent_orders: Maximum outstanding buy orders before fills
+        """
+        self.kalshi_client = kalshi_client
+        self.position_manager = position_manager
+        self.dry_run = dry_run
+        self.use_batch = use_batch
+        self.max_concurrent_orders = (
+            max_concurrent_orders
+            if max_concurrent_orders is not None
+            else self._config_value("MAX_CONCURRENT_ORDERS", 10)
+        )
+        
+        # Metrics tracking
+        self.metrics_tracker = MetricsTracker(metrics_file=metrics_file)
+        
+        # Order queue buffer (prevents WebSocket blocking)
+        self.order_queue = asyncio.Queue(maxsize=max_queue_size)
+        self.order_worker_task = None
+        self.cleanup_task = None
+        
+        # Batch processing
+        self.batch_flush_interval = 1.0  # Flush every second
+        self.batch_task = None
+        self.running = False
+        
+        # Track client_order_ids to prevent duplicates
+        # Format: {client_order_id: (timestamp, retry_count)}
+        self.pending_client_order_ids: Dict[str, Tuple[float, int]] = {}
+        
+        # Lock for thread-safe access to pending_client_order_ids
+        self.pending_lock = asyncio.Lock()
+        
+        # Track order metadata so live fills can update positions.
+        # Positions are never created from order placement responses.
+        self.trade_metadata: Dict[str, Dict[str, Any]] = {}
+        self.order_metadata_by_order_id: Dict[str, Dict[str, Any]] = {}
+        self.unmatched_fills_by_order_id: Dict[str, List[Dict[str, Any]]] = {}
+        self.unmatched_fill_ids = set()
+        self.processed_fill_ids = set()
+        self.fill_mismatch_count = 0
+        self.fill_mismatch_callbacks = []
+        self._trade_metadata_max_size = 10000  # Prevent unbounded growth
+        self.account_balance: Optional[Dict[str, Any]] = None
+        self.last_reconciliation: Dict[str, Any] = {}
+        self.order_fill_timeout_seconds = self._config_value(
+            "ORDER_FILL_TIMEOUT_SECONDS",
+            self.ORDER_FILL_TIMEOUT_SECONDS
+        )
+
+        # Fill and order WebSocket updates are the source of truth for position
+        # changes. The callbacks schedule async work so the WebSocket reader stays
+        # lightweight.
+        if hasattr(self.kalshi_client, "on_fill"):
+            self.kalshi_client.on_fill(self._schedule_fill_update)
+        if hasattr(self.kalshi_client, "on_order_update"):
+            self.kalshi_client.on_order_update(self._handle_order_update)
+
+    def on_fill_mismatch(self, callback):
+        """Register callback for canonical fill/order direction mismatches."""
+        self.fill_mismatch_callbacks.append(callback)
+
+    def _notify_fill_mismatch(self, payload: Dict[str, Any], metadata: Dict[str, Any]):
+        """Notify kill switches/monitors that a fill did not match order intent."""
+        self.fill_mismatch_count = getattr(self, "fill_mismatch_count", 0) + 1
+        for callback in getattr(self, "fill_mismatch_callbacks", []):
+            try:
+                callback({
+                    'payload': payload,
+                    'metadata': metadata,
+                    'count': self.fill_mismatch_count,
+                })
+            except Exception as e:
+                logger.error(f"Error in fill mismatch callback: {e}", exc_info=True)
+
+    @staticmethod
+    def _config_value(name: str, default: Any) -> Any:
+        """Read optional runtime config without making tests import config."""
+        try:
+            from config import Config
+            return getattr(Config, name, default)
+        except Exception:
+            return default
+        
+    async def start(self):
+        """Start executor background tasks from inside a running event loop."""
+        if self.running:
+            logger.warning("Trade executor already running")
+            return
+
+        await self.reconcile_state()
+
+        self.running = True
+        self.order_worker_task = asyncio.create_task(self._order_worker_loop())
+        self.cleanup_task = asyncio.create_task(self._cleanup_expired_orders_loop())
+
+        if self.use_batch:
+            self.batch_task = asyncio.create_task(self._batch_flush_loop())
+
+        logger.info("Trade executor started")
+
+    @staticmethod
+    def _extract_exchange_position(position: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Normalize a Kalshi position row into PositionManager format."""
+        ticker = (
+            position.get('ticker')
+            or position.get('market_ticker')
+            or position.get('market')
+        )
+        if not ticker:
+            return None
+
+        yes_size = position.get('yes_position')
+        no_size = position.get('no_position')
+        signed_position = position.get('position')
+
+        side = position.get('side') or position.get('outcome_side')
+        size = 0
+        if yes_size not in (None, 0, "0"):
+            side = "yes"
+            size = abs(int(float(yes_size)))
+        elif no_size not in (None, 0, "0"):
+            side = "no"
+            size = abs(int(float(no_size)))
+        elif signed_position not in (None, 0, "0"):
+            signed = int(float(signed_position))
+            side = "yes" if signed > 0 else "no"
+            size = abs(signed)
+
+        if side not in ("yes", "no") or size <= 0:
+            return None
+
+        raw_price = (
+            position.get('entry_price')
+            or position.get('avg_entry_price')
+            or position.get('average_entry_price')
+            or position.get('yes_price')
+            or position.get('no_price')
+            or 0
+        )
+        try:
+            entry_price = int(float(raw_price) * 100) if float(raw_price) <= 1 else int(float(raw_price))
+        except (TypeError, ValueError):
+            entry_price = 0
+
+        # Try to extract entry time from position metadata
+        # Kalshi may provide created_time, opened_at, or similar fields
+        entry_timestamp = TradeExecutor._order_timestamp_seconds(position)
+        entry_time = datetime.fromtimestamp(entry_timestamp)
+
+        return {
+            'ticker': ticker,
+            'side': side,
+            'size': size,
+            'entry_price': entry_price,
+            'entry_edge': 0.0,
+            'entry_time': entry_time,
+            'realized_pnl': 0.0,
+            'client_order_id': None
+        }
+
+    async def reconcile_positions(self) -> int:
+        """
+        Rebuild local positions from Kalshi's portfolio snapshot on startup.
+
+        This prevents stale in-memory state from treating old orders as
+        positions, and ensures real exchange positions survive bot restarts.
+        """
+        if self.dry_run or not hasattr(self.kalshi_client, "get_positions"):
+            return 0
+
+        try:
+            response = await self.kalshi_client.get_positions()
+            raw_positions = response.get('positions', []) if isinstance(response, dict) else []
+            normalized = []
+            for raw in raw_positions:
+                if not isinstance(raw, dict):
+                    continue
+                parsed = self._extract_exchange_position(raw)
+                if parsed:
+                    normalized.append(parsed)
+
+            if hasattr(self.position_manager, "replace_positions"):
+                await self.position_manager.replace_positions(normalized)
+            logger.info(f"Reconciled {len(normalized)} open positions from Kalshi")
+            return len(normalized)
+        except Exception as e:
+            logger.error(f"Failed to reconcile Kalshi positions on startup: {e}", exc_info=True)
+            raise
+
+    @staticmethod
+    def _first_present(payload: Dict[str, Any], keys: List[str]) -> Any:
+        """Return the first non-empty value from a payload."""
+        for key in keys:
+            if key in payload and payload.get(key) not in (None, ""):
+                return payload.get(key)
+        return None
+
+    @staticmethod
+    def _order_timestamp_seconds(order: Dict[str, Any]) -> float:
+        """Best-effort conversion of exchange order timestamps to epoch seconds."""
+        raw = TradeExecutor._first_present(
+            order,
+            ["created_time", "created_at", "updated_time", "updated_at", "ts_ms", "ts"]
+        )
+        if raw is None:
+            return time.time()
+
+        try:
+            numeric = float(raw)
+            if numeric > 1_000_000_000_000:
+                return numeric / 1000
+            return numeric
+        except (TypeError, ValueError):
+            pass
+
+        if isinstance(raw, str):
+            try:
+                return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return time.time()
+
+        return time.time()
+
+    @staticmethod
+    def _is_open_order_status(status: Any) -> bool:
+        """Return whether an exchange order status represents live risk."""
+        if status is None:
+            return True
+
+        normalized = str(status).strip().lower().replace("-", "_")
+        if not normalized:
+            return True
+
+        return normalized in {
+            "open",
+            "resting",
+            "pending",
+            "accepted",
+            "partially_filled",
+            "partially_executed",
+            "working",
+            "unfilled",
+        }
+
+    def _extract_order_price(self, order: Dict[str, Any], side: str) -> Optional[int]:
+        """Extract a limit price in cents for a reconciled open order."""
+        side_keys = (
+            [f"{side}_price_dollars", f"{side}_price_dollars_fp", f"{side}_price"]
+            if side in ("yes", "no")
+            else []
+        )
+        fallback_keys = [
+            "price_dollars",
+            "price_dollars_fp",
+            "limit_price_dollars",
+            "limit_price_dollars_fp",
+            "limit_price",
+            "price",
+            "yes_price_dollars",
+            "yes_price_dollars_fp",
+            "no_price_dollars",
+            "no_price_dollars_fp",
+            "yes_price",
+            "no_price",
+        ]
+
+        for key in side_keys + fallback_keys:
+            if key in order and order.get(key) is not None:
+                price = self._price_to_cents(order.get(key))
+                if price is not None:
+                    return price
+        return None
+
+    def _extract_order_remaining_size(self, order: Dict[str, Any]) -> int:
+        """Extract remaining open size for a reconciled order."""
+        remaining = self._first_present(
+            order,
+            [
+                "remaining_count",
+                "remaining_count_fp",
+                "unfilled_count",
+                "unfilled_count_fp",
+                "open_count",
+                "open_count_fp",
+            ]
+        )
+        if remaining is not None:
+            return self._contracts_from_fp(remaining)
+
+        total = self._first_present(order, ["count", "count_fp", "quantity", "quantity_fp"])
+        filled = self._first_present(
+            order,
+            ["filled_count", "filled_count_fp", "executed_count", "executed_count_fp"]
+        )
+        total_size = self._contracts_from_fp(total)
+        filled_size = self._contracts_from_fp(filled) if filled is not None else 0
+        return max(total_size - filled_size, 0)
+
+    def _infer_reconciled_order_intent(
+        self,
+        order: Dict[str, Any],
+        position_sides: Dict[str, str]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Infer local side/action for an open order from canonical Kalshi fields.
+
+        Canonical order direction collapses entry and exit pairs. Current
+        exchange positions disambiguate exits after restart: an order whose
+        canonical direction is opposite an existing position is treated as a
+        pending close. Otherwise the order is tracked as a conservative entry.
+        """
+        ticker = order.get('ticker') or order.get('market_ticker')
+        held_side = position_sides.get(str(ticker)) if ticker else None
+        outcome_side = self._canonical_outcome_side(order.get('outcome_side'))
+        book_side = self._canonical_book_side(order.get('book_side'))
+
+        # YES + BID = buying YES (or selling NO position)
+        if outcome_side == "yes" and book_side == "bid":
+            if held_side == "no":
+                return "no", "sell"
+            return "yes", "buy"
+
+        # YES + ASK = selling YES (or buying NO)
+        if outcome_side == "yes" and book_side == "ask":
+            if held_side == "yes":
+                return "yes", "sell"
+            return "no", "buy"
+
+        # NO + BID is accepted defensively for feeds that report the inverse
+        # book side. Prefer closing an existing YES position over opening NO.
+        if outcome_side == "no" and book_side == "bid":
+            if held_side == "yes":
+                return "yes", "sell"
+            return "no", "buy"
+
+        # NO + ASK = buying NO (or selling YES position)
+        if outcome_side == "no" and book_side == "ask":
+            if held_side == "yes":
+                return "yes", "sell"
+            return "no", "buy"
+
+        return None, None
+
+    def _extract_open_exchange_order(
+        self,
+        order: Dict[str, Any],
+        position_sides: Dict[str, str]
+    ) -> Optional[Dict[str, Any]]:
+        """Normalize an open Kalshi order into local pending-order metadata."""
+        ticker = order.get('ticker') or order.get('market_ticker')
+        order_id = order.get('order_id') or order.get('id')
+        status = order.get('status') or order.get('state')
+
+        if not ticker or not self._is_open_order_status(status):
+            return None
+
+        side, action = self._infer_reconciled_order_intent(order, position_sides)
+        if side not in ("yes", "no") or action not in ("buy", "sell"):
+            logger.warning(f"Skipping open order with ambiguous direction during reconciliation: {order}")
+            return None
+
+        price = self._extract_order_price(order, side)
+        size = self._extract_order_remaining_size(order)
+        if price is None or size <= 0:
+            logger.warning(f"Skipping open order with unusable price/size during reconciliation: {order}")
+            return None
+
+        client_order_id = order.get('client_order_id') or (
+            f"reconciled-{order_id}" if order_id else f"reconciled-{uuid.uuid4()}"
+        )
+        accepted_at = self._order_timestamp_seconds(order)
+
+        return {
+            'client_order_id': str(client_order_id),
+            'order_id': str(order_id) if order_id else None,
+            'ticker': str(ticker),
+            'side': side,
+            'action': action,
+            'price': price,
+            'quantity': size,
+            'edge': 0.0,
+            'pinnacle_price': 0.0,
+            'kalshi_price': price / 100,
+            'filled_size': 0,
+            'fees_paid': 0.0,
+            'exit_monitor': None,
+            'close_reason': 'reconciled_exit' if action == "sell" else None,
+            'accepted_at': accepted_at,
+            'status': str(status or "open").lower(),
+            'reconciled_from_exchange': True,
+        }
+
+    def _seed_recent_fill_idempotency(self, fills: List[Dict[str, Any]]) -> int:
+        """Mark already-reported recent fills as processed after restart."""
+        seeded = 0
+        for raw in fills:
+            if not isinstance(raw, dict):
+                continue
+            payload = self._message_payload(raw)
+            fill_key = self._extract_fill_key(payload)
+            if fill_key and fill_key.strip(":") and fill_key not in self.processed_fill_ids:
+                self.processed_fill_ids.add(fill_key)
+                seeded += 1
+        return seeded
+
+    async def reconcile_state(self) -> Dict[str, Any]:
+        """
+        Rebuild all live trading state from Kalshi before workers start.
+
+        Positions are authoritative for filled exposure. Open orders are
+        restored as pending reservations, recent fills seed idempotency, and
+        account balance is kept as the latest startup snapshot.
+        """
+        if self.dry_run:
+            self.last_reconciliation = {
+                'timestamp': datetime.now(),
+                'positions': 0,
+                'open_orders': 0,
+                'recent_fills': 0,
+                'balance': None,
+                'dry_run': True,
+            }
+            return self.last_reconciliation
+
+        required_methods = ("get_orders", "get_positions", "get_fills", "get_balance")
+        missing = [
+            name for name in required_methods
+            if not hasattr(self.kalshi_client, name)
+        ]
+        if missing:
+            raise RuntimeError(
+                "Kalshi client is missing reconciliation method(s): "
+                + ", ".join(missing)
+            )
+
+        try:
+            orders_task = asyncio.create_task(self.kalshi_client.get_orders(status="open"))
+            positions_task = asyncio.create_task(self.kalshi_client.get_positions())
+            fills_task = asyncio.create_task(self.kalshi_client.get_fills(limit=100))
+            balance_task = asyncio.create_task(self.kalshi_client.get_balance())
+            orders_response, positions_response, fills_response, balance_response = await asyncio.gather(
+                orders_task,
+                positions_task,
+                fills_task,
+                balance_task,
+            )
+        except Exception as e:
+            logger.error(f"Failed to fetch Kalshi startup reconciliation snapshot: {e}", exc_info=True)
+            raise
+
+        raw_positions = (
+            positions_response.get('positions', [])
+            if isinstance(positions_response, dict)
+            else []
+        )
+        normalized_positions = []
+        for raw in raw_positions:
+            if not isinstance(raw, dict):
+                continue
+            parsed = self._extract_exchange_position(raw)
+            if parsed:
+                normalized_positions.append(parsed)
+
+        position_sides = {
+            position['ticker']: position['side']
+            for position in normalized_positions
+        }
+
+        raw_orders = (
+            orders_response.get('orders', [])
+            if isinstance(orders_response, dict)
+            else []
+        )
+        reconciled_orders = []
+        for raw in raw_orders:
+            if not isinstance(raw, dict):
+                continue
+            parsed = self._extract_open_exchange_order(raw, position_sides)
+            if parsed:
+                reconciled_orders.append(parsed)
+
+        raw_fills = (
+            fills_response.get('fills', [])
+            if isinstance(fills_response, dict)
+            else []
+        )
+
+        self.account_balance = balance_response if isinstance(balance_response, dict) else None
+
+        if hasattr(self.position_manager, "replace_positions"):
+            await self.position_manager.replace_positions(normalized_positions)
+        if hasattr(self.position_manager, "replace_pending_orders"):
+            await self.position_manager.replace_pending_orders(reconciled_orders)
+
+        # Notify exit monitor of reconciled state
+        if hasattr(self.position_manager, 'exit_monitor') and self.position_manager.exit_monitor:
+            exit_monitor = self.position_manager.exit_monitor
+            if hasattr(exit_monitor, 'register_reconciled_state'):
+                exit_monitor.register_reconciled_state(
+                    positions=normalized_positions,
+                    pending_orders=reconciled_orders
+                )
+
+        async with self.pending_lock:
+            self.pending_client_order_ids.clear()
+            for order in reconciled_orders:
+                self.pending_client_order_ids[order['client_order_id']] = (
+                    order.get('accepted_at') or time.time(),
+                    0
+                )
+
+        self.trade_metadata.clear()
+        self.order_metadata_by_order_id.clear()
+        self.unmatched_fills_by_order_id.clear()
+        self.unmatched_fill_ids.clear()
+
+        for order in reconciled_orders:
+            client_order_id = order['client_order_id']
+            metadata = order.copy()
+            # Restore exit_monitor reference for reconciled exit orders so terminal
+            # order cleanup can properly clear pending_exit_orders tracking
+            if order.get('action') == "sell" and hasattr(self.position_manager, 'exit_monitor'):
+                metadata['exit_monitor'] = self.position_manager.exit_monitor
+            self._store_order_metadata(client_order_id, metadata)
+            order_id = order.get('order_id')
+            if order_id:
+                self.order_metadata_by_order_id[order_id] = self.trade_metadata[client_order_id]
+
+        seeded_fills = self._seed_recent_fill_idempotency(raw_fills)
+        self.last_reconciliation = {
+            'timestamp': datetime.now(),
+            'positions': len(normalized_positions),
+            'open_orders': len(reconciled_orders),
+            'recent_fills': seeded_fills,
+            'balance': self.account_balance,
+            'dry_run': False,
+        }
+
+        logger.info(
+            "Startup reconciliation complete: "
+            f"{len(normalized_positions)} positions, "
+            f"{len(reconciled_orders)} open orders, "
+            f"{seeded_fills} recent fills, "
+            f"balance={'available' if self.account_balance is not None else 'missing'}"
+        )
+        return self.last_reconciliation
+    
+    async def execute_trade(
+        self,
+        ticker: str,
+        side: str,
+        action: str,
+        price: int,
+        size: int,
+        edge: float,
+        pinnacle_price: float = 0.0,
+        kalshi_price: float = 0.0,
+        client_order_id: Optional[str] = None,
+        exit_monitor = None,
+        close_reason: Optional[str] = None
+    ) -> Optional[str]:
+        """
+        Execute a trade with UUID4 client_order_id to prevent duplicate fills.
+        
+        CRITICAL: This method is NON-BLOCKING. It puts the order in a queue
+        and returns immediately. The actual HTTP call happens in a background
+        worker, ensuring the WebSocket handler is never blocked by HTTP latency.
+        
+        Duplicate Prevention:
+        - Generates UUID4 client_order_id if not provided
+        - Checks if client_order_id is already pending
+        - Allows retries with same client_order_id (idempotent)
+        - Auto-expires pending orders after 60s
+        
+        Args:
+            ticker: Market ticker
+            side: "yes" or "no"
+            action: "buy" or "sell"
+            price: Limit price in cents
+            size: Number of contracts
+            edge: Edge for this trade
+            pinnacle_price: Pinnacle probability (for metrics and exit target)
+            kalshi_price: Kalshi probability (for metrics)
+            client_order_id: Optional client order ID (UUID4 generated if not provided)
+            exit_monitor: Optional PositionExitMonitor for registering exits
+            close_reason: Optional reason for exit orders
+            
+        Returns:
+            client_order_id if queued successfully, None if duplicate or queue full
+        """
+        # Generate UUID4 client_order_id if not provided
+        if client_order_id is None:
+            client_order_id = str(uuid.uuid4())
+
+        expired_existing_order = False
+
+        # Check for duplicate client_order_id (thread-safe)
+        async with self.pending_lock:
+            if client_order_id in self.pending_client_order_ids:
+                timestamp, retry_count = self.pending_client_order_ids[client_order_id]
+                age_seconds = time.time() - timestamp
+                
+                # If order is recent (<60s), reject as duplicate
+                if age_seconds < self.PENDING_ORDER_TIMEOUT_SECONDS:
+                    logger.warning(
+                        f"Duplicate client_order_id detected: {client_order_id} "
+                        f"(age: {age_seconds:.1f}s, retries: {retry_count}). "
+                        f"Skipping order to prevent duplicate fill."
+                    )
+                    return None
+                else:
+                    # Order expired, allow retry with same ID
+                    logger.info(
+                        f"Expired client_order_id reused: {client_order_id} "
+                        f"(age: {age_seconds:.1f}s). Allowing retry."
+                    )
+                    # Update timestamp and increment retry count
+                    self.pending_client_order_ids[client_order_id] = (time.time(), retry_count + 1)
+                    expired_existing_order = True
+            else:
+                # New order, track with timestamp
+                self.pending_client_order_ids[client_order_id] = (time.time(), 0)
+
+        if expired_existing_order:
+            await self.position_manager.release_pending_order(client_order_id)
+
+        approved_size = await self.position_manager.reserve_pending_order(
+            client_order_id=client_order_id,
+            ticker=ticker,
+            side=side,
+            action=action,
+            size=size,
+            price=price,
+            edge=edge,
+            max_pending_orders=self.max_concurrent_orders
+        )
+        if approved_size <= 0:
+            async with self.pending_lock:
+                self.pending_client_order_ids.pop(client_order_id, None)
+            logger.warning(
+                f"Risk limits rejected order: {ticker} {side} {action} "
+                f"{size}@{price} (client_order_id: {client_order_id})"
+            )
+            return None
+
+        if approved_size < size:
+            logger.info(
+                f"Risk limits reduced order size: {ticker} {side} {action} "
+                f"{size} -> {approved_size} @ {price} "
+                f"(client_order_id: {client_order_id})"
+            )
+            size = approved_size
+        
+        logger.info(
+            f"{'[DRY RUN] ' if self.dry_run else ''}Queueing trade: "
+            f"{action.upper()} {size} {ticker} {side.upper()} @ {price} "
+            f"(edge: {edge:.2%}, client_order_id: {client_order_id})"
+        )
+        
+        self._store_order_metadata(
+            client_order_id=client_order_id,
+            metadata={
+                'client_order_id': client_order_id,
+                'order_id': None,
+                'ticker': ticker,
+                'side': side,
+                'action': action,
+                'price': price,
+                'quantity': size,
+                'edge': edge,
+                'pinnacle_price': pinnacle_price,
+                'kalshi_price': kalshi_price,
+                'exit_monitor': exit_monitor,
+                'close_reason': close_reason,
+                'filled_size': 0,
+                'fees_paid': 0.0
+            }
+        )
+        
+        # Create order request
+        order_request = {
+            'ticker': ticker,
+            'side': side,
+            'action': action,
+            'price': price,
+            'size': size,
+            'edge': edge,
+            'pinnacle_price': pinnacle_price,
+            'kalshi_price': kalshi_price,
+            'client_order_id': client_order_id,
+            'exit_monitor': exit_monitor,
+            'close_reason': close_reason
+        }
+        
+        # Put order in queue (non-blocking for WebSocket handler)
+        try:
+            self.order_queue.put_nowait(order_request)
+            # Only log queue size if it's getting full (>50% capacity)
+            if logger.isEnabledFor(logging.DEBUG) and self.order_queue.qsize() > self.order_queue.maxsize // 2:
+                logger.debug(f"Order queued: {client_order_id} (queue size: {self.order_queue.qsize()})")
+            return client_order_id
+        except asyncio.QueueFull:
+            logger.error(
+                f"Order queue full ({self.order_queue.maxsize} orders)! "
+                f"Cannot queue order {client_order_id}. "
+                f"This indicates the bot is overwhelmed with opportunities."
+            )
+            # Remove from pending on queue full
+            async with self.pending_lock:
+                self.pending_client_order_ids.pop(client_order_id, None)
+            await self.position_manager.release_pending_order(client_order_id)
+            self._remove_order_metadata(client_order_id)
+            
+            # Return None instead of raising exception to prevent WebSocket crash
+            # The caller should check for None return value
+            logger.warning(
+                f"Order {client_order_id} dropped due to queue full. "
+                f"Consider increasing max_queue_size or reducing opportunity threshold."
+            )
+            return None
+
+    def _store_order_metadata(self, client_order_id: str, metadata: Dict[str, Any]):
+        """Store order intent until real fill events arrive."""
+        if len(self.trade_metadata) >= self._trade_metadata_max_size:
+            oldest_key = next(iter(self.trade_metadata))
+            removed = self.trade_metadata.pop(oldest_key, None)
+            if removed and removed.get('order_id'):
+                self.order_metadata_by_order_id.pop(removed['order_id'], None)
+            logger.warning(
+                f"Trade metadata limit reached ({self._trade_metadata_max_size}). "
+                f"Removed oldest entry: {oldest_key}. "
+                f"This may indicate orders are not being filled or closed properly."
+            )
+
+        self.trade_metadata[client_order_id] = metadata
+
+    def _remove_order_metadata(self, client_order_id: str):
+        """Remove order intent metadata and its order_id lookup."""
+        metadata = self.trade_metadata.pop(client_order_id, None)
+        if metadata and metadata.get('order_id'):
+            self.order_metadata_by_order_id.pop(metadata['order_id'], None)
+
+    async def _drop_order_state(self, client_order_id: str):
+        """Remove duplicate tracking, risk reservation, and metadata for an order."""
+        metadata = self.trade_metadata.get(client_order_id)
+        await self._clear_pending_client_order_id(client_order_id)
+        await self.position_manager.release_pending_order(client_order_id)
+
+        if metadata and metadata.get('action') == "sell":
+                exit_monitor = metadata.get('exit_monitor')
+                if exit_monitor and hasattr(exit_monitor, "clear_pending_exit"):
+                    exit_monitor.clear_pending_exit(
+                        metadata.get('ticker'),
+                        client_order_id,
+                        side=metadata.get('side')
+                    )
+
+        if not metadata or metadata.get('filled_size', 0) <= 0:
+            self._remove_order_metadata(client_order_id)
+
+    async def _clear_pending_client_order_id(self, client_order_id: str):
+        """Clear duplicate/pending tracking when available."""
+        if not hasattr(self, 'pending_client_order_ids'):
+            return
+        if hasattr(self, 'pending_lock'):
+            async with self.pending_lock:
+                self.pending_client_order_ids.pop(client_order_id, None)
+        else:
+            self.pending_client_order_ids.pop(client_order_id, None)
+
+    async def _mark_order_fully_filled(
+        self,
+        metadata: Dict[str, Any],
+        *,
+        keep_trade_metadata: bool
+    ):
+        """Clear timeout tracking after an order's requested quantity has filled."""
+        client_order_id = metadata.get('client_order_id')
+        if not client_order_id:
+            return
+
+        await self._clear_pending_client_order_id(client_order_id)
+
+        order_id = metadata.get('order_id')
+        if order_id:
+            self.order_metadata_by_order_id.pop(order_id, None)
+
+        metadata['status'] = 'filled'
+        metadata['filled_at'] = time.time()
+
+        if not keep_trade_metadata:
+            self._remove_order_metadata(client_order_id)
+
+    def _link_order_id(self, client_order_id: str, order_id: Optional[str]) -> List[Dict[str, Any]]:
+        """Link a Kalshi order_id to the original client_order_id metadata."""
+        if not order_id:
+            return []
+
+        metadata = self.trade_metadata.get(client_order_id)
+        if not metadata:
+            logger.warning(
+                f"Order id {order_id} received for unknown client_order_id {client_order_id}"
+            )
+            return []
+
+        metadata['order_id'] = order_id
+        metadata.setdefault('accepted_at', time.time())
+        metadata['status'] = 'accepted'
+        self.order_metadata_by_order_id[order_id] = metadata
+        return self.unmatched_fills_by_order_id.pop(order_id, [])
+
+    @staticmethod
+    def _message_payload(update: Dict[str, Any]) -> Dict[str, Any]:
+        """Return nested Kalshi msg payload when present."""
+        msg = update.get('msg')
+        if isinstance(msg, dict):
+            return msg
+        order = update.get('order')
+        if isinstance(order, dict):
+            return order
+        return update
+
+    @staticmethod
+    def _order_response_payload(response: Dict[str, Any]) -> Dict[str, Any]:
+        """Return the order object from either nested or flat SDK responses."""
+        if not isinstance(response, dict):
+            return {}
+
+        order = response.get('order')
+        if isinstance(order, dict):
+            return order
+
+        return response
+
+    @staticmethod
+    def _contracts_from_fp(value: Any) -> int:
+        """Convert Kalshi count_fp values like '278.00' to contract count."""
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            logger.warning(f"Invalid fill count value: {value!r}")
+            return 0
+
+    @staticmethod
+    def _price_to_cents(value: Any) -> Optional[int]:
+        """Convert dollar fixed-point strings or cent integers to cents."""
+        if value is None:
+            return None
+
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            logger.warning(f"Invalid fill price value: {value!r}")
+            return None
+
+        if numeric <= 1:
+            return int(round(numeric * 100))
+        return int(round(numeric))
+
+    @staticmethod
+    def _dollars_to_float(value: Any) -> float:
+        """Convert optional dollar strings to float dollars."""
+        if value is None:
+            return 0.0
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            logger.warning(f"Invalid fill fee value: {value!r}")
+            return 0.0
+
+    @staticmethod
+    def _optional_dollars_to_float(value: Any) -> Optional[float]:
+        """Convert optional dollar strings to float dollars, preserving missing values."""
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            logger.warning(f"Invalid fill fee value: {value!r}")
+            return None
+
+    @staticmethod
+    def _fill_is_maker(payload: Dict[str, Any]) -> bool:
+        """Return True only when Kalshi explicitly says this fill was not taker."""
+        is_taker = payload.get('is_taker')
+        if isinstance(is_taker, bool):
+            return is_taker is False
+        if isinstance(is_taker, str):
+            return is_taker.strip().lower() in ("false", "0", "no")
+        return False
+
+    def _extract_reported_fill_fee(self, payload: Dict[str, Any]) -> Optional[float]:
+        """Use exchange-reported fill fees when present."""
+        for key in ("fee_cost", "fee_cost_dollars", "fee_cost_dollars_fp"):
+            if key in payload:
+                fee = self._optional_dollars_to_float(payload.get(key))
+                if fee is not None:
+                    return fee
+        return None
+
+    @staticmethod
+    def _fee_config_value(name: str, default: Any) -> Any:
+        """Read fee config when available without coupling tests to config import."""
+        try:
+            from config import Config
+            return getattr(Config, name, default)
+        except Exception:
+            return default
+
+    def _calculate_estimated_fill_fee(self, price: int, size: int, is_maker: bool) -> float:
+        """
+        Estimate fill fee when Kalshi does not send a fee amount.
+
+        Maker is used only when the fill confirms is_taker=false; otherwise the
+        conservative taker coefficient is used.
+        """
+        import math
+
+        coefficient = (
+            self._fee_config_value("KALSHI_MAKER_FEE_COEFFICIENT", 0.0175)
+            if is_maker
+            else self._fee_config_value("KALSHI_FEE_COEFFICIENT", 0.07)
+        )
+        min_price = self._fee_config_value("KALSHI_FEE_FREE_MIN_PRICE", 0)
+        max_price = self._fee_config_value("KALSHI_FEE_FREE_MAX_PRICE", 100)
+        min_fee = self._fee_config_value("KALSHI_MIN_FEE", 0.0)
+
+        # Conservative default is no fee-free zone. Custom product overrides can
+        # still narrow this range through config.
+        if price < min_price or price > max_price:
+            return 0.0
+
+        prob = price / 100.0
+        fee_raw = coefficient * size * prob * (1 - prob)
+        return max(min_fee, math.ceil(fee_raw * 100) / 100)
+
+    def _extract_fill_price(self, payload: Dict[str, Any], side: str) -> Optional[int]:
+        """Extract side-specific fill price in cents."""
+        side_price_keys = (
+            [f"{side}_price_dollars", f"{side}_price_dollars_fp", f"{side}_price"]
+            if side in ("yes", "no")
+            else []
+        )
+        fallback_keys = [
+            "price_dollars",
+            "price_dollars_fp",
+            "price",
+            "yes_price_dollars",
+            "no_price_dollars",
+            "yes_price",
+            "no_price",
+        ]
+
+        for key in side_price_keys + fallback_keys:
+            if key in payload and payload.get(key) is not None:
+                price = self._price_to_cents(payload.get(key))
+                if price is not None:
+                    return price
+        return None
+
+    @staticmethod
+    def _canonical_outcome_side(value: Any) -> Optional[str]:
+        """Normalize Kalshi canonical outcome_side values to local yes/no."""
+        if value is None:
+            return None
+
+        normalized = str(value).strip().lower()
+        if normalized in ("yes", "no"):
+            return normalized
+        return None
+
+    @staticmethod
+    def _canonical_book_side(value: Any) -> Optional[str]:
+        """Normalize Kalshi canonical book_side values."""
+        if value is None:
+            return None
+
+        normalized = str(value).strip().lower()
+        if normalized in ("bid", "ask"):
+            return normalized
+        return None
+
+    @staticmethod
+    def _canonical_order_action(value: Any) -> Optional[str]:
+        """Normalize local order intent actions."""
+        if value is None:
+            return None
+
+        normalized = str(value).strip().lower()
+        if normalized in ("buy", "sell"):
+            return normalized
+        return None
+
+    @staticmethod
+    def _expected_canonical_direction(side: str, action: str) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Return Kalshi canonical direction for the local order intent.
+
+        Kalshi collapses local buy/sell + yes/no intent into directional exposure:
+        buy-yes and sell-no both produce long yes (book bid); buy-no and
+        sell-yes both produce long no (book ask).
+        """
+        if (action, side) in (("buy", "yes"), ("sell", "no")):
+            return "yes", "bid"
+        if (action, side) in (("buy", "no"), ("sell", "yes")):
+            return "no", "ask"
+        return None, None
+
+    def _extract_fill_direction(
+        self,
+        payload: Dict[str, Any],
+        metadata: Dict[str, Any]
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Validate canonical Kalshi direction fields against local order intent.
+
+        ``outcome_side``/``book_side`` no longer identify whether this bot was
+        opening or closing a position because buy-yes and sell-no collapse to
+        the same canonical direction. The executor therefore uses the stored
+        order intent for local side/action and rejects fills whose canonical
+        direction does not match that intent.
+        """
+        local_side = self._canonical_outcome_side(metadata.get('side'))
+        local_action = self._canonical_order_action(metadata.get('action'))
+        expected_outcome_side, expected_book_side = self._expected_canonical_direction(
+            local_side,
+            local_action
+        )
+
+        fill_outcome_side = self._canonical_outcome_side(payload.get('outcome_side'))
+        fill_book_side = self._canonical_book_side(payload.get('book_side'))
+
+        if (
+            not fill_outcome_side or
+            not fill_book_side or
+            fill_outcome_side != expected_outcome_side or
+            fill_book_side != expected_book_side
+        ):
+            return None, None
+
+        return local_side, local_action
+
+    def _extract_fill_key(self, payload: Dict[str, Any]) -> str:
+        """Build a stable idempotency key for a fill event."""
+        trade_id = payload.get('trade_id') or payload.get('fill_id')
+        if trade_id:
+            return str(trade_id)
+
+        return ":".join(
+            str(payload.get(key, ""))
+            for key in (
+                "order_id",
+                "ts_ms",
+                "ts",
+                "outcome_side",
+                "book_side",
+                "count_fp",
+            )
+        )
+
+    def _find_fill_metadata(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Find stored order intent metadata for a fill payload."""
+        client_order_id = payload.get('client_order_id')
+        if client_order_id and client_order_id in self.trade_metadata:
+            return self.trade_metadata[client_order_id]
+
+        order_id = payload.get('order_id')
+        if order_id and order_id in self.order_metadata_by_order_id:
+            return self.order_metadata_by_order_id[order_id]
+
+        return None
+
+    def _schedule_fill_update(self, update: Dict[str, Any]):
+        """Schedule async fill handling from a synchronous WebSocket callback."""
+        try:
+            task = asyncio.create_task(self.handle_fill_update(update))
+            task.add_done_callback(self._log_background_task_result)
+        except RuntimeError as e:
+            logger.error(f"Could not schedule fill handling: {e}")
+
+    @staticmethod
+    def _log_background_task_result(task: asyncio.Task):
+        """Log exceptions raised by background callback tasks."""
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error(f"Background fill handler failed: {e}", exc_info=True)
+
+    def _handle_order_update(self, update: Dict[str, Any]):
+        """Capture order_id/client_order_id links from user order updates."""
+        payload = self._message_payload(update)
+        nested_order = payload.get('order')
+        if isinstance(nested_order, dict):
+            payload = nested_order
+        client_order_id = payload.get('client_order_id')
+        order_id = payload.get('order_id') or payload.get('id')
+
+        # For reconciled orders that may only have order_id, try to find metadata
+        if not client_order_id and order_id:
+            metadata = self.order_metadata_by_order_id.get(str(order_id))
+            if metadata:
+                client_order_id = metadata.get('client_order_id')
+
+        if not client_order_id or not order_id:
+            return
+
+        fills = self._link_order_id(str(client_order_id), str(order_id))
+        status = str(payload.get('status') or payload.get('state') or "").lower()
+        if status in {"canceled", "cancelled", "rejected", "expired"}:
+            try:
+                task = asyncio.create_task(self._drop_order_state(str(client_order_id)))
+                task.add_done_callback(self._log_background_task_result)
+            except RuntimeError as e:
+                logger.error(f"Could not schedule terminal order cleanup: {e}")
+        elif status:
+            metadata = self.trade_metadata.get(str(client_order_id))
+            if metadata:
+                metadata['status'] = status
+
+        if fills:
+            try:
+                task = asyncio.create_task(
+                    self._drain_unmatched_fills(str(client_order_id), fills)
+                )
+                task.add_done_callback(self._log_background_task_result)
+            except RuntimeError as e:
+                logger.error(f"Could not schedule unmatched fill drain: {e}")
+
+    async def _drain_unmatched_fills(self, client_order_id: str, fills: List[Dict[str, Any]]):
+        """Apply fills that arrived before their order placement response."""
+        metadata = self.trade_metadata.get(client_order_id)
+        if not metadata:
+            return
+
+        for fill in fills:
+            await self._apply_fill_update(fill, metadata)
+
+    async def _cancel_timed_out_order(self, client_order_id: str, metadata: Dict[str, Any]):
+        """
+        Cancel an accepted order that has not fully filled within the timeout.
+
+        Positions are left untouched; any already received partial fills remain
+        recorded by the fill path, and only the unfilled reservation is released
+        after the cancel request succeeds.
+        """
+        if metadata.get('cancel_requested'):
+            return
+
+        order_id = metadata.get('order_id')
+        if not order_id:
+            await self._drop_order_state(client_order_id)
+            return
+
+        metadata['cancel_requested'] = True
+        try:
+            await self.kalshi_client.cancel_order(order_id)
+            logger.warning(
+                f"Canceled timed-out unfilled order: order_id={order_id}, "
+                f"client_order_id={client_order_id}, "
+                f"filled={metadata.get('filled_size', 0)}/{metadata.get('quantity', 0)}"
+            )
+            await self._drop_order_state(client_order_id)
+        except Exception as e:
+            metadata['cancel_requested'] = False
+            logger.error(
+                f"Failed to cancel timed-out order {order_id} "
+                f"(client_order_id={client_order_id}): {e}",
+                exc_info=True
+            )
+
+    async def handle_fill_update(self, update: Dict[str, Any]):
+        """Public fill callback entry point used by the Kalshi WebSocket client."""
+        await self._apply_fill_update(update)
+
+    async def _record_entry_metrics_fill(
+        self,
+        client_order_id: str,
+        metadata: Dict[str, Any],
+        fill_size: int,
+        fill_price: int
+    ):
+        """Record entry metrics from actual fill size and price."""
+        existing = self.metrics_tracker.open_trades.get(client_order_id)
+        if existing:
+            total_quantity = existing.quantity + fill_size
+            if total_quantity <= 0:
+                return
+
+            existing.entry_price = int(round(
+                ((existing.entry_price * existing.quantity) + (fill_price * fill_size))
+                / total_quantity
+            ))
+            existing.quantity = total_quantity
+            existing.edge_at_entry = metadata.get('edge', existing.edge_at_entry)
+            existing.pinnacle_price = metadata.get('pinnacle_price', existing.pinnacle_price)
+            existing.kalshi_price = metadata.get('kalshi_price', existing.kalshi_price)
+            self.metrics_tracker.pending_writes += 1
+            await self.metrics_tracker._maybe_write()
+            return
+
+        await self.metrics_tracker.record_trade_entry(
+            trade_id=client_order_id,
+            market_ticker=metadata['ticker'],
+            side=metadata['side'],
+            entry_price=fill_price,
+            quantity=fill_size,
+            edge=metadata.get('edge', 0.0),
+            pinnacle_price=metadata.get('pinnacle_price', 0.0),
+            kalshi_price=metadata.get('kalshi_price', 0.0)
+        )
+
+    async def _apply_fill_update(
+        self,
+        update: Dict[str, Any],
+        metadata: Optional[Dict[str, Any]] = None
+    ):
+        """
+        Apply a real Kalshi fill to local trading state.
+
+        This is the only live path that mutates positions. Order placement only
+        records intent and exchange identifiers.
+        """
+        payload = self._message_payload(update)
+        fill_key = self._extract_fill_key(payload)
+        if fill_key in self.processed_fill_ids:
+            logger.debug(f"Ignoring duplicate fill event: {fill_key}")
+            return
+
+        metadata = metadata or self._find_fill_metadata(payload)
+        order_id = payload.get('order_id')
+        if not metadata:
+            if order_id and fill_key not in self.unmatched_fill_ids:
+                self.unmatched_fills_by_order_id.setdefault(str(order_id), []).append(update)
+                self.unmatched_fill_ids.add(fill_key)
+                logger.warning(
+                    f"Fill arrived before order metadata was available; queued for order_id={order_id}"
+                )
+            else:
+                logger.warning(f"Ignoring fill for unknown bot order: {payload}")
+            return
+
+        self.processed_fill_ids.add(fill_key)
+        self.unmatched_fill_ids.discard(fill_key)
+
+        ticker = payload.get('market_ticker') or payload.get('ticker') or metadata['ticker']
+        side, action = self._extract_fill_direction(payload, metadata)
+        fill_size = self._contracts_from_fp(payload.get('count_fp') or payload.get('count'))
+        fill_price = self._extract_fill_price(payload, side)
+
+        if side not in ("yes", "no") or action not in ("buy", "sell"):
+            self._notify_fill_mismatch(payload, metadata)
+            logger.warning(f"Fill has invalid outcome/book direction: {payload}")
+            return
+        if fill_size <= 0:
+            logger.warning(f"Fill has non-positive size: {payload}")
+            return
+        if fill_price is None:
+            logger.warning(f"Fill has no usable price: {payload}")
+            return
+
+        fill_trade_id = payload.get('trade_id') or fill_key
+        metadata['filled_size'] = metadata.get('filled_size', 0) + fill_size
+
+        is_maker_fill = self._fill_is_maker(payload)
+        reported_fee = self._extract_reported_fill_fee(payload)
+        fill_fee = (
+            reported_fee
+            if reported_fee is not None
+            else self._calculate_estimated_fill_fee(fill_price, fill_size, is_maker_fill)
+        )
+        metadata['fees_paid'] = metadata.get('fees_paid', 0.0) + fill_fee
+        metadata.setdefault('fill_fee_details', []).append({
+            'fill_id': fill_trade_id,
+            'is_maker': is_maker_fill,
+            'reported_fee': reported_fee is not None,
+            'fee_paid': fill_fee
+        })
+
+        # Deduct fees from daily P&L to ensure it's net of fees
+        if fill_fee > 0:
+            await self.position_manager.deduct_fees_from_daily_pnl(fill_fee)
+
+        await self.position_manager.record_trade(
+            ticker=ticker,
+            side=side,
+            action=action,
+            size=fill_size,
+            price=fill_price,
+            edge=metadata.get('edge', 0.0),
+            order_id=fill_trade_id
+        )
+
+        if action == "buy":
+            await self.position_manager.add_position(
+                ticker=ticker,
+                side=side,
+                size=fill_size,
+                price=fill_price,
+                edge=metadata.get('edge', 0.0),
+                pinnacle_target_price=(
+                    int(metadata['pinnacle_price'] * 100)
+                    if metadata.get('pinnacle_price', 0.0) > 0
+                    else None
+                ),
+                client_order_id=metadata.get('client_order_id')
+            )
+            await self.position_manager.release_pending_order(
+                metadata['client_order_id'],
+                filled_size=fill_size
+            )
+
+            await self._record_entry_metrics_fill(
+                metadata['client_order_id'],
+                metadata,
+                fill_size,
+                fill_price
+            )
+
+            exit_monitor = metadata.get('exit_monitor')
+            pinnacle_price = metadata.get('pinnacle_price', 0.0)
+            if exit_monitor and pinnacle_price > 0:
+                position = await self.position_manager.get_position(ticker, side=side)
+                entry_price = position['entry_price'] if position else fill_price
+                exit_monitor.register_position(
+                    ticker=ticker,
+                    side=side,
+                    entry_price=entry_price,
+                    pinnacle_fair_price=int(pinnacle_price * 100),
+                    client_order_id=metadata['client_order_id']
+                )
+
+            logger.info(
+                f"Fill opened/added position: {ticker} {side} {fill_size}@{fill_price} "
+                f"(order_id={order_id}, fill_id={fill_trade_id})"
+            )
+            requested_quantity = metadata.get('quantity')
+            if requested_quantity and metadata.get('filled_size', 0) >= requested_quantity:
+                await self._mark_order_fully_filled(
+                    metadata,
+                    keep_trade_metadata=True
+                )
+            return
+
+        position_before = await self.position_manager.get_position(ticker, side=side)
+        pnl = await self.position_manager.close_position(
+            ticker=ticker,
+            exit_price=fill_price,
+            size=fill_size,
+            side=side
+        )
+        await self.position_manager.release_pending_order(
+            metadata['client_order_id'],
+            filled_size=fill_size
+        )
+        position_after = await self.position_manager.get_position(ticker, side=side)
+
+        # Record metrics for this partial or full exit
+        entry_client_order_id = position_before.get('client_order_id') if position_before else None
+        if entry_client_order_id:
+            entry_metadata = self.trade_metadata.get(entry_client_order_id, {})
+            
+            # Calculate fees for this partial exit proportionally
+            entry_size = position_before.get('size', fill_size)
+            exit_proportion = fill_size / entry_size if entry_size > 0 else 1.0
+            
+            # Allocate entry fees proportionally to this exit
+            entry_fees = entry_metadata.get('fees_paid', 0.0) * exit_proportion
+            exit_fees = metadata.get('fees_paid', 0.0)
+            total_fees = entry_fees + exit_fees
+            
+            # Record partial exit metrics
+            await self.metrics_tracker.record_partial_exit(
+                trade_id=entry_client_order_id,
+                exit_price=fill_price,
+                exit_size=fill_size,
+                total_size=entry_size,
+                fees_paid=total_fees,
+                pnl=pnl,
+                close_reason=metadata.get('close_reason') or 'fill'
+            )
+            
+            # Update remaining entry fees in metadata
+            if position_after:
+                remaining_proportion = 1.0 - exit_proportion
+                entry_metadata['fees_paid'] = entry_metadata.get('fees_paid', 0.0) * remaining_proportion
+
+        # Only do final cleanup when position is fully closed
+        if position_before and not position_after:
+            if entry_client_order_id:
+                # Final trade closure (metadata cleanup)
+                await self.close_trade(
+                    trade_id=entry_client_order_id,
+                    exit_price=fill_price,
+                    fees_paid=0.0,  # Fees already recorded in partial exits
+                    close_reason=metadata.get('close_reason') or 'fill'
+                )
+
+            exit_monitor = metadata.get('exit_monitor')
+            if exit_monitor and hasattr(exit_monitor, "mark_position_closed"):
+                exit_monitor.mark_position_closed(
+                    ticker=ticker,
+                    side=side,
+                    reason=metadata.get('close_reason') or 'fill'
+                )
+
+        logger.info(
+            f"Fill reduced/closed position: {ticker} {side} {fill_size}@{fill_price} "
+            f"P&L=${pnl:.2f} (order_id={order_id}, fill_id={fill_trade_id})"
+        )
+
+        requested_quantity = metadata.get('quantity')
+        if requested_quantity and metadata.get('filled_size', 0) >= requested_quantity:
+            await self._mark_order_fully_filled(
+                metadata,
+                keep_trade_metadata=False
+            )
+    
+    async def _order_worker_loop(self):
+        """
+        Background worker that processes orders from the queue.
+        
+        This runs in a separate task and makes HTTP calls without blocking
+        the WebSocket message handler. Ensures low-latency WebSocket processing.
+        
+        Handles cleanup of pending orders on crash to prevent stale IDs.
+        """
+        logger.info("Started order worker loop")
+        
+        while self.running or not self.order_queue.empty():
+            order_request = None
+            order_done = False
+            try:
+                # Get order from queue (blocks until available)
+                if self.running:
+                    order_request = await self.order_queue.get()
+                else:
+                    order_request = self.order_queue.get_nowait()
+                
+                try:
+                    # Process the order (HTTP call happens here)
+                    await self._process_order(order_request)
+                except Exception as e:
+                    logger.error(f"Error in order worker loop: {e}", exc_info=True)
+                    # Continue processing despite errors
+                finally:
+                    # Always acknowledge a consumed queue item so shutdown join()
+                    # cannot hang behind a failed HTTP/order-processing path.
+                    self.order_queue.task_done()
+                    order_done = True
+            
+            except asyncio.QueueEmpty:
+                break
+            except asyncio.CancelledError:
+                if order_request is not None and not order_done:
+                    self.order_queue.task_done()
+                logger.info("Order worker loop cancelled")
+                # Clean up any pending orders that were in flight
+                async with self.pending_lock:
+                    pending_count = len(self.pending_client_order_ids)
+                    if pending_count > 0:
+                        logger.warning(
+                            f"Order worker cancelled with {pending_count} pending orders. "
+                            f"These orders may not have been processed."
+                        )
+                        # Clear pending orders to allow retries
+                        self.pending_client_order_ids.clear()
+                break
+    
+    async def _process_order(self, order_request: Dict[str, Any]):
+        """
+        Process a single order from the queue.
+        
+        This is where the actual HTTP call to Kalshi happens.
+        Runs in background worker, not in WebSocket handler.
+        
+        Args:
+            order_request: Order parameters from queue
+        """
+        ticker = order_request['ticker']
+        side = order_request['side']
+        action = order_request['action']
+        price = order_request['price']
+        size = order_request['size']
+        edge = order_request['edge']
+        pinnacle_price = order_request['pinnacle_price']
+        client_order_id = order_request['client_order_id']
+        exit_monitor = order_request.get('exit_monitor')
+        
+        logger.info(
+            f"{'[DRY RUN] ' if self.dry_run else ''}Processing order: "
+            f"{action.upper()} {size} {ticker} {side.upper()} @ {price} "
+            f"(client_order_id: {client_order_id})"
+        )
+        
+        if self.dry_run:
+            # Simulate a fill so dry-run exercises the same position path as live.
+            dry_order_id = f"dry_run_{client_order_id}"
+            self._link_order_id(client_order_id, dry_order_id)
+            metadata = self.trade_metadata.get(client_order_id)
+            simulated_fill = {
+                'type': 'fill',
+                'msg': {
+                    'trade_id': f"dry_run_fill_{client_order_id}",
+                    'order_id': dry_order_id,
+                    'market_ticker': ticker,
+                    'outcome_side': self._expected_canonical_direction(side, action)[0],
+                    'book_side': self._expected_canonical_direction(side, action)[1],
+                    'count_fp': f"{size:.2f}",
+                    'is_taker': True,
+                    'fee_cost': "0.00",
+                    f"{side}_price_dollars": f"{price / 100:.4f}",
+                    'ts_ms': int(time.time() * 1000)
+                }
+            }
+            await self._apply_fill_update(simulated_fill, metadata)
+            
+            # Remove from pending after "execution" (thread-safe)
+            async with self.pending_lock:
+                self.pending_client_order_ids.pop(client_order_id, None)
+            return
+        
+        # If using batch mode, queue the order
+        if self.use_batch:
+            order_params = {
+                'ticker': ticker,
+                'side': side,
+                'action': action,
+                'count': size,
+                'order_type': 'limit',
+                'yes_price': price if side == "yes" else None,
+                'no_price': price if side == "no" else None,
+                'client_order_id': client_order_id
+            }
+            
+            try:
+                await self.kalshi_client.queue_order(order_params)
+            except Exception:
+                await self._drop_order_state(client_order_id)
+                raise
+            
+            logger.info(
+                f"Batch order queued; waiting for fill before updating position "
+                f"(client_order_id: {client_order_id})"
+            )
+            return
+        
+        # Otherwise, execute immediately (HTTP call here)
+        try:
+            # Place order on Kalshi via async SDK with UUID4 client_order_id
+            # Uses V2 API with bid/ask sides
+            order_response = await self.kalshi_client.create_order(
+                ticker=ticker,
+                side=side,
+                action=action,
+                count=size,
+                order_type="limit",
+                yes_price=price if side == "yes" else None,
+                no_price=price if side == "no" else None,
+                client_order_id=client_order_id
+            )
+            
+            order_payload = self._order_response_payload(order_response)
+            order_id = order_payload.get('order_id') or order_payload.get('id')
+            
+            if order_id:
+                logger.info(f"Order placed: {order_id} (client_order_id: {client_order_id})")
+                
+                unmatched_fills = self._link_order_id(client_order_id, order_id)
+                if unmatched_fills:
+                    await self._drain_unmatched_fills(client_order_id, unmatched_fills)
+                logger.info(
+                    f"Order accepted; waiting for fill before updating position "
+                    f"(order_id: {order_id}, client_order_id: {client_order_id})"
+                )
+            else:
+                logger.error(f"Failed to place order: {order_response}")
+                await self._drop_order_state(client_order_id)
+                if action == "sell" and exit_monitor and hasattr(exit_monitor, "clear_pending_exit"):
+                    exit_monitor.clear_pending_exit(ticker, client_order_id, side=side)
+        
+        except Exception as e:
+            logger.error(f"Error executing trade (client_order_id: {client_order_id}): {e}", exc_info=True)
+            await self._drop_order_state(client_order_id)
+            if action == "sell" and exit_monitor and hasattr(exit_monitor, "clear_pending_exit"):
+                exit_monitor.clear_pending_exit(ticker, client_order_id, side=side)
+    
+    async def _batch_flush_loop(self):
+        """
+        Background task to periodically flush order queue.
+        Runs continuously while executor is active.
+        """
+        logger.info(f"Started batch flush loop (interval: {self.batch_flush_interval}s)")
+        
+        while self.running:
+            try:
+                await asyncio.sleep(self.batch_flush_interval)
+                
+                # Flush pending orders
+                results = await self.kalshi_client.flush_order_queue()
+                
+                if results:
+                    logger.info(f"Batch flush: {len(results)} orders executed")
+                    
+                    # Link accepted batch orders; positions still wait for fills.
+                    for result in results:
+                        if 'error' not in result:
+                            order_payload = self._order_response_payload(result)
+                            order_id = order_payload.get('order_id') or order_payload.get('id')
+                            result_client_order_id = (
+                                result.get('_request_client_order_id')
+                                or order_payload.get('client_order_id')
+                            )
+                            if order_id and result_client_order_id:
+                                unmatched_fills = self._link_order_id(
+                                    result_client_order_id,
+                                    order_id
+                                )
+                                if unmatched_fills:
+                                    await self._drain_unmatched_fills(
+                                        result_client_order_id,
+                                        unmatched_fills
+                                    )
+                                logger.debug(f"Batch order accepted: {order_id}")
+                        else:
+                            logger.error(f"Batch order failed: {result.get('error')}")
+                            params = result.get('params') or {}
+                            result_client_order_id = params.get('client_order_id')
+                            if result_client_order_id:
+                                await self._drop_order_state(result_client_order_id)
+            
+            except asyncio.CancelledError:
+                logger.info("Batch flush loop cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Error in batch flush loop: {e}", exc_info=True)
+    
+    async def _cleanup_expired_orders_loop(self):
+        """
+        Background task to clean up expired pending orders.
+        
+        Runs every 10 seconds and removes orders that have been pending
+        for more than PENDING_ORDER_TIMEOUT_SECONDS (60s).
+        
+        This prevents memory leaks and allows retries with same client_order_id
+        after timeout. Reduced interval ensures faster cleanup of stale orders.
+        """
+        cleanup_interval = 10  # Check every 10 seconds (reduced from 30)
+        logger.info(
+            f"Started pending order cleanup loop "
+            f"(interval: {cleanup_interval}s, timeout: {self.PENDING_ORDER_TIMEOUT_SECONDS}s)"
+        )
+        
+        while self.running:
+            try:
+                await asyncio.sleep(cleanup_interval)
+                
+                # Find expired queued/accepted orders (thread-safe)
+                current_time = time.time()
+                expired_orders = []
+                
+                async with self.pending_lock:
+                    for client_order_id, (timestamp, retry_count) in list(self.pending_client_order_ids.items()):
+                        metadata = self.trade_metadata.get(client_order_id)
+                        accepted_at = metadata.get('accepted_at') if metadata else None
+                        effective_timestamp = accepted_at or timestamp
+                        age_seconds = current_time - effective_timestamp
+                        
+                        if age_seconds > self.order_fill_timeout_seconds:
+                            expired_orders.append((client_order_id, age_seconds, retry_count, metadata))
+                
+                # Log cleanup results
+                if expired_orders:
+                    logger.info(
+                        f"Found {len(expired_orders)} timed-out pending orders "
+                        f"(timeout: {self.order_fill_timeout_seconds}s)"
+                    )
+                    for client_order_id, age, retries, metadata in expired_orders:
+                        logger.debug(
+                            f"Timed-out order: {client_order_id} "
+                            f"(age: {age:.1f}s, retries: {retries})"
+                        )
+                        if metadata and metadata.get('order_id'):
+                            await self._cancel_timed_out_order(client_order_id, metadata)
+                        else:
+                            await self._drop_order_state(client_order_id)
+                else:
+                    # Log pending count for monitoring
+                    async with self.pending_lock:
+                        pending_count = len(self.pending_client_order_ids)
+                    if pending_count > 0:
+                        logger.debug(f"Pending orders: {pending_count}")
+            
+            except asyncio.CancelledError:
+                logger.info("Pending order cleanup loop cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Error in cleanup loop: {e}", exc_info=True)
+    
+    async def get_pending_orders_stats(self) -> Dict[str, Any]:
+        """
+        Get statistics about pending orders.
+        
+        Returns:
+            Dict with pending order statistics
+        """
+        risk_reservations = await self.position_manager.get_pending_orders()
+        async with self.pending_lock:
+            current_time = time.time()
+            pending_orders = []
+            
+            for client_order_id, (timestamp, retry_count) in self.pending_client_order_ids.items():
+                age_seconds = current_time - timestamp
+                pending_orders.append({
+                    'client_order_id': client_order_id,
+                    'age_seconds': age_seconds,
+                    'retry_count': retry_count
+                })
+            
+            # Sort by age (oldest first)
+            pending_orders.sort(key=lambda x: x['age_seconds'], reverse=True)
+            
+            return {
+                'total_pending': len(pending_orders),
+                'oldest_age_seconds': pending_orders[0]['age_seconds'] if pending_orders else 0,
+                'total_retries': sum(o['retry_count'] for o in pending_orders),
+                'risk_reserved_orders': len(risk_reservations),
+                'risk_reserved_exposure': sum(
+                    order.get('exposure', 0.0)
+                    for order in risk_reservations
+                ),
+                'pending_orders': pending_orders[:10]  # Return top 10 oldest
+            }
+    
+    async def shutdown(self):
+        """
+        Gracefully shutdown the executor.
+        
+        Stops background tasks and waits for pending orders to complete.
+        """
+        logger.info("Shutting down trade executor...")
+
+        # Wait for queue to empty (with timeout)
+        try:
+            await asyncio.wait_for(self.order_queue.join(), timeout=10.0)
+            logger.info("All queued orders processed")
+        except asyncio.TimeoutError:
+            logger.warning(f"Timeout waiting for queue to empty ({self.order_queue.qsize()} orders remaining)")
+
+        # Stop background loops after giving the order worker a chance to drain.
+        self.running = False
+        
+        # Cancel background tasks
+        if self.order_worker_task:
+            self.order_worker_task.cancel()
+            try:
+                await self.order_worker_task
+            except asyncio.CancelledError:
+                pass
+        
+        if self.cleanup_task:
+            self.cleanup_task.cancel()
+            try:
+                await self.cleanup_task
+            except asyncio.CancelledError:
+                pass
+        
+        if self.batch_task:
+            self.batch_task.cancel()
+            try:
+                await self.batch_task
+            except asyncio.CancelledError:
+                pass
+        
+        # Log final statistics
+        stats = await self.get_pending_orders_stats()
+        if stats['total_pending'] > 0:
+            logger.warning(
+                f"Shutdown with {stats['total_pending']} pending orders "
+                f"(oldest: {stats['oldest_age_seconds']:.1f}s)"
+            )
+        
+        # Log trade metadata cleanup
+        if self.trade_metadata:
+            logger.warning(
+                f"Shutdown with {len(self.trade_metadata)} unclosed trades in metadata. "
+                f"These trades may not have been properly closed."
+            )
+            # Clear metadata to prevent memory leak on restart
+            self.trade_metadata.clear()
+        
+        logger.info("Trade executor shutdown complete")
+    
+    async def close_trade(
+        self,
+        trade_id: str,
+        exit_price: int,
+        fees_paid: float,
+        close_reason: str = 'manual'
+    ):
+        """
+        Record a trade exit for metrics tracking.
+        
+        Args:
+            trade_id: Client order ID from entry
+            exit_price: Exit price in cents
+            fees_paid: Total fees paid in dollars
+            close_reason: Reason for closing ('profit', 'loss', 'timeout', 'manual')
+        """
+        await self.metrics_tracker.record_trade_exit(
+            trade_id=trade_id,
+            exit_price=exit_price,
+            fees_paid=fees_paid,
+            close_reason=close_reason
+        )
+        
+        # Clean up metadata and exchange order lookup.
+        self._remove_order_metadata(trade_id)
+        
+        logger.info(f"Trade {trade_id} closed at {exit_price} (reason: {close_reason})")
+    
+    def get_metrics_summary(self, hours: Optional[int] = None) -> Dict:
+        """Get performance metrics summary."""
+        return self.metrics_tracker.get_overall_stats(hours=hours)
+    
+    def print_metrics(self, hours: Optional[int] = None):
+        """Print formatted metrics summary."""
+        self.metrics_tracker.print_summary(hours=hours)
+    
+    async def stop(self):
+        """Stop the executor and flush any pending orders."""
+        logger.info("Stopping trade executor...")
+
+        # Wait for queue to be processed
+        if not self.order_queue.empty():
+            logger.info(f"Waiting for {self.order_queue.qsize()} pending orders to process...")
+            await self.order_queue.join()
+
+        self.running = False
+        
+        # Cancel order worker task
+        if self.order_worker_task:
+            self.order_worker_task.cancel()
+            try:
+                await self.order_worker_task
+            except asyncio.CancelledError:
+                pass
+
+        if self.cleanup_task:
+            self.cleanup_task.cancel()
+            try:
+                await self.cleanup_task
+            except asyncio.CancelledError:
+                pass
+        
+        # Cancel batch task
+        if self.batch_task:
+            self.batch_task.cancel()
+            try:
+                await self.batch_task
+            except asyncio.CancelledError:
+                pass
+        
+        # Final flush of any pending orders
+        if self.use_batch:
+            results = await self.kalshi_client.flush_order_queue()
+            if results:
+                logger.info(f"Final flush: {len(results)} orders executed")
+        
+        # Clear pending client_order_ids
+        self.pending_client_order_ids.clear()
+        
+        logger.info("Trade executor stopped")
+    
+    def get_queue_stats(self) -> Dict[str, Any]:
+        """
+        Get order queue statistics.
+        
+        Returns:
+            Dict with queue stats
+        """
+        return {
+            'queue_size': self.order_queue.qsize(),
+            'max_queue_size': self.order_queue.maxsize,
+            'pending_orders': len(self.pending_client_order_ids),
+            'risk_reserved_orders': len(self.position_manager.pending_orders),
+            'queue_utilization': self.order_queue.qsize() / self.order_queue.maxsize
+        }

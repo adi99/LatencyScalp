@@ -1,0 +1,700 @@
+"""SSE client for real-time Pinnodds dropping-odds updates."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+import aiohttp
+
+from ..utils.logger import get_logger
+from .sports import resolve_pinnodds_sports
+
+logger = get_logger(__name__)
+
+
+class PinnoddsSSEClient:
+    """Pinnodds SSE client."""
+
+    SOCCER_SPORT_ID = 1
+    MONEYLINE_MARKETS = {"moneyline", "money_line", "ml"}
+
+    def __init__(
+        self,
+        sse_url: Optional[str] = None,
+        api_key: str = "",
+        max_concurrent_tasks: int = 1000,
+        max_concurrent_callbacks: int = 100,
+        drop_book_max_age_seconds: float = 300.0,
+        drop_book_coherence_seconds: float = 10.0,
+    ):
+        """
+        Initialize the Pinnodds streaming client.
+
+        Args:
+            sse_url: SSE URL, usually https://pinnodds.com/odds-drop-prematch
+            api_key: Pinnodds API key
+            max_concurrent_tasks: Maximum queued callback tasks before dropping events
+            max_concurrent_callbacks: Semaphore limit for callback execution
+            drop_book_max_age_seconds: Max age for cached drop-side prices per event
+            drop_book_coherence_seconds: Max timestamp gap between cached sides
+                before a reconstructed moneyline is treated as unsafe
+        """
+        self.sse_url = sse_url or "https://pinnodds.com/odds-drop-prematch"
+        self.api_key = api_key
+
+        self.session: Optional[aiohttp.ClientSession] = None
+        self.response: Optional[aiohttp.ClientResponse] = None
+        self.running = False
+        self.reconnect_delay = 5
+        self.callbacks: list[Callable[[Dict[str, Any]], None]] = []
+
+        self.connected = False
+        self.connection_lock = asyncio.Lock()
+        self.last_ping = time.time()
+        self.last_message_at: Optional[float] = None
+        self.last_odds_message_at: Optional[float] = None
+
+        self.active_tasks: set[asyncio.Task] = set()
+        self.max_concurrent_tasks = max_concurrent_tasks
+        self.circuit_open = False
+        self.dropped_events_count = 0
+        self.total_events_count = 0
+        self.stale_events_skipped_count = 0
+        self.sse_frames_count = 0
+        self.control_messages_count = 0
+        self.filtered_sport_count = 0
+        self.incomplete_drop_count = 0
+        self.unsupported_market_count = 0
+        self._message_sequence = 0
+        self._latest_event_sequence: Dict[str, int] = {}
+        self._event_locks: Dict[str, asyncio.Lock] = {}
+
+        self.max_concurrent_callbacks = max_concurrent_callbacks
+        self.callback_semaphore = asyncio.Semaphore(max_concurrent_callbacks)
+        self.semaphore_wait_count = 0
+
+        self._subscribed_sport_ids: set[int] = set()
+        self._event_books: dict[str, dict[str, Any]] = {}
+        self._drop_book_max_age_seconds = drop_book_max_age_seconds
+        self._drop_book_coherence_seconds = drop_book_coherence_seconds
+
+        logger.info(
+            "Initialized Pinnodds SSE client "
+            "(max tasks: %s, callback limit: %s)",
+            max_concurrent_tasks,
+            max_concurrent_callbacks,
+        )
+
+    def on_odds_update(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for odds updates."""
+        self.callbacks.append(callback)
+
+    def _build_sse_url(self) -> str:
+        """Build an authenticated Pinnodds SSE URL."""
+        parsed = urlparse(self.sse_url)
+        scheme = "https" if parsed.scheme in {"ws", "wss"} else parsed.scheme
+        netloc = parsed.netloc
+        path = parsed.path or "/odds-drop-prematch"
+
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        if self.api_key and not any(key in query for key in ("key", "token")):
+            query["key"] = self.api_key
+
+        return urlunparse((scheme, netloc, path, "", urlencode(query), ""))
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Accept": "text/event-stream"}
+        if self.api_key:
+            headers["x-portal-apikey"] = self.api_key
+            headers["x-api-key"] = self.api_key
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    async def connect(self):
+        """Open the documented Pinnodds SSE stream."""
+        async with self.connection_lock:
+            if self.connected and self.response is not None:
+                logger.debug("Already connected to Pinnodds SSE stream")
+                return
+
+            await self._close_response()
+
+            self.session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=None, sock_read=None)
+            )
+            url = self._build_sse_url()
+            try:
+                self.response = await self.session.get(url, headers=self._headers())
+                if self.response.status != 200:
+                    body = await self.response.text()
+                    raise ConnectionError(
+                        f"Pinnodds SSE returned HTTP {self.response.status}: {body[:500]}"
+                    )
+
+                self.connected = True
+                self.running = True
+                self.last_ping = time.time()
+                self.last_message_at = time.time()
+                logger.info("Connected to Pinnodds SSE stream: %s", urlparse(url).path)
+            except Exception:
+                await self._close_response()
+                raise
+
+    async def subscribe(self, sports: list, market_types: Optional[list] = None) -> list[int]:
+        """
+        Store local sport filters for the SSE stream.
+
+        Pinnodds SSE subscriptions are URL-based, not JSON websocket messages, so
+        this method resolves sport aliases and filters incoming frames locally.
+        """
+        resolved_sports = resolve_pinnodds_sports(sports)
+        self._subscribed_sport_ids = set(resolved_sports)
+        logger.info(
+            "Monitoring Pinnodds sport_ids: %s (configured: %s)",
+            resolved_sports,
+            sports,
+        )
+        return resolved_sports
+
+    async def listen(self):
+        """Listen for SSE frames, adapt them, and dispatch odds callbacks."""
+        if not self.response:
+            raise RuntimeError("Pinnodds SSE stream not connected")
+
+        data_lines: list[str] = []
+
+        try:
+            async for raw_line in self.response.content:
+                if not self.running:
+                    break
+
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line == "":
+                    if data_lines:
+                        await self._process_sse_data("\n".join(data_lines))
+                        data_lines.clear()
+                    continue
+
+                if line.startswith(":"):
+                    self.last_message_at = time.time()
+                    continue
+
+                if line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+
+            if data_lines:
+                await self._process_sse_data("\n".join(data_lines))
+
+            if self.running:
+                raise ConnectionError("Pinnodds SSE stream ended")
+        except Exception:
+            self.connected = False
+            await self._close_response(close_session=False)
+            raise
+
+    async def _process_sse_data(self, payload_text: str) -> None:
+        """Parse one SSE data payload."""
+        self.last_message_at = time.time()
+        self.sse_frames_count += 1
+
+        try:
+            payload = json.loads(payload_text)
+        except json.JSONDecodeError as exc:
+            logger.error("Failed to parse Pinnodds SSE payload: %s", exc)
+            return
+
+        if isinstance(payload, dict) and self._is_control_message(payload):
+            self._handle_control_message(payload)
+            return
+
+        items = payload if isinstance(payload, list) else [payload]
+        for item in items:
+            if not self._validate_message(item):
+                logger.warning("Invalid Pinnodds message structure, skipping: %r", item)
+                continue
+
+            for message in self._adapt_to_pipeline_messages(item):
+                await self._dispatch_message(message)
+
+    def _adapt_to_pipeline_messages(self, data: Dict[str, Any]) -> list[Dict[str, Any]]:
+        """Convert documented Pinnodds payloads into the normalizer's input shape."""
+        full_event = self._event_object_to_pipeline_message(data)
+        if full_event is not None:
+            return [full_event]
+
+        drop_event = self._drop_to_pipeline_message(data)
+        if drop_event is not None:
+            return [drop_event]
+
+        return []
+
+    def _event_object_to_pipeline_message(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Adapt a Pinnodds event object with periods.num_0.money_line."""
+        periods = data.get("periods")
+        if not isinstance(periods, dict):
+            return None
+
+        period = periods.get("num_0") or periods.get("0")
+        if not isinstance(period, dict):
+            return None
+
+        money_line = period.get("money_line") or period.get("moneyline")
+        if not isinstance(money_line, dict):
+            return None
+
+        event_id = self._first_present(data, "event_id", "id")
+        sport_id = self._coerce_int(data.get("sport_id"))
+        home = data.get("home")
+        away = data.get("away")
+        starts = self._format_starts(self._first_present(data, "starts", "start_ts", "start_time"))
+
+        if event_id is None or sport_id is None or not home or not away or not starts:
+            return None
+
+        if self._subscribed_sport_ids and sport_id not in self._subscribed_sport_ids:
+            self.filtered_sport_count += 1
+            return None
+
+        moneyline: dict[str, int] = {}
+        for side in ("home", "away", "draw"):
+            american = self._coerce_to_american(money_line.get(side))
+            if american is not None:
+                moneyline[side] = american
+
+        if "home" not in moneyline or "away" not in moneyline:
+            return None
+
+        return {
+            "id": str(event_id),
+            "event_id": str(event_id),
+            "sport_id": sport_id,
+            "home": str(home),
+            "away": str(away),
+            "starts": starts,
+            "period": 0,
+            "liveStatus": self._live_status(data),
+            "moneyline": moneyline,
+            "source": "pinnodds_sse_event",
+            "pinnodds_event_type": data.get("event_type"),
+        }
+
+    def _drop_to_pipeline_message(self, drop: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Accumulate documented drop alerts until a coherent moneyline book exists."""
+        event_id = self._first_present(drop, "event_id", "id")
+        sport_id = self._coerce_int(drop.get("sport_id"))
+        if event_id is None or sport_id is None:
+            return None
+
+        if self._subscribed_sport_ids and sport_id not in self._subscribed_sport_ids:
+            self.filtered_sport_count += 1
+            return None
+
+        market = self._normalize_market(self._first_present(drop, "market", "sect", "section"))
+        if market not in self.MONEYLINE_MARKETS:
+            self.unsupported_market_count += 1
+            return None
+
+        side = self._normalize_side(self._first_present(drop, "side", "outcome"))
+        if side is None:
+            return None
+
+        price = self._coerce_to_american(
+            self._first_present(drop, "to_price", "to", "price", "odds")
+        )
+        if price is None:
+            return None
+
+        now = time.time()
+        key = str(event_id)
+        book = self._event_books.setdefault(
+            key,
+            {
+                "moneyline": {},
+                "outcome_updated_at": {},
+            },
+        )
+
+        book.update(
+            {
+                "id": key,
+                "event_id": key,
+                "sport_id": sport_id,
+                "home": drop.get("home") or book.get("home"),
+                "away": drop.get("away") or book.get("away"),
+                "starts": self._format_starts(
+                    self._first_present(drop, "starts", "start_ts", "start_time")
+                )
+                or book.get("starts"),
+                "period": self._coerce_int(drop.get("period"), default=0),
+                "liveStatus": 1 if drop.get("is_live") is True else 0,
+                "source": "pinnodds_sse_drop",
+                "pinnodds_drop": drop,
+            }
+        )
+
+        book["moneyline"][side] = price
+        book["outcome_updated_at"][side] = now
+        self._purge_old_book_prices(book, now)
+
+        if not self._book_ready(book):
+            self.incomplete_drop_count += 1
+            return None
+
+        return {
+            "id": book["id"],
+            "event_id": book["event_id"],
+            "sport_id": book["sport_id"],
+            "home": book["home"],
+            "away": book["away"],
+            "starts": book["starts"],
+            "period": book.get("period", 0),
+            "liveStatus": book.get("liveStatus", 0),
+            "moneyline": dict(book["moneyline"]),
+            "source": book["source"],
+            "pinnodds_drop": book.get("pinnodds_drop"),
+        }
+
+    def _purge_old_book_prices(self, book: dict[str, Any], now: float) -> None:
+        updated_at = book.get("outcome_updated_at", {})
+        for side, ts in list(updated_at.items()):
+            if now - ts > self._drop_book_max_age_seconds:
+                updated_at.pop(side, None)
+                book.get("moneyline", {}).pop(side, None)
+
+    def _book_ready(self, book: dict[str, Any]) -> bool:
+        if not book.get("home") or not book.get("away") or not book.get("starts"):
+            return False
+
+        moneyline = book.get("moneyline") or {}
+        required_sides = ["home", "away"]
+        if book.get("sport_id") == self.SOCCER_SPORT_ID:
+            required_sides.append("draw")
+
+        if any(side not in moneyline for side in required_sides):
+            return False
+
+        updated_at = book.get("outcome_updated_at") or {}
+        side_timestamps = [
+            updated_at.get(side)
+            for side in required_sides
+        ]
+        if any(ts is None for ts in side_timestamps):
+            return False
+
+        # A drop alert is side-specific. Reconstructing a full moneyline from
+        # one fresh side and one stale cached side can manufacture false edge
+        # after vig removal, so require the sides to be temporally coherent.
+        oldest = min(side_timestamps)
+        newest = max(side_timestamps)
+        if newest - oldest > self._drop_book_coherence_seconds:
+            logger.debug(
+                "Drop book for event %s is not coherent enough: %.3fs gap > %.3fs",
+                book.get("event_id") or book.get("id"),
+                newest - oldest,
+                self._drop_book_coherence_seconds,
+            )
+            return False
+
+        return True
+
+    async def _dispatch_message(self, data: Dict[str, Any]) -> None:
+        """Dispatch a normalized feed message through the existing callback path."""
+        self.total_events_count += 1
+        event_key, sequence = self._record_event_update(data)
+        active_count = len(self.active_tasks)
+
+        if active_count >= self.max_concurrent_tasks:
+            if not self.circuit_open:
+                self.circuit_open = True
+                logger.error(
+                    "Pinnodds circuit breaker opened: %s active callback tasks",
+                    active_count,
+                )
+            self.dropped_events_count += 1
+            return
+
+        if self.circuit_open and active_count < self.max_concurrent_tasks * 0.5:
+            self.circuit_open = False
+            logger.info("Pinnodds circuit breaker closed")
+
+        for callback in self.callbacks:
+            try:
+                if asyncio.iscoroutinefunction(callback):
+                    task = asyncio.create_task(
+                        self._safe_callback(callback, data, event_key, sequence)
+                    )
+                    self.active_tasks.add(task)
+                    task.add_done_callback(self.active_tasks.discard)
+                elif self._is_latest_event_update(event_key, sequence):
+                    callback(data)
+                else:
+                    self.stale_events_skipped_count += 1
+            except Exception:
+                logger.error("Error dispatching Pinnodds callback", exc_info=True)
+
+    async def _safe_callback(
+        self,
+        callback,
+        data,
+        event_key: Optional[str] = None,
+        sequence: Optional[int] = None,
+    ):
+        """Execute callback with error handling and per-event latest-only gating."""
+        async with self.callback_semaphore:
+            if self.callback_semaphore.locked():
+                self.semaphore_wait_count += 1
+
+            try:
+                if event_key is None:
+                    await callback(data)
+                    return
+
+                lock = self._event_locks.setdefault(event_key, asyncio.Lock())
+                async with lock:
+                    if not self._is_latest_event_update(event_key, sequence):
+                        self.stale_events_skipped_count += 1
+                        logger.debug(
+                            "Skipping stale Pinnodds update for event %s (seq=%s)",
+                            event_key,
+                            sequence,
+                        )
+                        return
+                    await callback(data)
+            except Exception:
+                logger.error("Error in Pinnodds callback", exc_info=True)
+
+    @staticmethod
+    def _is_control_message(data: Dict[str, Any]) -> bool:
+        return data.get("type") in {
+            "connected",
+            "welcome",
+            "ping",
+            "pong",
+            "subscribed",
+            "unsubscribed",
+            "auth",
+            "error",
+        }
+
+    def _handle_control_message(self, data: Dict[str, Any]) -> None:
+        self.control_messages_count += 1
+        msg_type = data.get("type")
+        if msg_type == "error":
+            logger.error("Received Pinnodds control error: %s", data)
+        else:
+            logger.debug("Received Pinnodds control message: %s", msg_type)
+
+    @staticmethod
+    def _event_key(data: Dict[str, Any]) -> Optional[str]:
+        event_id = data.get("id") or data.get("event_id")
+        if event_id is None:
+            return None
+        return str(event_id)
+
+    def _record_event_update(self, data: Dict[str, Any]) -> tuple[Optional[str], int]:
+        self._message_sequence += 1
+        sequence = self._message_sequence
+        event_key = self._event_key(data)
+        self.last_odds_message_at = self.last_message_at or time.time()
+
+        if event_key is not None:
+            self._latest_event_sequence[event_key] = sequence
+
+        return event_key, sequence
+
+    def _is_latest_event_update(
+        self,
+        event_key: Optional[str],
+        sequence: Optional[int],
+    ) -> bool:
+        if event_key is None or sequence is None:
+            return True
+        return self._latest_event_sequence.get(event_key) == sequence
+
+    def _validate_message(self, data: Any) -> bool:
+        """Reject only values that cannot be safely handled as JSON objects."""
+        if not isinstance(data, dict):
+            logger.warning("Pinnodds message is not a dict: %s", type(data).__name__)
+            return False
+        return True
+
+    async def run(self, sports: list, market_types: Optional[list] = None):
+        """Maintain the Pinnodds SSE connection with auto-reconnect."""
+        await self.subscribe(sports, market_types)
+        self.running = True
+
+        while self.running:
+            try:
+                await self.connect()
+                await self.listen()
+            except Exception as exc:
+                logger.error("Pinnodds SSE connection lost: %s", exc)
+                self.connected = False
+
+                if self.running:
+                    logger.info("Reconnecting to Pinnodds SSE in %s seconds...", self.reconnect_delay)
+                    await asyncio.sleep(self.reconnect_delay)
+                else:
+                    break
+
+    async def close(self):
+        """Close Pinnodds SSE connection gracefully and stop callbacks."""
+        logger.info("Closing Pinnodds SSE connection...")
+
+        async with self.connection_lock:
+            self.running = False
+            self.connected = False
+
+            if self.active_tasks:
+                logger.info("Waiting for %s active Pinnodds callback tasks...", len(self.active_tasks))
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*self.active_tasks, return_exceptions=True),
+                        timeout=10.0,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("Cancelling remaining Pinnodds callback tasks")
+                    for task in list(self.active_tasks):
+                        task.cancel()
+                    await asyncio.gather(*self.active_tasks, return_exceptions=True)
+
+            await self._close_response()
+            logger.info("Pinnodds SSE connection closed")
+
+    async def _close_response(self, close_session: bool = True) -> None:
+        if self.response is not None:
+            self.response.close()
+            self.response = None
+
+        if close_session and self.session is not None:
+            await self.session.close()
+            self.session = None
+
+    @staticmethod
+    def _first_present(data: Dict[str, Any], *keys: str) -> Any:
+        for key in keys:
+            value = data.get(key)
+            if value is not None:
+                return value
+        return None
+
+    @staticmethod
+    def _coerce_int(value: Any, default: Optional[int] = None) -> Optional[int]:
+        if value is None:
+            return default
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _normalize_market(value: Any) -> str:
+        return str(value or "").strip().lower().replace(" ", "_")
+
+    @staticmethod
+    def _normalize_side(value: Any) -> Optional[str]:
+        token = str(value or "").strip().lower()
+        if token in {"home", "h"}:
+            return "home"
+        if token in {"away", "a"}:
+            return "away"
+        if token in {"draw", "tie", "x"}:
+            return "draw"
+        return None
+
+    @classmethod
+    def _coerce_to_american(cls, value: Any) -> Optional[int]:
+        if value is None:
+            return None
+        try:
+            odds = float(value)
+        except (TypeError, ValueError):
+            return None
+
+        if 0 <= odds <= 1.0:
+            return None
+
+        if 1.0 < odds <= 100.0:
+            return cls._decimal_to_american(odds)
+
+        return int(round(odds))
+
+    @staticmethod
+    def _decimal_to_american(decimal_odds: float) -> int:
+        if decimal_odds <= 1.0:
+            raise ValueError("Decimal odds must be greater than 1.0")
+        if decimal_odds >= 2.0:
+            return int(round((decimal_odds - 1.0) * 100))
+        return int(round(-100.0 / (decimal_odds - 1.0)))
+
+    @staticmethod
+    def _format_starts(value: Any) -> Optional[str]:
+        if value is None:
+            return None
+
+        if isinstance(value, (int, float)):
+            timestamp = float(value)
+            if timestamp > 10_000_000_000:
+                timestamp = timestamp / 1000.0
+            return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+        text = str(value).strip()
+        if not text:
+            return None
+
+        if text.isdigit():
+            return PinnoddsSSEClient._format_starts(int(text))
+
+        return text
+
+    @staticmethod
+    def _live_status(data: Dict[str, Any]) -> int:
+        if data.get("event_type") == "live" or data.get("is_live") is True:
+            return 1
+        live_status = data.get("liveStatus")
+        if live_status in (0, 1, 2):
+            return live_status
+        return 0
+
+    def get_stats(self) -> Dict[str, Any]:
+        """Get Pinnodds stream statistics."""
+        active_count = len(self.active_tasks)
+        drop_rate = (
+            (self.dropped_events_count / self.total_events_count * 100)
+            if self.total_events_count > 0
+            else 0.0
+        )
+        semaphore_available = self.callback_semaphore._value
+        semaphore_in_use = self.max_concurrent_callbacks - semaphore_available
+
+        return {
+            "active_tasks": active_count,
+            "circuit_open": self.circuit_open,
+            "dropped_events": self.dropped_events_count,
+            "total_events": self.total_events_count,
+            "stale_events_skipped": self.stale_events_skipped_count,
+            "sse_frames": self.sse_frames_count,
+            "control_messages": self.control_messages_count,
+            "filtered_sports": self.filtered_sport_count,
+            "incomplete_drops": self.incomplete_drop_count,
+            "unsupported_markets": self.unsupported_market_count,
+            "last_message_at": self.last_message_at,
+            "last_odds_message_at": self.last_odds_message_at,
+            "drop_rate": round(drop_rate, 2),
+            "max_concurrent_tasks": self.max_concurrent_tasks,
+            "utilization": round(active_count / self.max_concurrent_tasks * 100, 1),
+            "semaphore_limit": self.max_concurrent_callbacks,
+            "semaphore_available": semaphore_available,
+            "semaphore_in_use": semaphore_in_use,
+            "semaphore_utilization": round(
+                semaphore_in_use / self.max_concurrent_callbacks * 100,
+                1,
+            ),
+            "semaphore_wait_count": self.semaphore_wait_count,
+            "subscribed_sport_ids": sorted(self._subscribed_sport_ids),
+        }

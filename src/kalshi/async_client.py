@@ -1,0 +1,1226 @@
+"""
+Kalshi async client using official kalshi-python-async SDK.
+
+This wraps the official SDK for REST-style actions and uses a dedicated
+Trade API WebSocket for streaming orderbook/order/fill updates.
+"""
+
+import asyncio
+import time
+import uuid
+from typing import Dict, List, Optional, Any, Callable, Awaitable
+
+try:
+    from kalshi_python_async import Configuration, KalshiClient
+    from kalshi_python_async.models import *
+except ImportError:
+    raise ImportError(
+        "kalshi-python-async is required. Install with: pip install kalshi-python-async"
+    )
+
+from ..utils.logger import get_logger
+from ..utils.cache import MarketMetadataCache, OrderbookCache
+from ..utils.retry import RateLimiter, exponential_backoff
+from .websocket import KalshiWebSocket, KalshiOrderbookManager
+
+logger = get_logger(__name__)
+
+
+class KalshiAsyncClient:
+    """
+    Async Kalshi client using official SDK.
+    
+    Provides a clean interface for the bot while combining the official
+    kalshi-python-async SDK with a dedicated streaming WebSocket.
+    """
+    
+    def __init__(self, base_url: str, key_id: str, private_key_path: str,
+                 read_rate_limit: int = 200, write_rate_limit: int = 100,
+                 read_token_capacity: Optional[int] = None,
+                 write_token_capacity: Optional[int] = None,
+                 auto_refresh_rate_limits: bool = True,
+                 orderbook_manager: Optional['KalshiOrderbookManager'] = None,
+                 ws_url: Optional[str] = None):
+        """
+        Initialize Kalshi async client with persistent connection and rate limiting.
+        
+        Args:
+            base_url: Kalshi API base URL
+            key_id: API key ID
+            private_key_path: Path to private key file
+            read_rate_limit: Read token refill rate per second
+            write_rate_limit: Write token refill rate per second
+            read_token_capacity: Read token bucket capacity
+            write_token_capacity: Write token bucket capacity
+            auto_refresh_rate_limits: Fetch account limits and endpoint costs on connect
+            orderbook_manager: Orderbook manager to update with WebSocket data (REQUIRED)
+            ws_url: Kalshi Trade API WebSocket URL for streaming data
+        """
+        self.base_url = base_url
+        self.ws_url = ws_url or self._derive_ws_url(base_url)
+        self.key_id = key_id
+        
+        # Load private key
+        with open(private_key_path, 'r') as f:
+            self.private_key_pem = f.read()
+        
+        # Configure SDK with persistent connection settings
+        self.config = Configuration(host=base_url)
+        self.config.api_key_id = key_id
+        self.config.private_key_pem = self.private_key_pem
+        
+        # Connection pooling settings
+        self.config.connection_pool_maxsize = 100  # Max connections in pool
+        self.config.retries = 0  # Retries are centralized below so every attempt is token-limited.
+        
+        # Initialize client (maintains persistent connection)
+        self.client = KalshiClient(self.config)
+
+        # Streaming WebSocket for orderbook/order/fill data. REST/SDK methods are
+        # used for account reads and order actions.
+        self.stream_ws = KalshiWebSocket(
+            ws_url=self.ws_url,
+            key_id=key_id,
+            private_key_path=private_key_path
+        )
+        self.stream_ws_task: Optional[asyncio.Task] = None
+        self._orders_subscribed = False
+        self._fills_subscribed = False
+        
+        # Connection state
+        self.connected = False
+        self._closing = False
+        self.connection_lock = asyncio.Lock()
+        
+        # WebSocket callbacks
+        self.orderbook_callbacks = []
+        self.order_callbacks = []
+        self.fill_callbacks = []
+        self.trade_callbacks = []
+        self.api_error_callbacks = []
+        
+        # Local orderbook mirror. Source-of-truth is orderbook_manager.
+        self.orderbooks: Dict[str, Dict[str, Any]] = {}
+        
+        # External orderbook manager (REQUIRED - will be updated with WebSocket data)
+        self.orderbook_manager = orderbook_manager or KalshiOrderbookManager()
+        if hasattr(self.orderbook_manager, "set_resync_callback"):
+            self.orderbook_manager.set_resync_callback(self._request_orderbook_resync)
+        
+        # Register orderbook manager to receive WebSocket updates
+        self.on_orderbook_update(self.orderbook_manager.update_orderbook)
+        self.stream_ws.on_orderbook_update(self._handle_orderbook_update)
+        self.stream_ws.on_order_update(self._handle_order_update)
+        self.stream_ws.on_fill(self._handle_fill_update)
+        self.stream_ws.on_trade(self._handle_trade_update)
+        self.stream_ws.on_balance_update(self._handle_balance_update)
+        logger.info("Registered orderbook manager to receive WebSocket updates")
+
+        # WebSocket-backed read caches.
+        self.latest_balance: Dict[str, Any] = {}
+        self.orders_by_id: Dict[str, Dict[str, Any]] = {}
+        self.fills: List[Dict[str, Any]] = []
+        self.max_cached_fills = 5000
+        
+        # Market metadata cache (5 minute TTL)
+        self.market_cache = MarketMetadataCache(ttl=300)
+        
+        # Orderbook cache (5 second TTL)
+        self.orderbook_cache = OrderbookCache(ttl=5)
+        
+        # REST rate limiter. WebSocket market data does not spend these tokens.
+        self.rate_limiter = RateLimiter(
+            read_limit=read_rate_limit,
+            write_limit=write_rate_limit,
+            read_capacity=read_token_capacity,
+            write_capacity=write_token_capacity
+        )
+        self.auto_refresh_rate_limits = auto_refresh_rate_limits
+        
+        # Batch order queue
+        self.order_queue: List[Dict[str, Any]] = []
+        self.order_queue_lock = asyncio.Lock()
+        self.batch_size = 10  # Orders per batch
+        self.batch_interval = 0.1  # Seconds between batches
+        
+        # Heartbeat for keeping connection alive
+        self.heartbeat_task = None
+        self.heartbeat_interval = 30  # seconds
+        self.last_activity = asyncio.get_event_loop().time()
+        
+        logger.info(
+            f"Initialized Kalshi async client with token limiting: "
+            f"read={read_rate_limit} tokens/s, write={write_rate_limit} tokens/s"
+        )
+
+    @staticmethod
+    def _derive_ws_url(base_url: str) -> str:
+        """Derive the Trade API WebSocket URL from the configured REST host."""
+        if "demo" in (base_url or "").lower():
+            return "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
+        return "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
+
+    async def refresh_rate_limits_from_kalshi(self):
+        """Fetch current Kalshi token budgets and endpoint costs from the SDK."""
+        async def _get_limits():
+            return await self.client.get_account_api_limits()
+
+        async def _get_costs():
+            return await self.client.get_account_endpoint_costs()
+
+        limits_response = await self._execute_with_rate_limit(
+            _get_limits,
+            bucket="read",
+            endpoint="get_account_api_limits",
+            method="GET",
+            path="/account/api_limits",
+            max_retries=2,
+            initial_delay=1.0,
+            max_delay=10.0,
+        )
+        costs_response = await self._execute_with_rate_limit(
+            _get_costs,
+            bucket="read",
+            endpoint="get_account_endpoint_costs",
+            method="GET",
+            path="/account/endpoint_costs",
+            max_retries=2,
+            initial_delay=1.0,
+            max_delay=10.0,
+        )
+
+        limits = self._as_dict(limits_response)
+        costs = self._as_dict(costs_response)
+
+        read = limits.get("read") or {}
+        write = limits.get("write") or {}
+        self.rate_limiter.configure_limits(
+            read_limit=read.get("refill_rate"),
+            write_limit=write.get("refill_rate"),
+            read_capacity=read.get("bucket_capacity"),
+            write_capacity=write.get("bucket_capacity"),
+        )
+
+        endpoint_costs = {}
+        for item in costs.get("endpoint_costs") or []:
+            if not isinstance(item, dict):
+                continue
+            method = item.get("method")
+            path = item.get("path")
+            cost = item.get("cost")
+            if method and path and cost is not None:
+                endpoint_costs[f"{method.upper()} {path}"] = cost
+
+        self.rate_limiter.update_endpoint_costs(
+            default_cost=costs.get("default_cost"),
+            endpoint_costs=endpoint_costs,
+        )
+        logger.info(
+            "Loaded Kalshi API limits: tier=%s read=%s write=%s endpoint_overrides=%d",
+            limits.get("usage_tier"),
+            read,
+            write,
+            len(endpoint_costs),
+        )
+    
+    async def connect(self):
+        """
+        Establish persistent connection to Kalshi.
+        Connection is maintained throughout bot lifetime.
+        """
+        async with self.connection_lock:
+            if self.connected:
+                logger.debug("Already connected to Kalshi")
+                return
+            self._closing = False
+            
+            try:
+                if self.auto_refresh_rate_limits:
+                    try:
+                        await self.refresh_rate_limits_from_kalshi()
+                    except Exception as refresh_error:
+                        logger.warning(
+                            "Could not refresh Kalshi API limits; using configured token defaults: %s",
+                            refresh_error,
+                        )
+
+                # Start the streaming WebSocket that carries orderbook snapshots,
+                # deltas, order updates, and fills.
+                await self.stream_ws.connect()
+                self.connected = True
+                self.stream_ws_task = asyncio.create_task(self._stream_ws_loop())
+                logger.info("✓ Connected to Kalshi with persistent connection")
+                
+                # Start heartbeat to keep connection alive
+                self.heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+                
+            except Exception as e:
+                logger.error(f"Failed to connect to Kalshi: {e}")
+                raise
+
+    async def _stream_ws_loop(self):
+        """Keep the Kalshi streaming WebSocket alive and resubscribe on reconnect."""
+        while self.connected:
+            try:
+                await self.stream_ws.listen()
+                if not self.connected:
+                    break
+
+                subscribed_tickers = list(self.stream_ws.subscribed_tickers)
+                logger.warning("Kalshi streaming WebSocket listener ended; reconnecting in 2 seconds...")
+                await asyncio.sleep(2)
+                await self.stream_ws.connect()
+                if subscribed_tickers:
+                    await self.stream_ws.subscribe_orderbook(subscribed_tickers)
+                if self._orders_subscribed:
+                    await self.stream_ws.subscribe_orders()
+                if self._fills_subscribed:
+                    await self.stream_ws.subscribe_fills()
+            except asyncio.CancelledError:
+                logger.info("Kalshi streaming WebSocket loop cancelled")
+                break
+            except Exception as e:
+                if not self.connected:
+                    break
+
+                subscribed_tickers = list(self.stream_ws.subscribed_tickers)
+                logger.error(f"Kalshi streaming WebSocket disconnected: {e}")
+                logger.info("Reconnecting Kalshi streaming WebSocket in 2 seconds...")
+                await asyncio.sleep(2)
+
+                try:
+                    await self.stream_ws.connect()
+                    if subscribed_tickers:
+                        await self.stream_ws.subscribe_orderbook(subscribed_tickers)
+                    if self._orders_subscribed:
+                        await self.stream_ws.subscribe_orders()
+                    if self._fills_subscribed:
+                        await self.stream_ws.subscribe_fills()
+                    logger.info("Kalshi streaming WebSocket reconnected")
+                except Exception as reconnect_error:
+                    logger.error(f"Kalshi streaming WebSocket reconnect failed: {reconnect_error}")
+                    await asyncio.sleep(5)
+    
+    async def _heartbeat_loop(self):
+        """
+        Maintain persistent connection with periodic heartbeat.
+        Prevents connection timeout and detects disconnections.
+        """
+        logger.info("Started connection heartbeat")
+        
+        while self.connected:
+            try:
+                await asyncio.sleep(self.heartbeat_interval)
+                
+                # Check if connection is idle
+                idle_time = asyncio.get_event_loop().time() - self.last_activity
+                
+                if idle_time > self.heartbeat_interval:
+                    if not self.stream_ws.websocket:
+                        raise RuntimeError("Kalshi streaming WebSocket is not connected")
+                    logger.debug("Kalshi heartbeat check passed")
+                
+            except asyncio.CancelledError:
+                logger.info("Heartbeat loop cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Heartbeat error: {e}")
+                # Try to reconnect
+                await self._reconnect()
+    
+    async def _reconnect(self):
+        """Reconnect if connection is lost."""
+        if self._closing:
+            logger.info("Skipping reconnect while Kalshi client is shutting down")
+            return
+
+        logger.warning("Connection lost, attempting to reconnect...")
+
+        async with self.connection_lock:
+            subscribed_tickers = list(self.stream_ws.subscribed_tickers)
+            self.connected = False
+
+            # Stop any existing listener before rebuilding stream state.
+            if self.stream_ws_task and not self.stream_ws_task.done():
+                self.stream_ws_task.cancel()
+                try:
+                    await self.stream_ws_task
+                except asyncio.CancelledError:
+                    pass
+            self.stream_ws_task = None
+
+            try:
+                await self.stream_ws.close()
+            except Exception as close_error:
+                logger.warning(f"Error closing stale Kalshi stream during reconnect: {close_error}")
+
+            for attempt in range(3):
+                try:
+                    await asyncio.sleep(2 ** attempt)  # Exponential backoff
+
+                    # Restore streaming channel and replay prior subscriptions.
+                    await self.stream_ws.connect()
+                    if subscribed_tickers:
+                        await self.stream_ws.subscribe_orderbook(subscribed_tickers)
+                    if self._orders_subscribed:
+                        await self.stream_ws.subscribe_orders()
+                    if self._fills_subscribed:
+                        await self.stream_ws.subscribe_fills()
+
+                    self.connected = True
+                    self.stream_ws_task = asyncio.create_task(self._stream_ws_loop())
+                    logger.info(f"Reconnected to Kalshi (attempt {attempt + 1})")
+                    return
+
+                except Exception as e:
+                    logger.error(f"Reconnection attempt {attempt + 1} failed: {e}")
+                    try:
+                        await self.stream_ws.close()
+                    except Exception:
+                        pass
+
+            logger.error("Failed to reconnect after 3 attempts")
+
+    def _update_activity(self):
+        """Update last activity timestamp."""
+        self.last_activity = asyncio.get_event_loop().time()
+
+    def on_api_error(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for authenticated REST API failures."""
+        self.api_error_callbacks.append(callback)
+
+    def _notify_api_error(self, endpoint: str, error: Exception):
+        """Notify observers about a REST API failure."""
+        for callback in self.api_error_callbacks:
+            try:
+                callback({
+                    'endpoint': endpoint,
+                    'error': str(error),
+                    'timestamp': time.time(),
+                })
+            except Exception as callback_error:
+                logger.error(f"Error in API error callback: {callback_error}", exc_info=True)
+
+    async def _execute_with_rate_limit(
+        self,
+        operation: Callable[[], Awaitable[Any]],
+        *,
+        bucket: str,
+        endpoint: str,
+        method: str,
+        path: str,
+        priority: bool = False,
+        max_retries: int = 5,
+        initial_delay: float = 1.0,
+        max_delay: float = 60.0,
+    ) -> Any:
+        """Run one authenticated REST operation, reacquiring tokens on each retry."""
+        async def _attempt():
+            if bucket == "read":
+                await self.rate_limiter.acquire_read(
+                    endpoint=endpoint,
+                    method=method,
+                    path=path,
+                )
+            elif bucket == "write":
+                await self.rate_limiter.acquire_write(
+                    endpoint=endpoint,
+                    method=method,
+                    path=path,
+                    priority=priority,
+                )
+            else:
+                raise ValueError(f"Unknown rate-limit bucket: {bucket}")
+
+            return await operation()
+
+        try:
+            return await exponential_backoff(
+                _attempt,
+                max_retries=max_retries,
+                initial_delay=initial_delay,
+                max_delay=max_delay,
+                exceptions=(Exception,)
+            )
+        except Exception as e:
+            self._notify_api_error(endpoint, e)
+            raise
+
+    @staticmethod
+    def _ws_payload(message: Any) -> Dict[str, Any]:
+        """Return nested payload from WebSocket wrappers or SDK response models."""
+        if not isinstance(message, dict):
+            to_dict = getattr(message, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    message = to_dict()
+                except Exception:
+                    return {}
+            else:
+                return {}
+
+        msg = message.get("msg")
+        if isinstance(msg, dict):
+            return msg
+        return message
+
+    @staticmethod
+    def _as_dict(value: Any) -> Dict[str, Any]:
+        """Normalize SDK model objects / mappings into plain dictionaries."""
+        if isinstance(value, dict):
+            return value
+        to_dict = getattr(value, "to_dict", None)
+        if callable(to_dict):
+            try:
+                normalized = to_dict()
+                if isinstance(normalized, dict):
+                    return normalized
+            except Exception:
+                pass
+        return {}
+
+    @classmethod
+    def _extract_list_payload(cls, message: Any, plural_key: str, singular_key: str) -> List[Dict[str, Any]]:
+        """Extract a list from WebSocket payloads with plural/singular shapes."""
+        payload = cls._ws_payload(message)
+        raw_items = payload.get(plural_key)
+        if raw_items is None and singular_key in payload:
+            raw_items = [payload.get(singular_key)]
+        if not isinstance(raw_items, list):
+            return []
+
+        items: List[Dict[str, Any]] = []
+        for raw in raw_items:
+            item = cls._as_dict(raw)
+            if item:
+                items.append(item)
+        return items
+    
+    # Market Data Methods
+    
+    async def get_markets(
+        self,
+        limit: int = 1000,
+        status: Optional[str] = "open",
+        series_ticker: Optional[str] = None,
+        cursor: Optional[str] = None,
+        use_cache: bool = True
+    ) -> Dict[str, Any]:
+        """
+        Get markets via documented REST/SDK path.
+        
+        Args:
+            limit: Number of markets to fetch
+            status: Market status filter
+            series_ticker: Series ticker filter
+            cursor: Pagination cursor (for fetching next page)
+            use_cache: Whether to use cached data
+            
+        Returns:
+            Markets data with optional cursor for pagination
+        """
+        self._update_activity()
+
+        # Check cache first (only if no cursor - cursor means we're paginating)
+        if use_cache and series_ticker and not cursor:
+            cached_markets = await self.market_cache.get_markets_by_series(series_ticker)
+            if cached_markets:
+                logger.debug(f"Cache hit: {len(cached_markets)} markets for {series_ticker}")
+                return {'markets': cached_markets}
+
+        try:
+            async def _get_markets():
+                return await self.client.get_markets(
+                    limit=limit,
+                    status=status or "open",
+                    series_ticker=series_ticker,
+                    cursor=cursor,
+                )
+
+            response = await self._execute_with_rate_limit(
+                _get_markets,
+                bucket="read",
+                endpoint="get_markets",
+                method="GET",
+                path="/markets",
+                max_retries=4,
+                initial_delay=1.0,
+                max_delay=30.0,
+            )
+
+            payload = self._ws_payload(response)
+            markets = self._extract_list_payload(payload, "markets", "market")
+
+            if series_ticker:
+                markets = [m for m in markets if m.get("series_ticker") == series_ticker]
+
+            # Cache markets (only if not paginating)
+            if not cursor and markets:
+                await self.market_cache.set_markets(markets)
+
+            logger.info(f"Fetched {len(markets)} markets" + 
+                       (f" (page with cursor)" if cursor else " and cached"))
+
+            result = {'markets': markets}
+            if payload.get("cursor"):
+                result["cursor"] = payload.get("cursor")
+
+            return result
+        except Exception as e:
+            logger.error(f"Error getting markets: {e}")
+            if "connection" in str(e).lower() or "websocket" in str(e).lower():
+                await self._reconnect()
+            raise
+    
+    async def get_market(self, ticker: str, use_cache: bool = True) -> Dict[str, Any]:
+        """
+        Get single market by ticker via documented REST/SDK path.
+        
+        Args:
+            ticker: Market ticker
+            use_cache: Whether to use cached data
+            
+        Returns:
+            Market data
+        """
+        self._update_activity()
+
+        # Check cache first
+        if use_cache:
+            cached_market = await self.market_cache.get_market(ticker)
+            if cached_market:
+                logger.debug(f"Cache hit: market {ticker}")
+                return cached_market
+
+        try:
+            async def _get_market():
+                return await self.client.get_market(ticker)
+
+            response = await self._execute_with_rate_limit(
+                _get_market,
+                bucket="read",
+                endpoint="get_market",
+                method="GET",
+                path="/markets/{ticker}",
+                max_retries=4,
+                initial_delay=1.0,
+                max_delay=30.0,
+            )
+            payload = self._ws_payload(response)
+            market = self._as_dict(payload.get("market")) or payload
+
+            if market.get("ticker") and str(market.get("ticker")) != str(ticker):
+                raise RuntimeError(
+                    f"REST get_market returned ticker {market.get('ticker')} "
+                    f"while requesting {ticker}"
+                )
+
+            # Cache market
+            await self.market_cache.set_market(market)
+
+            return market
+        except Exception as e:
+            logger.error(f"Error getting market {ticker}: {e}")
+            cached_market = await self.market_cache.get_market(ticker)
+            if cached_market:
+                logger.warning(f"Returning cached market for {ticker} after REST read failure")
+                return cached_market
+            raise
+    
+    async def get_orderbook(self, ticker: str, depth: int = 10, use_cache: bool = True) -> Dict[str, Any]:
+        """
+        Get orderbook for a market.
+
+        Source of truth is the WebSocket-driven orderbook manager when ready.
+        REST + TTL cache are fallback paths during startup or stream interruptions.
+        
+        Args:
+            ticker: Market ticker
+            depth: Orderbook depth
+            use_cache: Whether to use cached data
+            
+        Returns:
+            Orderbook data
+        """
+        self._update_activity()
+
+        # Prefer WebSocket state when the orderbook manager is ready.
+        if (
+            hasattr(self.orderbook_manager, "is_ready")
+            and self.orderbook_manager.is_ready(ticker)
+            and hasattr(self.orderbook_manager, "get_orderbook_snapshot")
+        ):
+            ws_orderbook = self.orderbook_manager.get_orderbook_snapshot(ticker)
+            if ws_orderbook:
+                self.orderbooks[ticker] = ws_orderbook
+                if use_cache:
+                    await self.orderbook_cache.set_orderbook(ticker, ws_orderbook)
+                return ws_orderbook
+
+        # Check cache next (very short TTL for orderbook)
+        if use_cache:
+            cached_orderbook = await self.orderbook_cache.get_orderbook(ticker)
+            if cached_orderbook:
+                logger.debug(f"Cache hit: orderbook {ticker}")
+                return cached_orderbook
+        
+        # Check local cache (updated via WebSocket)
+        if ticker in self.orderbooks:
+            return self.orderbooks[ticker]
+
+        raise RuntimeError(
+            f"Orderbook for {ticker} is not available from WebSocket state yet. "
+            f"Subscribe and wait for snapshot before reading."
+        )
+    
+    # Trading Methods
+    
+    async def create_order(
+        self,
+        ticker: str,
+        side: str,
+        action: str,
+        count: int,
+        order_type: str = "limit",
+        yes_price: Optional[int] = None,
+        no_price: Optional[int] = None,
+        expiration_ts: Optional[int] = None,
+        client_order_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Create an order using Kalshi API V2.
+        
+        V2 API (/portfolio/events/orders):
+        - Uses single-book bid/ask sides (bid=buy YES, ask=sell YES)
+        - Prices in fixed-point dollars with up to 6 decimals (e.g., "0.650000")
+        - Count in fixed-point with 2 decimals (e.g., "10.00")
+        - Required fields: time_in_force, self_trade_prevention_type
+        
+        Side Conversion:
+        - yes + buy  → bid (buy YES)
+        - yes + sell → ask (sell YES)
+        - no + buy   → ask (buy NO = sell YES)
+        - no + sell  → bid (sell NO = buy YES)
+        
+        Args:
+            ticker: Market ticker
+            side: "yes" or "no" (internally converted to bid/ask)
+            action: "buy" or "sell"
+            count: Number of contracts
+            order_type: "limit" or "market"
+            yes_price: YES limit price in cents (1-99)
+            no_price: NO limit price in cents (1-99)
+            expiration_ts: Order expiration timestamp (seconds)
+            client_order_id: Optional client order ID (UUID4 generated if not provided)
+            
+        Returns:
+            Order response from V2 API
+        """
+        self._update_activity()
+        
+        from kalshi_python_async.models import CreateOrderV2Request
+        
+        # Generate UUID4 client_order_id to prevent duplicate fills from network retries
+        if client_order_id is None:
+            client_order_id = str(uuid.uuid4())
+        
+        # Convert count to fixed-point string (2 decimals)
+        count_fp = f"{count:.2f}"
+        
+        # Convert yes/no + buy/sell to bid/ask
+        # bid = buy YES (or sell NO)
+        # ask = sell YES (or buy NO)
+        if side == "yes":
+            book_side = "bid" if action == "buy" else "ask"
+        else:  # side == "no"
+            book_side = "ask" if action == "buy" else "bid"
+        
+        # V2 always quotes price from the YES book. A NO price maps to
+        # the complementary YES price.
+        if side == "yes":
+            price_cents = yes_price if yes_price is not None else (
+                100 - no_price if no_price is not None else None
+            )
+        else:
+            price_cents = (100 - no_price) if no_price is not None else yes_price
+
+        if price_cents is None:
+            if order_type == "market":
+                # Market order: use aggressive YES-book prices.
+                price_cents = 99 if book_side == "bid" else 1
+            else:
+                raise ValueError("Limit orders require a price")
+
+        if not 1 <= price_cents <= 99:
+            raise ValueError(f"Kalshi V2 order price must be 1-99 YES-book cents, got {price_cents}")
+        
+        price_dollars = f"{price_cents / 100:.6f}"
+        
+        # Map order_type to time_in_force
+        if order_type == "market":
+            time_in_force = "immediate_or_cancel"
+        else:
+            time_in_force = "good_till_canceled"
+        
+        order_request = CreateOrderV2Request(
+            ticker=ticker,
+            client_order_id=client_order_id,
+            side=book_side,  # "bid" or "ask"
+            count=count_fp,
+            price=price_dollars,  # Fixed-point dollars (6 decimals)
+            time_in_force=time_in_force,
+            self_trade_prevention_type="taker_at_cross",  # Cancel taker on self-trade
+            expiration_time=expiration_ts,  # V2 uses expiration_time not expiration_ts
+            post_only=False,
+            reduce_only=False,
+            cancel_order_on_pause=True,  # Cancel if trading paused
+            subaccount=0,
+            exchange_index=0
+        )
+        
+        async def _create_order_v2():
+            return await self.client.create_order_v2(**order_request.to_dict())
+        
+        try:
+            response = await self._execute_with_rate_limit(
+                _create_order_v2,
+                bucket="write",
+                endpoint="create_order_v2",
+                method="POST",
+                path="/portfolio/events/orders",
+                priority=True,
+                max_retries=5,
+                initial_delay=2.0,
+                max_delay=120.0,
+            )
+            
+            logger.info(
+                f"✓ Order created: {ticker} {book_side} {count_fp} @ "
+                f"{price_dollars} (client_order_id: {client_order_id})"
+            )
+            return response.to_dict()
+        except Exception as e:
+            logger.error(f"Error creating order (client_order_id: {client_order_id}): {e}")
+            if not self._closing and "connection" in str(e).lower():
+                await self._reconnect()
+            raise
+    
+    async def cancel_order(self, order_id: str) -> Dict[str, Any]:
+        """Cancel an order with rate limiting and exponential backoff."""
+        self._update_activity()
+
+        async def _cancel_order():
+            return await self.client.cancel_order_v2(order_id=order_id, subaccount=0)
+        
+        try:
+            response = await self._execute_with_rate_limit(
+                _cancel_order,
+                bucket="write",
+                endpoint="cancel_order_v2",
+                method="DELETE",
+                path="/portfolio/events/orders/{order_id}",
+                priority=True,
+                max_retries=5,
+                initial_delay=2.0,
+                max_delay=120.0,
+            )
+            
+            logger.info(f"Order cancelled: {order_id}")
+            return response.to_dict()
+        except Exception as e:
+            logger.error(f"Error cancelling order {order_id}: {e}")
+            raise
+    
+    async def get_orders(
+        self,
+        ticker: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100
+    ) -> Dict[str, Any]:
+        """Get orders via documented REST/SDK path."""
+        self._update_activity()
+        try:
+            async def _get_orders():
+                return await self.client.get_orders(
+                    ticker=ticker,
+                    status=status,
+                    limit=limit,
+                )
+
+            response = await self._execute_with_rate_limit(
+                _get_orders,
+                bucket="read",
+                endpoint="get_orders",
+                method="GET",
+                path="/portfolio/orders",
+                max_retries=4,
+                initial_delay=1.0,
+                max_delay=30.0,
+            )
+            orders = self._extract_list_payload(response, "orders", "order")
+
+            for order in orders:
+                order_id = order.get("order_id") or order.get("id")
+                if order_id:
+                    self.orders_by_id[str(order_id)] = order
+
+            return {"orders": orders[:max(limit, 0)]}
+        except Exception as e:
+            logger.error(f"Error getting orders: {e}")
+            raise
+    
+    async def get_order(self, order_id: str) -> Dict[str, Any]:
+        """Get single order by ID via documented REST/SDK path."""
+        self._update_activity()
+        try:
+            async def _get_order():
+                return await self.client.get_order(order_id)
+
+            response = await self._execute_with_rate_limit(
+                _get_order,
+                bucket="read",
+                endpoint="get_order",
+                method="GET",
+                path="/portfolio/orders/{order_id}",
+                max_retries=4,
+                initial_delay=1.0,
+                max_delay=30.0,
+            )
+            payload = self._ws_payload(response)
+            order = self._as_dict(payload.get("order")) or payload
+            found_order_id = order.get("order_id") or order.get("id")
+            if found_order_id:
+                self.orders_by_id[str(found_order_id)] = order
+            return order
+        except Exception as e:
+            logger.error(f"Error getting order {order_id}: {e}")
+            raise
+    
+    # Portfolio Methods
+    
+    async def get_balance(self) -> Dict[str, Any]:
+        """Get account balance via documented REST/SDK path."""
+        self._update_activity()
+        try:
+            async def _get_balance():
+                return await self.client.get_balance()
+
+            response = await self._execute_with_rate_limit(
+                _get_balance,
+                bucket="read",
+                endpoint="get_balance",
+                method="GET",
+                path="/portfolio/balance",
+                max_retries=3,
+                initial_delay=1.0,
+                max_delay=20.0,
+            )
+            payload = self._ws_payload(response)
+            balance = self._as_dict(payload.get("balance")) or payload
+            if balance:
+                self.latest_balance = balance
+            return balance
+        except Exception as e:
+            logger.error(f"Error getting balance: {e}")
+            raise
+    
+    async def get_positions(self, ticker: Optional[str] = None) -> Dict[str, Any]:
+        """Get current positions via documented REST/SDK path."""
+        self._update_activity()
+        try:
+            async def _get_positions():
+                return await self.client.get_positions()
+
+            response = await self._execute_with_rate_limit(
+                _get_positions,
+                bucket="read",
+                endpoint="get_positions",
+                method="GET",
+                path="/portfolio/positions",
+                max_retries=4,
+                initial_delay=1.0,
+                max_delay=30.0,
+            )
+            positions = self._extract_list_payload(response, "positions", "position")
+            if ticker:
+                positions = [
+                    pos for pos in positions
+                    if (pos.get("ticker") or pos.get("market_ticker")) == ticker
+                ]
+            return {"positions": positions}
+        except Exception as e:
+            logger.error(f"Error getting positions: {e}")
+            raise
+    
+    async def get_fills(
+        self,
+        ticker: Optional[str] = None,
+        order_id: Optional[str] = None,
+        limit: int = 100
+    ) -> Dict[str, Any]:
+        """Get fill history via documented REST/SDK path."""
+        self._update_activity()
+        try:
+            async def _get_fills():
+                return await self.client.get_fills(
+                    ticker=ticker,
+                    order_id=order_id,
+                    limit=limit,
+                )
+
+            response = await self._execute_with_rate_limit(
+                _get_fills,
+                bucket="read",
+                endpoint="get_fills",
+                method="GET",
+                path="/portfolio/fills",
+                max_retries=4,
+                initial_delay=1.0,
+                max_delay=30.0,
+            )
+            fills = self._extract_list_payload(response, "fills", "fill")
+            return {"fills": fills[:max(limit, 0)]}
+        except Exception as e:
+            logger.error(f"Error getting fills: {e}")
+            raise
+    
+    # WebSocket Subscription Methods
+    
+    def on_orderbook_update(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for orderbook updates."""
+        self.orderbook_callbacks.append(callback)
+    
+    def on_order_update(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for order updates."""
+        self.order_callbacks.append(callback)
+    
+    def on_fill(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for fill notifications."""
+        self.fill_callbacks.append(callback)
+    
+    def on_trade(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for trade updates."""
+        self.trade_callbacks.append(callback)
+    
+    async def subscribe_orderbook(self, tickers: List[str]):
+        """
+        Subscribe to orderbook updates via WebSocket.
+        
+        Args:
+            tickers: List of market tickers to subscribe to
+        """
+        if not tickers:
+            logger.warning("No tickers provided for orderbook subscription")
+            return
+        
+        if not self.stream_ws.websocket:
+            raise RuntimeError("Kalshi streaming WebSocket is not connected")
+        
+        logger.info(f"Subscribing to {len(tickers)} orderbook updates via Kalshi WebSocket")
+        await self.stream_ws.subscribe_orderbook(tickers)
+
+    def _request_orderbook_resync(self, ticker: str):
+        """Schedule a fresh orderbook snapshot after an incremental seq gap."""
+        try:
+            task = asyncio.create_task(self.stream_ws.request_orderbook_snapshot([ticker]))
+            task.add_done_callback(self._log_background_task_result)
+        except RuntimeError as e:
+            logger.error(f"Could not schedule orderbook snapshot resync for {ticker}: {e}")
+
+    @staticmethod
+    def _log_background_task_result(task: asyncio.Task):
+        """Log exceptions from background WebSocket helper tasks."""
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error(f"Background WebSocket helper failed: {e}", exc_info=True)
+    
+    def _handle_orderbook_update(self, update: Dict[str, Any]):
+        """
+        Handle orderbook update from WebSocket.
+        This method is called by the streaming WebSocket when snapshots/deltas arrive.
+        
+        Args:
+            update: Orderbook update data from WebSocket
+        """
+        try:
+            msg = update.get('msg') if isinstance(update.get('msg'), dict) else update
+            ticker = msg.get('market_ticker') or msg.get('ticker')
+            if not ticker:
+                logger.warning("Received orderbook update without ticker")
+                return
+            
+            # Trigger registered callbacks
+            for callback in self.orderbook_callbacks:
+                try:
+                    callback(update)
+                except Exception as e:
+                    logger.error(f"Error in orderbook callback: {e}")
+
+            # Keep the local mirror in sync with WebSocket manager state.
+            if hasattr(self.orderbook_manager, "get_orderbook_snapshot"):
+                synced = self.orderbook_manager.get_orderbook_snapshot(ticker)
+                if synced:
+                    self.orderbooks[ticker] = synced
+            
+            logger.debug(f"Processed orderbook update for {ticker}")
+            
+        except Exception as e:
+            logger.error(f"Error handling orderbook update: {e}")
+
+    def _handle_order_update(self, update: Dict[str, Any]):
+        """Dispatch streaming order updates to registered callbacks."""
+        payload = self._ws_payload(update)
+        order = payload.get("order") if isinstance(payload.get("order"), dict) else payload
+        if isinstance(order, dict):
+            order_id = order.get("order_id") or order.get("id")
+            if order_id:
+                self.orders_by_id[str(order_id)] = dict(order)
+
+        for callback in self.order_callbacks:
+            try:
+                callback(update)
+            except Exception as e:
+                logger.error(f"Error in order callback: {e}")
+
+    def _handle_fill_update(self, update: Dict[str, Any]):
+        """Dispatch streaming fill updates to registered callbacks."""
+        payload = self._ws_payload(update)
+        fill = payload.get("fill") if isinstance(payload.get("fill"), dict) else payload
+        if isinstance(fill, dict) and fill:
+            self.fills.append(dict(fill))
+            if len(self.fills) > self.max_cached_fills:
+                self.fills = self.fills[-self.max_cached_fills:]
+
+        for callback in self.fill_callbacks:
+            try:
+                callback(update)
+            except Exception as e:
+                logger.error(f"Error in fill callback: {e}")
+
+    def _handle_trade_update(self, update: Dict[str, Any]):
+        """Dispatch streaming trade updates to registered callbacks."""
+        for callback in self.trade_callbacks:
+            try:
+                callback(update)
+            except Exception as e:
+                logger.error(f"Error in trade callback: {e}")
+
+    def _handle_balance_update(self, update: Dict[str, Any]):
+        """Track latest streamed balance snapshot."""
+        payload = self._ws_payload(update)
+        balance = payload.get("balance") if isinstance(payload.get("balance"), dict) else payload
+        if isinstance(balance, dict) and balance:
+            self.latest_balance = dict(balance)
+    
+    async def subscribe_orders(self):
+        """Subscribe to order updates."""
+        if not self.stream_ws.websocket:
+            raise RuntimeError("Kalshi streaming WebSocket is not connected")
+        await self.stream_ws.subscribe_orders()
+        self._orders_subscribed = True
+    
+    async def subscribe_fills(self):
+        """Subscribe to fill notifications."""
+        if not self.stream_ws.websocket:
+            raise RuntimeError("Kalshi streaming WebSocket is not connected")
+        await self.stream_ws.subscribe_fills()
+        self._fills_subscribed = True
+    
+    # Rate Limiting and Statistics
+    
+    def get_rate_limit_stats(self) -> dict:
+        """
+        Get rate limiter statistics.
+        
+        Returns:
+            Dictionary with rate limit statistics
+        """
+        return self.rate_limiter.get_stats()
+    
+    # Batch Order Operations
+    
+    async def queue_order(self, order_params: Dict[str, Any]):
+        """
+        Queue an order for batch execution.
+        
+        Args:
+            order_params: Order parameters (ticker, side, action, count, etc.)
+        """
+        async with self.order_queue_lock:
+            self.order_queue.append(order_params)
+            logger.debug(f"Queued order: {order_params.get('ticker')} (queue size: {len(self.order_queue)})")
+    
+    async def flush_order_queue(self) -> List[Dict[str, Any]]:
+        """
+        Flush order queue and execute all pending orders in batch.
+        
+        Returns:
+            List of order responses
+        """
+        async with self.order_queue_lock:
+            if not self.order_queue:
+                return []
+            
+            # Get orders to process
+            orders_to_process = self.order_queue.copy()
+            self.order_queue.clear()
+        
+        logger.info(f"Flushing {len(orders_to_process)} orders in batch")
+        
+        # Execute orders concurrently (respecting rate limits)
+        results = []
+        for order_params in orders_to_process:
+            try:
+                result = await self.create_order(**order_params)
+                if isinstance(result, dict):
+                    result['_request_client_order_id'] = order_params.get('client_order_id')
+                results.append(result)
+            except Exception as e:
+                logger.error(f"Error executing batch order: {e}")
+                results.append({'error': str(e), 'params': order_params})
+        
+        logger.info(f"Batch execution complete: {len(results)} orders processed")
+        return results
+    
+    async def close(self):
+        """Close persistent connection gracefully."""
+        logger.info("Closing Kalshi persistent connection...")
+
+        # Mark shutdown before flushing so create_order() never re-enters
+        # _reconnect() while close() is in progress.
+        self._closing = True
+        self.connected = False
+
+        # Flush queued orders outside connection_lock to avoid deadlock with
+        # reconnection paths that also need this lock.
+        if self.order_queue:
+            logger.info(f"Flushing {len(self.order_queue)} pending orders before shutdown")
+            await self.flush_order_queue()
+
+        async with self.connection_lock:
+            # Cancel heartbeat
+            if self.heartbeat_task:
+                self.heartbeat_task.cancel()
+                try:
+                    await self.heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+
+            await self.stream_ws.close()
+            if self.stream_ws_task:
+                self.stream_ws_task.cancel()
+                try:
+                    await self.stream_ws_task
+                except asyncio.CancelledError:
+                    pass
+            
+            # Log cache statistics
+            market_stats = self.market_cache.get_stats()
+            orderbook_stats = self.orderbook_cache.cache.get_stats()
+            logger.info(f"Market cache stats: {market_stats}")
+            logger.info(f"Orderbook cache stats: {orderbook_stats}")
+            
+            logger.info("✓ Kalshi connection closed gracefully")

@@ -1,0 +1,570 @@
+"""Configuration management for Kalshi latency bot."""
+
+import os
+from pathlib import Path
+from typing import List
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
+
+
+def _derive_kalshi_ws_url(rest_url: str) -> str:
+    if "demo" in (rest_url or "").lower():
+        return "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
+    return "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
+
+
+def _optional_int_env(name: str):
+    value = os.getenv(name, "").strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return value
+
+
+class Config:
+    """Application configuration."""
+    
+    # Kalshi API
+    KALSHI_API_KEY_ID = os.getenv("KALSHI_API_KEY_ID")
+    KALSHI_PRIVATE_KEY_PATH = os.getenv("KALSHI_PRIVATE_KEY_PATH", "./kalshi-private-key.pem")
+    KALSHI_BASE_URL = os.getenv(
+        "KALSHI_BASE_URL",
+        "https://external-api.kalshi.com/trade-api/v2"
+    ).rstrip("/")
+    KALSHI_WS_URL = os.getenv("KALSHI_WS_URL", _derive_kalshi_ws_url(KALSHI_BASE_URL)).rstrip("/")
+    
+    # Pinnodds API
+    PINNODDS_API_KEY = os.getenv("PINNODDS_API_KEY")
+    PINNODDS_TRANSPORT = os.getenv("PINNODDS_TRANSPORT", "rest").strip().lower()
+    PINNODDS_SSE_URL = os.getenv("PINNODDS_SSE_URL", "https://pinnodds.com/odds-drop-prematch")
+    PINNODDS_REST_BASE_URL = os.getenv("PINNODDS_REST_BASE_URL", "https://pinnodds.com").rstrip("/")
+    PINNODDS_REST_MODE = os.getenv("PINNODDS_REST_MODE", "drops").strip().lower()
+    PINNODDS_REST_DROPS_MODE = os.getenv("PINNODDS_REST_DROPS_MODE", "live").strip().lower()
+    PINNODDS_REST_POLL_SECONDS = float(os.getenv("PINNODDS_REST_POLL_SECONDS", "900"))
+    PINNODDS_REST_DAILY_REQUEST_BUDGET = int(os.getenv("PINNODDS_REST_DAILY_REQUEST_BUDGET", "100"))
+    PINNODDS_REST_MIN_DROP_PCT = float(os.getenv("PINNODDS_REST_MIN_DROP_PCT", "2"))
+    PINNODDS_REST_MAX_AGE_SECONDS = int(os.getenv("PINNODDS_REST_MAX_AGE_SECONDS", "900"))
+    PINNODDS_REST_MARKETS = os.getenv("PINNODDS_REST_MARKETS", "moneyline").strip()
+    PINNODDS_REST_PERIODS = os.getenv("PINNODDS_REST_PERIODS", "0").strip()
+    PINNODDS_REST_LIMIT = _optional_int_env("PINNODDS_REST_LIMIT")
+    PINNODDS_REST_USE_SINCE = os.getenv("PINNODDS_REST_USE_SINCE", "true").lower() == "true"
+    PINNODDS_DROP_BOOK_COHERENCE_SECONDS = float(
+        os.getenv("PINNODDS_DROP_BOOK_COHERENCE_SECONDS", "10")
+    )
+    PINNODDS_REST_BUDGET_STATE_FILE = os.getenv(
+        "PINNODDS_REST_BUDGET_STATE_FILE",
+        "./logs/pinnodds_rest_budget.json"
+    )
+    
+    # Pinnodds feed circuit breaker
+    # Maximum concurrent callback tasks before dropping events to prevent memory exhaustion
+    PINNODDS_MAX_CONCURRENT_TASKS = int(os.getenv("PINNODDS_MAX_CONCURRENT_TASKS", "1000"))
+    
+    # Pinnodds feed semaphore (concurrency control)
+    # Limits concurrent callback execution to prevent memory pressure
+    # Lower than max_concurrent_tasks to provide backpressure before circuit opens
+    # Default: 100 (allows controlled parallelism while preventing overload)
+    PINNODDS_MAX_CONCURRENT_CALLBACKS = int(os.getenv("PINNODDS_MAX_CONCURRENT_CALLBACKS", "100"))
+    
+    # Trading Parameters
+    # CRITICAL: Set conservatively! Round-trip fees at 50¢ = 8% of cost
+    # Recommended: Start at 5-8% minimum edge, adjust based on results
+    MIN_EDGE_THRESHOLD = float(os.getenv("MIN_EDGE_THRESHOLD", "0.05"))  # 5% minimum edge
+    MAX_POSITION_SIZE = int(os.getenv("MAX_POSITION_SIZE", "100"))
+    MAX_TOTAL_EXPOSURE = int(os.getenv("MAX_TOTAL_EXPOSURE", "1000"))
+    # User-friendly aliases are resolved to Pinnodds dropping-odds sport_id values.
+    SPORTS_TO_MONITOR = os.getenv("SPORTS_TO_MONITOR", "NFL,NBA,MLB,NHL").split(",")
+    
+    # Vig Removal (CRITICAL: Pinnacle odds include ~2% vig)
+    REMOVE_VIG = os.getenv("REMOVE_VIG", "true").lower() == "true"  # Always remove vig
+    DEVIG_METHOD = os.getenv("DEVIG_METHOD", "multiplicative")  # multiplicative, power, additive
+    PINNACLE_TYPICAL_VIG = float(os.getenv("PINNACLE_TYPICAL_VIG", "0.02"))  # 2% typical vig
+    
+    # Opportunity Scoring (selective execution due to rate limits)
+    MIN_OPPORTUNITY_SCORE = float(os.getenv("MIN_OPPORTUNITY_SCORE", "0.6"))  # Minimum score to execute (0-1)
+    MAX_TRACKED_OPPORTUNITIES = int(os.getenv("MAX_TRACKED_OPPORTUNITIES", "100"))  # Max opportunities to track
+    OPPORTUNITY_TTL_SECONDS = float(os.getenv("OPPORTUNITY_TTL_SECONDS", "5.0"))  # Opportunity time-to-live
+    SELECTIVE_EXECUTION = os.getenv("SELECTIVE_EXECUTION", "true").lower() == "true"  # Only execute best opportunities
+    
+    # Liquidity Filtering
+    MIN_DAILY_VOLUME = float(os.getenv("MIN_DAILY_VOLUME", "10000"))  # Minimum $10,000 daily volume
+    MIN_ORDERBOOK_DEPTH = int(os.getenv("MIN_ORDERBOOK_DEPTH", "50"))  # Minimum 50 contracts at best price
+    MIN_SPREAD_LEVELS = int(os.getenv("MIN_SPREAD_LEVELS", "3"))  # Minimum 3 price levels in orderbook
+    MAX_BID_ASK_SPREAD = float(os.getenv("MAX_BID_ASK_SPREAD", "0.05"))  # Maximum 5 cent spread
+    
+    # Exit Strategy Parameters (Latency Arbitrage)
+    EXIT_MONITOR_INTERVAL = float(os.getenv("EXIT_MONITOR_INTERVAL", "0.5"))  # Check positions every 500ms
+    MIN_HOLD_TIME_SECONDS = float(os.getenv("MIN_HOLD_TIME_SECONDS", "2.0"))  # Minimum hold time (let Kalshi catch up)
+    MAX_HOLD_TIME_SECONDS = float(os.getenv("MAX_HOLD_TIME_SECONDS", "60.0"))  # Maximum hold time before forced exit
+    
+    # Exit Conditions
+    # Target: Exit when Kalshi price converges to within X cents of Pinnacle fair value
+    CONVERGENCE_THRESHOLD_CENTS = int(os.getenv("CONVERGENCE_THRESHOLD_CENTS", "2"))  # Exit when within 2 cents of target
+    
+    # Stop Loss: Exit if price moves against us
+    MAX_LOSS_CENTS = int(os.getenv("MAX_LOSS_CENTS", "5"))  # Maximum loss in cents before stop loss
+    
+    # Minimum profit after fees to consider exit
+    MIN_NET_PROFIT_DOLLARS = float(os.getenv("MIN_NET_PROFIT_DOLLARS", "0.25"))  # Minimum $0.25 profit after fees
+    
+    # Slippage tolerance for exit orders
+    EXIT_SLIPPAGE_CENTS = int(os.getenv("EXIT_SLIPPAGE_CENTS", "1"))  # Allow 1 cent slippage on exits
+    
+    # Fee Structure (Kalshi parabolic fee: 0.07 × P × (1-P) per side)
+    # Formula: Fee = 0.07 × Price × (1 - Price) per side
+    # CRITICAL: This bot ALWAYS uses round-trip fees (buy + sell)!
+    # Formula: Fee per side = 0.07 × Price × (1 - Price)
+    # Round-trip fee = 2 × one-way fee
+    # Maximum taker fee: $0.04 round-trip ($0.02 per side) at 50¢
+    # Maximum maker fee: $0.02 round-trip ($0.01 per side) at 50¢
+    # Minimum fee: $0.00 at extreme prices (<2¢ or >98¢)
+    
+    # Parabolic fee formula coefficients
+    KALSHI_FEE_COEFFICIENT = float(os.getenv("KALSHI_FEE_COEFFICIENT", "0.07"))  # 7% coefficient for takers
+    KALSHI_MAKER_FEE_COEFFICIENT = float(os.getenv("KALSHI_MAKER_FEE_COEFFICIENT", "0.0175"))  # 1.75% for makers (25% of taker)
+    
+    # Fee limits and zones. Conservative default disables fee-free pricing
+    # because the general schedule still charges at $0.01/$0.99.
+    KALSHI_MAX_FEE = float(os.getenv("KALSHI_MAX_FEE", "0.02"))  # Maximum $0.02 per side
+    KALSHI_MIN_FEE = float(os.getenv("KALSHI_MIN_FEE", "0.00"))  # Minimum $0.00 per side
+    KALSHI_FEE_FREE_MIN_PRICE = int(os.getenv("KALSHI_FEE_FREE_MIN_PRICE", "0"))
+    KALSHI_FEE_FREE_MAX_PRICE = int(os.getenv("KALSHI_FEE_FREE_MAX_PRICE", "100"))
+    MIN_PROFIT_AFTER_FEES = float(os.getenv("MIN_PROFIT_AFTER_FEES", "0.01"))  # Minimum $0.01 profit per contract
+    
+    # Risk Management
+    DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
+    MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "500"))
+    MAX_CORRELATED_EXPOSURE = float(os.getenv("MAX_CORRELATED_EXPOSURE", "300"))
+    STOP_LOSS_THRESHOLD = float(os.getenv("STOP_LOSS_THRESHOLD", "-100"))
+
+    # Kill Switches
+    KILL_SWITCH_ENABLED = os.getenv("KILL_SWITCH_ENABLED", "true").lower() == "true"
+    KILL_SWITCH_CHECK_INTERVAL_SECONDS = float(os.getenv("KILL_SWITCH_CHECK_INTERVAL_SECONDS", "1.0"))
+    KILL_SWITCH_WINDOW_SECONDS = float(os.getenv("KILL_SWITCH_WINDOW_SECONDS", "300"))
+    MAX_UNMAPPED_EVENTS = int(os.getenv("MAX_UNMAPPED_EVENTS", "50"))
+    MAX_API_ERRORS = int(os.getenv("MAX_API_ERRORS", "10"))
+    MAX_ORDERBOOK_STALE_RATE = float(os.getenv("MAX_ORDERBOOK_STALE_RATE", "0.25"))
+    MIN_ORDERBOOK_STALE_SAMPLES = int(os.getenv("MIN_ORDERBOOK_STALE_SAMPLES", "20"))
+    MAX_PIPELINE_LATENCY_MS = float(os.getenv("MAX_PIPELINE_LATENCY_MS", "1000"))
+    MIN_LATENCY_SAMPLES = int(os.getenv("MIN_LATENCY_SAMPLES", "10"))
+    DISCONNECT_GRACE_SECONDS = float(os.getenv("DISCONNECT_GRACE_SECONDS", "15"))
+    PINNODDS_STALENESS_SECONDS = float(os.getenv("PINNODDS_STALENESS_SECONDS", str(DISCONNECT_GRACE_SECONDS)))
+    POSITION_EXIT_MANAGEMENT_GRACE_SECONDS = float(os.getenv("POSITION_EXIT_MANAGEMENT_GRACE_SECONDS", "2"))
+    FILL_MISMATCH_KILL_SWITCH = os.getenv("FILL_MISMATCH_KILL_SWITCH", "true").lower() == "true"
+    
+    # Execution Settings
+    ORDER_TIMEOUT_SECONDS = int(os.getenv("ORDER_TIMEOUT_SECONDS", "5"))
+    MAX_SLIPPAGE_PERCENT = float(os.getenv("MAX_SLIPPAGE_PERCENT", "0.01"))
+    RECHECK_INTERVAL_MS = int(os.getenv("RECHECK_INTERVAL_MS", "100"))
+    
+    # Logging
+    LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
+    LOG_FILE = os.getenv("LOG_FILE", "./logs/bot.log")
+    ENABLE_METRICS = os.getenv("ENABLE_METRICS", "true").lower() == "true"
+    METRICS_PORT = int(os.getenv("METRICS_PORT", "9090"))
+    
+    # Advanced Settings
+    ENABLE_LIVE_BETTING = os.getenv("ENABLE_LIVE_BETTING", "false").lower() == "true"
+    MIN_TIME_TO_EVENT_MINUTES = int(os.getenv("MIN_TIME_TO_EVENT_MINUTES", "30"))
+    MAX_CONCURRENT_ORDERS = int(os.getenv("MAX_CONCURRENT_ORDERS", "10"))
+    WEBSOCKET_RECONNECT_DELAY = int(os.getenv("WEBSOCKET_RECONNECT_DELAY", "5"))
+    
+    # Rate Limiting (Kalshi token buckets; account limits are refreshed on connect)
+    # Most REST endpoints cost 10 tokens. WebSocket market data does not use this budget.
+    KALSHI_READ_RATE_LIMIT = int(os.getenv("KALSHI_READ_TOKEN_LIMIT", os.getenv("KALSHI_READ_RATE_LIMIT", "200")))
+    KALSHI_WRITE_RATE_LIMIT = int(os.getenv("KALSHI_WRITE_TOKEN_LIMIT", os.getenv("KALSHI_WRITE_RATE_LIMIT", "100")))
+    KALSHI_READ_TOKEN_CAPACITY = int(os.getenv("KALSHI_READ_TOKEN_CAPACITY", str(KALSHI_READ_RATE_LIMIT)))
+    KALSHI_WRITE_TOKEN_CAPACITY = int(os.getenv("KALSHI_WRITE_TOKEN_CAPACITY", str(KALSHI_WRITE_RATE_LIMIT)))
+    
+    # Exponential Backoff
+    BACKOFF_INITIAL_DELAY = float(os.getenv("BACKOFF_INITIAL_DELAY", "1.0"))  # Initial delay in seconds
+    BACKOFF_MAX_DELAY = float(os.getenv("BACKOFF_MAX_DELAY", "60.0"))  # Maximum delay in seconds
+    BACKOFF_MULTIPLIER = float(os.getenv("BACKOFF_MULTIPLIER", "2.0"))  # Backoff multiplier
+    BACKOFF_MAX_RETRIES = int(os.getenv("BACKOFF_MAX_RETRIES", "5"))  # Maximum retry attempts
+    
+    # Circuit Breaker (for market mapping pipeline)
+    CIRCUIT_BREAKER_FAILURE_THRESHOLD = int(os.getenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "10"))  # Failures before opening
+    CIRCUIT_BREAKER_SUCCESS_THRESHOLD = int(os.getenv("CIRCUIT_BREAKER_SUCCESS_THRESHOLD", "3"))  # Successes to close
+    CIRCUIT_BREAKER_TIMEOUT_SECONDS = int(os.getenv("CIRCUIT_BREAKER_TIMEOUT_SECONDS", "120"))  # Time before retry (2 min)
+    CIRCUIT_BREAKER_WINDOW_SECONDS = int(os.getenv("CIRCUIT_BREAKER_WINDOW_SECONDS", "300"))  # Sliding window (5 min)
+    
+    # Market Staleness Protection
+    MARKET_STALENESS_BUFFER_SECONDS = int(os.getenv("MARKET_STALENESS_BUFFER_SECONDS", "300"))  # Don't trade if closing within 5 min
+    
+    # Orderbook Staleness Protection
+    # Skip trades if orderbook data is older than this threshold
+    # Default: 2 seconds. Live entries/exits require very fresh WebSocket data.
+    ORDERBOOK_STALENESS_SECONDS = float(os.getenv("ORDERBOOK_STALENESS_SECONDS", "2.0"))
+    
+    @classmethod
+    def validate(cls) -> List[str]:
+        """
+        Validate configuration and return list of errors.
+        
+        Checks:
+        - Required API credentials
+        - Numeric ranges (probabilities, thresholds, limits)
+        - File paths
+        - Logical constraints
+        
+        Returns:
+            List of error messages (empty if valid)
+        """
+        errors = []
+        
+        # Required credentials
+        if not cls.KALSHI_API_KEY_ID:
+            errors.append("KALSHI_API_KEY_ID is required")
+        
+        if not Path(cls.KALSHI_PRIVATE_KEY_PATH).exists():
+            errors.append(f"Kalshi private key not found at {cls.KALSHI_PRIVATE_KEY_PATH}")
+        
+        if not cls.PINNODDS_API_KEY:
+            errors.append("PINNODDS_API_KEY is required")
+
+        if cls.PINNODDS_TRANSPORT not in ("sse", "rest"):
+            errors.append(
+                "PINNODDS_TRANSPORT must be either 'sse' or 'rest', "
+                f"got {cls.PINNODDS_TRANSPORT}"
+            )
+
+        if cls.PINNODDS_REST_MODE not in ("drops", "live", "prematch"):
+            errors.append(
+                "PINNODDS_REST_MODE must be one of drops, live, prematch, "
+                f"got {cls.PINNODDS_REST_MODE}"
+            )
+
+        if cls.PINNODDS_REST_DROPS_MODE not in ("live", "prematch"):
+            errors.append(
+                "PINNODDS_REST_DROPS_MODE must be either live or prematch, "
+                f"got {cls.PINNODDS_REST_DROPS_MODE}"
+            )
+
+        if cls.PINNODDS_REST_POLL_SECONDS <= 0:
+            errors.append(
+                "PINNODDS_REST_POLL_SECONDS must be positive, "
+                f"got {cls.PINNODDS_REST_POLL_SECONDS}"
+            )
+
+        if cls.PINNODDS_REST_DAILY_REQUEST_BUDGET <= 0:
+            errors.append(
+                "PINNODDS_REST_DAILY_REQUEST_BUDGET must be positive, "
+                f"got {cls.PINNODDS_REST_DAILY_REQUEST_BUDGET}"
+            )
+
+        if cls.PINNODDS_REST_MIN_DROP_PCT < 0:
+            errors.append(
+                "PINNODDS_REST_MIN_DROP_PCT must be non-negative, "
+                f"got {cls.PINNODDS_REST_MIN_DROP_PCT}"
+            )
+
+        if cls.PINNODDS_REST_MAX_AGE_SECONDS <= 0:
+            errors.append(
+                "PINNODDS_REST_MAX_AGE_SECONDS must be positive, "
+                f"got {cls.PINNODDS_REST_MAX_AGE_SECONDS}"
+            )
+
+        if cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS <= 0:
+            errors.append(
+                "PINNODDS_DROP_BOOK_COHERENCE_SECONDS must be positive, "
+                f"got {cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS}"
+            )
+
+        if isinstance(cls.PINNODDS_REST_LIMIT, str):
+            errors.append(
+                "PINNODDS_REST_LIMIT must be an integer when set, "
+                f"got {cls.PINNODDS_REST_LIMIT}"
+            )
+        elif cls.PINNODDS_REST_LIMIT is not None and cls.PINNODDS_REST_LIMIT <= 0:
+            errors.append(
+                "PINNODDS_REST_LIMIT must be positive when set, "
+                f"got {cls.PINNODDS_REST_LIMIT}"
+            )
+
+        # Trading parameters (probabilities and percentages: 0-1)
+        if not 0 <= cls.MIN_EDGE_THRESHOLD <= 1:
+            errors.append(f"MIN_EDGE_THRESHOLD must be between 0 and 1, got {cls.MIN_EDGE_THRESHOLD}")
+        
+        if not 0 <= cls.PINNACLE_TYPICAL_VIG <= 0.5:
+            errors.append(f"PINNACLE_TYPICAL_VIG must be between 0 and 0.5, got {cls.PINNACLE_TYPICAL_VIG}")
+        
+        if not 0 <= cls.MIN_OPPORTUNITY_SCORE <= 1:
+            errors.append(f"MIN_OPPORTUNITY_SCORE must be between 0 and 1, got {cls.MIN_OPPORTUNITY_SCORE}")
+        
+        if not 0 <= cls.MAX_SLIPPAGE_PERCENT <= 1:
+            errors.append(f"MAX_SLIPPAGE_PERCENT must be between 0 and 1, got {cls.MAX_SLIPPAGE_PERCENT}")
+        
+        # Position sizes (must be positive)
+        if cls.MAX_POSITION_SIZE <= 0:
+            errors.append(f"MAX_POSITION_SIZE must be positive, got {cls.MAX_POSITION_SIZE}")
+        
+        if cls.MAX_TOTAL_EXPOSURE <= 0:
+            errors.append(f"MAX_TOTAL_EXPOSURE must be positive, got {cls.MAX_TOTAL_EXPOSURE}")
+        
+        if cls.MAX_TRACKED_OPPORTUNITIES <= 0:
+            errors.append(f"MAX_TRACKED_OPPORTUNITIES must be positive, got {cls.MAX_TRACKED_OPPORTUNITIES}")
+        
+        # Liquidity thresholds (must be positive)
+        if cls.MIN_DAILY_VOLUME < 0:
+            errors.append(f"MIN_DAILY_VOLUME must be non-negative, got {cls.MIN_DAILY_VOLUME}")
+        
+        if cls.MIN_ORDERBOOK_DEPTH <= 0:
+            errors.append(f"MIN_ORDERBOOK_DEPTH must be positive, got {cls.MIN_ORDERBOOK_DEPTH}")
+        
+        if cls.MIN_SPREAD_LEVELS <= 0:
+            errors.append(f"MIN_SPREAD_LEVELS must be positive, got {cls.MIN_SPREAD_LEVELS}")
+        
+        if cls.MAX_BID_ASK_SPREAD < 0:
+            errors.append(f"MAX_BID_ASK_SPREAD must be non-negative, got {cls.MAX_BID_ASK_SPREAD}")
+        
+        # Exit strategy timing (must be positive and logical)
+        if cls.EXIT_MONITOR_INTERVAL <= 0:
+            errors.append(f"EXIT_MONITOR_INTERVAL must be positive, got {cls.EXIT_MONITOR_INTERVAL}")
+        
+        if cls.MIN_HOLD_TIME_SECONDS < 0:
+            errors.append(f"MIN_HOLD_TIME_SECONDS must be non-negative, got {cls.MIN_HOLD_TIME_SECONDS}")
+        
+        if cls.MAX_HOLD_TIME_SECONDS <= 0:
+            errors.append(f"MAX_HOLD_TIME_SECONDS must be positive, got {cls.MAX_HOLD_TIME_SECONDS}")
+        
+        if cls.MIN_HOLD_TIME_SECONDS >= cls.MAX_HOLD_TIME_SECONDS:
+            errors.append(
+                f"MIN_HOLD_TIME_SECONDS ({cls.MIN_HOLD_TIME_SECONDS}) must be less than "
+                f"MAX_HOLD_TIME_SECONDS ({cls.MAX_HOLD_TIME_SECONDS})"
+            )
+        
+        if cls.OPPORTUNITY_TTL_SECONDS <= 0:
+            errors.append(f"OPPORTUNITY_TTL_SECONDS must be positive, got {cls.OPPORTUNITY_TTL_SECONDS}")
+        
+        # Exit conditions (cents: 0-100)
+        if not 0 <= cls.CONVERGENCE_THRESHOLD_CENTS <= 100:
+            errors.append(f"CONVERGENCE_THRESHOLD_CENTS must be between 0 and 100, got {cls.CONVERGENCE_THRESHOLD_CENTS}")
+        
+        if not 0 <= cls.MAX_LOSS_CENTS <= 100:
+            errors.append(f"MAX_LOSS_CENTS must be between 0 and 100, got {cls.MAX_LOSS_CENTS}")
+        
+        if not 0 <= cls.EXIT_SLIPPAGE_CENTS <= 100:
+            errors.append(f"EXIT_SLIPPAGE_CENTS must be between 0 and 100, got {cls.EXIT_SLIPPAGE_CENTS}")
+        
+        if cls.MIN_NET_PROFIT_DOLLARS < 0:
+            errors.append(f"MIN_NET_PROFIT_DOLLARS must be non-negative, got {cls.MIN_NET_PROFIT_DOLLARS}")
+        
+        # Fee structure (must be positive and reasonable)
+        if not 0 <= cls.KALSHI_FEE_COEFFICIENT <= 1:
+            errors.append(f"KALSHI_FEE_COEFFICIENT must be between 0 and 1, got {cls.KALSHI_FEE_COEFFICIENT}")
+        
+        if not 0 <= cls.KALSHI_MAKER_FEE_COEFFICIENT <= 1:
+            errors.append(f"KALSHI_MAKER_FEE_COEFFICIENT must be between 0 and 1, got {cls.KALSHI_MAKER_FEE_COEFFICIENT}")
+        
+        if cls.KALSHI_MAX_FEE < 0:
+            errors.append(f"KALSHI_MAX_FEE must be non-negative, got {cls.KALSHI_MAX_FEE}")
+        
+        if cls.KALSHI_MIN_FEE < 0:
+            errors.append(f"KALSHI_MIN_FEE must be non-negative, got {cls.KALSHI_MIN_FEE}")
+        
+        if not 0 <= cls.KALSHI_FEE_FREE_MIN_PRICE <= 100:
+            errors.append(f"KALSHI_FEE_FREE_MIN_PRICE must be between 0 and 100, got {cls.KALSHI_FEE_FREE_MIN_PRICE}")
+        
+        if not 0 <= cls.KALSHI_FEE_FREE_MAX_PRICE <= 100:
+            errors.append(f"KALSHI_FEE_FREE_MAX_PRICE must be between 0 and 100, got {cls.KALSHI_FEE_FREE_MAX_PRICE}")
+        
+        if cls.KALSHI_FEE_FREE_MIN_PRICE >= cls.KALSHI_FEE_FREE_MAX_PRICE:
+            errors.append(
+                f"KALSHI_FEE_FREE_MIN_PRICE ({cls.KALSHI_FEE_FREE_MIN_PRICE}) must be less than "
+                f"KALSHI_FEE_FREE_MAX_PRICE ({cls.KALSHI_FEE_FREE_MAX_PRICE})"
+            )
+        
+        if cls.MIN_PROFIT_AFTER_FEES < 0:
+            errors.append(f"MIN_PROFIT_AFTER_FEES must be non-negative, got {cls.MIN_PROFIT_AFTER_FEES}")
+        
+        # Risk management (must be positive)
+        if cls.MAX_DAILY_LOSS <= 0:
+            errors.append(f"MAX_DAILY_LOSS must be positive, got {cls.MAX_DAILY_LOSS}")
+        
+        if cls.MAX_CORRELATED_EXPOSURE <= 0:
+            errors.append(f"MAX_CORRELATED_EXPOSURE must be positive, got {cls.MAX_CORRELATED_EXPOSURE}")
+        
+        if cls.STOP_LOSS_THRESHOLD >= 0:
+            errors.append(f"STOP_LOSS_THRESHOLD must be negative (loss), got {cls.STOP_LOSS_THRESHOLD}")
+
+        # Kill switches
+        if cls.KILL_SWITCH_CHECK_INTERVAL_SECONDS <= 0:
+            errors.append(
+                "KILL_SWITCH_CHECK_INTERVAL_SECONDS must be positive, "
+                f"got {cls.KILL_SWITCH_CHECK_INTERVAL_SECONDS}"
+            )
+
+        if cls.KILL_SWITCH_WINDOW_SECONDS <= 0:
+            errors.append(f"KILL_SWITCH_WINDOW_SECONDS must be positive, got {cls.KILL_SWITCH_WINDOW_SECONDS}")
+
+        if cls.MAX_UNMAPPED_EVENTS <= 0:
+            errors.append(f"MAX_UNMAPPED_EVENTS must be positive, got {cls.MAX_UNMAPPED_EVENTS}")
+
+        if cls.MAX_API_ERRORS <= 0:
+            errors.append(f"MAX_API_ERRORS must be positive, got {cls.MAX_API_ERRORS}")
+
+        if not 0 <= cls.MAX_ORDERBOOK_STALE_RATE <= 1:
+            errors.append(
+                f"MAX_ORDERBOOK_STALE_RATE must be between 0 and 1, got {cls.MAX_ORDERBOOK_STALE_RATE}"
+            )
+
+        if cls.MIN_ORDERBOOK_STALE_SAMPLES <= 0:
+            errors.append(
+                f"MIN_ORDERBOOK_STALE_SAMPLES must be positive, got {cls.MIN_ORDERBOOK_STALE_SAMPLES}"
+            )
+
+        if cls.MAX_PIPELINE_LATENCY_MS <= 0:
+            errors.append(f"MAX_PIPELINE_LATENCY_MS must be positive, got {cls.MAX_PIPELINE_LATENCY_MS}")
+
+        if cls.MIN_LATENCY_SAMPLES <= 0:
+            errors.append(f"MIN_LATENCY_SAMPLES must be positive, got {cls.MIN_LATENCY_SAMPLES}")
+
+        if cls.DISCONNECT_GRACE_SECONDS < 0:
+            errors.append(f"DISCONNECT_GRACE_SECONDS must be non-negative, got {cls.DISCONNECT_GRACE_SECONDS}")
+
+        if cls.POSITION_EXIT_MANAGEMENT_GRACE_SECONDS < 0:
+            errors.append(
+                "POSITION_EXIT_MANAGEMENT_GRACE_SECONDS must be non-negative, "
+                f"got {cls.POSITION_EXIT_MANAGEMENT_GRACE_SECONDS}"
+            )
+        
+        # Execution settings (must be positive)
+        if cls.ORDER_TIMEOUT_SECONDS <= 0:
+            errors.append(f"ORDER_TIMEOUT_SECONDS must be positive, got {cls.ORDER_TIMEOUT_SECONDS}")
+        
+        if cls.RECHECK_INTERVAL_MS <= 0:
+            errors.append(f"RECHECK_INTERVAL_MS must be positive, got {cls.RECHECK_INTERVAL_MS}")
+        
+        if cls.MIN_TIME_TO_EVENT_MINUTES < 0:
+            errors.append(f"MIN_TIME_TO_EVENT_MINUTES must be non-negative, got {cls.MIN_TIME_TO_EVENT_MINUTES}")
+        
+        if cls.MAX_CONCURRENT_ORDERS <= 0:
+            errors.append(f"MAX_CONCURRENT_ORDERS must be positive, got {cls.MAX_CONCURRENT_ORDERS}")
+        
+        if cls.WEBSOCKET_RECONNECT_DELAY <= 0:
+            errors.append(f"WEBSOCKET_RECONNECT_DELAY must be positive, got {cls.WEBSOCKET_RECONNECT_DELAY}")
+
+        if cls.PINNODDS_STALENESS_SECONDS <= 0:
+            errors.append(f"PINNODDS_STALENESS_SECONDS must be positive, got {cls.PINNODDS_STALENESS_SECONDS}")
+
+        # Rate limiting (must be positive)
+        if cls.KALSHI_READ_RATE_LIMIT <= 0:
+            errors.append(f"KALSHI_READ_RATE_LIMIT must be positive, got {cls.KALSHI_READ_RATE_LIMIT}")
+        
+        if cls.KALSHI_WRITE_RATE_LIMIT <= 0:
+            errors.append(f"KALSHI_WRITE_RATE_LIMIT must be positive, got {cls.KALSHI_WRITE_RATE_LIMIT}")
+
+        if cls.KALSHI_READ_TOKEN_CAPACITY <= 0:
+            errors.append(f"KALSHI_READ_TOKEN_CAPACITY must be positive, got {cls.KALSHI_READ_TOKEN_CAPACITY}")
+
+        if cls.KALSHI_WRITE_TOKEN_CAPACITY <= 0:
+            errors.append(f"KALSHI_WRITE_TOKEN_CAPACITY must be positive, got {cls.KALSHI_WRITE_TOKEN_CAPACITY}")
+        
+        # Backoff parameters (must be positive and logical)
+        if cls.BACKOFF_INITIAL_DELAY <= 0:
+            errors.append(f"BACKOFF_INITIAL_DELAY must be positive, got {cls.BACKOFF_INITIAL_DELAY}")
+        
+        if cls.BACKOFF_MAX_DELAY <= 0:
+            errors.append(f"BACKOFF_MAX_DELAY must be positive, got {cls.BACKOFF_MAX_DELAY}")
+        
+        if cls.BACKOFF_INITIAL_DELAY > cls.BACKOFF_MAX_DELAY:
+            errors.append(
+                f"BACKOFF_INITIAL_DELAY ({cls.BACKOFF_INITIAL_DELAY}) must be less than or equal to "
+                f"BACKOFF_MAX_DELAY ({cls.BACKOFF_MAX_DELAY})"
+            )
+        
+        if cls.BACKOFF_MULTIPLIER <= 1:
+            errors.append(f"BACKOFF_MULTIPLIER must be greater than 1, got {cls.BACKOFF_MULTIPLIER}")
+        
+        if cls.BACKOFF_MAX_RETRIES < 0:
+            errors.append(f"BACKOFF_MAX_RETRIES must be non-negative, got {cls.BACKOFF_MAX_RETRIES}")
+        
+        # Circuit breaker (must be positive and logical)
+        if cls.CIRCUIT_BREAKER_FAILURE_THRESHOLD <= 0:
+            errors.append(f"CIRCUIT_BREAKER_FAILURE_THRESHOLD must be positive, got {cls.CIRCUIT_BREAKER_FAILURE_THRESHOLD}")
+        
+        if cls.CIRCUIT_BREAKER_SUCCESS_THRESHOLD <= 0:
+            errors.append(f"CIRCUIT_BREAKER_SUCCESS_THRESHOLD must be positive, got {cls.CIRCUIT_BREAKER_SUCCESS_THRESHOLD}")
+        
+        if cls.CIRCUIT_BREAKER_TIMEOUT_SECONDS <= 0:
+            errors.append(f"CIRCUIT_BREAKER_TIMEOUT_SECONDS must be positive, got {cls.CIRCUIT_BREAKER_TIMEOUT_SECONDS}")
+        
+        if cls.CIRCUIT_BREAKER_WINDOW_SECONDS <= 0:
+            errors.append(f"CIRCUIT_BREAKER_WINDOW_SECONDS must be positive, got {cls.CIRCUIT_BREAKER_WINDOW_SECONDS}")
+        
+        # Market staleness (must be non-negative)
+        if cls.MARKET_STALENESS_BUFFER_SECONDS < 0:
+            errors.append(f"MARKET_STALENESS_BUFFER_SECONDS must be non-negative, got {cls.MARKET_STALENESS_BUFFER_SECONDS}")
+        
+        # Orderbook staleness (must be positive)
+        if cls.ORDERBOOK_STALENESS_SECONDS <= 0:
+            errors.append(f"ORDERBOOK_STALENESS_SECONDS must be positive, got {cls.ORDERBOOK_STALENESS_SECONDS}")
+        elif cls.ORDERBOOK_STALENESS_SECONDS > 2:
+            errors.append(
+                f"ORDERBOOK_STALENESS_SECONDS too high ({cls.ORDERBOOK_STALENESS_SECONDS}s), "
+                "must be <= 2s for live trading"
+            )
+        
+        # Metrics port (must be valid port number)
+        if not 1024 <= cls.METRICS_PORT <= 65535:
+            errors.append(f"METRICS_PORT must be between 1024 and 65535, got {cls.METRICS_PORT}")
+        
+        # Devig method (must be valid)
+        valid_devig_methods = ["multiplicative", "power", "additive"]
+        if cls.DEVIG_METHOD not in valid_devig_methods:
+            errors.append(f"DEVIG_METHOD must be one of {valid_devig_methods}, got {cls.DEVIG_METHOD}")
+        
+        # Sports list (must not be empty)
+        if not cls.SPORTS_TO_MONITOR:
+            errors.append("SPORTS_TO_MONITOR must not be empty")
+        
+        return errors
+    
+    @classmethod
+    def print_config(cls):
+        """Print current configuration (hiding sensitive data)."""
+        print("=" * 60)
+        print("KALSHI LATENCY BOT CONFIGURATION")
+        print("=" * 60)
+        print(f"Kalshi API Key ID: {cls.KALSHI_API_KEY_ID[:8]}..." if cls.KALSHI_API_KEY_ID else "Not set")
+        print(f"Kalshi Base URL: {cls.KALSHI_BASE_URL}")
+        print(f"Kalshi WebSocket URL: {cls.KALSHI_WS_URL}")
+        print(f"Pinnodds API Key: {cls.PINNODDS_API_KEY[:8]}..." if cls.PINNODDS_API_KEY else "Not set")
+        print(f"Pinnodds Transport: {cls.PINNODDS_TRANSPORT}")
+        if cls.PINNODDS_TRANSPORT == "rest":
+            print(f"Pinnodds REST Base URL: {cls.PINNODDS_REST_BASE_URL}")
+            print(f"Pinnodds REST Mode: {cls.PINNODDS_REST_MODE}")
+            print(f"Pinnodds REST Poll Seconds: {cls.PINNODDS_REST_POLL_SECONDS}")
+            print(f"Pinnodds REST Request Budget: {cls.PINNODDS_REST_DAILY_REQUEST_BUDGET}")
+            print(f"Pinnodds REST Markets: {cls.PINNODDS_REST_MARKETS}")
+            print(f"Pinnodds REST Use Since: {cls.PINNODDS_REST_USE_SINCE}")
+        else:
+            print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")
+        print(f"Min Edge Threshold: {cls.MIN_EDGE_THRESHOLD * 100}%")
+        print(f"Max Position Size: {cls.MAX_POSITION_SIZE} contracts")
+        print(f"Max Total Exposure: ${cls.MAX_TOTAL_EXPOSURE}")
+        print(f"Sports Monitored: {', '.join(cls.SPORTS_TO_MONITOR)}")
+        print(f"Trading Mode: {'DRY RUN (Testing Only)' if cls.DRY_RUN else 'LIVE TRADING (Real Money)'}")
+        print("=" * 60)
+
+
+# Backward-compatible module-level aliases used by older manual scripts.
+KALSHI_API_BASE = Config.KALSHI_BASE_URL
+KALSHI_KEY_ID = Config.KALSHI_API_KEY_ID
+KALSHI_PRIVATE_KEY_PATH = Config.KALSHI_PRIVATE_KEY_PATH
+KALSHI_WS_URL = Config.KALSHI_WS_URL
+
+
+if __name__ == "__main__":
+    # Validate and print config
+    errors = Config.validate()
+    if errors:
+        print("Configuration Errors:")
+        for error in errors:
+            print(f"  - {error}")
+    else:
+        Config.print_config()

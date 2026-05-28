@@ -1,0 +1,1220 @@
+"""Main entry point for Kalshi latency sports bot."""
+
+import asyncio
+import signal
+import sys
+from typing import Dict, Any
+
+from config import Config
+from src.kalshi.async_client import KalshiAsyncClient
+from src.kalshi.websocket import KalshiOrderbookManager
+from src.pinnacle.rest import PinnoddsRESTPoller
+from src.pinnacle.sse import PinnoddsSSEClient
+from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
+from src.strategy.edge_calculator import EdgeCalculator
+from src.strategy.position_manager import PositionManager
+from src.strategy.executor import TradeExecutor
+from src.strategy.exit_monitor import PositionExitMonitor
+from src.strategy.opportunity_scorer import OpportunityScorer
+from src.utils.logger import get_logger
+from src.utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpenError
+from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager
+from src.utils.orderbook_guard import OrderbookGuard
+
+logger = get_logger(__name__, log_file=Config.LOG_FILE, level=Config.LOG_LEVEL)
+
+
+class LatencyBot:
+    """Main bot orchestrator."""
+    
+    def __init__(self):
+        """Initialize bot components."""
+        logger.info("Initializing Kalshi Latency Bot...")
+        
+        # Validate configuration
+        errors = Config.validate()
+        if errors:
+            logger.error("Configuration errors:")
+            for error in errors:
+                logger.error(f"  - {error}")
+            sys.exit(1)
+        
+        Config.print_config()
+        
+        # Orderbook manager for maintaining local orderbook state
+        self.orderbook_manager = KalshiOrderbookManager()
+        
+        # Initialize Kalshi async client (official SDK with async support)
+        # Pass orderbook_manager so WebSocket updates are automatically fed into it
+        self.kalshi_client = KalshiAsyncClient(
+            base_url=Config.KALSHI_BASE_URL,
+            ws_url=Config.KALSHI_WS_URL,
+            key_id=Config.KALSHI_API_KEY_ID,
+            private_key_path=Config.KALSHI_PRIVATE_KEY_PATH,
+            read_rate_limit=Config.KALSHI_READ_RATE_LIMIT,
+            write_rate_limit=Config.KALSHI_WRITE_RATE_LIMIT,
+            read_token_capacity=Config.KALSHI_READ_TOKEN_CAPACITY,
+            write_token_capacity=Config.KALSHI_WRITE_TOKEN_CAPACITY,
+            orderbook_manager=self.orderbook_manager
+        )
+        
+        self.pinnodds_transport = Config.PINNODDS_TRANSPORT
+        if self.pinnodds_transport == "rest":
+            logger.info("Pinnodds REST polling feed enabled")
+            self.pinnodds_feed = PinnoddsRESTPoller(
+                base_url=Config.PINNODDS_REST_BASE_URL,
+                api_key=Config.PINNODDS_API_KEY,
+                mode=Config.PINNODDS_REST_MODE,
+                poll_seconds=Config.PINNODDS_REST_POLL_SECONDS,
+                daily_request_budget=Config.PINNODDS_REST_DAILY_REQUEST_BUDGET,
+                drops_mode=Config.PINNODDS_REST_DROPS_MODE,
+                min_drop_pct=Config.PINNODDS_REST_MIN_DROP_PCT,
+                max_age_seconds=Config.PINNODDS_REST_MAX_AGE_SECONDS,
+                markets=Config.PINNODDS_REST_MARKETS,
+                periods=Config.PINNODDS_REST_PERIODS,
+                limit=Config.PINNODDS_REST_LIMIT,
+                use_since=Config.PINNODDS_REST_USE_SINCE,
+                budget_state_path=Config.PINNODDS_REST_BUDGET_STATE_FILE,
+                max_concurrent_tasks=Config.PINNODDS_MAX_CONCURRENT_TASKS,
+                max_concurrent_callbacks=Config.PINNODDS_MAX_CONCURRENT_CALLBACKS,
+                drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS
+            )
+        else:
+            self.pinnodds_feed = PinnoddsSSEClient(
+                sse_url=Config.PINNODDS_SSE_URL,
+                api_key=Config.PINNODDS_API_KEY,
+                max_concurrent_tasks=Config.PINNODDS_MAX_CONCURRENT_TASKS,
+                max_concurrent_callbacks=Config.PINNODDS_MAX_CONCURRENT_CALLBACKS,
+                drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS
+            )
+        
+        # Initialize market mapping pipeline (Stages 1-5)
+        mapping_config = PipelineConfig(
+            cache_ttl_hours=24,
+            devig_method="multiplicative"
+        )
+        self.mapping_pipeline = MarketMappingPipeline(
+            kalshi_client=self.kalshi_client,
+            config=mapping_config
+        )
+        
+        # Initialize circuit breaker for market mapping pipeline
+        circuit_config = CircuitBreakerConfig(
+            failure_threshold=Config.CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+            success_threshold=Config.CIRCUIT_BREAKER_SUCCESS_THRESHOLD,
+            timeout_seconds=Config.CIRCUIT_BREAKER_TIMEOUT_SECONDS,
+            window_seconds=Config.CIRCUIT_BREAKER_WINDOW_SECONDS,
+            half_open_max_calls=3
+        )
+        
+        self.circuit_breaker = CircuitBreaker(
+            name="market_mapping_pipeline",
+            config=circuit_config,
+            on_open=self._on_circuit_open,
+            on_close=self._on_circuit_close,
+            on_half_open=self._on_circuit_half_open
+        )
+        
+        # Initialize edge calculator (uses parabolic fee formula)
+        self.edge_calculator = EdgeCalculator(
+            devig_method="multiplicative"
+        )
+        
+        self.position_manager = PositionManager(
+            max_position_size=Config.MAX_POSITION_SIZE,
+            max_total_exposure=Config.MAX_TOTAL_EXPOSURE,
+            max_correlated_exposure=Config.MAX_CORRELATED_EXPOSURE
+        )
+        
+        # Initialize liquidity filter and fee calculator
+        from src.utils.liquidity_filter import LiquidityFilter, FeeCalculator
+        self.liquidity_filter = LiquidityFilter(
+            min_daily_volume=Config.MIN_DAILY_VOLUME,
+            min_orderbook_depth=Config.MIN_ORDERBOOK_DEPTH,
+            min_spread_levels=Config.MIN_SPREAD_LEVELS,
+            max_bid_ask_spread=Config.MAX_BID_ASK_SPREAD
+        )
+        self.fee_calculator = FeeCalculator(
+            fee_coefficient=Config.KALSHI_FEE_COEFFICIENT,  # Use parabolic formula coefficient
+            min_fee=Config.KALSHI_MIN_FEE,
+            max_fee=Config.KALSHI_MAX_FEE,
+            fee_free_min_price=Config.KALSHI_FEE_FREE_MIN_PRICE,
+            fee_free_max_price=Config.KALSHI_FEE_FREE_MAX_PRICE,
+            min_profit_after_fees=Config.MIN_PROFIT_AFTER_FEES
+        )
+        self.orderbook_guard = OrderbookGuard(
+            max_age_seconds=Config.ORDERBOOK_STALENESS_SECONDS,
+            max_spread_dollars=Config.MAX_BID_ASK_SPREAD,
+            min_depth=Config.MIN_ORDERBOOK_DEPTH,
+            market_close_buffer_seconds=Config.MARKET_STALENESS_BUFFER_SECONDS,
+            market_index=self.mapping_pipeline.market_index
+        )
+        
+        self.executor = TradeExecutor(
+            kalshi_client=self.kalshi_client,
+            position_manager=self.position_manager,
+            dry_run=Config.DRY_RUN,
+            use_batch=False  # Set to True to enable batch order execution
+        )
+        
+        # Initialize exit monitor for latency arbitrage
+        self.exit_monitor = PositionExitMonitor(
+            position_manager=self.position_manager,
+            orderbook_manager=self.orderbook_manager,
+            executor=self.executor,
+            config=Config,
+            orderbook_guard=self.orderbook_guard,
+            market_index=self.mapping_pipeline.market_index
+        )
+
+        self.kill_switch = KillSwitchManager(
+            KillSwitchConfig(
+                enabled=Config.KILL_SWITCH_ENABLED,
+                max_daily_loss=Config.MAX_DAILY_LOSS,
+                window_seconds=Config.KILL_SWITCH_WINDOW_SECONDS,
+                max_unmapped_events=Config.MAX_UNMAPPED_EVENTS,
+                max_api_errors=Config.MAX_API_ERRORS,
+                max_orderbook_stale_rate=Config.MAX_ORDERBOOK_STALE_RATE,
+                min_orderbook_stale_samples=Config.MIN_ORDERBOOK_STALE_SAMPLES,
+                max_latency_ms=Config.MAX_PIPELINE_LATENCY_MS,
+                min_latency_samples=Config.MIN_LATENCY_SAMPLES,
+                disconnect_grace_seconds=Config.DISCONNECT_GRACE_SECONDS,
+                max_pinnodds_message_age_seconds=Config.PINNODDS_STALENESS_SECONDS,
+                position_exit_grace_seconds=Config.POSITION_EXIT_MANAGEMENT_GRACE_SECONDS,
+                fill_mismatch_enabled=Config.FILL_MISMATCH_KILL_SWITCH,
+            )
+        )
+        self.kalshi_client.on_api_error(lambda event: self.kill_switch.record_api_error())
+        self.executor.on_fill_mismatch(lambda event: self.kill_switch.record_fill_mismatch())
+        
+        # Initialize opportunity scorer for trade prioritization
+        if Config.SELECTIVE_EXECUTION:
+            self.opportunity_scorer = OpportunityScorer(
+                min_edge_threshold=Config.MIN_EDGE_THRESHOLD,
+                min_total_score=Config.MIN_OPPORTUNITY_SCORE,
+                max_opportunities=Config.MAX_TRACKED_OPPORTUNITIES,
+                opportunity_ttl=Config.OPPORTUNITY_TTL_SECONDS
+            )
+            logger.info("✓ Opportunity scorer enabled for selective execution")
+        else:
+            self.opportunity_scorer = None
+            logger.info("⚠️  Opportunity scorer disabled - executing all opportunities that pass basic filters")
+        
+        # Cache for Kalshi markets
+        self.kalshi_markets_cache = {}
+        self.running = False
+        
+        # Cache cleanup task
+        self.cache_cleanup_task = None
+        
+        # Exit monitor task
+        self.exit_monitor_task = None
+
+        # Kill switch task
+        self.kill_switch_task = None
+        self.kill_switch_trip = None
+        self._pinnodds_started = False
+        
+        # Latency and unmapped event tracking
+        from collections import deque
+        self._pipeline_latencies = deque(maxlen=1000)  # Automatically limits size
+        self._unmapped_event_count = 0
+        self._staleness_rejection_count = 0
+        self._orderbook_staleness_rejection_count = 0
+    
+    def _on_circuit_open(self):
+        """Callback when circuit breaker opens."""
+        logger.error(
+            "⚠️  CIRCUIT BREAKER OPENED - Market mapping pipeline disabled due to repeated failures. "
+            f"Will retry in {Config.CIRCUIT_BREAKER_TIMEOUT_SECONDS} seconds."
+        )
+    
+    def _on_circuit_close(self):
+        """Callback when circuit breaker closes."""
+        logger.info(
+            "✅ CIRCUIT BREAKER CLOSED - Market mapping pipeline recovered and operational."
+        )
+    
+    def _on_circuit_half_open(self):
+        """Callback when circuit breaker enters half-open state."""
+        logger.info(
+            "🔄 CIRCUIT BREAKER HALF-OPEN - Testing market mapping pipeline recovery..."
+        )
+    
+    async def load_kalshi_markets(self):
+        """Initialize market mapping pipeline and pre-subscribe to orderbooks."""
+        logger.info("Initializing market mapping pipeline...")
+        
+        try:
+            # Initialize the complete 5-stage pipeline
+            await self.mapping_pipeline.initialize()
+            
+            # Start background tasks (cache refresh/eviction)
+            await self.mapping_pipeline.start()
+            
+            # Get statistics
+            stats = await self.mapping_pipeline.get_statistics()
+            logger.info(f"Pipeline initialized successfully!")
+            logger.info(f"  Market index: {stats['market_index']['total_markets']} markets")
+            logger.info(f"  Supported sports: {len(stats['market_index']['markets_by_series'])} series")
+            
+            # PRE-SUBSCRIBE to orderbooks for all indexed markets
+            # This prevents race condition where we try to trade before snapshot arrives
+            logger.info("Pre-subscribing to orderbooks for all markets...")
+            all_tickers = list(self.mapping_pipeline.market_index.market_metadata.keys())
+            
+            if all_tickers:
+                # Subscribe in batches to avoid overwhelming WebSocket
+                batch_size = 100
+                for i in range(0, len(all_tickers), batch_size):
+                    batch = all_tickers[i:i + batch_size]
+                    await self.kalshi_client.subscribe_orderbook(batch)
+                    logger.info(f"Subscribed to {len(batch)} orderbooks (batch {i//batch_size + 1})")
+                    
+                    # Small delay between batches to avoid rate limiting
+                    if i + batch_size < len(all_tickers):
+                        await asyncio.sleep(0.5)
+                
+                # Wait for snapshots to arrive (2 seconds should be enough)
+                logger.info("Waiting for orderbook snapshots to arrive...")
+                await asyncio.sleep(2.0)
+                
+                # Check how many orderbooks are ready
+                ready_count = sum(
+                    1 for ticker in all_tickers 
+                    if self.orderbook_manager.is_ready(ticker)
+                )
+                logger.info(
+                    f"Orderbook snapshots received: {ready_count}/{len(all_tickers)} "
+                    f"({ready_count/len(all_tickers)*100:.1f}%)"
+                )
+                
+                if ready_count < len(all_tickers) * 0.5:
+                    logger.warning(
+                        f"Only {ready_count}/{len(all_tickers)} orderbooks ready. "
+                        f"Some markets may not be tradeable immediately."
+                    )
+            else:
+                logger.warning("No markets found in index, skipping orderbook subscription")
+            
+        except Exception as e:
+            logger.error(f"Failed to initialize market mapping pipeline: {e}")
+            raise
+    
+    async def handle_odds_update(self, odds_data: Dict[str, Any]):
+        """
+        Handle real-time odds update from Pinnacle.
+        
+        Args:
+            odds_data: Odds update data with fields: id, home, away, sport_id, starts, moneyline
+        """
+        try:
+            # Extract event information (using correct field names from WebSocket validator)
+            event_id = odds_data.get('id')
+            home_team = odds_data.get('home')
+            away_team = odds_data.get('away')
+            
+            logger.debug(f"Received odds update: {home_team} vs {away_team}")
+            
+            # Measure pipeline latency
+            import time
+            start_time = time.perf_counter()
+            
+            # Process through market mapping pipeline with circuit breaker protection
+            try:
+                assignment = await self.circuit_breaker.call(
+                    self.mapping_pipeline.process_event,
+                    odds_data
+                )
+            except CircuitBreakerOpenError as e:
+                # Circuit breaker is open, skip this event
+                logger.warning(
+                    f"⚠️  CIRCUIT BREAKER OPEN - Dropping event: {home_team} vs {away_team} "
+                    f"(event_id: {event_id}). Pipeline disabled due to repeated failures."
+                )
+                # Track dropped events
+                self._unmapped_event_count += 1
+                self.kill_switch.record_unmapped_event()
+                return
+            
+            # Calculate pipeline latency
+            pipeline_latency_ms = (time.perf_counter() - start_time) * 1000
+            self.kill_switch.record_latency(pipeline_latency_ms)
+            
+            if not assignment:
+                # Track unmapped event
+                self._unmapped_event_count += 1
+                self.kill_switch.record_unmapped_event()
+                
+                # Log unmapped event as warning
+                logger.warning(
+                    f"⚠️  UNMAPPED EVENT: No Kalshi market found for {home_team} vs {away_team} "
+                    f"(event_id: {event_id})"
+                )
+                return
+            
+            # Track pipeline latency (deque automatically limits to 1000)
+            self._pipeline_latencies.append(pipeline_latency_ms)
+            
+            logger.debug(f"Pipeline latency: {pipeline_latency_ms:.2f}ms")
+            
+            # Extract assignment details from new structure
+            team_assignments = assignment.get('team_assignments', {})
+            team_codes = assignment.get('team_codes', [])
+            confidence = assignment.get('confidence', 'unknown')
+            tier = assignment.get('tier', 0)
+            match_score = assignment.get('match_score')
+            
+            # Find home and away teams
+            home_ticker = None
+            away_ticker = None
+            home_fair_prob = None
+            away_fair_prob = None
+            
+            for team_code, team_data in team_assignments.items():
+                if team_data.get('pinnacle_role') == 'home':
+                    home_ticker = team_data['ticker']
+                    home_fair_prob = team_data['fair_prob']
+                elif team_data.get('pinnacle_role') == 'away':
+                    away_ticker = team_data['ticker']
+                    away_fair_prob = team_data['fair_prob']
+            
+            # Validate we have both sides
+            if not home_ticker or not away_ticker:
+                logger.error(f"Missing ticker assignments for event {event_id}")
+                return
+            
+            # Log match with confidence-based level
+            if confidence == 'medium':
+                # Medium confidence matches logged as info with warning emoji for visibility
+                logger.info(
+                    f"⚠️  MEDIUM CONFIDENCE MATCH (Tier {tier}): {home_team} vs {away_team} → "
+                    f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
+                    + (f" [score: {match_score:.1f}]" if match_score else "")
+                )
+            else:
+                # High confidence matches logged as info
+                logger.info(
+                    f"✅ Matched (Tier {tier}, {confidence}): {home_team} vs {away_team} → "
+                    f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
+                )
+            
+            # Check for staleness before trading (check both home and away)
+            home_metadata = self.mapping_pipeline.market_index.get_market_metadata(home_ticker)
+            away_metadata = self.mapping_pipeline.market_index.get_market_metadata(away_ticker)
+            
+            if not home_metadata or not away_metadata:
+                self._staleness_rejection_count += 1
+                logger.warning(
+                    f"Missing market metadata for {home_ticker} or {away_ticker}, skipping trade "
+                    f"(home_metadata: {bool(home_metadata)}, away_metadata: {bool(away_metadata)})"
+                )
+                return
+            
+            if self.mapping_pipeline.market_index.is_market_closing_soon(
+                home_ticker, 
+                buffer_seconds=Config.MARKET_STALENESS_BUFFER_SECONDS
+            ) or self.mapping_pipeline.market_index.is_market_closing_soon(
+                away_ticker,
+                buffer_seconds=Config.MARKET_STALENESS_BUFFER_SECONDS
+            ):
+                self._staleness_rejection_count += 1
+                logger.warning(
+                    f"Market {home_ticker} or {away_ticker} is closing soon "
+                    f"(within {Config.MARKET_STALENESS_BUFFER_SECONDS}s), skipping trade. "
+                    f"Home close: {home_metadata['close_time_utc']}, "
+                    f"Away close: {away_metadata['close_time_utc']}"
+                )
+                return
+            
+            logger.debug(
+                f"Matched: {home_team} vs {away_team} → "
+                f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
+            )
+            
+            # Get current Kalshi orderbook from WebSocket (ULTRA-LOW LATENCY).
+            # Every side must pass the strict fresh-book guard before prices are
+            # read; there is no REST fallback trading path.
+            if not self._validate_entry_orderbook(
+                ticker=home_ticker,
+                side="yes",
+                price=None,
+                size=1,
+                market_metadata=home_metadata,
+                require_depth=False,
+            ) or not self._validate_entry_orderbook(
+                ticker=home_ticker,
+                side="no",
+                price=None,
+                size=1,
+                market_metadata=home_metadata,
+                require_depth=False,
+            ):
+                return
+
+            if not self._validate_entry_orderbook(
+                ticker=away_ticker,
+                side="yes",
+                price=None,
+                size=1,
+                market_metadata=away_metadata,
+                require_depth=False,
+            ) or not self._validate_entry_orderbook(
+                ticker=away_ticker,
+                side="no",
+                price=None,
+                size=1,
+                market_metadata=away_metadata,
+                require_depth=False,
+            ):
+                return
+            
+            # Get orderbook data (guaranteed to exist after readiness check)
+            yes_bid, yes_ask = self.orderbook_manager.get_best_bid_ask(home_ticker, 'yes')
+            no_bid, no_ask = self.orderbook_manager.get_best_bid_ask(home_ticker, 'no')
+            
+            # STRICT MODE: Fail fast if orderbook data is None despite being ready
+            if yes_ask is None or no_ask is None:
+                logger.error(
+                    f"CRITICAL: Orderbook ready but data is None for {home_ticker}. "
+                    f"yes_ask={yes_ask}, no_ask={no_ask}. "
+                    f"This indicates a bug in KalshiOrderbookManager."
+                )
+                return
+            
+            # Evaluate home team opportunity
+            await self._evaluate_opportunity(
+                ticker=home_ticker,
+                fair_prob=home_fair_prob,
+                kalshi_yes_ask=yes_ask,
+                kalshi_no_ask=no_ask,
+                team_name=home_team,
+                is_home=True,
+                odds_data=odds_data
+            )
+            
+            # Get away ticker orderbook (guaranteed to exist after readiness check)
+            yes_bid, yes_ask = self.orderbook_manager.get_best_bid_ask(away_ticker, 'yes')
+            no_bid, no_ask = self.orderbook_manager.get_best_bid_ask(away_ticker, 'no')
+            
+            # STRICT MODE: Fail fast if orderbook data is None despite being ready
+            if yes_ask is None or no_ask is None:
+                logger.error(
+                    f"CRITICAL: Orderbook ready but data is None for {away_ticker}. "
+                    f"yes_ask={yes_ask}, no_ask={no_ask}. "
+                    f"This indicates a bug in KalshiOrderbookManager."
+                )
+                return
+            
+            # Evaluate away team opportunity
+            await self._evaluate_opportunity(
+                ticker=away_ticker,
+                fair_prob=away_fair_prob,
+                kalshi_yes_ask=yes_ask,
+                kalshi_no_ask=no_ask,
+                team_name=away_team,
+                is_home=False,
+                odds_data=odds_data
+            )
+        
+        except Exception as e:
+            logger.error(f"Error handling odds update: {e}", exc_info=True)
+
+    def _record_orderbook_validation(self, ticker: str, result) -> None:
+        """Feed orderbook freshness/readiness failures into kill-switch tracking."""
+        stale_failure = (
+            not result.ok and
+            (
+                "stale" in result.reason.lower()
+                or "snapshot" in result.reason.lower()
+                or "resync" in result.reason.lower()
+            )
+        )
+        self.kill_switch.record_orderbook_check(stale=stale_failure)
+        if not result.ok:
+            logger.warning(f"{ticker}: Fresh orderbook check failed - {result.reason}")
+
+    def _validate_entry_orderbook(
+        self,
+        *,
+        ticker: str,
+        side: str,
+        price: int | None,
+        size: int,
+        market_metadata: Dict[str, Any],
+        require_depth: bool = True
+    ) -> bool:
+        """Require a fresh, sane, sufficiently deep orderbook before any entry."""
+        result = self.orderbook_guard.validate(
+            orderbook_manager=self.orderbook_manager,
+            ticker=ticker,
+            side=side,
+            action="buy",
+            price=price,
+            size=size,
+            market_metadata=market_metadata,
+            require_depth=require_depth,
+        )
+        self._record_orderbook_validation(ticker, result)
+        return result.ok
+
+    async def _evaluate_opportunity(
+        self,
+        ticker: str,
+        fair_prob: float,
+        kalshi_yes_ask: int,
+        kalshi_no_ask: int,
+        team_name: str,
+        is_home: bool,
+        odds_data: Dict[str, Any] | None = None
+    ):
+        """
+        Evaluate trading opportunity for a single ticker.
+        
+        OPTIMIZED: Uses the latest Pinnodds feed payload only; no extra API calls in hot path.
+        
+        Args:
+            ticker: Kalshi market ticker
+            fair_prob: Fair probability from Pinnacle (after vig removal)
+            kalshi_yes_ask: Kalshi YES ask price (cents)
+            kalshi_no_ask: Kalshi NO ask price (cents)
+            team_name: Team name for logging
+            is_home: Whether this is the home team
+        """
+        # Get market metadata from index (already loaded at startup, zero latency)
+        market_metadata = self.mapping_pipeline.market_index.get_market_metadata(ticker)
+        if not market_metadata:
+            logger.debug(f"Market {ticker} not found in index, skipping")
+            return
+        
+        # Construct minimal market dict with only fields needed for liquidity check
+        market = {
+            'ticker': ticker,
+            'volume_24h': market_metadata.get('volume_24h', 0)
+        }
+        
+        # Get orderbook from WebSocket (already available, zero latency)
+        orderbook = self.orderbook_manager.get_orderbook_snapshot(ticker)
+        if not orderbook:
+            logger.debug(f"No orderbook snapshot for {ticker}, skipping")
+            return
+        
+        # Calculate raw per-contract edge before fees.
+        # Fee/profit checks subtract round-trip fees exactly once downstream.
+        kalshi_yes_prob = kalshi_yes_ask / 100.0
+        yes_edge_raw = fair_prob - kalshi_yes_prob
+        yes_edge = self.fee_calculator.adjust_edge_for_fees(
+            edge=yes_edge_raw,
+            price=kalshi_yes_ask,
+            size=1,
+            side="yes"
+        )
+        
+        # Calculate edge for NO side
+        kalshi_no_prob = kalshi_no_ask / 100.0
+        no_fair_prob = 1.0 - fair_prob
+        no_edge_raw = no_fair_prob - kalshi_no_prob
+        no_edge = self.fee_calculator.adjust_edge_for_fees(
+            edge=no_edge_raw,
+            price=kalshi_no_ask,
+            size=1,
+            side="no"
+        )
+        
+        # Check YES side
+        if yes_edge >= Config.MIN_EDGE_THRESHOLD:
+            logger.info(f"Edge found on {ticker} YES ({team_name}): {yes_edge:.2%} (after fees)")
+            
+            size = await self.position_manager.calculate_position_size(
+                ticker=ticker,
+                edge=yes_edge,
+                price=kalshi_yes_ask
+            )
+
+            if size > 0:
+                if not self._validate_entry_orderbook(
+                    ticker=ticker,
+                    side="yes",
+                    price=kalshi_yes_ask,
+                    size=size,
+                    market_metadata=market_metadata,
+                ):
+                    self._orderbook_staleness_rejection_count += 1
+                    return
+
+                # Check liquidity and profitability
+                from src.utils.liquidity_filter import check_market_liquidity_and_fees
+                
+                should_trade, reason = check_market_liquidity_and_fees(
+                    market=market,
+                    orderbook=orderbook,
+                    edge=yes_edge_raw,
+                    price=kalshi_yes_ask,
+                    size=size,
+                    side="yes",
+                    liquidity_filter=self.liquidity_filter,
+                    fee_calculator=self.fee_calculator
+                )
+                
+                if should_trade:
+                    # Calculate expected value
+                    expected_value = self.fee_calculator.calculate_profit_after_fees(
+                        edge=yes_edge_raw,
+                        price=kalshi_yes_ask,
+                        size=size,
+                        side="yes"
+                    )
+                    
+                    # Score opportunity with OpportunityScorer (if enabled)
+                    if self.opportunity_scorer:
+                        opportunity = self.opportunity_scorer.score_opportunity(
+                            ticker=ticker,
+                            side="yes",
+                            action="buy",
+                            price=kalshi_yes_ask,
+                            size=size,
+                            edge=yes_edge,
+                            market=market,
+                            orderbook=orderbook,
+                            expected_value=expected_value
+                        )
+                        
+                        # Only execute if opportunity meets scoring threshold
+                        if opportunity and self.opportunity_scorer.should_execute(opportunity):
+                            await self.executor.execute_trade(
+                                ticker=ticker,
+                                side="yes",
+                                action="buy",
+                                price=kalshi_yes_ask,
+                                size=size,
+                                edge=yes_edge,
+                                pinnacle_price=fair_prob,
+                                kalshi_price=kalshi_yes_prob,
+                                exit_monitor=self.exit_monitor
+                            )
+                        elif opportunity:
+                            logger.info(
+                                f"{ticker} YES: Skipped - Score too low "
+                                f"(score: {opportunity.total_score:.2f}, threshold: {self.opportunity_scorer.min_total_score:.2f})"
+                            )
+                        else:
+                            logger.info(f"{ticker} YES: Skipped - Failed opportunity scoring")
+                    else:
+                        # OpportunityScorer disabled - execute directly
+                        await self.executor.execute_trade(
+                            ticker=ticker,
+                            side="yes",
+                            action="buy",
+                            price=kalshi_yes_ask,
+                            size=size,
+                            edge=yes_edge,
+                            pinnacle_price=fair_prob,
+                            kalshi_price=kalshi_yes_prob,
+                            exit_monitor=self.exit_monitor
+                        )
+                else:
+                    logger.info(f"{ticker} YES: Skipped - {reason}")
+        
+        # Check NO side
+        if no_edge >= Config.MIN_EDGE_THRESHOLD:
+            logger.info(f"Edge found on {ticker} NO (vs {team_name}): {no_edge:.2%} (after fees)")
+            
+            size = await self.position_manager.calculate_position_size(
+                ticker=ticker,
+                edge=no_edge,
+                price=kalshi_no_ask
+            )
+
+            if size > 0:
+                if not self._validate_entry_orderbook(
+                    ticker=ticker,
+                    side="no",
+                    price=kalshi_no_ask,
+                    size=size,
+                    market_metadata=market_metadata,
+                ):
+                    self._orderbook_staleness_rejection_count += 1
+                    return
+
+                from src.utils.liquidity_filter import check_market_liquidity_and_fees
+                
+                should_trade, reason = check_market_liquidity_and_fees(
+                    market=market,
+                    orderbook=orderbook,
+                    edge=no_edge_raw,
+                    price=kalshi_no_ask,
+                    size=size,
+                    side="no",
+                    liquidity_filter=self.liquidity_filter,
+                    fee_calculator=self.fee_calculator
+                )
+                
+                if should_trade:
+                    # Calculate expected value
+                    expected_value = self.fee_calculator.calculate_profit_after_fees(
+                        edge=no_edge_raw,
+                        price=kalshi_no_ask,
+                        size=size,
+                        side="no"
+                    )
+                    
+                    # Score opportunity with OpportunityScorer (if enabled)
+                    if self.opportunity_scorer:
+                        opportunity = self.opportunity_scorer.score_opportunity(
+                            ticker=ticker,
+                            side="no",
+                            action="buy",
+                            price=kalshi_no_ask,
+                            size=size,
+                            edge=no_edge,
+                            market=market,
+                            orderbook=orderbook,
+                            expected_value=expected_value
+                        )
+                        
+                        # Only execute if opportunity meets scoring threshold
+                        if opportunity and self.opportunity_scorer.should_execute(opportunity):
+                            await self.executor.execute_trade(
+                                ticker=ticker,
+                                side="no",
+                                action="buy",
+                                price=kalshi_no_ask,
+                                size=size,
+                                edge=no_edge,
+                                pinnacle_price=no_fair_prob,
+                                kalshi_price=kalshi_no_prob,
+                                exit_monitor=self.exit_monitor
+                            )
+                        elif opportunity:
+                            logger.info(
+                                f"{ticker} NO: Skipped - Score too low "
+                                f"(score: {opportunity.total_score:.2f}, threshold: {self.opportunity_scorer.min_total_score:.2f})"
+                            )
+                        else:
+                            logger.info(f"{ticker} NO: Skipped - Failed opportunity scoring")
+                    else:
+                        # OpportunityScorer disabled - execute directly
+                        await self.executor.execute_trade(
+                            ticker=ticker,
+                            side="no",
+                            action="buy",
+                            price=kalshi_no_ask,
+                            size=size,
+                            edge=no_edge,
+                            pinnacle_price=no_fair_prob,
+                            kalshi_price=kalshi_no_prob,
+                            exit_monitor=self.exit_monitor
+                        )
+                else:
+                    logger.info(f"{ticker} NO: Skipped - {reason}")
+    
+    async def _cache_cleanup_loop(self):
+        """
+        Background task to periodically clean up expired cache entries.
+        Runs every 60 seconds.
+        """
+        logger.info("Started cache cleanup loop")
+        
+        while self.running:
+            try:
+                await asyncio.sleep(60)  # Run every minute
+                
+                # Clean up market cache
+                await self.kalshi_client.market_cache.cleanup()
+                
+                # Clean up orderbook cache
+                await self.kalshi_client.orderbook_cache.cache.cleanup_expired()
+                
+                # Log cache statistics
+                market_stats = self.kalshi_client.market_cache.get_stats()
+                orderbook_stats = self.kalshi_client.orderbook_cache.cache.get_stats()
+                rate_limit_stats = self.kalshi_client.get_rate_limit_stats()
+                
+                logger.info(
+                    f"Cache stats - Markets: {market_stats['size']}/{market_stats['max_size']} "
+                    f"(hit rate: {market_stats['hit_rate']:.1%}), "
+                    f"Orderbooks: {orderbook_stats['size']}/{orderbook_stats['max_size']} "
+                    f"(hit rate: {orderbook_stats['hit_rate']:.1%})"
+                )
+                logger.info(
+                    f"Rate limit stats - Read tokens: {rate_limit_stats['read_requests']:.0f}/"
+                    f"{rate_limit_stats['read_limit']:.0f} "
+                    f"({rate_limit_stats['read_utilization']:.1%}), "
+                    f"available={rate_limit_stats['read_tokens_available']:.0f}/"
+                    f"{rate_limit_stats['read_token_capacity']:.0f}; "
+                    f"Write tokens: {rate_limit_stats['write_requests']:.0f}/"
+                    f"{rate_limit_stats['write_limit']:.0f} "
+                    f"({rate_limit_stats['write_utilization']:.1%}), "
+                    f"available={rate_limit_stats['write_tokens_available']:.0f}/"
+                    f"{rate_limit_stats['write_token_capacity']:.0f}"
+                )
+            
+            except asyncio.CancelledError:
+                logger.info("Cache cleanup loop cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Error in cache cleanup loop: {e}", exc_info=True)
+    
+    async def _stats_logging_loop(self):
+        """Periodically log Pinnodds feed circuit breaker and semaphore statistics."""
+        while self.running:
+            try:
+                await asyncio.sleep(60)  # Log every 60 seconds
+                
+                # Get Pinnodds feed stats
+                feed_stats = self.pinnodds_feed.get_stats()
+                transport_label = self.pinnodds_transport.upper()
+                
+                # Only log if there's activity or circuit is open
+                if feed_stats['total_events'] > 0:
+                    logger.info(
+                        f"Pinnodds {transport_label} Stats: {feed_stats['active_tasks']} active tasks "
+                        f"({feed_stats['utilization']}% utilization), "
+                        f"Semaphore: {feed_stats['semaphore_in_use']}/{feed_stats['semaphore_limit']} "
+                        f"({feed_stats['semaphore_utilization']}% in use), "
+                        f"{feed_stats['total_events']} events processed, "
+                        f"{feed_stats['dropped_events']} dropped ({feed_stats['drop_rate']}%)"
+                    )
+                    
+                    # Warn if semaphore utilization is high
+                    if feed_stats['semaphore_utilization'] > 80:
+                        logger.warning(
+                            f"⚠️  High semaphore utilization: {feed_stats['semaphore_utilization']}% "
+                            f"({feed_stats['semaphore_in_use']}/{feed_stats['semaphore_limit']}). "
+                            f"Callbacks are experiencing backpressure."
+                        )
+                    
+                    # Warn if task utilization is high
+                    if feed_stats['utilization'] > 80:
+                        logger.warning(
+                            f"⚠️  High task utilization: {feed_stats['utilization']}% "
+                            f"({feed_stats['active_tasks']}/{feed_stats['max_concurrent_tasks']}). "
+                            f"System may be approaching capacity."
+                        )
+                    
+                    # Alert if circuit is open
+                    if feed_stats['circuit_open']:
+                        logger.error(
+                            f"⚠️  CIRCUIT BREAKER OPEN: Dropping events due to task accumulation. "
+                            f"{feed_stats['dropped_events']} events dropped so far."
+                        )
+                
+            except asyncio.CancelledError:
+                logger.info("Stats logging loop cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Error in stats logging loop: {e}", exc_info=True)
+
+    async def _kill_switch_state(self) -> Dict[str, Any]:
+        """Build the current state snapshot evaluated by kill switches."""
+        positions = await self.position_manager.get_all_positions()
+        kalshi_stream = getattr(self.kalshi_client, "stream_ws", None)
+        kalshi_connected = (
+            bool(getattr(self.kalshi_client, "connected", False))
+            and bool(getattr(kalshi_stream, "running", False))
+            and bool(getattr(kalshi_stream, "websocket", None))
+        )
+        pinnodds_connected = (
+            True
+            if not self._pinnodds_started
+            else bool(getattr(self.pinnodds_feed, "connected", False))
+        )
+        pinnodds_last_message_at = (
+            getattr(self.pinnodds_feed, "last_odds_message_at", None)
+        )
+
+        return {
+            'daily_pnl': getattr(self.position_manager, "daily_pnl", 0.0),
+            'positions': positions,
+            'exit_managed_tickers': set(self.exit_monitor.position_targets),
+            'pending_exit_tickers': set(self.exit_monitor.pending_exit_orders),
+            'kalshi_connected': kalshi_connected,
+            'pinnodds_connected': pinnodds_connected,
+            'pinnodds_last_message_at': pinnodds_last_message_at,
+        }
+
+    async def _request_kill_switch_shutdown(self, trip):
+        """Stop external feeds so the main run loop unwinds into shutdown."""
+        if self.kill_switch_trip:
+            return
+
+        self.kill_switch_trip = trip
+        self.running = False
+        logger.critical(f"KILL SWITCH TRIPPED: {trip.reason} - {trip.details}")
+
+        await self.pinnodds_feed.close()
+        await self.kalshi_client.close()
+
+    async def _kill_switch_loop(self):
+        """Periodically evaluate kill switches."""
+        logger.info("Started kill switch monitor")
+        while self.running:
+            try:
+                await asyncio.sleep(Config.KILL_SWITCH_CHECK_INTERVAL_SECONDS)
+                trip = self.kill_switch.evaluate(await self._kill_switch_state())
+                if trip:
+                    await self._request_kill_switch_shutdown(trip)
+                    break
+            except asyncio.CancelledError:
+                logger.info("Kill switch monitor cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Error in kill switch monitor: {e}", exc_info=True)
+
+    async def _restore_exit_monitor_state(self):
+        """Register exchange-restored positions and open exits after reconciliation."""
+        positions = await self.position_manager.get_all_positions()
+        pending_orders = await self.position_manager.get_pending_orders()
+        restored = self.exit_monitor.register_reconciled_state(
+            positions,
+            pending_orders=pending_orders,
+        )
+
+        if positions or pending_orders:
+            logger.info(
+                "Restored exit monitor state after reconciliation: "
+                f"{restored['positions']}/{len(positions)} positions, "
+                f"{restored['pending_exits']} pending exits"
+            )
+    
+    async def run(self):
+        """Run the bot."""
+        self.running = True
+        logger.info("Starting Kalshi Latency Bot with async SDK...")
+        
+        try:
+            # Connect to Kalshi async client
+            await self.kalshi_client.connect()
+            
+            # Load Kalshi markets and subscribe to orderbooks
+            await self.load_kalshi_markets()
+            
+            # Subscribe to order and fill updates
+            await self.kalshi_client.subscribe_orders()
+            await self.kalshi_client.subscribe_fills()
+
+            # Start executor background tasks after asyncio.run() has created
+            # the active event loop.
+            await self.executor.start()
+
+            # Re-register positions restored from Kalshi so restart exposure is
+            # actively managed before the monitor loop begins.
+            await self._restore_exit_monitor_state()
+            
+            # Start cache cleanup task
+            self.cache_cleanup_task = asyncio.create_task(self._cache_cleanup_loop())
+            logger.info("Started cache cleanup background task")
+            
+            # Start periodic stats logging task
+            self.stats_logging_task = asyncio.create_task(self._stats_logging_loop())
+            logger.info("Started stats logging background task")
+
+            # Start kill switch monitor
+            self.kill_switch_task = asyncio.create_task(self._kill_switch_loop())
+            logger.info("Started kill switch monitor task")
+            
+            # Start exit monitor for latency arbitrage
+            await self.exit_monitor.start()
+            logger.info("Started exit monitor for position management")
+            
+            # Register Pinnacle odds update handler
+            self.pinnodds_feed.on_odds_update(self.handle_odds_update)
+            
+            # Start Pinnodds odds feed
+            sports_to_monitor = Config.SPORTS_TO_MONITOR
+            logger.info(
+                f"Monitoring sports via Pinnodds {self.pinnodds_transport.upper()}: "
+                f"{sports_to_monitor}"
+            )
+            
+            # Run Pinnodds feed listener/poller
+            self._pinnodds_started = True
+            await self.pinnodds_feed.run(sports=sports_to_monitor)
+        
+        except KeyboardInterrupt:
+            logger.info("Received shutdown signal")
+        except Exception as e:
+            logger.error(f"Bot error: {e}", exc_info=True)
+        finally:
+            await self.shutdown()
+    
+
+    
+    async def shutdown(self):
+        """Shutdown bot gracefully."""
+        logger.info("Shutting down bot...")
+        self.running = False
+        
+        # Stop exit monitor first (to prevent new exits during shutdown)
+        await self.exit_monitor.stop()
+        
+        # Stop executor (flushes pending orders)
+        await self.executor.stop()
+        
+        # Shutdown market mapping pipeline (only if started)
+        if self.mapping_pipeline._started:
+            await self.mapping_pipeline.stop()
+        else:
+            logger.warning("Pipeline was never started, skipping stop()")
+        
+        # Cancel cache cleanup task
+        if self.cache_cleanup_task:
+            self.cache_cleanup_task.cancel()
+            try:
+                await self.cache_cleanup_task
+            except asyncio.CancelledError:
+                pass
+        
+        # Cancel stats logging task
+        if hasattr(self, 'stats_logging_task') and self.stats_logging_task:
+            self.stats_logging_task.cancel()
+            try:
+                await self.stats_logging_task
+            except asyncio.CancelledError:
+                pass
+
+        if self.kill_switch_task and self.kill_switch_task is not asyncio.current_task():
+            self.kill_switch_task.cancel()
+            try:
+                await self.kill_switch_task
+            except asyncio.CancelledError:
+                pass
+        
+        # Close clients
+        await self.kalshi_client.close()
+        await self.pinnodds_feed.close()
+        
+        # Print final statistics
+        stats = await self.position_manager.get_statistics()
+        exit_stats = self.exit_monitor.get_statistics()
+        pipeline_stats = await self.mapping_pipeline.get_statistics()
+        circuit_stats = self.circuit_breaker.get_stats()
+        
+        logger.info("=" * 60)
+        logger.info("FINAL STATISTICS")
+        logger.info("=" * 60)
+        logger.info(f"Total Trades: {stats.get('total_trades', 0)}")
+        logger.info(f"Total P&L: ${stats.get('total_pnl', 0):.2f}")
+        logger.info(f"Win Rate: {stats.get('win_rate', 0):.1%}")
+        logger.info(f"Total Exits: {exit_stats.get('total_exits', 0)}")
+        logger.info(f"  - Convergence: {exit_stats['exits_by_reason'].get('convergence', 0)}")
+        logger.info(f"  - Stop Loss: {exit_stats['exits_by_reason'].get('stop_loss', 0)}")
+        logger.info(f"  - Timeout: {exit_stats['exits_by_reason'].get('timeout', 0)}")
+        logger.info(f"  - Break Even: {exit_stats['exits_by_reason'].get('break_even', 0)}")
+        logger.info("=" * 60)
+        logger.info("MARKET MAPPING PIPELINE STATISTICS")
+        logger.info("=" * 60)
+        logger.info(f"Cache Hit Rate: {pipeline_stats['cache']['hit_rate']}")
+        logger.info(f"Match Rate: {pipeline_stats['matcher']['match_rate']}")
+        logger.info(f"  - Tier 1 (Direct): {pipeline_stats['matcher']['tier1_hits']} ({pipeline_stats['matcher']['tier1_rate']})")
+        
+        # Calculate tier 2 rate
+        total_attempts = pipeline_stats['matcher']['total_attempts']
+        tier2_hits = pipeline_stats['matcher']['tier2_hits']
+        tier2_rate = f"{(tier2_hits / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
+        logger.info(f"  - Tier 2 (Fuzzy): {tier2_hits} ({tier2_rate})")
+        
+        tier3_hits = pipeline_stats['matcher']['tier3_hits']
+        tier3_rate = f"{(tier3_hits / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
+        logger.info(f"  - Tier 3 (MVE API): {tier3_hits} ({tier3_rate})")
+        
+        no_match = pipeline_stats['matcher']['no_match']
+        no_match_rate = f"{(no_match / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
+        logger.info(f"  - No Match: {no_match} ({no_match_rate})")
+        
+        logger.info(f"Side Assignment Success: {pipeline_stats['assigner']['success_rate']}")
+        logger.info(f"Total Markets Indexed: {pipeline_stats['market_index']['total_markets']}")
+        
+        # Latency statistics
+        if self._pipeline_latencies:
+            import statistics
+            avg_latency = statistics.mean(self._pipeline_latencies)
+            median_latency = statistics.median(self._pipeline_latencies)
+            min_latency = min(self._pipeline_latencies)
+            max_latency = max(self._pipeline_latencies)
+            p95_latency = statistics.quantiles(self._pipeline_latencies, n=20)[18]  # 95th percentile
+            
+            logger.info(f"Pipeline Latency:")
+            logger.info(f"  - Average: {avg_latency:.2f}ms")
+            logger.info(f"  - Median: {median_latency:.2f}ms")
+            logger.info(f"  - Min: {min_latency:.2f}ms")
+            logger.info(f"  - Max: {max_latency:.2f}ms")
+            logger.info(f"  - P95: {p95_latency:.2f}ms")
+            logger.info(f"  - Samples: {len(self._pipeline_latencies)}")
+        
+        # Unmapped and rejection counters
+        logger.info(f"Unmapped Events: {self._unmapped_event_count}")
+        logger.info(f"Market Staleness Rejections: {self._staleness_rejection_count}")
+        logger.info(f"Orderbook Staleness Rejections: {self._orderbook_staleness_rejection_count}")
+        logger.info("=" * 60)
+        if self.kill_switch_trip:
+            logger.info("KILL SWITCH")
+            logger.info("=" * 60)
+            logger.info(f"Reason: {self.kill_switch_trip.reason}")
+            logger.info(f"Details: {self.kill_switch_trip.details}")
+            logger.info("=" * 60)
+        transport_label = self.pinnodds_transport.upper()
+        logger.info(f"PINNODDS {transport_label} CIRCUIT BREAKER STATISTICS")
+        logger.info("=" * 60)
+        feed_stats = self.pinnodds_feed.get_stats()
+        logger.info(f"Total Events Received: {feed_stats['total_events']}")
+        logger.info(f"Events Dropped: {feed_stats['dropped_events']} ({feed_stats['drop_rate']}%)")
+        logger.info(f"Peak Active Tasks: {feed_stats['active_tasks']}")
+        logger.info(f"Max Concurrent Tasks: {feed_stats['max_concurrent_tasks']}")
+        logger.info(f"Circuit Opened: {'Yes' if feed_stats['dropped_events'] > 0 else 'No'}")
+        if self.pinnodds_transport == "rest":
+            logger.info(
+                "REST Requests: "
+                f"{feed_stats.get('requests_made', 0)}/"
+                f"{feed_stats.get('daily_request_budget', 0)}"
+            )
+            logger.info(f"REST Payloads: {feed_stats.get('payloads', 0)}")
+            logger.info(f"REST Rate Limits: {feed_stats.get('rate_limits', 0)}")
+        logger.info("=" * 60)
+        logger.info(f"PINNODDS {transport_label} SEMAPHORE STATISTICS")
+        logger.info("=" * 60)
+        logger.info(f"Semaphore Limit: {feed_stats['semaphore_limit']}")
+        logger.info(f"Peak Semaphore Usage: {feed_stats['semaphore_in_use']}/{feed_stats['semaphore_limit']} ({feed_stats['semaphore_utilization']}%)")
+        logger.info(f"Semaphore Wait Count: {feed_stats['semaphore_wait_count']}")
+        wait_rate = (feed_stats['semaphore_wait_count'] / feed_stats['total_events'] * 100) if feed_stats['total_events'] > 0 else 0
+        logger.info(f"Semaphore Wait Rate: {wait_rate:.2f}%")
+        logger.info("=" * 60)
+        logger.info("PIPELINE CIRCUIT BREAKER STATISTICS")
+        logger.info("=" * 60)
+        logger.info(f"Total Calls: {circuit_stats.total_calls}")
+        logger.info(f"Successful Calls: {circuit_stats.successful_calls}")
+        logger.info(f"Failed Calls: {circuit_stats.failed_calls}")
+        logger.info(f"Rejected Calls: {circuit_stats.rejected_calls}")
+        logger.info(f"Times Opened: {circuit_stats.times_opened}")
+        logger.info(f"Times Closed: {circuit_stats.times_closed}")
+        logger.info(f"Final State: {circuit_stats.current_state}")
+        if circuit_stats.last_failure_time:
+            logger.info(f"Last Failure: {circuit_stats.last_failure_time.strftime('%Y-%m-%d %H:%M:%S')}")
+        logger.info("=" * 60)
+
+
+def main():
+    """Main entry point."""
+    # Create bot instance
+    bot = LatencyBot()
+    
+    # Setup signal handlers
+    def signal_handler(sig, frame):
+        logger.info("Received interrupt signal")
+        sys.exit(0)
+    
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+    
+    # Run bot
+    try:
+        asyncio.run(bot.run())
+    except KeyboardInterrupt:
+        logger.info("Bot stopped by user")
+    except Exception as e:
+        logger.error(f"Fatal error: {e}", exc_info=True)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

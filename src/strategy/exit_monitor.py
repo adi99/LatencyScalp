@@ -1,0 +1,658 @@
+"""Exit monitoring system for latency arbitrage positions.
+
+Monitors open positions via WebSocket orderbook updates and exits when:
+1. Kalshi price converges to Pinnacle fair value (profit target)
+2. Price moves against us (stop loss)
+3. Position held too long (timeout)
+"""
+
+import asyncio
+import time
+import logging
+from typing import Dict, Any, Optional, Tuple
+from datetime import datetime
+
+from ..utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+class ExitCondition:
+    """Exit condition result."""
+    
+    def __init__(self, should_exit: bool, exit_price: Optional[int], reason: str, details: str = ""):
+        self.should_exit = should_exit
+        self.exit_price = exit_price
+        self.reason = reason
+        self.details = details
+
+
+class PositionExitMonitor:
+    """
+    Monitor open positions and execute exits when conditions are met.
+    
+    Uses WebSocket orderbook updates for real-time price monitoring.
+    Checks positions every 500ms for exit opportunities.
+    """
+    
+    def __init__(
+        self,
+        position_manager,
+        orderbook_manager,
+        executor,
+        config,
+        orderbook_guard=None,
+        market_index=None
+    ):
+        """
+        Initialize exit monitor.
+        
+        Args:
+            position_manager: PositionManager instance
+            orderbook_manager: KalshiOrderbookManager instance
+            executor: TradeExecutor instance
+            config: Config class with exit parameters
+        """
+        self.position_manager = position_manager
+        self.orderbook_manager = orderbook_manager
+        self.executor = executor
+        self.config = config
+        self.orderbook_guard = orderbook_guard
+        self.market_index = market_index
+        
+        # Monitoring state
+        self.running = False
+        self.monitor_task = None
+        
+        # Track Pinnacle target prices for each position
+        # Format: {ticker: {'side': 'yes', 'target_price': 55, 'entry_time': datetime}}
+        self.position_targets: Dict[str, Dict[str, Any]] = {}
+
+        # Avoid sending duplicate sell orders while an exit order is awaiting
+        # fills. The executor clears this if placement fails and marks closed
+        # when the fill closes the position.
+        # Format: {position_key: (client_order_id, timestamp)}
+        self.pending_exit_orders: Dict[str, Tuple[str, float]] = {}
+        
+        # Statistics
+        self.exits_executed = 0
+        self.exits_by_reason = {
+            'convergence': 0,
+            'stop_loss': 0,
+            'timeout': 0,
+            'break_even': 0
+        }
+
+    @staticmethod
+    def _position_key(ticker: str, side: str) -> str:
+        """Return the side-specific key used for exit tracking."""
+        return f"{ticker}:{side}"
+    
+    def register_position(
+        self,
+        ticker: str,
+        side: str,
+        entry_price: int,
+        pinnacle_fair_price: int,
+        client_order_id: str
+    ):
+        """
+        Register a new position for exit monitoring.
+        
+        Args:
+            ticker: Market ticker
+            side: "yes" or "no"
+            entry_price: Entry price in cents
+            pinnacle_fair_price: Pinnacle fair value in cents (target for convergence)
+            client_order_id: Client order ID for tracking
+        """
+        position_key = self._position_key(ticker, side)
+        self.position_targets[position_key] = {
+            'ticker': ticker,
+            'side': side,
+            'entry_price': entry_price,
+            'target_price': pinnacle_fair_price,
+            'entry_time': datetime.now(),
+            'client_order_id': client_order_id
+        }
+        
+        logger.info(
+            f"Registered position for exit monitoring: {ticker} {side} "
+            f"entry={entry_price}¢ target={pinnacle_fair_price}¢"
+        )
+    
+    def register_reconciled_position(self, position: Dict[str, Any]) -> bool:
+        """
+        Register an exchange-restored position for monitoring after restart.
+
+        Exchange portfolio snapshots do not preserve the original Pinnacle fair
+        target, so fall back to entry price when no stored target is available.
+        That keeps stop-loss, timeout, and profit-taking checks active instead
+        of leaving the position unmanaged.
+        """
+        ticker = position.get('ticker')
+        side = position.get('side')
+        entry_price = position.get('entry_price')
+        size = position.get('size', 0)
+
+        if not ticker or side not in ("yes", "no") or not entry_price or size <= 0:
+            logger.warning(f"Cannot register invalid reconciled position: {position}")
+            return False
+
+        target_price = position.get('pinnacle_target_price') or entry_price
+        entry_time = position.get('entry_time')
+        if not isinstance(entry_time, datetime):
+            entry_time = datetime.now()
+
+        position_key = self._position_key(ticker, side)
+        self.position_targets[position_key] = {
+            'ticker': ticker,
+            'side': side,
+            'entry_price': int(entry_price),
+            'target_price': int(target_price),
+            'entry_time': entry_time,
+            'client_order_id': position.get('client_order_id'),
+            'reconciled_from_exchange': True
+        }
+
+        logger.info(
+            f"Registered reconciled position for exit monitoring: {ticker} {side} "
+            f"size={size} entry={int(entry_price)}c target={int(target_price)}c"
+        )
+        return True
+
+    def register_reconciled_pending_exit(self, order: Dict[str, Any]) -> bool:
+        """Restore pending-exit tracking for an exchange-open sell order."""
+        if order.get('action') != "sell":
+            return False
+
+        ticker = order.get('ticker')
+        side = order.get('side')
+        client_order_id = order.get('client_order_id')
+        if not ticker or side not in ("yes", "no") or not client_order_id:
+            logger.warning(f"Cannot register invalid reconciled exit order: {order}")
+            return False
+
+        self.pending_exit_orders[self._position_key(ticker, side)] = (
+            client_order_id,
+            time.time()
+        )
+        logger.info(
+            f"Restored pending exit order for {ticker} {side} "
+            f"(client_order_id={client_order_id})"
+        )
+        return True
+
+    def register_reconciled_state(
+        self,
+        positions: list[Dict[str, Any]],
+        pending_orders: Optional[list[Dict[str, Any]]] = None
+    ) -> Dict[str, int]:
+        """Register restored positions and open exit orders after startup reconciliation."""
+        registered_positions = sum(
+            1 for position in positions
+            if self.register_reconciled_position(position)
+        )
+        registered_exits = sum(
+            1 for order in (pending_orders or [])
+            if self.register_reconciled_pending_exit(order)
+        )
+        return {
+            'positions': registered_positions,
+            'pending_exits': registered_exits,
+        }
+
+    def unregister_position(self, ticker: str, side: Optional[str] = None):
+        """Remove position from monitoring."""
+        if side:
+            keys = [self._position_key(ticker, side)]
+        else:
+            keys = [
+                key for key, target in self.position_targets.items()
+                if target.get('ticker') == ticker
+            ]
+
+        for key in keys:
+            self.position_targets.pop(key, None)
+            self.pending_exit_orders.pop(key, None)
+        logger.debug(f"Unregistered position: {ticker}")
+
+    def clear_pending_exit(
+        self,
+        ticker: str,
+        client_order_id: Optional[str] = None,
+        side: Optional[str] = None
+    ):
+        """Allow a position to be monitored again if an exit order failed."""
+        keys = (
+            [self._position_key(ticker, side)]
+            if side
+            else [
+                key for key, target in self.position_targets.items()
+                if target.get('ticker') == ticker
+            ]
+        )
+
+        for key in keys:
+            existing = self.pending_exit_orders.get(key)
+            if existing:
+                existing_order_id = existing[0] if isinstance(existing, tuple) else existing
+                if client_order_id is None or existing_order_id == client_order_id:
+                    self.pending_exit_orders.pop(key, None)
+                    logger.warning(f"Cleared pending exit for {ticker}; exit order failed before fill")
+
+    def mark_position_closed(self, ticker: str, reason: str, side: Optional[str] = None):
+        """Mark a position as closed after the executor receives a sell fill."""
+        self.exits_executed += 1
+        self.exits_by_reason[reason] = self.exits_by_reason.get(reason, 0) + 1
+        self.unregister_position(ticker, side=side)
+        logger.info(f"Position closed by fill and removed from exit monitoring: {ticker}")
+    
+    async def start(self):
+        """Start the exit monitoring loop."""
+        if self.running:
+            logger.warning("Exit monitor already running")
+            return
+        
+        self.running = True
+        self.monitor_task = asyncio.create_task(self._monitoring_loop())
+        logger.info(
+            f"Started exit monitor (interval: {self.config.EXIT_MONITOR_INTERVAL}s, "
+            f"convergence threshold: {self.config.CONVERGENCE_THRESHOLD_CENTS}¢)"
+        )
+    
+    async def stop(self):
+        """Stop the exit monitoring loop."""
+        logger.info("Stopping exit monitor...")
+        self.running = False
+        
+        if self.monitor_task:
+            self.monitor_task.cancel()
+            try:
+                await self.monitor_task
+            except asyncio.CancelledError:
+                pass
+        
+        logger.info(
+            f"Exit monitor stopped. Total exits: {self.exits_executed} "
+            f"(convergence: {self.exits_by_reason['convergence']}, "
+            f"stop_loss: {self.exits_by_reason['stop_loss']}, "
+            f"timeout: {self.exits_by_reason['timeout']}, "
+            f"break_even: {self.exits_by_reason['break_even']})"
+        )
+    
+    async def _monitoring_loop(self):
+        """
+        Main monitoring loop - checks positions every 500ms.
+        Uses WebSocket orderbook data for real-time price updates.
+        """
+        logger.info("Exit monitoring loop started")
+        
+        while self.running:
+            try:
+                # Get all open positions
+                positions = await self.position_manager.get_all_positions()
+                
+                if not positions:
+                    # No positions to monitor
+                    await asyncio.sleep(self.config.EXIT_MONITOR_INTERVAL)
+                    continue
+                
+                # Check each position for exit conditions
+                for position in positions:
+                    ticker = position['ticker']
+                    position_key = self._position_key(ticker, position['side'])
+                    
+                    # Skip if not registered for monitoring
+                    if position_key not in self.position_targets:
+                        # Only log if debug is enabled (hot path optimization)
+                        if logger.isEnabledFor(logging.DEBUG):
+                            logger.debug(f"Position {ticker} not registered for exit monitoring")
+                        continue
+
+                    # Check for stale pending exit orders and clear them
+                    pending = self.pending_exit_orders.get(position_key)
+                    if pending:
+                        pending_order_id, pending_timestamp = (
+                            pending if isinstance(pending, tuple) else (pending, time.time())
+                        )
+                        age_seconds = time.time() - pending_timestamp
+                        
+                        # If pending exit is older than 5 minutes, it's likely stale
+                        # (order was canceled/rejected but cleanup failed)
+                        if age_seconds > 300:
+                            logger.warning(
+                                f"Clearing stale pending exit for {ticker} "
+                                f"(age: {age_seconds:.1f}s, order_id: {pending_order_id})"
+                            )
+                            self.pending_exit_orders.pop(position_key, None)
+                        else:
+                            if logger.isEnabledFor(logging.DEBUG):
+                                logger.debug(f"Position {ticker} has pending exit order")
+                            continue
+                    
+                    # Check exit conditions
+                    exit_condition = await self._check_exit_conditions(position)
+                    
+                    if exit_condition.should_exit:
+                        # Execute exit
+                        await self._execute_exit(position, exit_condition)
+                
+                # Sleep until next check
+                await asyncio.sleep(self.config.EXIT_MONITOR_INTERVAL)
+            
+            except asyncio.CancelledError:
+                logger.info("Exit monitoring loop cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Error in exit monitoring loop: {e}", exc_info=True)
+                await asyncio.sleep(1.0)  # Back off on error
+    
+    async def _check_exit_conditions(self, position: Dict[str, Any]) -> ExitCondition:
+        """
+        Check if position should be exited.
+        
+        Exit Triggers (in priority order):
+        1. CONVERGENCE: Kalshi price converged to within threshold of Pinnacle target
+        2. STOP LOSS: Price moved against us beyond max loss
+        3. TIMEOUT: Held too long without convergence
+        4. BREAK EVEN: Small profit after minimum hold time
+        
+        Args:
+            position: Position dictionary from PositionManager
+            
+        Returns:
+            ExitCondition with decision and details
+        """
+        ticker = position['ticker']
+        side = position['side']
+        entry_price = position['entry_price']
+        entry_time = position['entry_time']
+        size = position['size']
+        
+        # Get target info
+        target_info = self.position_targets.get(self._position_key(ticker, side))
+        if not target_info:
+            return ExitCondition(False, None, "no_target", "Position not registered")
+        
+        target_price = target_info['target_price']
+        
+        validation = self._validate_exit_orderbook(position)
+        if not validation.ok:
+            return ExitCondition(False, None, "fresh_orderbook_failed", validation.reason)
+
+        current_bid = validation.best_bid
+        current_ask = validation.best_ask
+        
+        # Calculate hold time
+        hold_time = (datetime.now() - entry_time).total_seconds()
+        
+        # IMPORTANT: This bot is LONG-ONLY (latency arbitrage strategy)
+        # - Entry: Always BUY (action="buy") at ASK price
+        # - Exit: Always SELL (action="sell") at BID price
+        # We do NOT support short positions (selling first, buying back later)
+        #
+        # For exits, we sell at the BID price (we're taking liquidity)
+        # The orderbook manager returns bid/ask in the selected contract's price
+        # space, so YES exits use YES bid and NO exits use NO bid.
+        current_price = current_bid
+        
+        # Calculate price movement (LONG positions only)
+        # Both YES and NO: profit when our contract price increases
+        # YES position: bought YES contracts, profit if YES price goes up
+        # NO position: bought NO contracts, profit if NO price goes up (YES price goes down)
+        price_change = current_price - entry_price
+        
+        # Calculate distance from target
+        distance_from_target = abs(current_price - target_price)
+        
+        # 1. CHECK MINIMUM HOLD TIME (don't exit too quickly)
+        if hold_time < self.config.MIN_HOLD_TIME_SECONDS:
+            return ExitCondition(
+                False, None, "min_hold_not_reached",
+                f"Hold time {hold_time:.1f}s < minimum {self.config.MIN_HOLD_TIME_SECONDS}s"
+            )
+        
+        # 2. CONVERGENCE TARGET: Kalshi price converged to Pinnacle target
+        if distance_from_target <= self.config.CONVERGENCE_THRESHOLD_CENTS:
+            # Exit estimates are conservative: selling into the bid is taker-like
+            # unless a later fill explicitly confirms the order rested first.
+            net_profit = self._calculate_net_profit(
+                entry_price, current_price, size, side, is_maker=False
+            )
+            
+            if net_profit >= self.config.MIN_NET_PROFIT_DOLLARS:
+                return ExitCondition(
+                    True, current_price, "convergence",
+                    f"Converged to target: current={current_price}¢ target={target_price}¢ "
+                    f"(distance={distance_from_target}¢, profit=${net_profit:.2f})"
+                )
+            else:
+                logger.debug(
+                    f"{ticker}: Converged but profit ${net_profit:.2f} < minimum "
+                    f"${self.config.MIN_NET_PROFIT_DOLLARS}"
+                )
+        
+        # 3. STOP LOSS: Price moved against us
+        if price_change <= -self.config.MAX_LOSS_CENTS:
+            return ExitCondition(
+                True, current_price, "stop_loss",
+                f"Stop loss triggered: loss={price_change}¢ (max={-self.config.MAX_LOSS_CENTS}¢)"
+            )
+        
+        # 4. TIMEOUT: Held too long without convergence
+        if hold_time >= self.config.MAX_HOLD_TIME_SECONDS:
+            net_profit = self._calculate_net_profit(
+                entry_price, current_price, size, side, is_maker=False
+            )
+            
+            return ExitCondition(
+                True, current_price, "timeout",
+                f"Max hold time reached: {hold_time:.1f}s (profit=${net_profit:.2f})"
+            )
+        
+        # 5. BREAK EVEN: Small profit after reasonable hold time
+        if hold_time >= 5.0:  # At least 5 seconds
+            net_profit = self._calculate_net_profit(
+                entry_price, current_price, size, side, is_maker=False
+            )
+            
+            if net_profit >= self.config.MIN_NET_PROFIT_DOLLARS and price_change >= 1:
+                return ExitCondition(
+                    True, current_price, "break_even",
+                    f"Break even exit: profit=${net_profit:.2f} after {hold_time:.1f}s"
+                )
+        
+        # No exit condition met
+        return ExitCondition(
+            False, None, "holding",
+            f"Holding: price_change={price_change}¢ distance_from_target={distance_from_target}¢ "
+            f"hold_time={hold_time:.1f}s"
+        )
+    
+    def _validate_exit_orderbook(self, position: Dict[str, Any]):
+        """Require fresh, sane, sufficiently deep orderbook data before exits."""
+        ticker = position['ticker']
+        side = position['side']
+        size = position['size']
+
+        if self.orderbook_guard:
+            return self.orderbook_guard.validate(
+                orderbook_manager=self.orderbook_manager,
+                ticker=ticker,
+                side=side,
+                action="sell",
+                price=None,
+                size=size,
+                market_metadata=(
+                    self.market_index.get_market_metadata(ticker)
+                    if self.market_index and hasattr(self.market_index, "get_market_metadata")
+                    else None
+                ),
+            )
+
+        from src.utils.orderbook_guard import OrderbookGuard
+        fallback_guard = OrderbookGuard(
+            max_age_seconds=getattr(self.config, "ORDERBOOK_STALENESS_SECONDS", 2.0),
+            max_spread_dollars=getattr(self.config, "MAX_BID_ASK_SPREAD", 0.05),
+            min_depth=getattr(self.config, "MIN_ORDERBOOK_DEPTH", 1),
+            market_close_buffer_seconds=getattr(self.config, "MARKET_STALENESS_BUFFER_SECONDS", 300),
+            market_index=self.market_index,
+        )
+        return fallback_guard.validate(
+            orderbook_manager=self.orderbook_manager,
+            ticker=ticker,
+            side=side,
+            action="sell",
+            price=None,
+            size=size,
+        )
+
+    def _calculate_net_profit(
+        self,
+        entry_price: int,
+        exit_price: int,
+        size: int,
+        side: str,
+        is_maker: bool = False
+    ) -> float:
+        """
+        Calculate net profit after round-trip fees.
+        
+        Args:
+            entry_price: Entry price in cents (YES price for YES, NO price for NO)
+            exit_price: Exit price in cents (YES price for YES, NO price for NO)
+            size: Number of contracts
+            side: "yes" or "no"
+            is_maker: True if orders are maker (limit), False if taker (market)
+            
+        Returns:
+            Net profit in dollars
+        """
+        # Calculate gross profit
+        # Both YES and NO: profit when contract price increases
+        # (entry_price and exit_price are already in the correct contract's price space)
+        price_change = exit_price - entry_price
+        
+        gross_profit = (price_change * size) / 100.0
+        
+        # Calculate round-trip fees (entry + exit). Use taker fees for estimates;
+        # live fill accounting can switch to maker only when Kalshi reports it.
+        entry_fee = self._calculate_kalshi_fee(entry_price, size, is_maker=is_maker)
+        exit_fee = self._calculate_kalshi_fee(exit_price, size, is_maker=is_maker)
+        total_fees = entry_fee + exit_fee
+        
+        # Net profit
+        net_profit = gross_profit - total_fees
+        
+        return net_profit
+    
+    def _calculate_kalshi_fee(self, price: int, size: int, is_maker: bool = False) -> float:
+        """
+        Calculate Kalshi fee for one side of trade using official formula.
+        
+        Official Kalshi formula:
+        - Taker: ceil(0.07 × C × P × (1-P)) 
+        - Maker: ceil(0.0175 × C × P × (1-P)) [exactly 25% of taker]
+        
+        Where:
+        - C = number of contracts
+        - P = price in dollars (50 cents = 0.5)
+        - ceil = rounds UP to the next cent
+        
+        Source: https://kalshi.com/docs/kalshi-fee-schedule.pdf
+        
+        Args:
+            price: Price in cents
+            size: Number of contracts
+            is_maker: True if maker order (limit), False if taker (market)
+            
+        Returns:
+            Fee in dollars
+        """
+        import math
+        
+        # Fee-free zones (check first)
+        if price < self.config.KALSHI_FEE_FREE_MIN_PRICE or price > self.config.KALSHI_FEE_FREE_MAX_PRICE:
+            return 0.0
+        
+        # Convert to probability (dollars)
+        prob = price / 100.0
+        
+        # Choose coefficient based on maker/taker
+        coefficient = (
+            self.config.KALSHI_MAKER_FEE_COEFFICIENT if is_maker 
+            else self.config.KALSHI_FEE_COEFFICIENT
+        )
+        
+        # Kalshi's official parabolic fee formula with ceiling
+        # Formula: ceil(coefficient × C × P × (1-P) × 100) / 100
+        # The × 100 / 100 converts to cents for ceiling, then back to dollars
+        fee_raw = coefficient * size * prob * (1 - prob)
+        
+        # Round UP to the next cent (Kalshi's ceiling function)
+        fee_total = math.ceil(fee_raw * 100) / 100
+        
+        return fee_total
+    
+    async def _execute_exit(self, position: Dict[str, Any], exit_condition: ExitCondition):
+        """
+        Execute exit order (sell position).
+        
+        Args:
+            position: Position dictionary
+            exit_condition: Exit condition with price and reason
+        """
+        ticker = position['ticker']
+        side = position['side']
+        size = position['size']
+        entry_price = position['entry_price']
+        exit_price = exit_condition.exit_price
+        reason = exit_condition.reason
+        
+        logger.info(
+            f"EXITING POSITION: {ticker} {side} {size} contracts @ {exit_price}¢ "
+            f"(entry={entry_price}¢, reason={reason})"
+        )
+        logger.info(f"Exit details: {exit_condition.details}")
+        
+        try:
+            # Execute SELL order to close position
+            order_id = await self.executor.execute_trade(
+                ticker=ticker,
+                side=side,
+                action="sell",  # SELL to close position
+                price=exit_price,
+                size=size,
+                edge=0.0,  # No edge on exit
+                pinnacle_price=0.0,
+                kalshi_price=exit_price / 100.0,
+                exit_monitor=self,
+                close_reason=reason
+            )
+            
+            if order_id:
+                self.pending_exit_orders[self._position_key(ticker, side)] = (
+                    order_id,
+                    time.time()
+                )
+                logger.info(
+                    f"Exit order submitted for {ticker}; position will close only after fill "
+                    f"(client_order_id={order_id})"
+                )
+                return
+            else:
+                logger.error(f"Failed to execute exit order for {ticker}")
+        
+        except Exception as e:
+            logger.error(f"Error executing exit for {ticker}: {e}", exc_info=True)
+    
+    def get_statistics(self) -> Dict[str, Any]:
+        """Get exit monitoring statistics."""
+        return {
+            'total_exits': self.exits_executed,
+            'exits_by_reason': self.exits_by_reason.copy(),
+            'positions_monitored': len(self.position_targets),
+            'pending_exit_orders': len(self.pending_exit_orders),
+            'running': self.running
+        }

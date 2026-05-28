@@ -1,0 +1,1094 @@
+"""
+Kalshi WebSocket client for real-time market data and account updates.
+
+This implementation follows the official Kalshi WebSocket API v2 specification:
+https://docs.kalshi.com/getting_started/quick_start_websockets
+
+Key Features:
+- Authenticated WebSocket connection with RSA-PSS signature
+- Real-time orderbook updates (snapshot + incremental deltas)
+- Trade execution notifications
+- Fill notifications for order executions
+- Market lifecycle updates
+- Subscription management for streaming market/account data
+
+Connection:
+- Production: wss://external-api-ws.kalshi.com/trade-api/ws/v2
+- Demo: wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2
+
+Channels:
+- Private (require authentication):
+  * orderbook_delta: Incremental orderbook updates
+  * fill: Order fill notifications
+  * market_positions: Position updates
+  * user_orders: Order status updates
+  
+- Public (market data, still require authenticated session):
+  * ticker: Real-time ticker updates for all markets
+  * trade: Trade execution feed
+  * market_lifecycle_v2: Market status changes
+
+Authentication:
+- Headers required during WebSocket handshake:
+  * KALSHI-ACCESS-KEY: API key ID
+  * KALSHI-ACCESS-SIGNATURE: RSA-PSS signature
+  * KALSHI-ACCESS-TIMESTAMP: Unix timestamp in milliseconds
+
+Message Format:
+- Commands: {"id": int, "cmd": str, "params": dict}
+- Responses: {"id": int, "type": str, "msg": dict}
+- Errors: {"id": int, "type": "error", "msg": {"code": int, "msg": str}}
+
+Keepalive:
+- The websockets library automatically handles ping/pong frames
+- No manual heartbeat implementation required
+"""
+
+import asyncio
+import inspect
+import json
+import time
+from typing import Callable, Optional, Dict, Any, List
+import websockets
+from websockets.exceptions import WebSocketException
+
+from .auth import KalshiAuth
+from ..utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+class KalshiWebSocket:
+    """
+    WebSocket client for real-time Kalshi data.
+    
+    Implements the Kalshi WebSocket API v2 with:
+    - Authenticated connection with RSA-PSS signatures
+    - Subscription management for market data channels
+    - Subscription management for documented WebSocket channels
+    - Automatic reconnection with exponential backoff
+    - Local orderbook state management
+    
+    Usage:
+        ws = KalshiWebSocket(ws_url, key_id, private_key_path)
+        ws.on_orderbook_update(handle_orderbook)
+        await ws.connect()
+        await ws.subscribe_orderbook(["MARKET-TICKER"])
+        await ws.listen()
+    """
+    
+    def __init__(self, ws_url: str, key_id: str, private_key_path: str):
+        """
+        Initialize Kalshi WebSocket client.
+        
+        Args:
+            ws_url: WebSocket URL
+                Production: wss://external-api-ws.kalshi.com/trade-api/ws/v2
+                Demo: wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2
+            key_id: Kalshi API key ID
+            private_key_path: Path to RSA private key file for signing
+        """
+        self.ws_url = ws_url
+        self.auth = KalshiAuth(key_id, private_key_path)
+        self.websocket = None
+        self.running = False
+        self.reconnect_delay = 5
+        
+        # Callbacks for different message types
+        self.orderbook_callbacks = []
+        self.trade_callbacks = []
+        self.order_callbacks = []
+        self.fill_callbacks = []
+        self.market_callbacks = []
+        self.balance_callbacks = []
+        
+        # Subscriptions tracking
+        self.subscribed_tickers = set()
+        self.channel_sids: Dict[str, int] = {}  # Maps channel name to subscription ID
+        
+        self.request_id = 1000
+
+    def on_orderbook_update(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for orderbook updates."""
+        self.orderbook_callbacks.append(callback)
+    
+    def on_trade(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for trade updates."""
+        self.trade_callbacks.append(callback)
+    
+    def on_order_update(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for order updates."""
+        self.order_callbacks.append(callback)
+    
+    def on_fill(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for fill notifications."""
+        self.fill_callbacks.append(callback)
+    
+    def on_market_update(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for market updates."""
+        self.market_callbacks.append(callback)
+    
+    def on_balance_update(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for balance updates."""
+        self.balance_callbacks.append(callback)
+
+    @staticmethod
+    def _headers_connect_kwarg(connect_func: Optional[Callable] = None) -> str:
+        """
+        Return the header kwarg supported by the installed websockets package.
+
+        websockets 12 used ``extra_headers`` while newer releases use
+        ``additional_headers``. requirements.txt allows a broad version range,
+        so choose at runtime instead of pinning the code to one API generation.
+        """
+        connect_func = connect_func or websockets.connect
+        parameters = inspect.signature(connect_func).parameters
+        if "additional_headers" in parameters:
+            return "additional_headers"
+        if "extra_headers" in parameters:
+            return "extra_headers"
+        return "additional_headers"
+    
+    async def connect(self):
+        """Establish WebSocket connection with authentication."""
+        try:
+            # Generate authentication headers for WebSocket handshake
+            auth_headers = self.auth.get_headers("GET", "/trade-api/ws/v2")
+            
+            # WebSocket connection parameters
+            # The websockets library automatically handles ping/pong for keepalive
+            connect_kwargs = {
+                "ping_interval": 20,  # Send ping every 20 seconds
+                "ping_timeout": 10,   # Wait 10 seconds for pong response
+                "max_size": 10 * 1024 * 1024,  # 10MB max message size
+            }
+            connect_kwargs[self._headers_connect_kwarg()] = auth_headers
+
+            self.websocket = await websockets.connect(
+                self.ws_url,
+                **connect_kwargs
+            )
+            
+            logger.info(f"Connected to Kalshi WebSocket: {self.ws_url}")
+            self.running = True
+            self.channel_sids.clear()
+            
+        except Exception as e:
+            logger.error(f"Failed to connect to Kalshi WebSocket: {e}")
+            raise
+    
+    async def subscribe_orderbook(self, tickers: List[str]):
+        """
+        Subscribe to orderbook updates for markets.
+        
+        Per Kalshi docs: orderbook_delta is a private channel that requires authentication.
+        The channel provides incremental orderbook updates after an initial snapshot.
+        
+        Args:
+            tickers: List of market tickers to subscribe to
+        """
+        if not self.websocket:
+            raise RuntimeError("WebSocket not connected")
+        
+        orderbook_sid = self.channel_sids.get("orderbook_delta")
+        if orderbook_sid:
+            # Update existing subscription by adding more markets
+            subscribe_msg = {
+                "id": self._get_request_id(),
+                "cmd": "update_subscription",
+                "params": {
+                    "sids": [orderbook_sid],
+                    "market_tickers": tickers,
+                    "action": "add_markets",
+                    "use_yes_price": False
+                }
+            }
+        else:
+            # Create new subscription
+            # Note: Use market_tickers (plural) for multiple markets
+            subscribe_msg = {
+                "id": self._get_request_id(),
+                "cmd": "subscribe",
+                "params": {
+                    "channels": ["orderbook_delta"],
+                    "market_tickers": tickers,
+                    "use_yes_price": False
+                }
+            }
+        
+        await self.websocket.send(json.dumps(subscribe_msg))
+        self.subscribed_tickers.update(tickers)
+        logger.info(f"Subscribed to orderbook_delta for {len(tickers)} markets")
+
+    async def request_orderbook_snapshot(self, tickers: List[str]):
+        """
+        Request fresh orderbook snapshots for existing subscriptions.
+
+        Used after a sequence gap because orderbook deltas are incremental and
+        cannot be safely applied once a message has been missed.
+        """
+        if not self.websocket:
+            logger.warning("WebSocket not connected; cannot request orderbook snapshot")
+            return
+
+        orderbook_sid = self.channel_sids.get("orderbook_delta")
+        if not orderbook_sid:
+            logger.warning("No orderbook_delta subscription sid available; cannot request snapshot")
+            return
+
+        snapshot_msg = {
+            "id": self._get_request_id(),
+            "cmd": "update_subscription",
+            "params": {
+                "sids": [orderbook_sid],
+                "market_tickers": tickers,
+                "action": "get_snapshot"
+            }
+        }
+
+        await self.websocket.send(json.dumps(snapshot_msg))
+        logger.info(f"Requested orderbook snapshot resync for {len(tickers)} markets")
+    
+    async def subscribe_trades(self, tickers: List[str]):
+        """
+        Subscribe to trade updates for markets.
+        
+        Per Kalshi docs: 'trade' is a public market-data channel.
+        It provides real-time trade execution notifications.
+        
+        Args:
+            tickers: List of market tickers
+        """
+        if not self.websocket:
+            raise RuntimeError("WebSocket not connected")
+        
+        subscribe_msg = {
+            "id": self._get_request_id(),
+            "cmd": "subscribe",
+            "params": {
+                "channels": ["trade"],
+                "market_tickers": tickers
+            }
+        }
+        
+        await self.websocket.send(json.dumps(subscribe_msg))
+        logger.info(f"Subscribed to trade channel for {len(tickers)} markets")
+    
+    async def subscribe_orders(self):
+        """Subscribe to authenticated user-order updates."""
+        if not self.websocket:
+            raise RuntimeError("WebSocket not connected")
+        
+        subscribe_msg = {
+            "id": self._get_request_id(),
+            "cmd": "subscribe",
+            "params": {
+                "channels": ["user_orders"]
+            }
+        }
+        
+        await self.websocket.send(json.dumps(subscribe_msg))
+        logger.info("Subscribed to user_order updates")
+    
+    async def subscribe_fills(self):
+        """
+        Subscribe to fill notifications for authenticated user.
+        
+        Per Kalshi docs: 'fill' is a private channel that provides
+        real-time notifications when your orders are filled.
+        """
+        if not self.websocket:
+            raise RuntimeError("WebSocket not connected")
+        
+        subscribe_msg = {
+            "id": self._get_request_id(),
+            "cmd": "subscribe",
+            "params": {
+                "channels": ["fill"]
+            }
+        }
+        
+        await self.websocket.send(json.dumps(subscribe_msg))
+        logger.info("Subscribed to fill notifications")
+    
+    async def subscribe_ticker(self):
+        """
+        Subscribe to ticker updates for all markets.
+        
+        Per Kalshi docs: 'ticker' is a public market-data channel that provides
+        real-time ticker updates (bid/ask prices) for all markets.
+        No market_tickers parameter needed - subscribes to all markets.
+        """
+        if not self.websocket:
+            raise RuntimeError("WebSocket not connected")
+        
+        subscribe_msg = {
+            "id": self._get_request_id(),
+            "cmd": "subscribe",
+            "params": {
+                "channels": ["ticker"]
+            }
+        }
+        
+        await self.websocket.send(json.dumps(subscribe_msg))
+        logger.info("Subscribed to ticker updates for all markets")
+    
+    async def subscribe_market_positions(self):
+        """
+        Subscribe to market position updates.
+        
+        Per Kalshi docs: 'market_positions' is a private channel that provides
+        real-time updates on your positions in markets.
+        """
+        if not self.websocket:
+            raise RuntimeError("WebSocket not connected")
+        
+        subscribe_msg = {
+            "id": self._get_request_id(),
+            "cmd": "subscribe",
+            "params": {
+                "channels": ["market_positions"]
+            }
+        }
+        
+        await self.websocket.send(json.dumps(subscribe_msg))
+        logger.info("Subscribed to market position updates")
+    
+    def _get_request_id(self) -> int:
+        """Generate unique request ID."""
+        self.request_id += 1
+        return self.request_id
+    
+    async def unsubscribe(self, ticker: str):
+        """Unsubscribe from a market."""
+        if not self.websocket:
+            return
+
+        orderbook_sid = self.channel_sids.get("orderbook_delta")
+        if not orderbook_sid:
+            logger.warning("No orderbook_delta subscription sid available; cannot unsubscribe cleanly")
+            return
+        
+        unsubscribe_msg = {
+            "id": self._get_request_id(),
+            "cmd": "update_subscription",
+            "params": {
+                "sids": [orderbook_sid],
+                "market_tickers": [ticker],
+                "action": "delete_markets"
+            }
+        }
+        
+        await self.websocket.send(json.dumps(unsubscribe_msg))
+        self.subscribed_tickers.discard(ticker)
+        logger.debug(f"Unsubscribed from: {ticker}")
+    
+    async def listen(self):
+        """
+        Listen for WebSocket messages and dispatch to callbacks.
+        
+        The websockets library automatically handles ping/pong frames for keepalive,
+        so no manual heartbeat implementation is required.
+        """
+        if not self.websocket:
+            raise RuntimeError("WebSocket not connected")
+        
+        try:
+            async for message in self.websocket:
+                try:
+                    data = json.loads(message)
+                    await self._handle_message(data)
+                
+                except json.JSONDecodeError as e:
+                    logger.error(f"Failed to parse WebSocket message: {e}")
+                except Exception as e:
+                    logger.error(f"Error handling message: {e}", exc_info=True)
+        
+        except WebSocketException as e:
+            logger.error(f"WebSocket error: {e}")
+            raise
+    
+    async def _handle_message(self, data: Dict[str, Any]):
+        """
+        Handle incoming WebSocket message.
+        
+        Per Kalshi docs, messages have this structure:
+        - type: Message type (orderbook_snapshot, orderbook_delta, trade, fill, error, etc.)
+        - id: Request ID (for RPC responses)
+        - msg: Message payload (varies by type)
+        - seq: Sequence number (for orderbook messages)
+        
+        Special fields:
+        - client_order_id: Present in orderbook_delta when your order caused the change
+        
+        Args:
+            data: Parsed message data
+        """
+        msg_type = data.get('type')
+        # Handle streaming updates
+        if msg_type in ('orderbook_snapshot', 'orderbook_delta'):
+            # Orderbook update
+            # Note: orderbook_delta may include 'client_order_id' field when
+            # the update was caused by your own order
+            msg_payload = data.get('msg', {})
+            if isinstance(msg_payload, dict) and 'client_order_id' in msg_payload:
+                logger.debug(
+                    f"Orderbook update caused by your order: {msg_payload.get('client_order_id')}"
+                )
+            await self._dispatch_callbacks(self.orderbook_callbacks, data)
+        
+        elif msg_type == 'trade':
+            # Trade update (public market data)
+            await self._dispatch_callbacks(self.trade_callbacks, data)
+        
+        elif msg_type == 'user_order':
+            # Order update (private channel)
+            await self._dispatch_callbacks(self.order_callbacks, data)
+        
+        elif msg_type == 'fill':
+            # Fill notification (private channel)
+            await self._dispatch_callbacks(self.fill_callbacks, data)
+        
+        elif msg_type == 'market_lifecycle_v2':
+            # Market update or lifecycle change
+            await self._dispatch_callbacks(self.market_callbacks, data)
+        
+        elif msg_type == 'ticker':
+            # Ticker update (public market data)
+            await self._dispatch_callbacks(self.market_callbacks, data)
+        
+        elif msg_type == 'market_positions':
+            # Position update (private channel)
+            await self._dispatch_callbacks(self.balance_callbacks, data)
+        
+        elif msg_type == 'pong':
+            # Pong response (websockets library handles ping/pong automatically)
+            logger.debug("Received pong from Kalshi WebSocket")
+        
+        elif msg_type == 'error':
+            # Handle error messages per Kalshi documentation
+            error_msg = data.get('msg', {})
+            error_code = error_msg.get('code') if isinstance(error_msg, dict) else None
+            error_text = error_msg.get('msg') if isinstance(error_msg, dict) else str(error_msg)
+            
+            # Map error codes to descriptions (from Kalshi docs)
+            error_descriptions = {
+                1: "Unable to process message (invalid JSON or schema)",
+                2: "Params required",
+                3: "Channels required",
+                4: "Subscription IDs required",
+                5: "Unknown command",
+                6: "Already subscribed",
+                7: "Unknown subscription ID",
+                8: "Unknown channel name",
+                9: "Authentication required",
+                10: "Channel error (internal)",
+                11: "Invalid parameter",
+                12: "Exactly one subscription ID is required",
+                13: "Unsupported action",
+                14: "Market Ticker required",
+                15: "Action required",
+                16: "Market not found",
+                17: "Internal error",
+                18: "Command timeout",
+                19: "shard_factor must be > 0",
+                20: "shard_factor is required when shard_key is set",
+                21: "shard_key must be >= 0 and < shard_factor",
+                22: "shard_factor must be <= 100",
+                25: "Subscription buffer overflow"
+            }
+            
+            error_desc = error_descriptions.get(error_code, "Unknown error")
+            logger.error(
+                f"Kalshi WebSocket error {error_code}: {error_desc} - {error_text}"
+            )
+        
+        elif msg_type in ('subscribed', 'ok'):
+            # Handle subscription confirmation
+            if self._record_subscription_sids(data):
+                return
+            logger.debug(f"Subscription/OK response: {data}")
+        
+        else:
+            logger.debug(f"Unknown message type: {msg_type}")
+
+    def _record_subscription_sids(self, data: Dict[str, Any]) -> bool:
+        """Extract channel -> sid mappings from subscribed/ok responses."""
+        raw_msg = data.get('msg')
+        entries = raw_msg if isinstance(raw_msg, list) else [raw_msg]
+        recorded = False
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+
+            channel = entry.get('channel') or data.get('channel')
+            sid = entry.get('sid') or data.get('sid')
+            if channel and sid is not None:
+                self.channel_sids[channel] = int(sid)
+                logger.info(f"Subscription confirmed: channel={channel}, sid={sid}")
+                recorded = True
+
+        return recorded
+    
+    async def _dispatch_callbacks(self, callbacks: List[Callable], data: Dict[str, Any]):
+        """Dispatch message to registered callbacks."""
+        for callback in callbacks:
+            try:
+                if asyncio.iscoroutinefunction(callback):
+                    await callback(data)
+                else:
+                    callback(data)
+            except Exception as e:
+                logger.error(f"Error in callback: {e}", exc_info=True)
+    
+    async def run(self):
+        """Connect and listen with auto-reconnect."""
+        while True:
+            try:
+                existing_orderbook_tickers = list(self.subscribed_tickers)
+                await self.connect()
+
+                if existing_orderbook_tickers:
+                    self.subscribed_tickers.clear()
+                    await self.subscribe_orderbook(existing_orderbook_tickers)
+
+                await self.listen()
+            
+            except Exception as e:
+                logger.error(f"WebSocket connection lost: {e}")
+                
+                if self.running:
+                    logger.info(f"Reconnecting in {self.reconnect_delay} seconds...")
+                    await asyncio.sleep(self.reconnect_delay)
+                else:
+                    break
+    
+    async def close(self):
+        """Close WebSocket connection."""
+        self.running = False
+        if self.websocket:
+            await self.websocket.close()
+            self.websocket = None
+            logger.info("Kalshi WebSocket connection closed")
+
+
+class KalshiOrderbookManager:
+    """
+    Manage local orderbook state from WebSocket updates.
+    
+    Kalshi's binary market model:
+    - Only bids are displayed (no asks)
+    - A bid for YES at price P automatically implies an ask for NO at (100 - P)
+    - YES price + NO price = $1.00 (100 cents)
+    
+    Orderbook updates:
+    1. Initial: orderbook_snapshot with full state
+    2. Incremental: orderbook_delta with changes only
+    
+    Local state maintained in sorted dictionaries for O(1) best bid/ask lookup.
+    """
+    
+    def __init__(self):
+        """Initialize orderbook manager with sorted dictionaries."""
+        # Orderbooks stored as: {ticker: {'yes': SortedDict, 'no': SortedDict}}
+        # SortedDict: {price: size} for O(log n) insert/delete, O(1) best bid/ask
+        self.orderbooks: Dict[str, Dict[str, Dict[int, int]]] = {}
+        self.snapshot_received: Dict[str, bool] = {}
+        self.last_update: Dict[str, float] = {}
+        self.last_seq: Dict[str, int] = {}
+        self.pending_resync: Dict[str, bool] = {}
+        self.sequence_gap_count = 0
+        self._resync_callback: Optional[Callable[[str], Any]] = None
+
+    def set_resync_callback(self, callback: Callable[[str], Any]):
+        """Register a callback used to request fresh snapshots after seq gaps."""
+        self._resync_callback = callback
+
+    @staticmethod
+    def _get_seq(data: Dict[str, Any]) -> Optional[int]:
+        """Extract a numeric Kalshi sequence id from a message."""
+        seq = data.get('seq')
+        if seq is None:
+            return None
+
+        try:
+            return int(seq)
+        except (TypeError, ValueError):
+            logger.warning(f"Invalid orderbook seq value: {seq!r}")
+            return None
+
+    def _request_resync(self, ticker: str):
+        """Mark a book unsafe and request a fresh snapshot once."""
+        self.snapshot_received[ticker] = False
+        self.pending_resync[ticker] = True
+        self.sequence_gap_count += 1
+
+        if not self._resync_callback:
+            logger.warning(f"No orderbook resync callback configured for {ticker}")
+            return
+
+        try:
+            result = self._resync_callback(ticker)
+            if asyncio.iscoroutine(result):
+                task = asyncio.create_task(result)
+                task.add_done_callback(self._log_resync_result)
+        except RuntimeError as e:
+            logger.error(f"Could not schedule orderbook resync for {ticker}: {e}")
+        except Exception as e:
+            logger.error(f"Orderbook resync callback failed for {ticker}: {e}", exc_info=True)
+
+    @staticmethod
+    def _log_resync_result(task: asyncio.Task):
+        """Log failures from async snapshot-resync requests."""
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error(f"Orderbook resync request failed: {e}", exc_info=True)
+
+    @staticmethod
+    def _get_ticker(data: Dict[str, Any]) -> Optional[str]:
+        """Extract ticker from an official orderbook message."""
+        msg = data.get('msg')
+        if not isinstance(msg, dict):
+            return None
+        return msg.get('market_ticker')
+
+    @staticmethod
+    def _price_to_cents(value: Any) -> Optional[int]:
+        """Convert Kalshi fixed-point dollar prices to cents."""
+        if value is None:
+            return None
+
+        try:
+            return int(round(float(value) * 100))
+        except (TypeError, ValueError):
+            logger.warning(f"Invalid orderbook price value: {value!r}")
+            return None
+
+    @staticmethod
+    def _size_to_contracts(value: Any) -> int:
+        """Convert Kalshi fixed-point contract sizes to whole contracts."""
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            logger.warning(f"Invalid orderbook size value: {value!r}")
+            return 0
+
+    @classmethod
+    def _parse_snapshot_levels(cls, payload: Dict[str, Any], side: str) -> Dict[int, int]:
+        """Parse official fixed-point snapshot levels."""
+        levels: Dict[int, int] = {}
+
+        fixed_point_key = f"{side}_dollars_fp"
+        dollar_key = f"{side}_dollars"
+
+        raw_levels = payload.get(fixed_point_key) or payload.get(dollar_key)
+        if raw_levels is None:
+            return levels
+
+        for level in raw_levels:
+            if not isinstance(level, (list, tuple)) or len(level) < 2:
+                continue
+            price = cls._price_to_cents(level[0])
+            size = cls._size_to_contracts(level[1])
+            if price is not None and size > 0:
+                levels[price] = size
+
+        return levels
+    
+    def handle_snapshot(self, data: Dict[str, Any]):
+        """
+        Handle initial orderbook_snapshot message.
+        
+        Args:
+            data: Orderbook snapshot with full state
+        """
+        payload = data.get('msg')
+        if not isinstance(payload, dict):
+            logger.warning("Snapshot missing msg payload")
+            return
+        ticker = self._get_ticker(data)
+        if not ticker:
+            logger.warning("Snapshot missing ticker")
+            return
+        
+        # Initialize orderbook with snapshot data
+        self.orderbooks[ticker] = {
+            'yes': {},  # {price: size}
+            'no': {}    # {price: size}
+        }
+        
+        # Parse YES bids
+        self.orderbooks[ticker]['yes'] = self._parse_snapshot_levels(payload, 'yes')
+        self.orderbooks[ticker]['no'] = self._parse_snapshot_levels(payload, 'no')
+        
+        self.snapshot_received[ticker] = True
+        self.last_update[ticker] = time.time()
+        seq = self._get_seq(data)
+        if seq is not None:
+            self.last_seq[ticker] = seq
+        else:
+            self.last_seq.pop(ticker, None)
+        self.pending_resync[ticker] = False
+        
+        logger.info(
+            f"Orderbook snapshot: {ticker} "
+            f"(YES: {len(self.orderbooks[ticker]['yes'])} levels, "
+            f"NO: {len(self.orderbooks[ticker]['no'])} levels)"
+        )
+    
+    def handle_delta(self, data: Dict[str, Any]):
+        """
+        Handle incremental orderbook_delta message.
+        
+        Args:
+            data: Orderbook delta with changes only
+        """
+        payload = data.get('msg')
+        if not isinstance(payload, dict):
+            logger.warning("Delta missing msg payload")
+            return
+        ticker = self._get_ticker(data)
+        if not ticker:
+            logger.warning("Delta missing ticker")
+            return
+        
+        # Wait for snapshot before processing deltas
+        if not self.snapshot_received.get(ticker, False):
+            logger.warning(f"Received delta before snapshot for {ticker}, ignoring")
+            return
+
+        seq = self._get_seq(data)
+        last_seq = self.last_seq.get(ticker)
+        if seq is not None and last_seq is not None and seq != last_seq + 1:
+            logger.warning(
+                f"Orderbook sequence gap for {ticker}: expected {last_seq + 1}, got {seq}. "
+                f"Discarding local book and requesting snapshot resync."
+            )
+            self._request_resync(ticker)
+            return
+        if seq is not None:
+            self.last_seq[ticker] = seq
+        
+        side = payload.get('side')
+        if side not in ('yes', 'no'):
+            logger.warning(f"Delta has invalid side for {ticker}: {side!r}")
+            return
+
+        price = self._price_to_cents(payload.get('price_dollars') or payload.get('price_dollars_fp'))
+        if price is None:
+            return
+
+        delta = self._size_to_contracts(payload.get('delta_fp'))
+        current_size = self.orderbooks[ticker][side].get(price, 0)
+        new_size = current_size + delta
+
+        if new_size <= 0:
+            self.orderbooks[ticker][side].pop(price, None)
+        else:
+            self.orderbooks[ticker][side][price] = new_size
+
+        self.last_update[ticker] = time.time()
+    
+    def update_orderbook(self, data: Dict[str, Any]):
+        """
+        Update local orderbook from WebSocket message.
+        Automatically detects snapshot vs delta.
+        
+        Args:
+            data: Orderbook message (snapshot or delta)
+        """
+        msg_type = data.get('type')
+        
+        if msg_type == 'orderbook_snapshot':
+            self.handle_snapshot(data)
+        elif msg_type == 'orderbook_delta':
+            self.handle_delta(data)
+        else:
+            logger.warning(f"Ignoring non-orderbook message type: {msg_type}")
+    
+    def get_orderbook(self, ticker: str) -> Optional[Dict[str, Any]]:
+        """
+        Get current orderbook for a ticker.
+        
+        Returns:
+            Orderbook dict with 'yes' and 'no' price levels
+        """
+        return self.orderbooks.get(ticker)
+    
+    def get_best_bid(self, ticker: str, side: str = 'yes') -> Optional[int]:
+        """
+        Get best bid price (highest price buyers willing to pay).
+        O(1) lookup from sorted dictionary.
+        
+        Args:
+            ticker: Market ticker
+            side: 'yes' or 'no'
+            
+        Returns:
+            Best bid price in cents, or None if no bids
+        """
+        orderbook = self.orderbooks.get(ticker)
+        if not orderbook or side not in orderbook:
+            return None
+        
+        levels = orderbook[side]
+        if not levels:
+            return None
+        
+        # Best bid = highest price
+        return max(levels.keys())
+    
+    def get_best_ask(self, ticker: str, side: str = 'yes') -> Optional[int]:
+        """
+        Get best ask price (lowest price sellers willing to accept).
+        
+        In Kalshi's binary market model:
+        - A YES bid at price P implies a NO ask at (100 - P)
+        - A NO bid at price P implies a YES ask at (100 - P)
+        
+        O(1) lookup from sorted dictionary.
+        
+        Args:
+            ticker: Market ticker
+            side: 'yes' or 'no'
+            
+        Returns:
+            Best ask price in cents, or None if no asks
+        """
+        orderbook = self.orderbooks.get(ticker)
+        if not orderbook:
+            return None
+        
+        # In binary markets: YES ask = 100 - NO bid
+        opposite_side = 'no' if side == 'yes' else 'yes'
+        opposite_levels = orderbook.get(opposite_side, {})
+        
+        if not opposite_levels:
+            return None
+        
+        # Best ask for YES = 100 - best bid for NO
+        best_opposite_bid = max(opposite_levels.keys())
+        return 100 - best_opposite_bid
+    
+    def get_best_bid_ask(self, ticker: str, side: str = 'yes') -> tuple[Optional[int], Optional[int]]:
+        """
+        Get best bid and ask prices.
+        Zero network round-trips - instant O(1) lookup from local state.
+        
+        Args:
+            ticker: Market ticker
+            side: 'yes' or 'no'
+            
+        Returns:
+            Tuple of (best_bid, best_ask) in cents
+        """
+        best_bid = self.get_best_bid(ticker, side)
+        best_ask = self.get_best_ask(ticker, side)
+        
+        return best_bid, best_ask
+    
+    def get_spread(self, ticker: str, side: str = 'yes') -> Optional[int]:
+        """
+        Get bid-ask spread.
+        
+        Args:
+            ticker: Market ticker
+            side: 'yes' or 'no'
+            
+        Returns:
+            Spread in cents, or None if incomplete orderbook
+        """
+        best_bid, best_ask = self.get_best_bid_ask(ticker, side)
+        
+        if best_bid is None or best_ask is None:
+            return None
+        
+        return best_ask - best_bid
+    
+    def get_depth(self, ticker: str, side: str = 'yes', price: Optional[int] = None) -> int:
+        """
+        Get orderbook depth (total size) at a price level or entire side.
+        
+        Args:
+            ticker: Market ticker
+            side: 'yes' or 'no'
+            price: Specific price level (None = total depth)
+            
+        Returns:
+            Total size in contracts
+        """
+        orderbook = self.orderbooks.get(ticker)
+        if not orderbook or side not in orderbook:
+            return 0
+        
+        levels = orderbook[side]
+        
+        if price is not None:
+            # Depth at specific price
+            return levels.get(price, 0)
+        else:
+            # Total depth across all levels
+            return sum(levels.values())
+    
+    def is_ready(self, ticker: str) -> bool:
+        """
+        Check if orderbook has received initial snapshot.
+        
+        Args:
+            ticker: Market ticker
+            
+        Returns:
+            True if snapshot received and orderbook is ready
+        """
+        return self.snapshot_received.get(ticker, False) and not self.pending_resync.get(ticker, False)
+    
+    def is_stale(self, ticker: str, max_age_seconds: float = 5.0) -> bool:
+        """
+        Check if orderbook data is stale.
+        
+        Args:
+            ticker: Market ticker
+            max_age_seconds: Maximum age in seconds before considering stale
+            
+        Returns:
+            True if orderbook is stale or not found
+        """
+        if not self.is_ready(ticker):
+            return True
+
+        if ticker not in self.last_update:
+            return True
+        
+        age = time.time() - self.last_update[ticker]
+        return age > max_age_seconds
+    
+    def get_age_seconds(self, ticker: str) -> Optional[float]:
+        """
+        Get age of orderbook data in seconds.
+        
+        Args:
+            ticker: Market ticker
+            
+        Returns:
+            Age in seconds or None if not found
+        """
+        if ticker not in self.last_update:
+            return None
+        
+        return time.time() - self.last_update[ticker]
+    
+    def get_orderbook_snapshot(self, ticker: str) -> Optional[Dict[str, Any]]:
+        """
+        Get orderbook snapshot in REST API format for liquidity checks.
+        
+        Converts internal {price: size} format to REST API format:
+        {'yes': [{'price': int, 'type': 'bid', 'size': int}, ...],
+         'no': [{'price': int, 'type': 'bid', 'size': int}, ...]}
+        
+        In Kalshi's binary market model:
+        - Only bids are displayed (no asks in raw data)
+        - A YES bid at price P implies a NO ask at (100 - P)
+        - A NO bid at price P implies a YES ask at (100 - P)
+        
+        Args:
+            ticker: Market ticker
+            
+        Returns:
+            Orderbook dict in REST API format, or None if not ready
+        """
+        if not self.is_ready(ticker):
+            return None
+        
+        orderbook = self.orderbooks.get(ticker)
+        if not orderbook:
+            return None
+        
+        yes_levels = []
+        no_levels = []
+        
+        # YES side - all entries are bids
+        for price, size in orderbook['yes'].items():
+            yes_levels.append({
+                'price': price,
+                'type': 'bid',
+                'size': size
+            })
+        
+        # NO side - all entries are bids
+        for price, size in orderbook['no'].items():
+            no_levels.append({
+                'price': price,
+                'type': 'bid',
+                'size': size
+            })
+        
+        # Add implied asks (YES ask = 100 - NO bid, NO ask = 100 - YES bid)
+        # This matches the REST API format where both bids and asks are shown
+        for price, size in orderbook['no'].items():
+            # NO bid at P implies YES ask at (100 - P)
+            yes_levels.append({
+                'price': 100 - price,
+                'type': 'ask',
+                'size': size
+            })
+        
+        for price, size in orderbook['yes'].items():
+            # YES bid at P implies NO ask at (100 - P)
+            no_levels.append({
+                'price': 100 - price,
+                'type': 'ask',
+                'size': size
+            })
+        
+        return {
+            'yes': yes_levels,
+            'no': no_levels
+        }
+        
+        return time.time() - self.last_update[ticker]
+    
+    def get_stats(self, ticker: str) -> Dict[str, Any]:
+        """
+        Get orderbook statistics.
+        
+        Args:
+            ticker: Market ticker
+            
+        Returns:
+            Dict with orderbook stats
+        """
+        orderbook = self.orderbooks.get(ticker)
+        if not orderbook:
+            return {'error': 'Orderbook not found'}
+        
+        yes_bid, yes_ask = self.get_best_bid_ask(ticker, 'yes')
+        no_bid, no_ask = self.get_best_bid_ask(ticker, 'no')
+        
+        return {
+            'ticker': ticker,
+            'ready': self.is_ready(ticker),
+            'last_update': self.last_update.get(ticker),
+            'last_seq': self.last_seq.get(ticker),
+            'pending_resync': self.pending_resync.get(ticker, False),
+            'sequence_gap_count': self.sequence_gap_count,
+            'age_seconds': self.get_age_seconds(ticker),
+            'is_stale': self.is_stale(ticker),
+            'yes': {
+                'levels': len(orderbook['yes']),
+                'best_bid': yes_bid,
+                'best_ask': yes_ask,
+                'spread': self.get_spread(ticker, 'yes'),
+                'depth': self.get_depth(ticker, 'yes')
+            },
+            'no': {
+                'levels': len(orderbook['no']),
+                'best_bid': no_bid,
+                'best_ask': no_ask,
+                'spread': self.get_spread(ticker, 'no'),
+                'depth': self.get_depth(ticker, 'no')
+            }
+        }

@@ -1,0 +1,254 @@
+"""Centralized automatic shutdown guards for live trading."""
+
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Deque, Dict, Iterable, Optional
+
+
+@dataclass
+class KillSwitchTrip:
+    """Reason a kill switch tripped."""
+
+    reason: str
+    details: str
+
+
+@dataclass
+class KillSwitchConfig:
+    """Runtime kill switch thresholds."""
+
+    enabled: bool = True
+    max_daily_loss: float = 500.0
+    window_seconds: float = 300.0
+    max_unmapped_events: int = 50
+    max_api_errors: int = 10
+    max_orderbook_stale_rate: float = 0.25
+    min_orderbook_stale_samples: int = 20
+    max_latency_ms: float = 1000.0
+    min_latency_samples: int = 10
+    disconnect_grace_seconds: float = 15.0
+    max_pinnodds_message_age_seconds: float = 15.0
+    position_exit_grace_seconds: float = 2.0
+    fill_mismatch_enabled: bool = True
+
+
+class KillSwitchManager:
+    """Track bot health signals and decide when live trading must stop."""
+
+    def __init__(self, config: KillSwitchConfig):
+        self.config = config
+        self._unmapped_events: Deque[float] = deque()
+        self._api_errors: Deque[float] = deque()
+        self._orderbook_checks: Deque[tuple[float, bool]] = deque()
+        self._latencies: Deque[tuple[float, float]] = deque()
+        self._disconnect_since: Dict[str, Optional[float]] = {
+            "pinnodds": None,
+            "kalshi": None,
+        }
+        self.fill_mismatch_count = 0
+        self.tripped: Optional[KillSwitchTrip] = None
+
+    def record_unmapped_event(self, now: Optional[float] = None) -> None:
+        self._unmapped_events.append(now or time.time())
+
+    def record_api_error(self, now: Optional[float] = None) -> None:
+        self._api_errors.append(now or time.time())
+
+    def record_orderbook_check(self, stale: bool, now: Optional[float] = None) -> None:
+        self._orderbook_checks.append((now or time.time(), stale))
+
+    def record_latency(self, latency_ms: float, now: Optional[float] = None) -> None:
+        self._latencies.append((now or time.time(), float(latency_ms)))
+
+    def record_fill_mismatch(self) -> None:
+        self.fill_mismatch_count += 1
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.config.window_seconds
+        while self._unmapped_events and self._unmapped_events[0] < cutoff:
+            self._unmapped_events.popleft()
+        while self._api_errors and self._api_errors[0] < cutoff:
+            self._api_errors.popleft()
+        while self._orderbook_checks and self._orderbook_checks[0][0] < cutoff:
+            self._orderbook_checks.popleft()
+        while self._latencies and self._latencies[0][0] < cutoff:
+            self._latencies.popleft()
+
+    @staticmethod
+    def _is_connected(value: Any) -> bool:
+        return bool(value)
+
+    def _check_disconnect(
+        self,
+        name: str,
+        connected: bool,
+        now: float,
+    ) -> Optional[KillSwitchTrip]:
+        if connected:
+            self._disconnect_since[name] = None
+            return None
+
+        if self._disconnect_since[name] is None:
+            self._disconnect_since[name] = now
+
+        age = now - (self._disconnect_since[name] or now)
+        if age >= self.config.disconnect_grace_seconds:
+            return KillSwitchTrip(
+                f"{name}_disconnected",
+                f"{name} disconnected for {age:.1f}s "
+                f"(threshold {self.config.disconnect_grace_seconds:.1f}s)",
+            )
+        return None
+
+    def _check_stale_feed(
+        self,
+        name: str,
+        connected: bool,
+        last_message_at: Optional[float],
+        max_age_seconds: float,
+        now: float,
+    ) -> Optional[KillSwitchTrip]:
+        if not connected or last_message_at is None:
+            return None
+
+        age = now - last_message_at
+        if age >= max_age_seconds:
+            return KillSwitchTrip(
+                f"{name}_stale",
+                f"{name} last message age {age:.1f}s breached "
+                f"{max_age_seconds:.1f}s",
+            )
+        return None
+
+    def _check_unmanaged_positions(
+        self,
+        positions: Iterable[Dict[str, Any]],
+        exit_managed_tickers: set[str],
+        pending_exit_tickers: set[str],
+        now: float,
+    ) -> Optional[KillSwitchTrip]:
+        unmanaged = []
+        for position in positions:
+            ticker = position.get("ticker")
+            if not ticker:
+                continue
+            position_key = f"{ticker}:{position.get('side')}" if position.get("side") else ticker
+            if (
+                position_key in exit_managed_tickers or
+                position_key in pending_exit_tickers or
+                ticker in exit_managed_tickers or
+                ticker in pending_exit_tickers
+            ):
+                continue
+
+            entry_time = position.get("entry_time")
+            if hasattr(entry_time, "timestamp"):
+                age = now - entry_time.timestamp()
+            else:
+                age = self.config.position_exit_grace_seconds
+
+            if age >= self.config.position_exit_grace_seconds:
+                unmanaged.append(ticker)
+
+        if unmanaged:
+            return KillSwitchTrip(
+                "position_not_exit_managed",
+                "Open position(s) without exit monitoring: " + ", ".join(sorted(unmanaged)),
+            )
+        return None
+
+    def evaluate(self, state: Dict[str, Any], now: Optional[float] = None) -> Optional[KillSwitchTrip]:
+        """Return the first tripped kill switch, if any."""
+        if not self.config.enabled:
+            return None
+
+        now = now or time.time()
+        self._prune(now)
+
+        daily_pnl = float(state.get("daily_pnl") or 0.0)
+        if daily_pnl <= -abs(self.config.max_daily_loss):
+            self.tripped = KillSwitchTrip(
+                "daily_loss_exceeded",
+                f"Daily P&L ${daily_pnl:.2f} breached max loss ${self.config.max_daily_loss:.2f}",
+            )
+            return self.tripped
+
+        if len(self._unmapped_events) >= self.config.max_unmapped_events:
+            self.tripped = KillSwitchTrip(
+                "too_many_unmapped_events",
+                f"{len(self._unmapped_events)} unmapped events in "
+                f"{self.config.window_seconds:.0f}s",
+            )
+            return self.tripped
+
+        if len(self._api_errors) >= self.config.max_api_errors:
+            self.tripped = KillSwitchTrip(
+                "too_many_api_errors",
+                f"{len(self._api_errors)} API errors in {self.config.window_seconds:.0f}s",
+            )
+            return self.tripped
+
+        if len(self._orderbook_checks) >= self.config.min_orderbook_stale_samples:
+            stale_count = sum(1 for _, stale in self._orderbook_checks if stale)
+            stale_rate = stale_count / len(self._orderbook_checks)
+            if stale_rate >= self.config.max_orderbook_stale_rate:
+                self.tripped = KillSwitchTrip(
+                    "stale_orderbook_rate_high",
+                    f"Orderbook stale rate {stale_rate:.1%} "
+                    f"({stale_count}/{len(self._orderbook_checks)}) breached "
+                    f"{self.config.max_orderbook_stale_rate:.1%}",
+                )
+                return self.tripped
+
+        if len(self._latencies) >= self.config.min_latency_samples:
+            latencies = sorted(latency for _, latency in self._latencies)
+            p95_index = min(len(latencies) - 1, int(len(latencies) * 0.95))
+            p95 = latencies[p95_index]
+            if p95 >= self.config.max_latency_ms:
+                self.tripped = KillSwitchTrip(
+                    "latency_above_threshold",
+                    f"Pipeline p95 latency {p95:.1f}ms breached "
+                    f"{self.config.max_latency_ms:.1f}ms",
+                )
+                return self.tripped
+
+        if self.config.fill_mismatch_enabled and self.fill_mismatch_count > 0:
+            self.tripped = KillSwitchTrip(
+                "fill_mismatch_detected",
+                f"{self.fill_mismatch_count} fill direction/metadata mismatch event(s)",
+            )
+            return self.tripped
+
+        pinnodds_stale = self._check_stale_feed(
+            "pinnodds",
+            self._is_connected(state.get("pinnodds_connected")),
+            state.get("pinnodds_last_message_at"),
+            self.config.max_pinnodds_message_age_seconds,
+            now,
+        )
+        if pinnodds_stale:
+            self.tripped = pinnodds_stale
+            return pinnodds_stale
+
+        for name in ("pinnodds", "kalshi"):
+            trip = self._check_disconnect(
+                name,
+                self._is_connected(state.get(f"{name}_connected")),
+                now,
+            )
+            if trip:
+                self.tripped = trip
+                return trip
+
+        trip = self._check_unmanaged_positions(
+            state.get("positions") or [],
+            set(state.get("exit_managed_tickers") or set()),
+            set(state.get("pending_exit_tickers") or set()),
+            now,
+        )
+        if trip:
+            self.tripped = trip
+            return trip
+
+        return None

@@ -8,7 +8,6 @@ from typing import Dict, Any
 from config import Config
 from src.kalshi.async_client import KalshiAsyncClient
 from src.kalshi.websocket import KalshiOrderbookManager
-from src.pinnacle.rest import PinnoddsRESTPoller
 from src.pinnacle.sse import PinnoddsSSEClient
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
 from src.strategy.edge_calculator import EdgeCalculator
@@ -58,35 +57,14 @@ class LatencyBot:
             orderbook_manager=self.orderbook_manager
         )
         
-        self.pinnodds_transport = Config.PINNODDS_TRANSPORT
-        if self.pinnodds_transport == "rest":
-            logger.info("Pinnodds REST polling feed enabled")
-            self.pinnodds_feed = PinnoddsRESTPoller(
-                base_url=Config.PINNODDS_REST_BASE_URL,
-                api_key=Config.PINNODDS_API_KEY,
-                mode=Config.PINNODDS_REST_MODE,
-                poll_seconds=Config.PINNODDS_REST_POLL_SECONDS,
-                daily_request_budget=Config.PINNODDS_REST_DAILY_REQUEST_BUDGET,
-                drops_mode=Config.PINNODDS_REST_DROPS_MODE,
-                min_drop_pct=Config.PINNODDS_REST_MIN_DROP_PCT,
-                max_age_seconds=Config.PINNODDS_REST_MAX_AGE_SECONDS,
-                markets=Config.PINNODDS_REST_MARKETS,
-                periods=Config.PINNODDS_REST_PERIODS,
-                limit=Config.PINNODDS_REST_LIMIT,
-                use_since=Config.PINNODDS_REST_USE_SINCE,
-                budget_state_path=Config.PINNODDS_REST_BUDGET_STATE_FILE,
-                max_concurrent_tasks=Config.PINNODDS_MAX_CONCURRENT_TASKS,
-                max_concurrent_callbacks=Config.PINNODDS_MAX_CONCURRENT_CALLBACKS,
-                drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS
-            )
-        else:
-            self.pinnodds_feed = PinnoddsSSEClient(
-                sse_url=Config.PINNODDS_SSE_URL,
-                api_key=Config.PINNODDS_API_KEY,
-                max_concurrent_tasks=Config.PINNODDS_MAX_CONCURRENT_TASKS,
-                max_concurrent_callbacks=Config.PINNODDS_MAX_CONCURRENT_CALLBACKS,
-                drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS
-            )
+        logger.info("Pinnodds SSE feed enabled")
+        self.pinnodds_feed = PinnoddsSSEClient(
+            sse_url=Config.PINNODDS_SSE_URL,
+            api_key=Config.PINNODDS_API_KEY,
+            max_concurrent_tasks=Config.PINNODDS_MAX_CONCURRENT_TASKS,
+            max_concurrent_callbacks=Config.PINNODDS_MAX_CONCURRENT_CALLBACKS,
+            drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS
+        )
         
         # Initialize market mapping pipeline (Stages 1-5)
         mapping_config = PipelineConfig(
@@ -221,6 +199,19 @@ class LatencyBot:
         self._unmapped_event_count = 0
         self._staleness_rejection_count = 0
         self._orderbook_staleness_rejection_count = 0
+
+    @staticmethod
+    def _unmapped_event_key(odds_data: Dict[str, Any]) -> str:
+        """Build a stable key so repeated misses for one Pinnodds event count once."""
+        provider_event_id = odds_data.get("id") or odds_data.get("event_id")
+        if provider_event_id:
+            return f"pinnodds:{provider_event_id}"
+
+        sport_id = odds_data.get("sport_id", "unknown")
+        home = str(odds_data.get("home", "unknown")).strip().casefold()
+        away = str(odds_data.get("away", "unknown")).strip().casefold()
+        starts = odds_data.get("starts", "unknown")
+        return f"pinnodds:{sport_id}:{home}:{away}:{starts}"
     
     def _on_circuit_open(self):
         """Callback when circuit breaker opens."""
@@ -313,6 +304,7 @@ class LatencyBot:
             event_id = odds_data.get('id')
             home_team = odds_data.get('home')
             away_team = odds_data.get('away')
+            unmapped_event_key = self._unmapped_event_key(odds_data)
             
             logger.debug(f"Received odds update: {home_team} vs {away_team}")
             
@@ -334,7 +326,7 @@ class LatencyBot:
                 )
                 # Track dropped events
                 self._unmapped_event_count += 1
-                self.kill_switch.record_unmapped_event()
+                self.kill_switch.record_unmapped_event(event_key=unmapped_event_key)
                 return
             
             # Calculate pipeline latency
@@ -344,7 +336,7 @@ class LatencyBot:
             if not assignment:
                 # Track unmapped event
                 self._unmapped_event_count += 1
-                self.kill_switch.record_unmapped_event()
+                self.kill_switch.record_unmapped_event(event_key=unmapped_event_key)
                 
                 # Log unmapped event as warning
                 logger.warning(
@@ -863,12 +855,10 @@ class LatencyBot:
                 
                 # Get Pinnodds feed stats
                 feed_stats = self.pinnodds_feed.get_stats()
-                transport_label = self.pinnodds_transport.upper()
-                
                 # Only log if there's activity or circuit is open
                 if feed_stats['total_events'] > 0:
                     logger.info(
-                        f"Pinnodds {transport_label} Stats: {feed_stats['active_tasks']} active tasks "
+                        f"Pinnodds SSE Stats: {feed_stats['active_tasks']} active tasks "
                         f"({feed_stats['utilization']}% utilization), "
                         f"Semaphore: {feed_stats['semaphore_in_use']}/{feed_stats['semaphore_limit']} "
                         f"({feed_stats['semaphore_utilization']}% in use), "
@@ -1023,7 +1013,7 @@ class LatencyBot:
             # Start Pinnodds odds feed
             sports_to_monitor = Config.SPORTS_TO_MONITOR
             logger.info(
-                f"Monitoring sports via Pinnodds {self.pinnodds_transport.upper()}: "
+                f"Monitoring sports via Pinnodds SSE: "
                 f"{sports_to_monitor}"
             )
             
@@ -1153,8 +1143,7 @@ class LatencyBot:
             logger.info(f"Reason: {self.kill_switch_trip.reason}")
             logger.info(f"Details: {self.kill_switch_trip.details}")
             logger.info("=" * 60)
-        transport_label = self.pinnodds_transport.upper()
-        logger.info(f"PINNODDS {transport_label} CIRCUIT BREAKER STATISTICS")
+        logger.info("PINNODDS SSE CIRCUIT BREAKER STATISTICS")
         logger.info("=" * 60)
         feed_stats = self.pinnodds_feed.get_stats()
         logger.info(f"Total Events Received: {feed_stats['total_events']}")
@@ -1162,16 +1151,8 @@ class LatencyBot:
         logger.info(f"Peak Active Tasks: {feed_stats['active_tasks']}")
         logger.info(f"Max Concurrent Tasks: {feed_stats['max_concurrent_tasks']}")
         logger.info(f"Circuit Opened: {'Yes' if feed_stats['dropped_events'] > 0 else 'No'}")
-        if self.pinnodds_transport == "rest":
-            logger.info(
-                "REST Requests: "
-                f"{feed_stats.get('requests_made', 0)}/"
-                f"{feed_stats.get('daily_request_budget', 0)}"
-            )
-            logger.info(f"REST Payloads: {feed_stats.get('payloads', 0)}")
-            logger.info(f"REST Rate Limits: {feed_stats.get('rate_limits', 0)}")
         logger.info("=" * 60)
-        logger.info(f"PINNODDS {transport_label} SEMAPHORE STATISTICS")
+        logger.info("PINNODDS SSE SEMAPHORE STATISTICS")
         logger.info("=" * 60)
         logger.info(f"Semaphore Limit: {feed_stats['semaphore_limit']}")
         logger.info(f"Peak Semaphore Usage: {feed_stats['semaphore_in_use']}/{feed_stats['semaphore_limit']} ({feed_stats['semaphore_utilization']}%)")

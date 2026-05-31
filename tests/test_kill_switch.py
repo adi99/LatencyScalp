@@ -1,4 +1,8 @@
+import ast
+from pathlib import Path
 from datetime import datetime, timedelta
+
+import pytest
 
 from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager
 
@@ -31,6 +35,79 @@ def test_unmapped_events_trip_inside_window():
     }, now=120)
 
     assert trip.reason == "too_many_unmapped_events"
+
+
+def test_repeated_unmapped_event_counts_once_inside_window():
+    manager = KillSwitchManager(
+        KillSwitchConfig(max_unmapped_events=3, window_seconds=60)
+    )
+    warriors_grizzlies_key = "pinnodds:12345"
+
+    for now in [100, 101, 102, 103]:
+        manager.record_unmapped_event(
+            now=now,
+            event_key=warriors_grizzlies_key,
+        )
+
+    manager.record_unmapped_event(now=104, event_key="pinnodds:test")
+
+    trip = manager.evaluate({
+        "daily_pnl": 0,
+        "pinnodds_connected": True,
+        "kalshi_connected": True,
+        "positions": [],
+    }, now=105)
+
+    assert trip is None
+
+
+def test_record_unmapped_event_requires_keyword_arguments():
+    manager = KillSwitchManager(KillSwitchConfig())
+
+    with pytest.raises(TypeError):
+        manager.record_unmapped_event("pinnodds:12345")
+
+
+def test_main_records_unmapped_event_key_by_keyword():
+    main_path = Path(__file__).resolve().parents[1] / "main.py"
+    tree = ast.parse(main_path.read_text(encoding="utf-8"))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "record_unmapped_event"
+    ]
+
+    assert calls
+    for call in calls:
+        assert call.args == []
+        assert any(keyword.arg == "event_key" for keyword in call.keywords)
+
+
+def test_distinct_unmapped_events_still_trip_inside_window():
+    manager = KillSwitchManager(
+        KillSwitchConfig(max_unmapped_events=3, window_seconds=60)
+    )
+    warriors_grizzlies_key = "pinnodds:12345"
+
+    for now in [100, 101, 102, 103]:
+        manager.record_unmapped_event(
+            now=now,
+            event_key=warriors_grizzlies_key,
+        )
+    manager.record_unmapped_event(now=104, event_key="pinnodds:test")
+    manager.record_unmapped_event(now=105, event_key="pinnodds:67890")
+
+    trip = manager.evaluate({
+        "daily_pnl": 0,
+        "pinnodds_connected": True,
+        "kalshi_connected": True,
+        "positions": [],
+    }, now=106)
+
+    assert trip.reason == "too_many_unmapped_events"
+    assert "3 unique unmapped events" in trip.details
 
 
 def test_stale_orderbook_rate_trips_after_minimum_samples():

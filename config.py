@@ -15,16 +15,6 @@ def _derive_kalshi_ws_url(rest_url: str) -> str:
     return "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
 
 
-def _optional_int_env(name: str):
-    value = os.getenv(name, "").strip()
-    if not value:
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return value
-
-
 class Config:
     """Application configuration."""
     
@@ -39,25 +29,9 @@ class Config:
     
     # Pinnodds API
     PINNODDS_API_KEY = os.getenv("PINNODDS_API_KEY")
-    PINNODDS_TRANSPORT = os.getenv("PINNODDS_TRANSPORT", "rest").strip().lower()
     PINNODDS_SSE_URL = os.getenv("PINNODDS_SSE_URL", "https://pinnodds.com/odds-drop-prematch")
-    PINNODDS_REST_BASE_URL = os.getenv("PINNODDS_REST_BASE_URL", "https://pinnodds.com").rstrip("/")
-    PINNODDS_REST_MODE = os.getenv("PINNODDS_REST_MODE", "drops").strip().lower()
-    PINNODDS_REST_DROPS_MODE = os.getenv("PINNODDS_REST_DROPS_MODE", "live").strip().lower()
-    PINNODDS_REST_POLL_SECONDS = float(os.getenv("PINNODDS_REST_POLL_SECONDS", "900"))
-    PINNODDS_REST_DAILY_REQUEST_BUDGET = int(os.getenv("PINNODDS_REST_DAILY_REQUEST_BUDGET", "100"))
-    PINNODDS_REST_MIN_DROP_PCT = float(os.getenv("PINNODDS_REST_MIN_DROP_PCT", "2"))
-    PINNODDS_REST_MAX_AGE_SECONDS = int(os.getenv("PINNODDS_REST_MAX_AGE_SECONDS", "900"))
-    PINNODDS_REST_MARKETS = os.getenv("PINNODDS_REST_MARKETS", "moneyline").strip()
-    PINNODDS_REST_PERIODS = os.getenv("PINNODDS_REST_PERIODS", "0").strip()
-    PINNODDS_REST_LIMIT = _optional_int_env("PINNODDS_REST_LIMIT")
-    PINNODDS_REST_USE_SINCE = os.getenv("PINNODDS_REST_USE_SINCE", "true").lower() == "true"
     PINNODDS_DROP_BOOK_COHERENCE_SECONDS = float(
         os.getenv("PINNODDS_DROP_BOOK_COHERENCE_SECONDS", "10")
-    )
-    PINNODDS_REST_BUDGET_STATE_FILE = os.getenv(
-        "PINNODDS_REST_BUDGET_STATE_FILE",
-        "./logs/pinnodds_rest_budget.json"
     )
     
     # Pinnodds feed circuit breaker
@@ -226,63 +200,10 @@ class Config:
         if not cls.PINNODDS_API_KEY:
             errors.append("PINNODDS_API_KEY is required")
 
-        if cls.PINNODDS_TRANSPORT not in ("sse", "rest"):
-            errors.append(
-                "PINNODDS_TRANSPORT must be either 'sse' or 'rest', "
-                f"got {cls.PINNODDS_TRANSPORT}"
-            )
-
-        if cls.PINNODDS_REST_MODE not in ("drops", "live", "prematch"):
-            errors.append(
-                "PINNODDS_REST_MODE must be one of drops, live, prematch, "
-                f"got {cls.PINNODDS_REST_MODE}"
-            )
-
-        if cls.PINNODDS_REST_DROPS_MODE not in ("live", "prematch"):
-            errors.append(
-                "PINNODDS_REST_DROPS_MODE must be either live or prematch, "
-                f"got {cls.PINNODDS_REST_DROPS_MODE}"
-            )
-
-        if cls.PINNODDS_REST_POLL_SECONDS <= 0:
-            errors.append(
-                "PINNODDS_REST_POLL_SECONDS must be positive, "
-                f"got {cls.PINNODDS_REST_POLL_SECONDS}"
-            )
-
-        if cls.PINNODDS_REST_DAILY_REQUEST_BUDGET <= 0:
-            errors.append(
-                "PINNODDS_REST_DAILY_REQUEST_BUDGET must be positive, "
-                f"got {cls.PINNODDS_REST_DAILY_REQUEST_BUDGET}"
-            )
-
-        if cls.PINNODDS_REST_MIN_DROP_PCT < 0:
-            errors.append(
-                "PINNODDS_REST_MIN_DROP_PCT must be non-negative, "
-                f"got {cls.PINNODDS_REST_MIN_DROP_PCT}"
-            )
-
-        if cls.PINNODDS_REST_MAX_AGE_SECONDS <= 0:
-            errors.append(
-                "PINNODDS_REST_MAX_AGE_SECONDS must be positive, "
-                f"got {cls.PINNODDS_REST_MAX_AGE_SECONDS}"
-            )
-
         if cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS <= 0:
             errors.append(
                 "PINNODDS_DROP_BOOK_COHERENCE_SECONDS must be positive, "
                 f"got {cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS}"
-            )
-
-        if isinstance(cls.PINNODDS_REST_LIMIT, str):
-            errors.append(
-                "PINNODDS_REST_LIMIT must be an integer when set, "
-                f"got {cls.PINNODDS_REST_LIMIT}"
-            )
-        elif cls.PINNODDS_REST_LIMIT is not None and cls.PINNODDS_REST_LIMIT <= 0:
-            errors.append(
-                "PINNODDS_REST_LIMIT must be positive when set, "
-                f"got {cls.PINNODDS_REST_LIMIT}"
             )
 
         # Trading parameters (probabilities and percentages: 0-1)
@@ -534,30 +455,14 @@ class Config:
         print(f"Kalshi Base URL: {cls.KALSHI_BASE_URL}")
         print(f"Kalshi WebSocket URL: {cls.KALSHI_WS_URL}")
         print(f"Pinnodds API Key: {cls.PINNODDS_API_KEY[:8]}..." if cls.PINNODDS_API_KEY else "Not set")
-        print(f"Pinnodds Transport: {cls.PINNODDS_TRANSPORT}")
-        if cls.PINNODDS_TRANSPORT == "rest":
-            print(f"Pinnodds REST Base URL: {cls.PINNODDS_REST_BASE_URL}")
-            print(f"Pinnodds REST Mode: {cls.PINNODDS_REST_MODE}")
-            print(f"Pinnodds REST Poll Seconds: {cls.PINNODDS_REST_POLL_SECONDS}")
-            print(f"Pinnodds REST Request Budget: {cls.PINNODDS_REST_DAILY_REQUEST_BUDGET}")
-            print(f"Pinnodds REST Markets: {cls.PINNODDS_REST_MARKETS}")
-            print(f"Pinnodds REST Use Since: {cls.PINNODDS_REST_USE_SINCE}")
-        else:
-            print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")
+        print("Pinnodds Transport: SSE")
+        print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")
         print(f"Min Edge Threshold: {cls.MIN_EDGE_THRESHOLD * 100}%")
         print(f"Max Position Size: {cls.MAX_POSITION_SIZE} contracts")
         print(f"Max Total Exposure: ${cls.MAX_TOTAL_EXPOSURE}")
         print(f"Sports Monitored: {', '.join(cls.SPORTS_TO_MONITOR)}")
         print(f"Trading Mode: {'DRY RUN (Testing Only)' if cls.DRY_RUN else 'LIVE TRADING (Real Money)'}")
         print("=" * 60)
-
-
-# Backward-compatible module-level aliases used by older manual scripts.
-KALSHI_API_BASE = Config.KALSHI_BASE_URL
-KALSHI_KEY_ID = Config.KALSHI_API_KEY_ID
-KALSHI_PRIVATE_KEY_PATH = Config.KALSHI_PRIVATE_KEY_PATH
-KALSHI_WS_URL = Config.KALSHI_WS_URL
-
 
 if __name__ == "__main__":
     # Validate and print config

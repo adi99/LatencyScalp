@@ -45,7 +45,6 @@ Keepalive:
 """
 
 import asyncio
-import inspect
 import json
 import time
 from typing import Callable, Optional, Dict, Any, List
@@ -132,23 +131,6 @@ class KalshiWebSocket:
         """Register callback for balance updates."""
         self.balance_callbacks.append(callback)
 
-    @staticmethod
-    def _headers_connect_kwarg(connect_func: Optional[Callable] = None) -> str:
-        """
-        Return the header kwarg supported by the installed websockets package.
-
-        websockets 12 used ``extra_headers`` while newer releases use
-        ``additional_headers``. requirements.txt allows a broad version range,
-        so choose at runtime instead of pinning the code to one API generation.
-        """
-        connect_func = connect_func or websockets.connect
-        parameters = inspect.signature(connect_func).parameters
-        if "additional_headers" in parameters:
-            return "additional_headers"
-        if "extra_headers" in parameters:
-            return "extra_headers"
-        return "additional_headers"
-    
     async def connect(self):
         """Establish WebSocket connection with authentication."""
         try:
@@ -161,8 +143,8 @@ class KalshiWebSocket:
                 "ping_interval": 20,  # Send ping every 20 seconds
                 "ping_timeout": 10,   # Wait 10 seconds for pong response
                 "max_size": 10 * 1024 * 1024,  # 10MB max message size
+                "additional_headers": auth_headers,
             }
-            connect_kwargs[self._headers_connect_kwarg()] = auth_headers
 
             self.websocket = await websockets.connect(
                 self.ws_url,

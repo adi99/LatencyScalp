@@ -38,7 +38,9 @@ class KillSwitchManager:
 
     def __init__(self, config: KillSwitchConfig):
         self.config = config
-        self._unmapped_events: Deque[float] = deque()
+        self._unmapped_events: Deque[tuple[float, str]] = deque()
+        self._unmapped_event_times: Dict[str, float] = {}
+        self._unmapped_event_sequence = 0
         self._api_errors: Deque[float] = deque()
         self._orderbook_checks: Deque[tuple[float, bool]] = deque()
         self._latencies: Deque[tuple[float, float]] = deque()
@@ -49,8 +51,22 @@ class KillSwitchManager:
         self.fill_mismatch_count = 0
         self.tripped: Optional[KillSwitchTrip] = None
 
-    def record_unmapped_event(self, now: Optional[float] = None) -> None:
-        self._unmapped_events.append(now or time.time())
+    def record_unmapped_event(
+        self,
+        *,
+        now: Optional[float] = None,
+        event_key: Optional[Any] = None,
+    ) -> None:
+        timestamp = now if now is not None else time.time()
+
+        if event_key is None:
+            event_key = f"unkeyed:{self._unmapped_event_sequence}"
+            self._unmapped_event_sequence += 1
+        else:
+            event_key = str(event_key)
+
+        self._unmapped_events.append((timestamp, event_key))
+        self._unmapped_event_times[event_key] = timestamp
 
     def record_api_error(self, now: Optional[float] = None) -> None:
         self._api_errors.append(now or time.time())
@@ -66,8 +82,22 @@ class KillSwitchManager:
 
     def _prune(self, now: float) -> None:
         cutoff = now - self.config.window_seconds
-        while self._unmapped_events and self._unmapped_events[0] < cutoff:
+        while self._unmapped_events:
+            timestamp, event_key = self._unmapped_events[0]
+            if timestamp >= cutoff:
+                break
+
             self._unmapped_events.popleft()
+            if self._unmapped_event_times.get(event_key) == timestamp:
+                del self._unmapped_event_times[event_key]
+
+        while (
+            self._unmapped_events
+            and self._unmapped_event_times.get(self._unmapped_events[0][1])
+            != self._unmapped_events[0][0]
+        ):
+            self._unmapped_events.popleft()
+
         while self._api_errors and self._api_errors[0] < cutoff:
             self._api_errors.popleft()
         while self._orderbook_checks and self._orderbook_checks[0][0] < cutoff:
@@ -163,7 +193,7 @@ class KillSwitchManager:
         if not self.config.enabled:
             return None
 
-        now = now or time.time()
+        now = now if now is not None else time.time()
         self._prune(now)
 
         daily_pnl = float(state.get("daily_pnl") or 0.0)
@@ -174,10 +204,11 @@ class KillSwitchManager:
             )
             return self.tripped
 
-        if len(self._unmapped_events) >= self.config.max_unmapped_events:
+        unmapped_event_count = len(self._unmapped_event_times)
+        if unmapped_event_count >= self.config.max_unmapped_events:
             self.tripped = KillSwitchTrip(
                 "too_many_unmapped_events",
-                f"{len(self._unmapped_events)} unmapped events in "
+                f"{unmapped_event_count} unique unmapped events in "
                 f"{self.config.window_seconds:.0f}s",
             )
             return self.tripped

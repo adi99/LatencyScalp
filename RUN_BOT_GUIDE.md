@@ -12,25 +12,14 @@ KALSHI_API_KEY_ID=your_key_id
 KALSHI_PRIVATE_KEY_PATH=path/to/private_key.pem
 KALSHI_BASE_URL=https://external-api.kalshi.com/trade-api/v2
 
-# Pinnodds REST drop feed
+# Pinnodds SSE feed
 PINNODDS_API_KEY=your_api_key
-PINNODDS_TRANSPORT=rest
-PINNODDS_REST_BASE_URL=https://pinnodds.com
-PINNODDS_REST_MODE=drops
-PINNODDS_REST_DROPS_MODE=live
-PINNODDS_REST_POLL_SECONDS=900
-PINNODDS_REST_DAILY_REQUEST_BUDGET=100
-PINNODDS_REST_MARKETS=moneyline
-PINNODDS_REST_PERIODS=0
+PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
 
 # Bot Configuration
 DRY_RUN=true  # Set to false for live trading
 MIN_EDGE_THRESHOLD=0.03  # 3% minimum edge
 ```
-
-For lower-latency paid-plan SSE testing, switch `PINNODDS_TRANSPORT=sse` and set `PINNODDS_SSE_URL`.
-
-REST mode is polling-based; tune `PINNODDS_REST_POLL_SECONDS` and request budget for the plan you are running.
 
 ### 2. Install Dependencies
 
@@ -54,7 +43,7 @@ python main.py
 
 This will:
 1. Connect to Kalshi API
-2. Poll Pinnodds REST drops
+2. Connect to the Pinnodds SSE stream
 3. Initialize 5-stage market mapping pipeline
 4. Start listening for odds updates
 5. Calculate edges and log trade signals
@@ -65,7 +54,7 @@ This will:
 ⚠️ **WARNING:** Only use after thorough testing in dry-run mode!
 
 1. Set `DRY_RUN=false` in `.env`
-2. Use a paid low-latency feed configuration such as `PINNODDS_TRANSPORT=sse`
+2. Confirm `PINNODDS_SSE_URL` is set for your Pinnodds plan
 3. Start with small position sizes
 4. Monitor closely
 
@@ -88,9 +77,9 @@ python main.py
 [INFO]   Supported sports: 5 series
 [INFO] Started cache cleanup background task
 [INFO] Started exit monitor for position management
-[INFO] Monitoring sports: ['basketball', 'football', 'baseball']
-[INFO] Polling Pinnodds REST sport_ids: [3, 4, 5] (configured: ['basketball', 'football', 'baseball'], mode=drops)
-[INFO] Subscribed to sports: ['basketball', 'football', 'baseball']
+[INFO] Monitoring sports via Pinnodds SSE: ['basketball', 'football', 'baseball']
+[INFO] Connected to Pinnodds SSE stream: /odds-drop-prematch
+[INFO] Monitoring Pinnodds sport_ids: [3, 5, 6] (configured: ['basketball', 'football', 'baseball'])
 ```
 
 ### During Operation
@@ -204,11 +193,11 @@ python scripts/test_integration.py
 python -c "from config import Config; errors = Config.validate(); print(errors)"
 ```
 
-### Issue: "Pinnodds REST returned HTTP 401/403"
+### Issue: "Pinnodds SSE returned HTTP 401/403"
 
 **Solution:** 
 1. Check `PINNODDS_API_KEY` is valid
-2. Check the Free-plan REST quota has not been exhausted
+2. Check your Pinnodds plan includes access to the configured SSE feed
 3. Check internet connection
 
 ### Issue: "No orderbook data for ticker"

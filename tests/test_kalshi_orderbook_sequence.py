@@ -28,17 +28,6 @@ if importlib.util.find_spec("kalshi_python_async") is None:
 from src.kalshi.websocket import KalshiOrderbookManager, KalshiWebSocket
 
 
-def test_websocket_header_kwarg_supports_modern_and_legacy_websockets():
-    def modern_connect(uri, *, additional_headers=None):
-        return None
-
-    def legacy_connect(uri, *, extra_headers=None):
-        return None
-
-    assert KalshiWebSocket._headers_connect_kwarg(modern_connect) == "additional_headers"
-    assert KalshiWebSocket._headers_connect_kwarg(legacy_connect) == "extra_headers"
-
-
 def _snapshot(seq=10, ticker="TEST-MARKET"):
     return {
         "type": "orderbook_snapshot",

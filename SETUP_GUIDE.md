@@ -161,14 +161,7 @@ KALSHI_BASE_URL=https://external-api.kalshi.com/trade-api/v2
 # PINNODDS CONFIGURATION
 # ============================================
 PINNODDS_API_KEY=your-pinnodds-key-here
-PINNODDS_TRANSPORT=rest
-PINNODDS_REST_BASE_URL=https://pinnodds.com
-PINNODDS_REST_MODE=drops
-PINNODDS_REST_DROPS_MODE=live
-PINNODDS_REST_POLL_SECONDS=900
-PINNODDS_REST_DAILY_REQUEST_BUDGET=100
-PINNODDS_REST_MARKETS=moneyline
-PINNODDS_REST_PERIODS=0
+PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
 DRY_RUN=true
 
 # ============================================
@@ -352,7 +345,7 @@ python main.py
 ```
 
 **What to expect:**
-- Bot polls Pinnodds REST drops
+- Bot connects to the Pinnodds SSE stream
 - Receives real-time odds updates
 - Matches events to Kalshi markets
 - Calculates edges
@@ -361,7 +354,8 @@ python main.py
 **Sample output:**
 ```
 2026-05-09 14:30:15 - INFO - Initializing Kalshi Latency Bot...
-2026-05-09 14:30:15 - INFO - Polling Pinnodds REST sport_ids: [3] (configured: ['basketball'], mode=drops)
+2026-05-09 14:30:15 - INFO - Connected to Pinnodds SSE stream: /odds-drop-prematch
+2026-05-09 14:30:15 - INFO - Monitoring Pinnodds sport_ids: [3] (configured: ['basketball'])
 2026-05-09 14:30:16 - INFO - Loaded 127 sports markets from Kalshi
 2026-05-09 14:30:20 - INFO - Matched Pinnacle event 'Lakers vs Warriors' to Kalshi market 'NBA-LAKERS-WIN'
 2026-05-09 14:30:20 - INFO - Edge found on NBA-LAKERS-WIN YES: 3.2%
@@ -402,7 +396,7 @@ Start with minimal position sizes:
 # In .env:
 ENABLE_TRADING=true
 DRY_RUN=false
-PINNODDS_TRANSPORT=sse
+PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
 MAX_POSITION_SIZE=10
 MAX_TOTAL_EXPOSURE=100
 ```

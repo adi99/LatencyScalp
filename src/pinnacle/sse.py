@@ -112,7 +112,6 @@ class PinnoddsSSEClient:
         if self.api_key:
             headers["x-portal-apikey"] = self.api_key
             headers["x-api-key"] = self.api_key
-            headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
     async def connect(self):
@@ -309,6 +308,15 @@ class PinnoddsSSEClient:
         if price is None:
             return None
 
+        nvp_message = self._nvp_drop_to_pipeline_message(
+            drop=drop,
+            event_id=str(event_id),
+            sport_id=sport_id,
+            side=side,
+        )
+        if nvp_message is not None:
+            return nvp_message
+
         now = time.time()
         key = str(event_id)
         book = self._event_books.setdefault(
@@ -357,6 +365,70 @@ class PinnoddsSSEClient:
             "moneyline": dict(book["moneyline"]),
             "source": book["source"],
             "pinnodds_drop": book.get("pinnodds_drop"),
+        }
+
+    def _nvp_drop_to_pipeline_message(
+        self,
+        *,
+        drop: Dict[str, Any],
+        event_id: str,
+        sport_id: int,
+        side: str,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Convert a documented single-outcome drop with ``nvp`` into a two-way book.
+
+        Pinnodds SSE drops are side-specific alerts. For non-soccer moneylines,
+        ``nvp`` is the no-vig decimal fair price for that exact side, so the
+        opposing fair probability is the complement. Soccer is three-way, so a
+        single ``nvp`` does not define the other two outcomes safely.
+        """
+        if sport_id == self.SOCCER_SPORT_ID or side == "draw":
+            return None
+
+        nvp_decimal = self._coerce_decimal_odds(drop.get("nvp"))
+        if nvp_decimal is None:
+            return None
+
+        side_probability = 1.0 / nvp_decimal
+        if not 0.0 < side_probability < 1.0:
+            return None
+
+        other_probability = 1.0 - side_probability
+        if not 0.0 < other_probability < 1.0:
+            return None
+
+        if side == "home":
+            home_decimal = nvp_decimal
+            away_decimal = 1.0 / other_probability
+        elif side == "away":
+            away_decimal = nvp_decimal
+            home_decimal = 1.0 / other_probability
+        else:
+            return None
+
+        home = drop.get("home")
+        away = drop.get("away")
+        starts = self._format_starts(self._first_present(drop, "starts", "start_ts", "start_time"))
+        if not home or not away or not starts:
+            return None
+
+        return {
+            "id": event_id,
+            "event_id": event_id,
+            "sport_id": sport_id,
+            "home": str(home),
+            "away": str(away),
+            "starts": starts,
+            "period": self._coerce_int(drop.get("period"), default=0),
+            "liveStatus": 1 if drop.get("is_live") is True else 0,
+            "moneyline": {
+                "home": self._decimal_to_american(home_decimal),
+                "away": self._decimal_to_american(away_decimal),
+            },
+            "source": "pinnodds_sse_drop",
+            "pinnodds_drop": drop,
+            "pinnodds_nvp_side": side,
         }
 
     def _purge_old_book_prices(self, book: dict[str, Any], now: float) -> None:
@@ -623,6 +695,18 @@ class PinnoddsSSEClient:
             return cls._decimal_to_american(odds)
 
         return int(round(odds))
+
+    @staticmethod
+    def _coerce_decimal_odds(value: Any) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            odds = float(value)
+        except (TypeError, ValueError):
+            return None
+        if odds <= 1.0:
+            return None
+        return odds
 
     @staticmethod
     def _decimal_to_american(decimal_odds: float) -> int:

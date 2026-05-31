@@ -481,7 +481,7 @@ KALSHI_PRIVATE_KEY_PATH=./kalshi-private-key.pem
 **Solution:**
 ```bash
 # Test API key
-curl -H "Authorization: Bearer YOUR_KEY" https://pinnodds.com/api/v1/sports
+curl -H "x-portal-apikey: YOUR_KEY" "https://pinnodds.com/kit/v1/markets?sport_id=3&event_type=live"
 
 # Check subscription at:
 https://pinnodds.com/panel

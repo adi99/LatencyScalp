@@ -181,8 +181,7 @@ class KalshiWebSocket:
                 "params": {
                     "sids": [orderbook_sid],
                     "market_tickers": tickers,
-                    "action": "add_markets",
-                    "use_yes_price": False
+                    "action": "add_markets"
                 }
             }
         else:
@@ -194,7 +193,7 @@ class KalshiWebSocket:
                 "params": {
                     "channels": ["orderbook_delta"],
                     "market_tickers": tickers,
-                    "use_yes_price": False
+                    "use_yes_price": True
                 }
             }
         
@@ -651,6 +650,25 @@ class KalshiOrderbookManager:
             return None
 
     @staticmethod
+    def _yes_price_to_internal_bid_cents(price: int, side: str) -> Optional[int]:
+        """
+        Convert a documented use_yes_price=true WebSocket price into the bot's
+        internal bid model.
+
+        Internally, both books are stored as outcome-side bids. With
+        use_yes_price=true, Kalshi reports NO-side orderbook levels on the YES
+        price scale, so a NO level at 0.70 means a 30c NO bid.
+        """
+        if price < 0 or price > 100:
+            logger.warning(f"Orderbook price outside 0-100 cents: {price}")
+            return None
+
+        if side == 'no':
+            return 100 - price
+
+        return price
+
+    @staticmethod
     def _size_to_contracts(value: Any) -> int:
         """Convert Kalshi fixed-point contract sizes to whole contracts."""
         try:
@@ -675,6 +693,8 @@ class KalshiOrderbookManager:
             if not isinstance(level, (list, tuple)) or len(level) < 2:
                 continue
             price = cls._price_to_cents(level[0])
+            if price is not None:
+                price = cls._yes_price_to_internal_bid_cents(price, side)
             size = cls._size_to_contracts(level[1])
             if price is not None and size > 0:
                 levels[price] = size
@@ -761,6 +781,9 @@ class KalshiOrderbookManager:
             return
 
         price = self._price_to_cents(payload.get('price_dollars') or payload.get('price_dollars_fp'))
+        if price is None:
+            return
+        price = self._yes_price_to_internal_bid_cents(price, side)
         if price is None:
             return
 
@@ -1030,8 +1053,6 @@ class KalshiOrderbookManager:
             'yes': yes_levels,
             'no': no_levels
         }
-        
-        return time.time() - self.last_update[ticker]
     
     def get_stats(self, ticker: str) -> Dict[str, Any]:
         """

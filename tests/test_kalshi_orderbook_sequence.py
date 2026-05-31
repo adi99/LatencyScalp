@@ -35,7 +35,7 @@ def _snapshot(seq=10, ticker="TEST-MARKET"):
         "msg": {
             "market_ticker": ticker,
             "yes_dollars_fp": [["0.5000", "10.00"]],
-            "no_dollars_fp": [["0.4000", "8.00"]],
+            "no_dollars_fp": [["0.6000", "8.00"]],
         },
     }
 
@@ -91,6 +91,18 @@ def test_orderbook_snapshot_after_gap_restores_readiness_and_sequence():
     assert manager.get_depth("TEST-MARKET", "yes", 50) == 10
 
 
+def test_no_side_orderbook_prices_are_normalized_from_yes_price_scale():
+    manager = KalshiOrderbookManager()
+
+    manager.update_orderbook(_snapshot(seq=10))
+    manager.update_orderbook(_delta(seq=11, price="0.5500", delta="3.00", side="no"))
+
+    assert manager.get_depth("TEST-MARKET", "no", 40) == 8
+    assert manager.get_depth("TEST-MARKET", "no", 45) == 3
+    assert manager.get_best_bid("TEST-MARKET", "no") == 45
+    assert manager.get_best_ask("TEST-MARKET", "yes") == 55
+
+
 def test_delta_without_snapshot_does_not_initialize_book():
     manager = KalshiOrderbookManager()
 
@@ -139,6 +151,29 @@ async def test_websocket_snapshot_resync_uses_get_snapshot_action():
                 "sids": [42],
                 "market_tickers": ["TEST-MARKET"],
                 "action": "get_snapshot",
+            },
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_subscribe_orderbook_opts_into_documented_yes_price_scale():
+    websocket = object.__new__(KalshiWebSocket)
+    websocket.websocket = _FakeWebSocket()
+    websocket.channel_sids = {}
+    websocket.request_id = 1000
+    websocket.subscribed_tickers = set()
+
+    await websocket.subscribe_orderbook(["TEST-MARKET"])
+
+    assert websocket.websocket.sent == [
+        {
+            "id": 1001,
+            "cmd": "subscribe",
+            "params": {
+                "channels": ["orderbook_delta"],
+                "market_tickers": ["TEST-MARKET"],
+                "use_yes_price": True,
             },
         }
     ]

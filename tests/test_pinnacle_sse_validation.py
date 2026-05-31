@@ -392,6 +392,14 @@ def test_build_sse_url_uses_documented_endpoint_and_key(ws_client):
     assert ws_client._build_sse_url() == "https://test.example.com/odds-drop-prematch?key=test_key"
 
 
+def test_headers_use_documented_sse_auth_headers(ws_client):
+    assert ws_client._headers() == {
+        "Accept": "text/event-stream",
+        "x-portal-apikey": "test_key",
+        "x-api-key": "test_key",
+    }
+
+
 @pytest.mark.asyncio
 async def test_sse_drop_accumulates_moneyline_sides_before_dispatch(ws_client):
     calls = []
@@ -420,6 +428,33 @@ async def test_sse_drop_accumulates_moneyline_sides_before_dispatch(ws_client):
     assert calls[0]["sport_id"] == 3
     assert calls[0]["moneyline"] == {"home": -110, "away": 105}
     assert calls[0]["starts"].endswith("Z")
+
+
+@pytest.mark.asyncio
+async def test_documented_sse_drop_with_nvp_dispatches_single_two_way_alert(ws_client):
+    calls = []
+
+    async def callback(data):
+        calls.append(data)
+
+    await ws_client.subscribe(["NBA"])
+    ws_client.on_odds_update(callback)
+
+    await ws_client._process_sse_data(
+        '[{"home": "Sunshine Coast Phoenix", "away": "Cairns Dolphins", '
+        '"league": "Australia - NBL1 Women", "from_price": 2.86, '
+        '"to_price": 2.7, "outcome": "Home", "period": 0, '
+        '"sect": "Moneyline", "id": 1629729400, "sport": "Basketball", '
+        '"interval": 25, "alerted": 1777625196, "sport_id": 3, '
+        '"nvp": 3.04, "starts": 1777624200}]'
+    )
+    await asyncio.gather(*ws_client.active_tasks)
+
+    assert len(calls) == 1
+    assert calls[0]["id"] == "1629729400"
+    assert calls[0]["sport_id"] == 3
+    assert calls[0]["moneyline"] == {"home": 204, "away": -204}
+    assert calls[0]["pinnodds_nvp_side"] == "home"
 
 
 @pytest.mark.asyncio

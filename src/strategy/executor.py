@@ -33,6 +33,7 @@ class TradeExecutor:
     # Timeout for pending client_order_ids (60 seconds)
     PENDING_ORDER_TIMEOUT_SECONDS = 60
     ORDER_FILL_TIMEOUT_SECONDS = 60
+    LATENCY_TIME_IN_FORCE = "immediate_or_cancel"
     
     def __init__(
         self,
@@ -324,7 +325,7 @@ class TradeExecutor:
             if key in order and order.get(key) is not None:
                 price = self._price_to_cents(order.get(key))
                 if price is not None:
-                    return price
+                    return self._contract_price_from_reported_key(price, key, side)
         return None
 
     def _extract_order_remaining_size(self, order: Dict[str, Any]) -> int:
@@ -914,6 +915,23 @@ class TradeExecutor:
         return int(round(numeric))
 
     @staticmethod
+    def _contract_price_from_reported_key(price: int, key: str, side: str) -> int:
+        """
+        Convert exchange-reported prices into local YES/NO contract space.
+
+        Kalshi V2 generic order/fill prices are quoted on the YES book. Explicit
+        yes_price* and no_price* fields are already side-specific.
+        """
+        key = key.lower()
+        is_no_price = key.startswith("no_price")
+
+        if side == "no" and not is_no_price:
+            return 100 - price
+        if side == "yes" and is_no_price:
+            return 100 - price
+        return price
+
+    @staticmethod
     def _dollars_to_float(value: Any) -> float:
         """Convert optional dollar strings to float dollars."""
         if value is None:
@@ -1011,7 +1029,7 @@ class TradeExecutor:
             if key in payload and payload.get(key) is not None:
                 price = self._price_to_cents(payload.get(key))
                 if price is not None:
-                    return price
+                    return self._contract_price_from_reported_key(price, key, side)
         return None
 
     @staticmethod
@@ -1587,7 +1605,8 @@ class TradeExecutor:
                 'order_type': 'limit',
                 'yes_price': price if side == "yes" else None,
                 'no_price': price if side == "no" else None,
-                'client_order_id': client_order_id
+                'client_order_id': client_order_id,
+                'time_in_force': self.LATENCY_TIME_IN_FORCE
             }
             
             try:
@@ -1614,7 +1633,8 @@ class TradeExecutor:
                 order_type="limit",
                 yes_price=price if side == "yes" else None,
                 no_price=price if side == "no" else None,
-                client_order_id=client_order_id
+                client_order_id=client_order_id,
+                time_in_force=self.LATENCY_TIME_IN_FORCE
             )
             
             order_payload = self._order_response_payload(order_response)

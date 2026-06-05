@@ -197,10 +197,13 @@ class KillSwitchManager:
         self._prune(now)
 
         daily_pnl = float(state.get("daily_pnl") or 0.0)
-        if daily_pnl <= -abs(self.config.max_daily_loss):
+        unrealized_pnl = float(state.get("unrealized_pnl") or 0.0)
+        risk_pnl = daily_pnl + unrealized_pnl
+        if risk_pnl <= -abs(self.config.max_daily_loss):
             self.tripped = KillSwitchTrip(
                 "daily_loss_exceeded",
-                f"Daily P&L ${daily_pnl:.2f} breached max loss ${self.config.max_daily_loss:.2f}",
+                f"Risk P&L ${risk_pnl:.2f} breached max loss ${self.config.max_daily_loss:.2f} "
+                f"(realized=${daily_pnl:.2f}, unrealized=${unrealized_pnl:.2f})",
             )
             return self.tripped
 

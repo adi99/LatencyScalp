@@ -1,4 +1,4 @@
-from src.strategy.opportunity_scorer import OpportunityScorer
+from src.strategy.opportunity_scorer import Opportunity, OpportunityScorer
 
 
 def test_liquidity_score_uses_live_volume_and_size_fields():
@@ -35,3 +35,32 @@ def test_liquidity_score_uses_live_volume_and_size_fields():
 
     assert opportunity is not None
     assert opportunity.liquidity_score >= 0.85
+
+
+def test_pop_best_opportunities_removes_highest_ranked_only():
+    scorer = OpportunityScorer(min_edge_threshold=0.01, min_total_score=0.0)
+    low = Opportunity(
+        ticker="LOW",
+        side="yes",
+        action="buy",
+        price=50,
+        size=1,
+        edge=0.02,
+        edge_score=0.1,
+    )
+    high = Opportunity(
+        ticker="HIGH",
+        side="yes",
+        action="buy",
+        price=50,
+        size=1,
+        edge=0.08,
+        edge_score=0.9,
+    )
+    scorer.add_opportunity(low)
+    scorer.add_opportunity(high)
+
+    popped = scorer.pop_best_opportunities(limit=1)
+
+    assert popped == [high]
+    assert scorer.get_best_opportunities(limit=10) == [low]

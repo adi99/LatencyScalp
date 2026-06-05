@@ -233,6 +233,8 @@ MAX_CONCURRENT_ORDERS=10
 WEBSOCKET_RECONNECT_DELAY=5
 ```
 
+Relative paths such as `./kalshi-private-key.pem` are resolved from the project root, not from the shell's current directory.
+
 ### Step 3: Place Private Key
 
 Ensure `kalshi-private-key.pem` is in the project root:

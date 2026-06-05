@@ -192,6 +192,8 @@ class LatencyBot:
         self.kill_switch_task = None
         self.kill_switch_trip = None
         self._pinnodds_started = False
+        self.opportunity_execution_task = None
+        self._opportunity_flush_event = None
         
         # Latency and unmapped event tracking
         from collections import deque
@@ -356,6 +358,7 @@ class LatencyBot:
             confidence = assignment.get('confidence', 'unknown')
             tier = assignment.get('tier', 0)
             match_score = assignment.get('match_score')
+            is_two_outcome_event = self._is_two_outcome_assignment(team_assignments)
             
             # Find home and away teams
             home_ticker = None
@@ -482,7 +485,8 @@ class LatencyBot:
                 kalshi_no_ask=no_ask,
                 team_name=home_team,
                 is_home=True,
-                odds_data=odds_data
+                odds_data=odds_data,
+                allow_no_side=not is_two_outcome_event
             )
             
             # Get away ticker orderbook (guaranteed to exist after readiness check)
@@ -506,7 +510,8 @@ class LatencyBot:
                 kalshi_no_ask=no_ask,
                 team_name=away_team,
                 is_home=False,
-                odds_data=odds_data
+                odds_data=odds_data,
+                allow_no_side=not is_two_outcome_event
             )
         
         except Exception as e:
@@ -550,6 +555,18 @@ class LatencyBot:
         self._record_orderbook_validation(ticker, result)
         return result.ok
 
+    @staticmethod
+    def _is_two_outcome_assignment(team_assignments: Dict[str, Any]) -> bool:
+        """Return True when NO on one side mirrors YES on the other side."""
+        if len(team_assignments) != 2:
+            return False
+
+        roles = {
+            team_data.get('pinnacle_role')
+            for team_data in team_assignments.values()
+        }
+        return roles == {"home", "away"}
+
     async def _evaluate_opportunity(
         self,
         ticker: str,
@@ -558,7 +575,8 @@ class LatencyBot:
         kalshi_no_ask: int,
         team_name: str,
         is_home: bool,
-        odds_data: Dict[str, Any] | None = None
+        odds_data: Dict[str, Any] | None = None,
+        allow_no_side: bool = True
     ):
         """
         Evaluate trading opportunity for a single ticker.
@@ -673,16 +691,10 @@ class LatencyBot:
                         
                         # Only execute if opportunity meets scoring threshold
                         if opportunity and self.opportunity_scorer.should_execute(opportunity):
-                            await self.executor.execute_trade(
-                                ticker=ticker,
-                                side="yes",
-                                action="buy",
-                                price=kalshi_yes_ask,
-                                size=size,
-                                edge=yes_edge,
+                            self._queue_selective_opportunity(
+                                opportunity,
                                 pinnacle_price=fair_prob,
                                 kalshi_price=kalshi_yes_prob,
-                                exit_monitor=self.exit_monitor
                             )
                         elif opportunity:
                             logger.info(
@@ -707,7 +719,16 @@ class LatencyBot:
                 else:
                     logger.info(f"{ticker} YES: Skipped - {reason}")
         
-        # Check NO side
+        # Check NO side. In two-outcome events this mirrors the opposing YES
+        # ticker, so it is suppressed to avoid duplicate directional exposure.
+        if not allow_no_side:
+            if no_edge >= Config.MIN_EDGE_THRESHOLD:
+                logger.info(
+                    f"{ticker} NO: Skipped - mirrored by opposing YES side "
+                    "in two-outcome event"
+                )
+            return
+
         if no_edge >= Config.MIN_EDGE_THRESHOLD:
             logger.info(f"Edge found on {ticker} NO (vs {team_name}): {no_edge:.2%} (after fees)")
             
@@ -766,16 +787,10 @@ class LatencyBot:
                         
                         # Only execute if opportunity meets scoring threshold
                         if opportunity and self.opportunity_scorer.should_execute(opportunity):
-                            await self.executor.execute_trade(
-                                ticker=ticker,
-                                side="no",
-                                action="buy",
-                                price=kalshi_no_ask,
-                                size=size,
-                                edge=no_edge,
+                            self._queue_selective_opportunity(
+                                opportunity,
                                 pinnacle_price=no_fair_prob,
                                 kalshi_price=kalshi_no_prob,
-                                exit_monitor=self.exit_monitor
                             )
                         elif opportunity:
                             logger.info(
@@ -799,6 +814,80 @@ class LatencyBot:
                         )
                 else:
                     logger.info(f"{ticker} NO: Skipped - {reason}")
+
+    def _queue_selective_opportunity(
+        self,
+        opportunity,
+        *,
+        pinnacle_price: float,
+        kalshi_price: float
+    ) -> None:
+        """Track a scored opportunity for ranked selective execution."""
+        opportunity.execution = {
+            'pinnacle_price': pinnacle_price,
+            'kalshi_price': kalshi_price,
+            'exit_monitor': self.exit_monitor,
+        }
+        self.opportunity_scorer.add_opportunity(opportunity)
+        if self._opportunity_flush_event:
+            self._opportunity_flush_event.set()
+
+    async def _flush_selective_opportunities(self):
+        """Execute only the highest-ranked fresh opportunities in the queue."""
+        if not self.opportunity_scorer:
+            return
+
+        opportunities = self.opportunity_scorer.pop_best_opportunities(
+            limit=Config.SELECTIVE_EXECUTION_MAX_PER_FLUSH
+        )
+        for opportunity in opportunities:
+            if not self.opportunity_scorer.should_execute(opportunity):
+                logger.info(
+                    f"{opportunity.ticker} {opportunity.side.upper()}: Skipped - "
+                    "Opportunity stale or below score threshold at flush"
+                )
+                continue
+
+            execution = opportunity.execution or {}
+            order_id = await self.executor.execute_trade(
+                ticker=opportunity.ticker,
+                side=opportunity.side,
+                action=opportunity.action,
+                price=opportunity.price,
+                size=opportunity.size,
+                edge=opportunity.edge,
+                pinnacle_price=execution.get('pinnacle_price', 0.0),
+                kalshi_price=execution.get('kalshi_price', 0.0),
+                exit_monitor=execution.get('exit_monitor', self.exit_monitor),
+            )
+            if order_id:
+                logger.info(
+                    f"{opportunity.ticker} {opportunity.side.upper()}: Executed ranked "
+                    f"opportunity (score={opportunity.total_score:.2f}, edge={opportunity.edge:.2%})"
+                )
+
+    async def _selective_execution_loop(self):
+        """Batch scored opportunities briefly, then execute the best ranked candidates."""
+        logger.info("Started selective execution ranking loop")
+        interval = Config.SELECTIVE_EXECUTION_FLUSH_INTERVAL_SECONDS
+
+        while self.running:
+            try:
+                if self._opportunity_flush_event:
+                    try:
+                        await asyncio.wait_for(self._opportunity_flush_event.wait(), timeout=interval)
+                    except asyncio.TimeoutError:
+                        pass
+                    self._opportunity_flush_event.clear()
+
+                await asyncio.sleep(interval)
+                await self._flush_selective_opportunities()
+            except asyncio.CancelledError:
+                logger.info("Selective execution ranking loop cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Error in selective execution ranking loop: {e}", exc_info=True)
+                await asyncio.sleep(interval)
     
     async def _cache_cleanup_loop(self):
         """
@@ -898,6 +987,27 @@ class LatencyBot:
     async def _kill_switch_state(self) -> Dict[str, Any]:
         """Build the current state snapshot evaluated by kill switches."""
         positions = await self.position_manager.get_all_positions()
+        unrealized_pnl = 0.0
+        for position in positions:
+            ticker = position.get('ticker')
+            side = position.get('side')
+            if not ticker or side not in ("yes", "no"):
+                continue
+
+            try:
+                best_bid, _best_ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+            except Exception:
+                logger.warning(f"Could not mark position to market for {ticker} {side}", exc_info=True)
+                continue
+
+            if best_bid is None:
+                continue
+
+            unrealized_pnl += (
+                (best_bid - int(position.get('entry_price') or 0))
+                * int(position.get('size') or 0)
+                / 100.0
+            )
         kalshi_stream = getattr(self.kalshi_client, "stream_ws", None)
         kalshi_connected = (
             bool(getattr(self.kalshi_client, "connected", False))
@@ -915,6 +1025,7 @@ class LatencyBot:
 
         return {
             'daily_pnl': getattr(self.position_manager, "daily_pnl", 0.0),
+            'unrealized_pnl': unrealized_pnl,
             'positions': positions,
             'exit_managed_tickers': set(self.exit_monitor.position_targets),
             'pending_exit_tickers': set(self.exit_monitor.pending_exit_orders),
@@ -1002,6 +1113,13 @@ class LatencyBot:
             # Start kill switch monitor
             self.kill_switch_task = asyncio.create_task(self._kill_switch_loop())
             logger.info("Started kill switch monitor task")
+
+            if self.opportunity_scorer:
+                self._opportunity_flush_event = asyncio.Event()
+                self.opportunity_execution_task = asyncio.create_task(
+                    self._selective_execution_loop()
+                )
+                logger.info("Started selective execution ranking task")
             
             # Start exit monitor for latency arbitrage
             await self.exit_monitor.start()
@@ -1037,6 +1155,13 @@ class LatencyBot:
         
         # Stop exit monitor first (to prevent new exits during shutdown)
         await self.exit_monitor.stop()
+
+        if self.opportunity_execution_task and self.opportunity_execution_task is not asyncio.current_task():
+            self.opportunity_execution_task.cancel()
+            try:
+                await self.opportunity_execution_task
+            except asyncio.CancelledError:
+                pass
         
         # Stop executor (flushes pending orders)
         await self.executor.stop()
@@ -1069,7 +1194,7 @@ class LatencyBot:
                 await self.kill_switch_task
             except asyncio.CancelledError:
                 pass
-        
+
         # Close clients
         await self.kalshi_client.close()
         await self.pinnodds_feed.close()

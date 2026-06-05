@@ -491,6 +491,30 @@ async def test_sse_drop_rejects_incoherent_cached_moneyline_sides():
     assert client.incomplete_drop_count == 2
 
 
+def test_event_state_cleanup_removes_expired_per_event_maps():
+    client = PinnoddsSSEClient(
+        sse_url="https://test.example.com/odds-drop-prematch",
+        api_key="test_key",
+        event_state_ttl_seconds=10.0,
+    )
+    client._event_books["old"] = {"moneyline": {}, "outcome_updated_at": {}}
+    client._latest_event_sequence["old"] = 1
+    client._event_locks["old"] = asyncio.Lock()
+    client._event_state_seen_at["old"] = 100.0
+    client._event_books["fresh"] = {"moneyline": {}, "outcome_updated_at": {}}
+    client._latest_event_sequence["fresh"] = 2
+    client._event_locks["fresh"] = asyncio.Lock()
+    client._event_state_seen_at["fresh"] = 120.0
+
+    client._cleanup_event_state(now=111.0, force=True)
+
+    assert "old" not in client._event_books
+    assert "old" not in client._latest_event_sequence
+    assert "old" not in client._event_locks
+    assert "old" not in client._event_state_seen_at
+    assert "fresh" in client._event_books
+
+
 @pytest.mark.asyncio
 async def test_soccer_drop_requires_draw_side(ws_client):
     calls = []

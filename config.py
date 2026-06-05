@@ -2,11 +2,15 @@
 
 import os
 from pathlib import Path
-from typing import List
+from typing import List, Optional
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 
-# Load environment variables
-load_dotenv()
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+# Load the project's environment file explicitly so relative runtime config works
+# even when commands are launched from another working directory.
+load_dotenv(PROJECT_ROOT / ".env")
 
 
 def _derive_kalshi_ws_url(rest_url: str) -> str:
@@ -15,12 +19,28 @@ def _derive_kalshi_ws_url(rest_url: str) -> str:
     return "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
 
 
+def _resolve_project_path(path_value: Optional[str]) -> Optional[Path]:
+    if not path_value:
+        return None
+
+    path = Path(path_value).expanduser()
+    if path.is_absolute():
+        return path
+    return PROJECT_ROOT / path
+
+
 class Config:
     """Application configuration."""
     
     # Kalshi API
     KALSHI_API_KEY_ID = os.getenv("KALSHI_API_KEY_ID")
-    KALSHI_PRIVATE_KEY_PATH = os.getenv("KALSHI_PRIVATE_KEY_PATH", "./kalshi-private-key.pem")
+    KALSHI_PRIVATE_KEY_PATH_RAW = os.getenv("KALSHI_PRIVATE_KEY_PATH", "./kalshi-private-key.pem")
+    KALSHI_PRIVATE_KEY_PATH_RESOLVED = _resolve_project_path(KALSHI_PRIVATE_KEY_PATH_RAW)
+    KALSHI_PRIVATE_KEY_PATH = (
+        str(KALSHI_PRIVATE_KEY_PATH_RESOLVED)
+        if KALSHI_PRIVATE_KEY_PATH_RESOLVED is not None
+        else ""
+    )
     KALSHI_BASE_URL = os.getenv(
         "KALSHI_BASE_URL",
         "https://external-api.kalshi.com/trade-api/v2"
@@ -29,7 +49,7 @@ class Config:
     
     # Pinnodds API
     PINNODDS_API_KEY = os.getenv("PINNODDS_API_KEY")
-    PINNODDS_SSE_URL = os.getenv("PINNODDS_SSE_URL", "https://pinnodds.com/odds-drop-prematch")
+    PINNODDS_SSE_URL = (os.getenv("PINNODDS_SSE_URL") or "").rstrip("/")
     PINNODDS_DROP_BOOK_COHERENCE_SECONDS = float(
         os.getenv("PINNODDS_DROP_BOOK_COHERENCE_SECONDS", "10")
     )
@@ -63,6 +83,10 @@ class Config:
     MAX_TRACKED_OPPORTUNITIES = int(os.getenv("MAX_TRACKED_OPPORTUNITIES", "100"))  # Max opportunities to track
     OPPORTUNITY_TTL_SECONDS = float(os.getenv("OPPORTUNITY_TTL_SECONDS", "5.0"))  # Opportunity time-to-live
     SELECTIVE_EXECUTION = os.getenv("SELECTIVE_EXECUTION", "true").lower() == "true"  # Only execute best opportunities
+    SELECTIVE_EXECUTION_FLUSH_INTERVAL_SECONDS = float(
+        os.getenv("SELECTIVE_EXECUTION_FLUSH_INTERVAL_SECONDS", "0.10")
+    )
+    SELECTIVE_EXECUTION_MAX_PER_FLUSH = int(os.getenv("SELECTIVE_EXECUTION_MAX_PER_FLUSH", "1"))
     
     # Liquidity Filtering
     MIN_DAILY_VOLUME = float(os.getenv("MIN_DAILY_VOLUME", "10000"))  # Minimum $10,000 daily volume
@@ -193,12 +217,35 @@ class Config:
         # Required credentials
         if not cls.KALSHI_API_KEY_ID:
             errors.append("KALSHI_API_KEY_ID is required")
-        
-        if not Path(cls.KALSHI_PRIVATE_KEY_PATH).exists():
-            errors.append(f"Kalshi private key not found at {cls.KALSHI_PRIVATE_KEY_PATH}")
+
+        if not cls.KALSHI_PRIVATE_KEY_PATH_RAW:
+            errors.append("KALSHI_PRIVATE_KEY_PATH is required")
+        else:
+            private_key_path = Path(cls.KALSHI_PRIVATE_KEY_PATH)
+            if not private_key_path.exists():
+                errors.append(
+                    "Kalshi private key not found at "
+                    f"{private_key_path}. KALSHI_PRIVATE_KEY_PATH is resolved relative to "
+                    f"{PROJECT_ROOT} when it is not absolute."
+                )
+            elif not private_key_path.is_file():
+                errors.append(f"KALSHI_PRIVATE_KEY_PATH must point to a file, got {private_key_path}")
+            else:
+                try:
+                    with private_key_path.open("rb"):
+                        pass
+                except OSError as exc:
+                    errors.append(f"KALSHI_PRIVATE_KEY_PATH is not readable at {private_key_path}: {exc}")
         
         if not cls.PINNODDS_API_KEY:
             errors.append("PINNODDS_API_KEY is required")
+
+        if not cls.PINNODDS_SSE_URL:
+            errors.append("PINNODDS_SSE_URL is required")
+        else:
+            parsed_pinnodds_url = urlparse(cls.PINNODDS_SSE_URL)
+            if parsed_pinnodds_url.scheme not in {"http", "https"} or not parsed_pinnodds_url.netloc:
+                errors.append("PINNODDS_SSE_URL must be an HTTP(S) SSE endpoint")
 
         if cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS <= 0:
             errors.append(
@@ -260,6 +307,17 @@ class Config:
         
         if cls.OPPORTUNITY_TTL_SECONDS <= 0:
             errors.append(f"OPPORTUNITY_TTL_SECONDS must be positive, got {cls.OPPORTUNITY_TTL_SECONDS}")
+
+        if cls.SELECTIVE_EXECUTION_FLUSH_INTERVAL_SECONDS <= 0:
+            errors.append(
+                "SELECTIVE_EXECUTION_FLUSH_INTERVAL_SECONDS must be positive, "
+                f"got {cls.SELECTIVE_EXECUTION_FLUSH_INTERVAL_SECONDS}"
+            )
+
+        if cls.SELECTIVE_EXECUTION_MAX_PER_FLUSH <= 0:
+            errors.append(
+                f"SELECTIVE_EXECUTION_MAX_PER_FLUSH must be positive, got {cls.SELECTIVE_EXECUTION_MAX_PER_FLUSH}"
+            )
         
         # Exit conditions (cents: 0-100)
         if not 0 <= cls.CONVERGENCE_THRESHOLD_CENTS <= 100:
@@ -452,6 +510,7 @@ class Config:
         print("KALSHI LATENCY BOT CONFIGURATION")
         print("=" * 60)
         print(f"Kalshi API Key ID: {cls.KALSHI_API_KEY_ID[:8]}..." if cls.KALSHI_API_KEY_ID else "Not set")
+        print(f"Kalshi Private Key Path: {cls.KALSHI_PRIVATE_KEY_PATH}")
         print(f"Kalshi Base URL: {cls.KALSHI_BASE_URL}")
         print(f"Kalshi WebSocket URL: {cls.KALSHI_WS_URL}")
         print(f"Pinnodds API Key: {cls.PINNODDS_API_KEY[:8]}..." if cls.PINNODDS_API_KEY else "Not set")

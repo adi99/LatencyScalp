@@ -685,7 +685,8 @@ class KalshiAsyncClient:
         yes_price: Optional[int] = None,
         no_price: Optional[int] = None,
         expiration_ts: Optional[int] = None,
-        client_order_id: Optional[str] = None
+        client_order_id: Optional[str] = None,
+        time_in_force: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Create an order using Kalshi API V2.
@@ -712,6 +713,8 @@ class KalshiAsyncClient:
             no_price: NO limit price in cents (1-99)
             expiration_ts: Order expiration timestamp (seconds)
             client_order_id: Optional client order ID (UUID4 generated if not provided)
+            time_in_force: Optional Kalshi time-in-force override. Use
+                "immediate_or_cancel" for latency orders that must not rest.
             
         Returns:
             Order response from V2 API
@@ -756,11 +759,13 @@ class KalshiAsyncClient:
         
         price_dollars = f"{price_cents / 100:.6f}"
         
-        # Map order_type to time_in_force
-        if order_type == "market":
-            time_in_force = "immediate_or_cancel"
-        else:
-            time_in_force = "good_till_canceled"
+        # Map order_type to time_in_force, while allowing callers to submit
+        # IOC limit orders at their already-validated limit price.
+        if time_in_force is None:
+            if order_type == "market":
+                time_in_force = "immediate_or_cancel"
+            else:
+                time_in_force = "good_till_canceled"
         
         order_request = CreateOrderV2Request(
             ticker=ticker,

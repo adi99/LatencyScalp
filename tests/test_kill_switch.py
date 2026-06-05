@@ -20,6 +20,35 @@ def test_daily_loss_trips_kill_switch():
     assert trip.reason == "daily_loss_exceeded"
 
 
+def test_daily_loss_includes_unrealized_pnl():
+    manager = KillSwitchManager(KillSwitchConfig(max_daily_loss=100))
+
+    trip = manager.evaluate({
+        "daily_pnl": -40,
+        "unrealized_pnl": -61,
+        "pinnodds_connected": True,
+        "kalshi_connected": True,
+        "positions": [],
+    })
+
+    assert trip.reason == "daily_loss_exceeded"
+    assert "unrealized=$-61.00" in trip.details
+
+
+def test_daily_loss_does_not_trip_when_unrealized_offsets_realized_loss():
+    manager = KillSwitchManager(KillSwitchConfig(max_daily_loss=100))
+
+    trip = manager.evaluate({
+        "daily_pnl": -101,
+        "unrealized_pnl": 10,
+        "pinnodds_connected": True,
+        "kalshi_connected": True,
+        "positions": [],
+    })
+
+    assert trip is None
+
+
 def test_unmapped_events_trip_inside_window():
     manager = KillSwitchManager(
         KillSwitchConfig(max_unmapped_events=3, window_seconds=60)

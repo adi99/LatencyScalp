@@ -133,6 +133,44 @@ async def test_canonical_fill_direction_opens_position_with_canonical_fields():
 
 
 @pytest.mark.asyncio
+async def test_no_fill_yes_book_price_is_converted_to_no_contract_price():
+    executor = _executor({
+        "client_order_id": "entry-no-1",
+        "ticker": "TEST-MARKET",
+        "side": "no",
+        "action": "buy",
+        "order_id": "order-no-1",
+        "quantity": 5,
+        "edge": 0.05,
+        "pinnacle_price": 0.40,
+        "kalshi_price": 0.40,
+        "filled_size": 0,
+        "fees_paid": 0.0,
+        "exit_monitor": None,
+    })
+
+    await executor._apply_fill_update({
+        "type": "fill",
+        "msg": {
+            "trade_id": "fill-no-1",
+            "order_id": "order-no-1",
+            "market_ticker": "TEST-MARKET",
+            "outcome_side": "no",
+            "book_side": "ask",
+            "count_fp": "5.00",
+            "yes_price_dollars": "0.6000",
+            "fee_cost": "0.00",
+        },
+    })
+
+    assert executor.position_manager.recorded[0]["side"] == "no"
+    assert executor.position_manager.recorded[0]["price"] == 40
+    assert executor.position_manager.added[0]["side"] == "no"
+    assert executor.position_manager.added[0]["price"] == 40
+    assert executor.metrics_tracker.entries[0]["entry_price"] == 40
+
+
+@pytest.mark.asyncio
 async def test_completed_entry_fill_clears_pending_tracking_but_keeps_trade_metadata():
     executor = _executor({
         "client_order_id": "entry-1",

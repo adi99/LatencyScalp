@@ -35,6 +35,7 @@ class Opportunity:
     timestamp: float = field(default_factory=time.time)
     expected_value: float = 0.0
     total_score: float = 0.0
+    execution: Dict[str, Any] = field(default_factory=dict)
     
     def __post_init__(self):
         """Calculate total score after initialization."""
@@ -516,6 +517,22 @@ class OpportunityScorer:
         
         # Return top N
         return self.opportunities[:limit]
+
+    def pop_best_opportunities(self, limit: int = 10) -> List[Opportunity]:
+        """
+        Remove and return the highest-scored fresh opportunities.
+
+        This is used by selective execution so a chosen opportunity cannot be
+        submitted repeatedly by later flushes.
+        """
+        best = self.get_best_opportunities(limit=limit)
+        if best:
+            selected_ids = {id(opportunity) for opportunity in best}
+            self.opportunities = [
+                opportunity for opportunity in self.opportunities
+                if id(opportunity) not in selected_ids
+            ]
+        return best
     
     def _cleanup_stale_opportunities(self):
         """

@@ -377,15 +377,20 @@ class PositionExitMonitor:
         
         target_price = target_info['target_price']
         
-        validation = self._validate_exit_orderbook(position)
-        if not validation.ok:
-            return ExitCondition(False, None, "fresh_orderbook_failed", validation.reason)
-
-        current_bid = validation.best_bid
-        current_ask = validation.best_ask
-        
         # Calculate hold time
         hold_time = (datetime.now() - entry_time).total_seconds()
+
+        validation = self._validate_exit_orderbook(position)
+        stale_price_fallback = False
+        if validation.ok:
+            current_bid = validation.best_bid
+        elif self._can_use_stale_price_for_forced_exit(validation):
+            current_bid = self._last_known_exit_bid(ticker, side)
+            if current_bid is None:
+                return ExitCondition(False, None, "fresh_orderbook_failed", validation.reason)
+            stale_price_fallback = True
+        else:
+            return ExitCondition(False, None, "fresh_orderbook_failed", validation.reason)
         
         # IMPORTANT: This bot is LONG-ONLY (latency arbitrage strategy)
         # - Entry: Always BUY (action="buy") at ASK price
@@ -414,7 +419,7 @@ class PositionExitMonitor:
             )
         
         # 2. CONVERGENCE TARGET: Kalshi price converged to Pinnacle target
-        if distance_from_target <= self.config.CONVERGENCE_THRESHOLD_CENTS:
+        if not stale_price_fallback and distance_from_target <= self.config.CONVERGENCE_THRESHOLD_CENTS:
             # Exit estimates are conservative: selling into the bid is taker-like
             # unless a later fill explicitly confirms the order rested first.
             net_profit = self._calculate_net_profit(
@@ -452,7 +457,7 @@ class PositionExitMonitor:
             )
         
         # 5. BREAK EVEN: Small profit after reasonable hold time
-        if hold_time >= 5.0:  # At least 5 seconds
+        if not stale_price_fallback and hold_time >= 5.0:  # At least 5 seconds
             net_profit = self._calculate_net_profit(
                 entry_price, current_price, size, side, is_maker=False
             )
@@ -470,6 +475,25 @@ class PositionExitMonitor:
             f"hold_time={hold_time:.1f}s"
         )
     
+    @staticmethod
+    def _can_use_stale_price_for_forced_exit(validation) -> bool:
+        """Allow forced stop/timeout decisions on stale-but-structured books."""
+        reason = str(getattr(validation, "reason", "") or "").lower()
+        return "stale" in reason
+
+    def _last_known_exit_bid(self, ticker: str, side: str) -> Optional[int]:
+        """Return the latest locally known bid for a forced sell attempt."""
+        try:
+            bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+            if bid is None or ask is None:
+                return None
+            if not 0 < bid < 100 or not 0 < ask < 100 or ask <= bid:
+                return None
+            return bid
+        except Exception:
+            logger.warning(f"Could not read last-known exit bid for {ticker} {side}", exc_info=True)
+            return None
+
     def _validate_exit_orderbook(self, position: Dict[str, Any]):
         """Require fresh, sane, sufficiently deep orderbook data before exits."""
         ticker = position['ticker']

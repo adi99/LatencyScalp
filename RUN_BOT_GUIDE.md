@@ -9,7 +9,7 @@ Add to `.env` file:
 ```bash
 # Kalshi API
 KALSHI_API_KEY_ID=your_key_id
-KALSHI_PRIVATE_KEY_PATH=path/to/private_key.pem
+KALSHI_PRIVATE_KEY_PATH=./kalshi-private-key.pem
 KALSHI_BASE_URL=https://external-api.kalshi.com/trade-api/v2
 
 # Pinnodds SSE feed
@@ -21,6 +21,12 @@ DRY_RUN=true  # Set to false for live trading
 MIN_EDGE_THRESHOLD=0.03  # 3% minimum edge
 ```
 
+`KALSHI_PRIVATE_KEY_PATH` is resolved relative to the project root when it is not absolute. With the default above, place the downloaded Kalshi PEM at:
+
+```bash
+C:\Users\super\Documents\LatencyScalp\kalshi-private-key.pem
+```
+
 ### 2. Install Dependencies
 
 ```bash
@@ -30,8 +36,10 @@ pip install -r requirements.txt
 ### 3. Verify Configuration
 
 ```bash
-python -c "from config import Config; Config.validate()"
+python config.py
 ```
+
+If the Kalshi key is missing, validation now prints the fully resolved path it tried. Fix the file location or change `KALSHI_PRIVATE_KEY_PATH` before starting the bot.
 
 ## Running the Bot
 
@@ -318,7 +326,7 @@ tail -f logs/bot.log
 python scripts/test_websocket_integration.py
 
 # Validate config
-python -c "from config import Config; Config.validate()"
+python config.py
 
 # View metrics
 python scripts/view_metrics.py

@@ -3,6 +3,7 @@ import importlib.util
 import sys
 import types
 import importlib
+import pytest
 
 if importlib.util.find_spec("dotenv") is None:
     dotenv_module = types.ModuleType("dotenv")
@@ -32,6 +33,21 @@ import config as config_module
 from src.kalshi.async_client import KalshiAsyncClient
 
 
+@pytest.fixture(autouse=True)
+def isolate_project_dotenv(monkeypatch):
+    import dotenv
+
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: None)
+    for key in (
+        "KALSHI_BASE_URL",
+        "KALSHI_PRIVATE_KEY_PATH",
+        "KALSHI_API_KEY_ID",
+        "PINNODDS_API_KEY",
+        "PINNODDS_SSE_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
 def test_kalshi_default_rest_host_uses_external_api_v2(monkeypatch):
     monkeypatch.delenv("KALSHI_BASE_URL", raising=False)
     module = importlib.reload(config_module)
@@ -43,3 +59,37 @@ def test_demo_rest_host_derives_demo_websocket_host():
     assert KalshiAsyncClient._derive_ws_url(
         "https://external-api.demo.kalshi.co/trade-api/v2"
     ) == "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
+
+
+def test_pinnodds_sse_url_is_required(monkeypatch):
+    monkeypatch.setenv("KALSHI_API_KEY_ID", "test-key")
+    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "tests/test_kalshi_urls.py")
+    monkeypatch.setenv("PINNODDS_API_KEY", "test-pinnodds")
+    monkeypatch.delenv("PINNODDS_SSE_URL", raising=False)
+
+    module = importlib.reload(config_module)
+
+    assert "PINNODDS_SSE_URL is required" in module.Config.validate()
+
+
+def test_kalshi_private_key_path_is_project_root_relative(monkeypatch):
+    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "tests/fixtures/kalshi-test-private-key.pem")
+
+    module = importlib.reload(config_module)
+
+    assert module.Config.KALSHI_PRIVATE_KEY_PATH == str(
+        module.PROJECT_ROOT / "tests/fixtures/kalshi-test-private-key.pem"
+    )
+
+
+def test_kalshi_private_key_path_rejects_directories(monkeypatch):
+    monkeypatch.setenv("KALSHI_API_KEY_ID", "test-key")
+    monkeypatch.setenv("PINNODDS_API_KEY", "test-pinnodds")
+    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "tests")
+
+    module = importlib.reload(config_module)
+
+    assert any(
+        "KALSHI_PRIVATE_KEY_PATH must point to a file" in error
+        for error in module.Config.validate()
+    )

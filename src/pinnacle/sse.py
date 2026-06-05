@@ -31,6 +31,8 @@ class PinnoddsSSEClient:
         max_concurrent_callbacks: int = 100,
         drop_book_max_age_seconds: float = 300.0,
         drop_book_coherence_seconds: float = 10.0,
+        event_state_ttl_seconds: Optional[float] = None,
+        max_event_state_entries: int = 10000,
     ):
         """
         Initialize the Pinnodds streaming client.
@@ -43,6 +45,8 @@ class PinnoddsSSEClient:
             drop_book_max_age_seconds: Max age for cached drop-side prices per event
             drop_book_coherence_seconds: Max timestamp gap between cached sides
                 before a reconstructed moneyline is treated as unsafe
+            event_state_ttl_seconds: Max age for per-event bookkeeping maps
+            max_event_state_entries: Hard cap for per-event bookkeeping maps
         """
         self.sse_url = sse_url or "https://pinnodds.com/odds-drop-prematch"
         self.api_key = api_key
@@ -82,6 +86,15 @@ class PinnoddsSSEClient:
         self._event_books: dict[str, dict[str, Any]] = {}
         self._drop_book_max_age_seconds = drop_book_max_age_seconds
         self._drop_book_coherence_seconds = drop_book_coherence_seconds
+        self._event_state_ttl_seconds = (
+            event_state_ttl_seconds
+            if event_state_ttl_seconds is not None
+            else max(drop_book_max_age_seconds * 2, 600.0)
+        )
+        self._max_event_state_entries = max_event_state_entries
+        self._event_state_seen_at: Dict[str, float] = {}
+        self._last_event_state_cleanup = 0.0
+        self._event_state_cleanup_interval = 60.0
 
         logger.info(
             "Initialized Pinnodds SSE client "
@@ -319,6 +332,7 @@ class PinnoddsSSEClient:
 
         now = time.time()
         key = str(event_id)
+        self._event_state_seen_at[key] = now
         book = self._event_books.setdefault(
             key,
             {
@@ -342,12 +356,14 @@ class PinnoddsSSEClient:
                 "liveStatus": 1 if drop.get("is_live") is True else 0,
                 "source": "pinnodds_sse_drop",
                 "pinnodds_drop": drop,
+                "updated_at": now,
             }
         )
 
         book["moneyline"][side] = price
         book["outcome_updated_at"][side] = now
         self._purge_old_book_prices(book, now)
+        self._cleanup_event_state(now)
 
         if not self._book_ready(book):
             self.incomplete_drop_count += 1
@@ -437,6 +453,47 @@ class PinnoddsSSEClient:
             if now - ts > self._drop_book_max_age_seconds:
                 updated_at.pop(side, None)
                 book.get("moneyline", {}).pop(side, None)
+
+    def _cleanup_event_state(self, now: Optional[float] = None, force: bool = False) -> None:
+        """Bound per-event SSE state used for drop reconstruction and ordering."""
+        now = now if now is not None else time.time()
+        if not force and now - self._last_event_state_cleanup < self._event_state_cleanup_interval:
+            return
+
+        self._last_event_state_cleanup = now
+        cutoff = now - self._event_state_ttl_seconds
+
+        stale_keys = [
+            key for key, seen_at in self._event_state_seen_at.items()
+            if seen_at < cutoff
+        ]
+
+        for key in stale_keys:
+            lock = self._event_locks.get(key)
+            if lock is not None and lock.locked():
+                continue
+            self._event_books.pop(key, None)
+            self._latest_event_sequence.pop(key, None)
+            self._event_locks.pop(key, None)
+            self._event_state_seen_at.pop(key, None)
+
+        overflow = max(0, len(self._event_state_seen_at) - self._max_event_state_entries)
+        if overflow <= 0:
+            return
+
+        candidates = sorted(self._event_state_seen_at.items(), key=lambda item: item[1])
+        removed = 0
+        for key, _seen_at in candidates:
+            if removed >= overflow:
+                break
+            lock = self._event_locks.get(key)
+            if lock is not None and lock.locked():
+                continue
+            self._event_books.pop(key, None)
+            self._latest_event_sequence.pop(key, None)
+            self._event_locks.pop(key, None)
+            self._event_state_seen_at.pop(key, None)
+            removed += 1
 
     def _book_ready(self, book: dict[str, Any]) -> bool:
         if not book.get("home") or not book.get("away") or not book.get("starts"):
@@ -576,6 +633,8 @@ class PinnoddsSSEClient:
 
         if event_key is not None:
             self._latest_event_sequence[event_key] = sequence
+            self._event_state_seen_at[event_key] = self.last_odds_message_at
+            self._cleanup_event_state(self.last_odds_message_at)
 
         return event_key, sequence
 

@@ -48,6 +48,16 @@ class _FlatKalshiClient(_KalshiClient):
         }
 
 
+class _CapturingKalshiClient(_FlatKalshiClient):
+    def __init__(self):
+        super().__init__()
+        self.created_order_kwargs = None
+
+    async def create_order(self, **kwargs):
+        self.created_order_kwargs = kwargs
+        return await super().create_order(**kwargs)
+
+
 class _PositionManager:
     def __init__(self):
         self.added = []
@@ -135,6 +145,28 @@ async def test_flat_order_acceptance_links_order_metadata():
     assert "entry-1" in executor.pending_client_order_ids
     assert executor.trade_metadata["entry-1"]["order_id"] == "exchange-order-1"
     assert executor.order_metadata_by_order_id["exchange-order-1"] is executor.trade_metadata["entry-1"]
+
+
+@pytest.mark.asyncio
+async def test_latency_orders_are_submitted_as_ioc_limits():
+    executor = _executor_with_order_metadata()
+    executor.kalshi_client = _CapturingKalshiClient()
+
+    await executor._process_order({
+        "ticker": "TEST-MARKET",
+        "side": "yes",
+        "action": "buy",
+        "price": 50,
+        "size": 5,
+        "edge": 0.05,
+        "pinnacle_price": 0.60,
+        "kalshi_price": 0.50,
+        "client_order_id": "entry-1",
+    })
+
+    assert executor.kalshi_client.created_order_kwargs["order_type"] == "limit"
+    assert executor.kalshi_client.created_order_kwargs["yes_price"] == 50
+    assert executor.kalshi_client.created_order_kwargs["time_in_force"] == "immediate_or_cancel"
 
 
 @pytest.mark.asyncio
@@ -324,3 +356,32 @@ async def test_startup_reconciliation_infers_open_exit_from_position_side():
 
     assert parsed["side"] == "yes"
     assert parsed["action"] == "sell"
+
+
+@pytest.mark.asyncio
+async def test_startup_reconciliation_converts_no_order_yes_book_price():
+    manager = PositionManager(
+        max_position_size=100,
+        max_total_exposure=1000,
+        max_correlated_exposure=500,
+    )
+    executor = object.__new__(TradeExecutor)
+    executor.position_manager = manager
+
+    parsed = executor._extract_open_exchange_order(
+        {
+            "order_id": "entry-no-order-1",
+            "client_order_id": "entry-no-1",
+            "market_ticker": "KXNBA-26MAY11GSWLAL-GSW",
+            "outcome_side": "no",
+            "book_side": "ask",
+            "remaining_count": 2,
+            "yes_price": 60,
+            "status": "open",
+        },
+        {},
+    )
+
+    assert parsed["side"] == "no"
+    assert parsed["action"] == "buy"
+    assert parsed["price"] == 40

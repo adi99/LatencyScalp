@@ -118,8 +118,8 @@ class TradeExecutor:
 
     def _notify_fill_mismatch(self, payload: Dict[str, Any], metadata: Dict[str, Any]):
         """Notify kill switches/monitors that a fill did not match order intent."""
-        self.fill_mismatch_count = getattr(self, "fill_mismatch_count", 0) + 1
-        for callback in getattr(self, "fill_mismatch_callbacks", []):
+        self.fill_mismatch_count += 1
+        for callback in self.fill_mismatch_callbacks:
             try:
                 callback({
                     'payload': payload,

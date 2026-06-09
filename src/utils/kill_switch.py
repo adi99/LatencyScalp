@@ -248,9 +248,11 @@ class KillSwitchManager:
                 return self.tripped
 
         if self.config.fill_mismatch_enabled and self.fill_mismatch_count > 0:
+            count = self.fill_mismatch_count
+            self.fill_mismatch_count = 0
             self.tripped = KillSwitchTrip(
                 "fill_mismatch_detected",
-                f"{self.fill_mismatch_count} fill direction/metadata mismatch event(s)",
+                f"{count} fill direction/metadata mismatch event(s)",
             )
             return self.tripped
 

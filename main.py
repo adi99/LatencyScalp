@@ -650,74 +650,74 @@ class LatencyBot:
                     market_metadata=market_metadata,
                 ):
                     self._orderbook_staleness_rejection_count += 1
-                    return
+                    logger.info(f"{ticker} YES: Skipped - Orderbook validation failed")
+                else:
+                    # Check liquidity and profitability
+                    from src.utils.liquidity_filter import check_market_liquidity_and_fees
 
-                # Check liquidity and profitability
-                from src.utils.liquidity_filter import check_market_liquidity_and_fees
-                
-                should_trade, reason = check_market_liquidity_and_fees(
-                    market=market,
-                    orderbook=orderbook,
-                    edge=yes_edge_raw,
-                    price=kalshi_yes_ask,
-                    size=size,
-                    side="yes",
-                    liquidity_filter=self.liquidity_filter,
-                    fee_calculator=self.fee_calculator
-                )
-                
-                if should_trade:
-                    # Calculate expected value
-                    expected_value = self.fee_calculator.calculate_profit_after_fees(
+                    should_trade, reason = check_market_liquidity_and_fees(
+                        market=market,
+                        orderbook=orderbook,
                         edge=yes_edge_raw,
                         price=kalshi_yes_ask,
                         size=size,
-                        side="yes"
+                        side="yes",
+                        liquidity_filter=self.liquidity_filter,
+                        fee_calculator=self.fee_calculator
                     )
-                    
-                    # Score opportunity with OpportunityScorer (if enabled)
-                    if self.opportunity_scorer:
-                        opportunity = self.opportunity_scorer.score_opportunity(
-                            ticker=ticker,
-                            side="yes",
-                            action="buy",
+
+                    if should_trade:
+                        # Calculate expected value
+                        expected_value = self.fee_calculator.calculate_profit_after_fees(
+                            edge=yes_edge_raw,
                             price=kalshi_yes_ask,
                             size=size,
-                            edge=yes_edge,
-                            market=market,
-                            orderbook=orderbook,
-                            expected_value=expected_value
+                            side="yes"
                         )
-                        
-                        # Only execute if opportunity meets scoring threshold
-                        if opportunity and self.opportunity_scorer.should_execute(opportunity):
-                            self._queue_selective_opportunity(
-                                opportunity,
+
+                        # Score opportunity with OpportunityScorer (if enabled)
+                        if self.opportunity_scorer:
+                            opportunity = self.opportunity_scorer.score_opportunity(
+                                ticker=ticker,
+                                side="yes",
+                                action="buy",
+                                price=kalshi_yes_ask,
+                                size=size,
+                                edge=yes_edge,
+                                market=market,
+                                orderbook=orderbook,
+                                expected_value=expected_value
+                            )
+
+                            # Only execute if opportunity meets scoring threshold
+                            if opportunity and self.opportunity_scorer.should_execute(opportunity):
+                                self._queue_selective_opportunity(
+                                    opportunity,
+                                    pinnacle_price=fair_prob,
+                                    kalshi_price=kalshi_yes_prob,
+                                )
+                            elif opportunity:
+                                logger.info(
+                                    f"{ticker} YES: Skipped - Score too low "
+                                    f"(score: {opportunity.total_score:.2f}, threshold: {self.opportunity_scorer.min_total_score:.2f})"
+                                )
+                            else:
+                                logger.info(f"{ticker} YES: Skipped - Failed opportunity scoring")
+                        else:
+                            # OpportunityScorer disabled - execute directly
+                            await self.executor.execute_trade(
+                                ticker=ticker,
+                                side="yes",
+                                action="buy",
+                                price=kalshi_yes_ask,
+                                size=size,
+                                edge=yes_edge,
                                 pinnacle_price=fair_prob,
                                 kalshi_price=kalshi_yes_prob,
+                                exit_monitor=self.exit_monitor
                             )
-                        elif opportunity:
-                            logger.info(
-                                f"{ticker} YES: Skipped - Score too low "
-                                f"(score: {opportunity.total_score:.2f}, threshold: {self.opportunity_scorer.min_total_score:.2f})"
-                            )
-                        else:
-                            logger.info(f"{ticker} YES: Skipped - Failed opportunity scoring")
                     else:
-                        # OpportunityScorer disabled - execute directly
-                        await self.executor.execute_trade(
-                            ticker=ticker,
-                            side="yes",
-                            action="buy",
-                            price=kalshi_yes_ask,
-                            size=size,
-                            edge=yes_edge,
-                            pinnacle_price=fair_prob,
-                            kalshi_price=kalshi_yes_prob,
-                            exit_monitor=self.exit_monitor
-                        )
-                else:
-                    logger.info(f"{ticker} YES: Skipped - {reason}")
+                        logger.info(f"{ticker} YES: Skipped - {reason}")
         
         # Check NO side. In two-outcome events this mirrors the opposing YES
         # ticker, so it is suppressed to avoid duplicate directional exposure.
@@ -832,6 +832,88 @@ class LatencyBot:
         if self._opportunity_flush_event:
             self._opportunity_flush_event.set()
 
+    async def _revalidate_selective_opportunity(self, opportunity) -> Optional[Dict[str, Any]]:
+        """
+        Re-check fresh orderbook, edge, liquidity, and size before executing.
+
+        Queued opportunities can age briefly while ranked; this mirrors the hot-path
+        entry guards using current book prices instead of the snapshot at queue time.
+        """
+        from src.utils.liquidity_filter import check_market_liquidity_and_fees
+
+        ticker = opportunity.ticker
+        side = opportunity.side
+        execution = opportunity.execution or {}
+        pinnacle_price = execution.get('pinnacle_price', 0.0)
+        if pinnacle_price <= 0:
+            return None
+
+        market_metadata = self.mapping_pipeline.market_index.get_market_metadata(ticker)
+        if not market_metadata:
+            return None
+
+        orderbook = self.orderbook_manager.get_orderbook_snapshot(ticker)
+        if not orderbook:
+            return None
+
+        _bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+        if ask is None:
+            return None
+
+        kalshi_prob = ask / 100.0
+        edge_raw = pinnacle_price - kalshi_prob
+        edge = self.fee_calculator.adjust_edge_for_fees(
+            edge=edge_raw,
+            price=ask,
+            size=1,
+            side=side,
+        )
+        if edge < Config.MIN_EDGE_THRESHOLD:
+            return None
+
+        size = await self.position_manager.calculate_position_size(
+            ticker=ticker,
+            edge=edge,
+            price=ask,
+        )
+        if size <= 0:
+            return None
+
+        if not self._validate_entry_orderbook(
+            ticker=ticker,
+            side=side,
+            price=ask,
+            size=size,
+            market_metadata=market_metadata,
+        ):
+            self._orderbook_staleness_rejection_count += 1
+            return None
+
+        market = {
+            'ticker': ticker,
+            'volume_24h': market_metadata.get('volume_24h', 0),
+        }
+        should_trade, _reason = check_market_liquidity_and_fees(
+            market=market,
+            orderbook=orderbook,
+            edge=edge_raw,
+            price=ask,
+            size=size,
+            side=side,
+            liquidity_filter=self.liquidity_filter,
+            fee_calculator=self.fee_calculator,
+        )
+        if not should_trade:
+            return None
+
+        return {
+            'price': ask,
+            'size': size,
+            'edge': edge,
+            'pinnacle_price': pinnacle_price,
+            'kalshi_price': kalshi_prob,
+        }
+
     async def _flush_selective_opportunities(self):
         """Execute only the highest-ranked fresh opportunities in the queue."""
         if not self.opportunity_scorer:
@@ -848,22 +930,31 @@ class LatencyBot:
                 )
                 continue
 
+            validated = await self._revalidate_selective_opportunity(opportunity)
+            if not validated:
+                logger.info(
+                    f"{opportunity.ticker} {opportunity.side.upper()}: Skipped - "
+                    "Failed fresh orderbook/edge/liquidity check at flush"
+                )
+                continue
+
             execution = opportunity.execution or {}
             order_id = await self.executor.execute_trade(
                 ticker=opportunity.ticker,
                 side=opportunity.side,
                 action=opportunity.action,
-                price=opportunity.price,
-                size=opportunity.size,
-                edge=opportunity.edge,
-                pinnacle_price=execution.get('pinnacle_price', 0.0),
-                kalshi_price=execution.get('kalshi_price', 0.0),
+                price=validated['price'],
+                size=validated['size'],
+                edge=validated['edge'],
+                pinnacle_price=validated['pinnacle_price'],
+                kalshi_price=validated['kalshi_price'],
                 exit_monitor=execution.get('exit_monitor', self.exit_monitor),
             )
             if order_id:
                 logger.info(
                     f"{opportunity.ticker} {opportunity.side.upper()}: Executed ranked "
-                    f"opportunity (score={opportunity.total_score:.2f}, edge={opportunity.edge:.2%})"
+                    f"opportunity (score={opportunity.total_score:.2f}, "
+                    f"edge={validated['edge']:.2%})"
                 )
 
     async def _selective_execution_loop(self):
@@ -879,8 +970,9 @@ class LatencyBot:
                     except asyncio.TimeoutError:
                         pass
                     self._opportunity_flush_event.clear()
+                else:
+                    await asyncio.sleep(interval)
 
-                await asyncio.sleep(interval)
                 await self._flush_selective_opportunities()
             except asyncio.CancelledError:
                 logger.info("Selective execution ranking loop cancelled")

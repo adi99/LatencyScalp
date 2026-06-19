@@ -1311,7 +1311,10 @@ class LatencyBot:
         # Print final statistics
         stats = await self.position_manager.get_statistics()
         exit_stats = self.exit_monitor.get_statistics()
-        pipeline_stats = await self.mapping_pipeline.get_stats()
+        if self.mapping_pipeline._initialized:
+            pipeline_stats = await self.mapping_pipeline.get_stats()
+        else:
+            pipeline_stats = None
         circuit_stats = self.circuit_breaker.get_stats()
         
         logger.info("=" * 60)
@@ -1328,26 +1331,29 @@ class LatencyBot:
         logger.info("=" * 60)
         logger.info("MARKET MAPPING PIPELINE STATISTICS")
         logger.info("=" * 60)
-        logger.info(f"Cache Hit Rate: {pipeline_stats['cache']['hit_rate']}")
-        logger.info(f"Match Rate: {pipeline_stats['matcher']['match_rate']}")
-        logger.info(f"  - Tier 1 (Direct): {pipeline_stats['matcher']['tier1_hits']} ({pipeline_stats['matcher']['tier1_rate']})")
-        
-        # Calculate tier 2 rate
-        total_attempts = pipeline_stats['matcher']['total_attempts']
-        tier2_hits = pipeline_stats['matcher']['tier2_hits']
-        tier2_rate = f"{(tier2_hits / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
-        logger.info(f"  - Tier 2 (Fuzzy): {tier2_hits} ({tier2_rate})")
-        
-        tier3_hits = pipeline_stats['matcher']['tier3_hits']
-        tier3_rate = f"{(tier3_hits / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
-        logger.info(f"  - Tier 3 (MVE API): {tier3_hits} ({tier3_rate})")
-        
-        no_match = pipeline_stats['matcher']['no_match']
-        no_match_rate = f"{(no_match / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
-        logger.info(f"  - No Match: {no_match} ({no_match_rate})")
-        
-        logger.info(f"Side Assignment Success: {pipeline_stats['assigner']['success_rate']}")
-        logger.info(f"Total Markets Indexed: {pipeline_stats['market_index']['total_markets']}")
+        if pipeline_stats is None:
+            logger.info("Pipeline was not initialized")
+        else:
+            logger.info(f"Cache Hit Rate: {pipeline_stats['cache']['hit_rate']}")
+            logger.info(f"Match Rate: {pipeline_stats['matcher']['match_rate']}")
+            logger.info(f"  - Tier 1 (Direct): {pipeline_stats['matcher']['tier1_hits']} ({pipeline_stats['matcher']['tier1_rate']})")
+            
+            # Calculate tier 2 rate
+            total_attempts = pipeline_stats['matcher']['total_attempts']
+            tier2_hits = pipeline_stats['matcher']['tier2_hits']
+            tier2_rate = f"{(tier2_hits / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
+            logger.info(f"  - Tier 2 (Fuzzy): {tier2_hits} ({tier2_rate})")
+            
+            tier3_hits = pipeline_stats['matcher']['tier3_hits']
+            tier3_rate = f"{(tier3_hits / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
+            logger.info(f"  - Tier 3 (MVE API): {tier3_hits} ({tier3_rate})")
+            
+            no_match = pipeline_stats['matcher']['no_match']
+            no_match_rate = f"{(no_match / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
+            logger.info(f"  - No Match: {no_match} ({no_match_rate})")
+            
+            logger.info(f"Side Assignment Success: {pipeline_stats['assigner']['success_rate']}")
+            logger.info(f"Total Markets Indexed: {pipeline_stats['market_index']['total_markets']}")
         
         # Latency statistics
         if self._pipeline_latencies:
@@ -1410,7 +1416,6 @@ class LatencyBot:
 
 def main():
     """Main entry point."""
-    # Create bot instance
     bot = LatencyBot()
     
     # Setup signal handlers

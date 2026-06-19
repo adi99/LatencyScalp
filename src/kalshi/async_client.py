@@ -146,7 +146,7 @@ class KalshiAsyncClient:
         # Heartbeat for keeping connection alive
         self.heartbeat_task = None
         self.heartbeat_interval = 30  # seconds
-        self.last_activity = asyncio.get_event_loop().time()
+        self.last_activity = time.monotonic()
         
         logger.info(
             f"Initialized Kalshi async client with token limiting: "
@@ -313,7 +313,7 @@ class KalshiAsyncClient:
                 await asyncio.sleep(self.heartbeat_interval)
                 
                 # Check if connection is idle
-                idle_time = asyncio.get_event_loop().time() - self.last_activity
+                idle_time = time.monotonic() - self.last_activity
                 
                 if idle_time > self.heartbeat_interval:
                     if not self.stream_ws.websocket:
@@ -383,7 +383,7 @@ class KalshiAsyncClient:
 
     def _update_activity(self):
         """Update last activity timestamp."""
-        self.last_activity = asyncio.get_event_loop().time()
+        self.last_activity = time.monotonic()
 
     def on_api_error(self, callback: Callable[[Dict[str, Any]], None]):
         """Register callback for authenticated REST API failures."""

@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+from src.matching.market_index import StaleCloseTimeError
+
 
 @dataclass
 class OrderbookValidation:
@@ -43,10 +45,13 @@ class OrderbookGuard:
 
     def _market_closing_soon(self, ticker: str, metadata: Optional[Dict[str, Any]]) -> bool:
         if self.market_index and hasattr(self.market_index, "is_market_closing_soon"):
-            return self.market_index.is_market_closing_soon(
-                ticker,
-                buffer_seconds=self.market_close_buffer_seconds,
-            )
+            try:
+                return self.market_index.is_market_closing_soon(
+                    ticker,
+                    buffer_seconds=self.market_close_buffer_seconds,
+                )
+            except StaleCloseTimeError:
+                return True
 
         if metadata and hasattr(metadata, "get"):
             close_time = metadata.get("close_time_utc")

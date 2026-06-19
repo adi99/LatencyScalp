@@ -12,6 +12,7 @@ Features:
 """
 
 import asyncio
+import threading
 from datetime import datetime, time, timedelta, timezone
 from typing import Dict, Optional, List, Set
 from pathlib import Path
@@ -39,7 +40,9 @@ class CacheEntry:
         timestamp: datetime,
         cache_key: str,
         event_ticker: str,
-        close_time_utc: datetime
+        close_time_utc: datetime,
+        match_metadata: Optional[Dict] = None,
+        pinnacle_event_id: Optional[str] = None,
     ):
         """
         Initialize cache entry.
@@ -58,12 +61,16 @@ class CacheEntry:
             cache_key: Composite cache key (sport:away:home:date)
             event_ticker: Kalshi event ticker
             close_time_utc: When markets close (for freshness checks)
+            match_metadata: Static match quality fields (confidence, tier, match_score)
+            pinnacle_event_id: Latest Pinnacle event ID that populated this entry
         """
         self.mapping = mapping
         self.timestamp = timestamp
         self.cache_key = cache_key
         self.event_ticker = event_ticker
         self.close_time_utc = close_time_utc
+        self.match_metadata = match_metadata or {}
+        self.pinnacle_event_id = pinnacle_event_id
         self.hit_count = 0
         self.last_accessed = timestamp
     
@@ -92,6 +99,8 @@ class CacheEntry:
             "cache_key": self.cache_key,
             "event_ticker": self.event_ticker,
             "close_time_utc": self.close_time_utc.isoformat(),
+            "match_metadata": self.match_metadata,
+            "pinnacle_event_id": self.pinnacle_event_id,
             "hit_count": self.hit_count,
             "last_accessed": self.last_accessed.isoformat()
         }
@@ -178,6 +187,13 @@ class CacheManager:
         
         # Lock for atomic refresh
         self._refresh_lock = asyncio.Lock()
+
+        # Protect cache dict mutations and check-then-act lookups
+        self._cache_lock = threading.RLock()
+        # Coalesce concurrent cache misses for the same game identity
+        self._inflight: Dict[str, asyncio.Task] = {}
+        # Pinnacle event_id -> composite cache key
+        self._event_id_to_cache_key: Dict[str, str] = {}
         
         logger.info(
             f"Initialized CacheManager (REFACTORED) with TTL={cache_ttl_hours}h, "
@@ -254,10 +270,10 @@ class CacheManager:
                     team1, team2 = sorted([away_code, home_code])
                     cache_key = f"{series}:{team1}:{team2}:{game_date}:{game_number}"
                     
-                    # Check if already cached
-                    if cache_key in self.cache:
-                        logger.debug(f"Event {event_ticker} already cached")
-                        continue
+                    with self._cache_lock:
+                        if cache_key in self.cache:
+                            logger.debug(f"Event {event_ticker} already cached")
+                            continue
                     
                     # Build mapping
                     team_map = {}
@@ -300,7 +316,10 @@ class CacheManager:
                         close_time_utc=close_time_utc
                     )
                     
-                    self.cache[cache_key] = entry
+                    with self._cache_lock:
+                        if cache_key in self.cache:
+                            continue
+                        self.cache[cache_key] = entry
                     warmed += 1
                     
                     logger.debug(f"Warmed cache for {event_ticker}: {away_code} vs {home_code}")
@@ -373,51 +392,86 @@ class CacheManager:
         if not cache_key:
             logger.warning("Failed to build cache key, running pipeline without cache")
             return await self._run_pipeline_from_normalized(normalized)
-        
-        # Check cache with lazy eviction
-        if cache_key in self.cache:
-            entry = self.cache[cache_key]
-            
-            # Lazy eviction: Check if stale or closed
-            if entry.is_stale(self.cache_ttl_seconds):
-                logger.debug(f"Cache entry stale (age={entry.age_seconds():.1f}s), evicting")
-                self.invalidate(cache_key)
-                self.stats["cache_stale_evictions"] += 1
-            elif entry.is_closed():
-                logger.debug(f"Markets closed for {cache_key}, evicting")
-                self.invalidate(cache_key)
-                self.stats["cache_closed_evictions"] += 1
-            else:
-                # Cache HIT - use cached mapping with fresh probabilities
-                logger.debug(
-                    f"Cache HIT for {cache_key} "
-                    f"(age={entry.age_seconds():.1f}s, hits={entry.hit_count})"
-                )
-                
-                # Build assignment with cached mapping + fresh probabilities
-                assignment = self._build_assignment_from_cache(entry, normalized)
-                if assignment:
-                    entry.access()
-                    self.stats["cache_hits"] += 1
-                    return assignment
 
-                logger.warning(
-                    f"Cached mapping for {cache_key} could not be safely rebuilt "
-                    "with current Pinnacle team roles; evicting and rerunning pipeline"
+        inflight_task: Optional[asyncio.Task] = None
+        with self._cache_lock:
+            assignment = self._get_valid_cached_assignment(cache_key, normalized)
+            if assignment is not None:
+                return assignment
+
+            inflight_task = self._inflight.get(cache_key)
+            if inflight_task is None:
+                inflight_task = asyncio.create_task(
+                    self._run_pipeline_and_cache(cache_key, normalized)
                 )
-                self.invalidate(cache_key)
-        
-        # Cache miss - run pipeline
-        self.stats["cache_misses"] += 1
-        
-        logger.debug(f"Cache MISS for {cache_key}, running pipeline")
-        
-        assignment = await self._run_pipeline_from_normalized(normalized)
-        
+                self._inflight[cache_key] = inflight_task
+
+        try:
+            return await inflight_task
+        finally:
+            with self._cache_lock:
+                if self._inflight.get(cache_key) is inflight_task:
+                    del self._inflight[cache_key]
+
+    def _get_valid_cached_assignment(
+        self,
+        cache_key: str,
+        normalized: Dict,
+    ) -> Optional[Dict]:
+        """Return a cache hit or None after evicting stale/closed entries."""
+        if cache_key not in self.cache:
+            return None
+
+        entry = self.cache[cache_key]
+
+        if entry.is_stale(self.cache_ttl_seconds):
+            logger.debug(f"Cache entry stale (age={entry.age_seconds():.1f}s), evicting")
+            self._invalidate_unlocked(cache_key)
+            self.stats["cache_stale_evictions"] += 1
+            return None
+
+        if entry.is_closed():
+            logger.debug(f"Markets closed for {cache_key}, evicting")
+            self._invalidate_unlocked(cache_key)
+            self.stats["cache_closed_evictions"] += 1
+            return None
+
+        assignment = self._build_assignment_from_cache(entry, normalized)
         if assignment:
-            # Cache the mapping (not the probabilities!)
-            self._add_to_cache(cache_key, assignment, normalized)
-        
+            entry.access()
+            self.stats["cache_hits"] += 1
+            logger.debug(
+                f"Cache HIT for {cache_key} "
+                f"(age={entry.age_seconds():.1f}s, hits={entry.hit_count})"
+            )
+            return assignment
+
+        logger.warning(
+            f"Cached mapping for {cache_key} could not be safely rebuilt "
+            "with current Pinnacle team roles; evicting and rerunning pipeline"
+        )
+        self._invalidate_unlocked(cache_key)
+        return None
+
+    async def _run_pipeline_and_cache(
+        self,
+        cache_key: str,
+        normalized: Dict,
+    ) -> Optional[Dict]:
+        """Run the pipeline once and store the mapping for concurrent waiters."""
+        self.stats["cache_misses"] += 1
+        logger.debug(f"Cache MISS for {cache_key}, running pipeline")
+
+        assignment = await self._run_pipeline_from_normalized(normalized)
+        if not assignment:
+            return None
+
+        with self._cache_lock:
+            existing = self._get_valid_cached_assignment(cache_key, normalized)
+            if existing is not None:
+                return existing
+            self._add_to_cache_unlocked(cache_key, assignment, normalized)
+
         return assignment
     
     def _build_cache_key(self, normalized: Dict) -> Optional[str]:
@@ -593,8 +647,9 @@ class CacheManager:
         assignment = {
             "team_assignments": team_assignments,
             "event_ticker": entry.event_ticker,
-            "team_codes": list(team_assignments.keys())
+            "team_codes": list(team_assignments.keys()),
         }
+        assignment.update(entry.match_metadata)
         
         logger.debug(
             f"Built assignment from cache: {current_home_code}@{fresh_home_prob:.4f}, "
@@ -657,6 +712,11 @@ class CacheManager:
             return None
     
     def _add_to_cache(self, cache_key: str, assignment: Dict, normalized: Dict):
+        """Add mapping to cache under lock."""
+        with self._cache_lock:
+            self._add_to_cache_unlocked(cache_key, assignment, normalized)
+
+    def _add_to_cache_unlocked(self, cache_key: str, assignment: Dict, normalized: Dict):
         """
         Add mapping to cache (NOT probabilities).
         
@@ -711,6 +771,13 @@ class CacheManager:
                 close_time_utc = datetime.now(timezone.utc) + timedelta(hours=24)
             else:
                 close_time_utc = metadata['close_time_utc']
+
+            match_metadata = {
+                key: assignment[key]
+                for key in ("confidence", "tier", "match_score")
+                if key in assignment
+            }
+            pinnacle_event_id = str(normalized.get("event_id", "")) or None
             
             # Create cache entry
             entry = CacheEntry(
@@ -718,10 +785,14 @@ class CacheManager:
                 timestamp=datetime.now(ET),
                 cache_key=cache_key,
                 event_ticker=event_ticker,
-                close_time_utc=close_time_utc
+                close_time_utc=close_time_utc,
+                match_metadata=match_metadata,
+                pinnacle_event_id=pinnacle_event_id,
             )
             
             self.cache[cache_key] = entry
+            if pinnacle_event_id:
+                self._event_id_to_cache_key[pinnacle_event_id] = cache_key
             
             logger.debug(
                 f"Cached mapping for {cache_key}: "
@@ -732,19 +803,57 @@ class CacheManager:
         except Exception as e:
             logger.error(f"Error adding to cache: {e}", exc_info=True)
     
-    def invalidate(self, cache_key: str):
+    def invalidate(self, cache_key: str) -> bool:
         """
-        Invalidate (remove) a cache entry.
+        Invalidate (remove) a cache entry by composite cache key.
         
         Args:
             cache_key: Composite cache key to invalidate
                       (sport:team1:team2:date:game_number), where team1
                       and team2 are sorted alphabetically
+
+        Returns:
+            True if an entry was removed, False otherwise
         """
+        with self._cache_lock:
+            return self._invalidate_unlocked(cache_key)
+
+    def invalidate_by_pinnacle_event_id(self, event_id: str) -> bool:
+        """
+        Invalidate a cache entry using a Pinnacle event ID.
+
+        Returns:
+            True if an entry was removed, False if no mapping was found
+        """
+        with self._cache_lock:
+            cache_key = self._event_id_to_cache_key.get(str(event_id))
+            if not cache_key:
+                return False
+            return self._invalidate_unlocked(cache_key)
+
+    def invalidate_entry(self, cache_key_or_event_id: str) -> bool:
+        """
+        Invalidate by composite cache key or Pinnacle event ID.
+        """
+        with self._cache_lock:
+            key = str(cache_key_or_event_id)
+            cache_key = self._event_id_to_cache_key.get(key)
+            if cache_key is None and key in self.cache:
+                cache_key = key
+            if cache_key is None:
+                return False
+            return self._invalidate_unlocked(cache_key)
+
+    def _invalidate_unlocked(self, cache_key: str) -> bool:
         if cache_key in self.cache:
+            entry = self.cache[cache_key]
+            if entry.pinnacle_event_id:
+                self._event_id_to_cache_key.pop(entry.pinnacle_event_id, None)
             del self.cache[cache_key]
             self.stats["cache_evictions"] += 1
             logger.debug(f"Invalidated cache entry for {cache_key}")
+            return True
+        return False
     
     def mark_settled(
         self,
@@ -773,7 +882,8 @@ class CacheManager:
         team1, team2 = sorted([away_code, home_code])
         cache_key = f"{sport}:{team1}:{team2}:{game_date}:{game_number}"
         
-        self.settled_markets.add(cache_key)
+        with self._cache_lock:
+            self.settled_markets.add(cache_key)
         logger.debug(f"Marked {cache_key} as settled")
     
     def evict_stale_entries(self):
@@ -785,16 +895,16 @@ class CacheManager:
         2. Age > cache_ttl_hours (checked lazily on access)
         """
         # Only evict settled markets (age checked lazily)
-        to_evict = []
-        
-        for cache_key in self.settled_markets:
-            if cache_key in self.cache:
-                to_evict.append(cache_key)
-        
-        # Evict
-        for cache_key in to_evict:
-            self.invalidate(cache_key)
-            self.settled_markets.discard(cache_key)
+        with self._cache_lock:
+            to_evict = [
+                cache_key
+                for cache_key in self.settled_markets
+                if cache_key in self.cache
+            ]
+
+            for cache_key in to_evict:
+                self._invalidate_unlocked(cache_key)
+                self.settled_markets.discard(cache_key)
         
         if to_evict:
             logger.info(f"Evicted {len(to_evict)} settled cache entries")
@@ -838,9 +948,12 @@ class CacheManager:
                 await self.market_index.build_index()
                 
                 # Atomic swap: Clear cache after index is ready
-                old_size = len(self.cache)
-                self.cache.clear()
-                self.settled_markets.clear()
+                with self._cache_lock:
+                    old_size = len(self.cache)
+                    self.cache.clear()
+                    self.settled_markets.clear()
+                    self._inflight.clear()
+                    self._event_id_to_cache_key.clear()
                 
                 self.stats["daily_refreshes"] += 1
                 
@@ -952,10 +1065,14 @@ class CacheManager:
         else:
             success_rate = f"{self.stats['pipeline_successes'] / total_pipeline * 100:.2f}%"
         
+        with self._cache_lock:
+            cache_size = len(self.cache)
+            settled_count = len(self.settled_markets)
+
         return {
             **self.stats,
-            "cache_size": len(self.cache),
-            "settled_markets": len(self.settled_markets),
+            "cache_size": cache_size,
+            "settled_markets": settled_count,
             "hit_rate": hit_rate,
             "success_rate": success_rate,
             "total_requests": total_requests,
@@ -973,9 +1090,12 @@ class CacheManager:
     
     def clear_cache(self):
         """Clear all cache entries."""
-        old_size = len(self.cache)
-        self.cache.clear()
-        self.settled_markets.clear()
+        with self._cache_lock:
+            old_size = len(self.cache)
+            self.cache.clear()
+            self.settled_markets.clear()
+            self._inflight.clear()
+            self._event_id_to_cache_key.clear()
         logger.info(f"Cleared cache ({old_size} entries)")
     
     def get_cache_entries(self) -> List[Dict]:
@@ -985,4 +1105,5 @@ class CacheManager:
         Returns:
             List of cache entry dicts
         """
-        return [entry.to_dict() for entry in self.cache.values()]
+        with self._cache_lock:
+            return [entry.to_dict() for entry in self.cache.values()]

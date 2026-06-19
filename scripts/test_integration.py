@@ -126,7 +126,7 @@ async def test_nba_game():
         
         # Process event
         print("\n2. Processing Pinnacle event...")
-        assignment = await pipeline.process_event(pinnacle_event)
+        assignment = await pipeline.process(pinnacle_event)
         
         if assignment:
             print("   ✅ Event processed successfully!")
@@ -159,18 +159,18 @@ async def test_nba_game():
         
         # Get statistics
         print("\n3. Pipeline statistics:")
-        stats = pipeline.get_statistics()
+        stats = await pipeline.get_stats()
         print(f"   Cache hit rate: {stats['cache']['hit_rate']}")
         print(f"   Match rate: {stats['matcher']['match_rate']}")
         print(f"   Markets indexed: {stats['market_index']['total_markets']}")
         
         # Process same event again (should hit cache)
         print("\n4. Processing same event again (should hit cache)...")
-        assignment2 = await pipeline.process_event(pinnacle_event)
+        assignment2 = await pipeline.process(pinnacle_event)
         
         if assignment2:
             print("   ✅ Cache hit!")
-            stats2 = pipeline.get_statistics()
+            stats2 = await pipeline.get_stats()
             print(f"   Cache hit rate: {stats2['cache']['hit_rate']}")
         
         # Shutdown
@@ -211,7 +211,7 @@ async def test_nfl_game():
         
         # Process event
         print("\n2. Processing Pinnacle event...")
-        assignment = await pipeline.process_event(pinnacle_event)
+        assignment = await pipeline.process(pinnacle_event)
         
         if assignment:
             print("   ✅ Event processed successfully!")
@@ -280,7 +280,7 @@ async def test_batch_processing():
         failed = 0
         
         for i, event in enumerate(events, 1):
-            assignment = await pipeline.process_event(event)
+            assignment = await pipeline.process(event)
             if assignment:
                 successful += 1
                 # Extract team codes from assignment dict
@@ -298,7 +298,7 @@ async def test_batch_processing():
         print(f"   Failed: {failed}/{len(events)}")
         
         # Get statistics
-        stats = pipeline.get_statistics()
+        stats = await pipeline.get_stats()
         print(f"\n4. Pipeline statistics:")
         print(f"   Cache hit rate: {stats['cache']['hit_rate']}")
         print(f"   Cache hits: {stats['cache']['cache_hits']}")

@@ -7,6 +7,7 @@ from Kalshi ticker formats to avoid code duplication.
 **PERFORMANCE OPTIMIZATION**: Results are cached to avoid re-parsing the same tickers.
 """
 
+from datetime import datetime
 from typing import Optional, Tuple, List, NamedTuple
 from functools import lru_cache
 from src.utils.logger import get_logger
@@ -386,12 +387,12 @@ def _extract_team_codes_uncached(
         
         date_and_teams = parts[1]
         
-        # Date is first 7 chars: 26MAY11 (DDMMMYY)
+        # Date is first 7 chars: 26MAY11 (YYMMMDD)
         if len(date_and_teams) < 7:
             logger.debug(f"Event ticker too short: {event_ticker}")
             return None, None
         
-        team_codes = date_and_teams[7:]  # Everything after date
+        team_codes = team_codes_segment_after_date(date_and_teams)
         
         if not team_codes:
             logger.debug(f"No team codes found in: {event_ticker}")
@@ -1006,6 +1007,77 @@ def validate_split_result(
     )
     
     return True
+
+
+_KALSHI_MONTHS = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+
+
+def parse_game_date_from_event_ticker(event_ticker: str) -> Optional[str]:
+    """
+    Parse the Kalshi event ticker date token into an ET game date (YYYY-MM-DD).
+
+    Kalshi encodes the scheduled game date in the event ticker using YYMMMDD,
+    optionally followed by a HHMM start time for doubleheaders.
+
+    Examples:
+        KXNBA-26MAY11GSWLAL -> 2026-05-11
+        KXMLB-26JUL041840NYYBOS -> 2026-07-04
+    """
+    parts = (event_ticker or "").split("-")
+    if len(parts) < 2:
+        return None
+
+    date_segment = parts[1]
+    if len(date_segment) < 7:
+        return None
+
+    date_token = date_segment[:7]
+    year_suffix = date_token[:2]
+    month_token = date_token[2:5].upper()
+    day_token = date_token[5:7]
+
+    if not year_suffix.isdigit() or not day_token.isdigit():
+        return None
+
+    month = _KALSHI_MONTHS.get(month_token)
+    if month is None:
+        return None
+
+    try:
+        parsed = datetime(2000 + int(year_suffix), month, int(day_token))
+    except ValueError:
+        return None
+
+    return parsed.strftime("%Y-%m-%d")
+
+
+def team_codes_segment_after_date(date_and_teams: str) -> str:
+    """
+    Return the team-code portion of an event ticker segment after the date token.
+
+    Kalshi event segments use YYMMMDD, optionally followed by a 4-digit HHMM
+    start time for doubleheaders, then concatenated team codes.
+    """
+    if len(date_and_teams) <= 7:
+        return ""
+
+    remainder = date_and_teams[7:]
+    if len(remainder) >= 4 and remainder[:4].isdigit():
+        return remainder[4:]
+    return remainder
 
 
 def parse_event_ticker(

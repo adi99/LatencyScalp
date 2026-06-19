@@ -40,6 +40,22 @@ PROBABILITY_TOLERANCE = 1e-3
 EXTREME_PROBABILITY_THRESHOLD = 0.005
 
 
+def probabilities_have_extreme_values(
+    home_prob: float,
+    away_prob: float,
+    draw_prob: Optional[float] = None,
+) -> bool:
+    """Return True when any outcome probability is outside assignable trading bounds."""
+    probs = [home_prob, away_prob]
+    if draw_prob is not None:
+        probs.append(draw_prob)
+
+    for prob in probs:
+        if prob < EXTREME_PROBABILITY_THRESHOLD or prob > (1 - EXTREME_PROBABILITY_THRESHOLD):
+            return True
+    return False
+
+
 class SideAssignment:
     """
     Result of side assignment.
@@ -694,27 +710,21 @@ class SideAssigner:
             return False
         
         # REJECT extreme probabilities as likely data errors
-        # Legitimate blowouts are rare in sports betting markets
-        # Extreme probabilities usually indicate:
-        # - Data corruption
-        # - Wrong market type (e.g., spread instead of moneyline)
-        # - API error
-        if home_prob < EXTREME_PROBABILITY_THRESHOLD or home_prob > (1 - EXTREME_PROBABILITY_THRESHOLD):
-            logger.error(
-                f"REJECTED: Extreme home probability detected: {home_prob:.6f}. "
-                f"Threshold: {EXTREME_PROBABILITY_THRESHOLD:.6f} ({EXTREME_PROBABILITY_THRESHOLD*100}%). "
-                f"This likely indicates data corruption or wrong market type. "
-                f"If this is a legitimate blowout, adjust EXTREME_PROBABILITY_THRESHOLD."
-            )
-            return False
-        
-        if away_prob < EXTREME_PROBABILITY_THRESHOLD or away_prob > (1 - EXTREME_PROBABILITY_THRESHOLD):
-            logger.error(
-                f"REJECTED: Extreme away probability detected: {away_prob:.6f}. "
-                f"Threshold: {EXTREME_PROBABILITY_THRESHOLD:.6f} ({EXTREME_PROBABILITY_THRESHOLD*100}%). "
-                f"This likely indicates data corruption or wrong market type. "
-                f"If this is a legitimate blowout, adjust EXTREME_PROBABILITY_THRESHOLD."
-            )
+        if probabilities_have_extreme_values(home_prob, away_prob):
+            if home_prob < EXTREME_PROBABILITY_THRESHOLD or home_prob > (1 - EXTREME_PROBABILITY_THRESHOLD):
+                logger.error(
+                    f"REJECTED: Extreme home probability detected: {home_prob:.6f}. "
+                    f"Threshold: {EXTREME_PROBABILITY_THRESHOLD:.6f} ({EXTREME_PROBABILITY_THRESHOLD*100}%). "
+                    f"This likely indicates data corruption or wrong market type. "
+                    f"If this is a legitimate blowout, adjust EXTREME_PROBABILITY_THRESHOLD."
+                )
+            else:
+                logger.error(
+                    f"REJECTED: Extreme away probability detected: {away_prob:.6f}. "
+                    f"Threshold: {EXTREME_PROBABILITY_THRESHOLD:.6f} ({EXTREME_PROBABILITY_THRESHOLD*100}%). "
+                    f"This likely indicates data corruption or wrong market type. "
+                    f"If this is a legitimate blowout, adjust EXTREME_PROBABILITY_THRESHOLD."
+                )
             return False
         
         return True
@@ -774,26 +784,10 @@ class SideAssigner:
             return False
         
         # REJECT extreme probabilities as likely data errors
-        # For 3-way markets, extreme probabilities are even more suspicious
-        if home_prob < EXTREME_PROBABILITY_THRESHOLD or home_prob > (1 - EXTREME_PROBABILITY_THRESHOLD):
+        if probabilities_have_extreme_values(home_prob, away_prob, draw_prob):
             logger.error(
-                f"REJECTED: Extreme home probability in 3-way market: {home_prob:.6f}. "
-                f"Threshold: {EXTREME_PROBABILITY_THRESHOLD:.6f} ({EXTREME_PROBABILITY_THRESHOLD*100}%). "
-                f"This likely indicates data corruption or wrong market type."
-            )
-            return False
-        
-        if draw_prob < EXTREME_PROBABILITY_THRESHOLD or draw_prob > (1 - EXTREME_PROBABILITY_THRESHOLD):
-            logger.error(
-                f"REJECTED: Extreme draw probability in 3-way market: {draw_prob:.6f}. "
-                f"Threshold: {EXTREME_PROBABILITY_THRESHOLD:.6f} ({EXTREME_PROBABILITY_THRESHOLD*100}%). "
-                f"This likely indicates data corruption or wrong market type."
-            )
-            return False
-        
-        if away_prob < EXTREME_PROBABILITY_THRESHOLD or away_prob > (1 - EXTREME_PROBABILITY_THRESHOLD):
-            logger.error(
-                f"REJECTED: Extreme away probability in 3-way market: {away_prob:.6f}. "
+                f"REJECTED: Extreme probability detected in 3-way market: "
+                f"home={home_prob:.6f}, draw={draw_prob:.6f}, away={away_prob:.6f}. "
                 f"Threshold: {EXTREME_PROBABILITY_THRESHOLD:.6f} ({EXTREME_PROBABILITY_THRESHOLD*100}%). "
                 f"This likely indicates data corruption or wrong market type."
             )

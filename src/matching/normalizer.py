@@ -32,6 +32,10 @@ from zoneinfo import ZoneInfo
 
 from src.utils.logger import get_logger
 from src.utils.vig_removal import VigRemover
+from src.matching.side_assigner import (
+    EXTREME_PROBABILITY_THRESHOLD,
+    probabilities_have_extreme_values,
+)
 
 logger = get_logger(__name__)
 
@@ -644,351 +648,28 @@ class PinnacleNormalizer:
                 )
                 return None
             
-            # ========== PHASE 2: PARALLEL PROCESSING ==========
-            # These operations are independent and can run in parallel:
-            # 1. Timezone conversion
-            # 2. Team name cleaning (home)
-            # 3. Team name cleaning (away)
-            # 4. Odds extraction and validation
-            
-            # Create coroutines for parallel execution
-            async def parse_timestamp():
-                """Parse and convert timestamp (CPU-bound, run in executor)."""
-                try:
-                    # Run in thread pool to avoid blocking event loop
-                    loop = asyncio.get_event_loop()
-                    return await loop.run_in_executor(
-                        None,
-                        self._parse_timestamp_sync,
-                        starts
-                    )
-                except ValueError as e:
-                    await self._increment_stat("timestamp_errors")
-                    await self._increment_filtering_metric("invalid_timestamp_format")
-                    logger.error(f"Failed to parse timestamp {starts}: {e}")
-                    return None
-                except AttributeError as e:
-                    await self._increment_stat("timestamp_errors")
-                    await self._increment_filtering_metric("timezone_conversion_failed")
-                    logger.error(f"Failed to convert timezone for {starts}: {e}")
-                    return None
-            
-            async def clean_team_names():
-                """Clean both team names in parallel."""
-                loop = asyncio.get_event_loop()
-                # Run both cleanings in thread pool
-                home_task = loop.run_in_executor(None, self._clean_team_name, home)
-                away_task = loop.run_in_executor(None, self._clean_team_name, away)
-                return await asyncio.gather(home_task, away_task)
-            
-            async def process_odds():
-                """Extract, validate, and devig odds (2-way or 3-way)."""
-                moneyline = pinnacle_message.get("moneyline", {})
-                home_odds = moneyline.get("home")
-                away_odds = moneyline.get("away")
-                draw_odds = moneyline.get("draw")  # For 3-way markets (soccer)
-                
-                # Determine if this is a 3-way market
-                is_three_way = draw_odds is not None
-                
-                # Validate required odds based on market type
-                if is_three_way:
-                    # 3-way market: need all 3 odds
-                    if home_odds is None or away_odds is None or draw_odds is None:
-                        await self._increment_stat("missing_fields")
-                        
-                        if home_odds is None:
-                            await self._increment_filtering_metric("missing_home_odds")
-                        if away_odds is None:
-                            await self._increment_filtering_metric("missing_away_odds")
-                        if draw_odds is None:
-                            await self._increment_filtering_metric("missing_draw_odds")
-                        
-                        if logger.isEnabledFor(logging.DEBUG):
-                            logger.debug(f"Event {event_id} missing 3-way moneyline odds")
-                        return None
-                else:
-                    # 2-way market: need home and away only
-                    if home_odds is None or away_odds is None:
-                        await self._increment_stat("missing_fields")
-                        
-                        if home_odds is None:
-                            await self._increment_filtering_metric("missing_home_odds")
-                        if away_odds is None:
-                            await self._increment_filtering_metric("missing_away_odds")
-                        if moneyline is None or not isinstance(moneyline, dict):
-                            await self._increment_filtering_metric("missing_moneyline")
-                        
-                        if logger.isEnabledFor(logging.DEBUG):
-                            logger.debug(f"Event {event_id} missing moneyline odds")
-                        return None
-                
-                # Convert American odds to decimal (CPU-bound)
-                try:
-                    loop = asyncio.get_event_loop()
-                    if is_three_way:
-                        # Convert all 3 odds in parallel
-                        home_decimal, away_decimal, draw_decimal = await asyncio.gather(
-                            loop.run_in_executor(None, self._american_to_decimal, home_odds),
-                            loop.run_in_executor(None, self._american_to_decimal, away_odds),
-                            loop.run_in_executor(None, self._american_to_decimal, draw_odds)
-                        )
-                    else:
-                        # Convert 2 odds in parallel
-                        home_decimal, away_decimal = await asyncio.gather(
-                            loop.run_in_executor(None, self._american_to_decimal, home_odds),
-                            loop.run_in_executor(None, self._american_to_decimal, away_odds)
-                        )
-                        draw_decimal = None
-                except (ValueError, ZeroDivisionError) as e:
-                    await self._increment_stat("invalid_odds")
-                    await self._increment_filtering_metric("odds_conversion_failed")
-                    logger.warning(f"Invalid odds for event {event_id}: {e}")
-                    return None
-                
-                # Validate conversion results
-                if is_three_way:
-                    if home_decimal is None or away_decimal is None or draw_decimal is None:
-                        await self._increment_stat("invalid_odds")
-                        await self._increment_filtering_metric("odds_between_minus100_and_plus100")
-                        return None
-                else:
-                    if home_decimal is None or away_decimal is None:
-                        await self._increment_stat("invalid_odds")
-                        await self._increment_filtering_metric("odds_between_minus100_and_plus100")
-                        return None
-                
-                # Strip vig to get fair probabilities (CPU-bound)
-                try:
-                    loop = asyncio.get_event_loop()
-                    
-                    if is_three_way:
-                        # 3-way devig
-                        fair_home_decimal, fair_draw_decimal, fair_away_decimal = await loop.run_in_executor(
-                            None,
-                            self.vig_remover.remove_vig_three_way,
-                            home_decimal,
-                            draw_decimal,
-                            away_decimal
-                        )
-                        
-                        # Validate vig removal results
-                        if fair_home_decimal is None or fair_draw_decimal is None or fair_away_decimal is None:
-                            await self._increment_stat("invalid_odds")
-                            await self._increment_filtering_metric("vig_removal_failed")
-                            logger.error(
-                                f"3-way vig removal returned None for event {event_id}. "
-                                f"Input odds: home={home_decimal:.4f}, draw={draw_decimal:.4f}, away={away_decimal:.4f}"
-                            )
-                            return None
-                        
-                        # Validate decimal odds are > 1.0
-                        if fair_home_decimal <= 1.0 or fair_draw_decimal <= 1.0 or fair_away_decimal <= 1.0:
-                            await self._increment_stat("invalid_odds")
-                            await self._increment_filtering_metric("vig_removal_failed")
-                            logger.error(
-                                f"3-way vig removal produced invalid decimal odds for event {event_id}: "
-                                f"home={fair_home_decimal:.4f}, draw={fair_draw_decimal:.4f}, away={fair_away_decimal:.4f}. "
-                                f"Decimal odds must be > 1.0."
-                            )
-                            return None
-                        
-                        # Validate decimal odds are reasonable
-                        if fair_home_decimal > 1000 or fair_draw_decimal > 1000 or fair_away_decimal > 1000:
-                            await self._increment_stat("invalid_odds")
-                            await self._increment_filtering_metric("vig_removal_failed")
-                            logger.warning(
-                                f"3-way vig removal produced extreme decimal odds for event {event_id}: "
-                                f"home={fair_home_decimal:.4f}, draw={fair_draw_decimal:.4f}, away={fair_away_decimal:.4f}."
-                            )
-                            return None
-                        
-                        # Convert to probabilities in parallel
-                        fair_home_prob, fair_draw_prob, fair_away_prob = await asyncio.gather(
-                            loop.run_in_executor(None, self.vig_remover.decimal_to_probability, fair_home_decimal),
-                            loop.run_in_executor(None, self.vig_remover.decimal_to_probability, fair_draw_decimal),
-                            loop.run_in_executor(None, self.vig_remover.decimal_to_probability, fair_away_decimal)
-                        )
-                        
-                        # Validate probability conversion results
-                        if fair_home_prob is None or fair_draw_prob is None or fair_away_prob is None:
-                            await self._increment_stat("invalid_odds")
-                            await self._increment_filtering_metric("vig_removal_failed")
-                            logger.error(
-                                f"3-way probability conversion returned None for event {event_id}. "
-                                f"Decimal odds: home={fair_home_decimal:.4f}, draw={fair_draw_decimal:.4f}, away={fair_away_decimal:.4f}"
-                            )
-                            return None
-                        
-                        # Validate probabilities are in valid range (0, 1)
-                        if not (0 < fair_home_prob < 1) or not (0 < fair_draw_prob < 1) or not (0 < fair_away_prob < 1):
-                            await self._increment_stat("invalid_odds")
-                            await self._increment_filtering_metric("vig_removal_failed")
-                            logger.error(
-                                f"Invalid 3-way probabilities for event {event_id}: "
-                                f"home={fair_home_prob:.6f}, draw={fair_draw_prob:.6f}, away={fair_away_prob:.6f}. "
-                                f"Probabilities must be between 0 and 1."
-                            )
-                            return None
-                    else:
-                        # 2-way devig (existing logic)
-                        fair_home_decimal, fair_away_decimal = await loop.run_in_executor(
-                            None,
-                            self.vig_remover.remove_vig_two_way,
-                            home_decimal,
-                            away_decimal
-                        )
-                        fair_draw_decimal = None
-                        fair_draw_prob = None
-                    
-                        # Validate vig removal results before converting to probabilities
-                        # This prevents downstream errors from invalid decimal odds
-                        if fair_home_decimal is None or fair_away_decimal is None:
-                            await self._increment_stat("invalid_odds")
-                            await self._increment_filtering_metric("vig_removal_failed")
-                            logger.error(
-                                f"Vig removal returned None for event {event_id}. "
-                                f"Input odds: home={home_decimal:.4f}, away={away_decimal:.4f}"
-                            )
-                            return None
-                        
-                        # Validate decimal odds are > 1.0 (otherwise implies probability > 100%)
-                        if fair_home_decimal <= 1.0 or fair_away_decimal <= 1.0:
-                            await self._increment_stat("invalid_odds")
-                            await self._increment_filtering_metric("vig_removal_failed")
-                            logger.error(
-                                f"Vig removal produced invalid decimal odds for event {event_id}: "
-                                f"home={fair_home_decimal:.4f}, away={fair_away_decimal:.4f}. "
-                                f"Decimal odds must be > 1.0 (otherwise probability > 100%)."
-                            )
-                            return None
-                        
-                        # Validate decimal odds are reasonable (not infinity or extreme values)
-                        if fair_home_decimal > 1000 or fair_away_decimal > 1000:
-                            await self._increment_stat("invalid_odds")
-                            await self._increment_filtering_metric("vig_removal_failed")
-                            logger.warning(
-                                f"Vig removal produced extreme decimal odds for event {event_id}: "
-                                f"home={fair_home_decimal:.4f}, away={fair_away_decimal:.4f}. "
-                                f"This indicates very unlikely outcomes or data errors."
-                            )
-                            return None
-                        
-                        # Convert to probabilities in parallel
-                        fair_home_prob, fair_away_prob = await asyncio.gather(
-                            loop.run_in_executor(None, self.vig_remover.decimal_to_probability, fair_home_decimal),
-                            loop.run_in_executor(None, self.vig_remover.decimal_to_probability, fair_away_decimal)
-                        )
-                        
-                        # Validate probability conversion results
-                        if fair_home_prob is None or fair_away_prob is None:
-                            await self._increment_stat("invalid_odds")
-                            await self._increment_filtering_metric("vig_removal_failed")
-                            logger.error(
-                                f"Probability conversion returned None for event {event_id}. "
-                                f"Decimal odds: home={fair_home_decimal:.4f}, away={fair_away_decimal:.4f}"
-                            )
-                            return None
-                        
-                        # Validate probabilities are in valid range (0, 1)
-                        if not (0 < fair_home_prob < 1) or not (0 < fair_away_prob < 1):
-                            await self._increment_stat("invalid_odds")
-                            await self._increment_filtering_metric("vig_removal_failed")
-                            logger.error(
-                                f"Invalid probabilities for event {event_id}: "
-                                f"home={fair_home_prob:.6f}, away={fair_away_prob:.6f}. "
-                                f"Probabilities must be between 0 and 1."
-                            )
-                            return None
-                    
-                except Exception as e:
-                    await self._increment_stat("invalid_odds")
-                    await self._increment_filtering_metric("vig_removal_failed")
-                    logger.error(f"Vig removal failed for event {event_id}: {e}", exc_info=True)
-                    return None
-                
-                # Validate probabilities sum to ~1.0 (with tolerance for floating point errors)
-                # The vig remover should guarantee sum = 1.0, but floating point arithmetic
-                # can introduce small errors. We use a reasonable tolerance and normalize
-                # if needed rather than rejecting valid odds.
-                if is_three_way:
-                    prob_sum = fair_home_prob + fair_draw_prob + fair_away_prob
-                else:
-                    prob_sum = fair_home_prob + fair_away_prob
-                
-                # Check if sum is reasonable (within 1% of 1.0)
-                # This catches actual vig removal failures, not just floating point errors
-                if not (0.99 <= prob_sum <= 1.01):
-                    await self._increment_stat("invalid_odds")
-                    await self._increment_filtering_metric("probability_sum_invalid")
-                    if is_three_way:
-                        logger.error(
-                            f"Fair 3-way probabilities sum is far from 1.0 for event {event_id}: "
-                            f"{prob_sum:.6f} (home={fair_home_prob:.6f}, draw={fair_draw_prob:.6f}, away={fair_away_prob:.6f}). "
-                            f"This indicates a vig removal failure."
-                        )
-                    else:
-                        logger.error(
-                            f"Fair probabilities sum is far from 1.0 for event {event_id}: "
-                            f"{prob_sum:.6f} (home={fair_home_prob:.6f}, away={fair_away_prob:.6f}). "
-                            f"This indicates a vig removal failure."
-                        )
-                    return None
-                
-                # Normalize probabilities to exactly 1.0 if there's a small floating point error
-                # This prevents rejecting valid odds due to floating point arithmetic
-                if abs(prob_sum - 1.0) > 1e-10:  # More than floating point precision
-                    # Normalize to sum to exactly 1.0
-                    if is_three_way:
-                        fair_home_prob = fair_home_prob / prob_sum
-                        fair_draw_prob = fair_draw_prob / prob_sum
-                        fair_away_prob = fair_away_prob / prob_sum
-                    else:
-                        fair_home_prob = fair_home_prob / prob_sum
-                        fair_away_prob = fair_away_prob / prob_sum
-                    
-                    # Track normalization in metrics
-                    await self._increment_filtering_metric("probability_normalized")
-                    
-                    # Log normalization only if debug enabled (hot path optimization)
-                    if logger.isEnabledFor(logging.DEBUG):
-                        logger.debug(
-                            f"Normalized probabilities for event {event_id}: "
-                            f"sum was {prob_sum:.10f}, adjusted to 1.0"
-                        )
-                
-                # Build result dict
-                result = {
-                    "home_odds": home_odds,
-                    "away_odds": away_odds,
-                    "fair_home_prob": fair_home_prob,
-                    "fair_away_prob": fair_away_prob,
-                    "is_three_way_market": is_three_way
-                }
-                
-                # Add draw fields for 3-way markets
-                if is_three_way:
-                    result["draw_odds"] = draw_odds
-                    result["fair_draw_prob"] = fair_draw_prob
-                
-                return result
-            
-            # Execute all independent operations in parallel
-            timestamp_result, team_names, odds_result = await asyncio.gather(
-                parse_timestamp(),
-                clean_team_names(),
-                process_odds()
-            )
-            
-            # Check if any operation failed
-            if timestamp_result is None:
+            # ========== PHASE 2: FAST SYNC PROCESSING ==========
+            # Timestamp parsing, name cleaning, and devig are lightweight (~μs each)
+            # and run inline to avoid thread-pool scheduling overhead under SSE load.
+            try:
+                starts_utc, game_date_et = self._parse_timestamp_sync(starts)
+            except ValueError as e:
+                await self._increment_stat("timestamp_errors")
+                await self._increment_filtering_metric("invalid_timestamp_format")
+                logger.error(f"Failed to parse timestamp {starts}: {e}")
                 return None
-            
+            except AttributeError as e:
+                await self._increment_stat("timestamp_errors")
+                await self._increment_filtering_metric("timezone_conversion_failed")
+                logger.error(f"Failed to convert timezone for {starts}: {e}")
+                return None
+
+            home_cleaned = self._clean_team_name(home)
+            away_cleaned = self._clean_team_name(away)
+
+            odds_result = await self._process_odds(pinnacle_message, event_id)
             if odds_result is None:
                 return None
-            
-            starts_utc, game_date_et = timestamp_result
-            home_cleaned, away_cleaned = team_names
             
             # ========== PHASE 3: BUILD RESULT ==========
             # Build normalized event
@@ -1038,6 +719,179 @@ class PinnacleNormalizer:
             await self._increment_stat("validation_errors")
             logger.error(f"Error normalizing event: {e}", exc_info=True)
             return None
+
+    async def _process_odds(self, pinnacle_message: Dict, event_id) -> Optional[Dict]:
+        """Extract, validate, and devig moneyline odds inline on the hot path."""
+        moneyline = pinnacle_message.get("moneyline", {})
+        home_odds = moneyline.get("home")
+        away_odds = moneyline.get("away")
+        draw_odds = moneyline.get("draw")
+        is_three_way = draw_odds is not None
+
+        if is_three_way:
+            if home_odds is None or away_odds is None or draw_odds is None:
+                await self._increment_stat("missing_fields")
+                if home_odds is None:
+                    await self._increment_filtering_metric("missing_home_odds")
+                if away_odds is None:
+                    await self._increment_filtering_metric("missing_away_odds")
+                if draw_odds is None:
+                    await self._increment_filtering_metric("missing_draw_odds")
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(f"Event {event_id} missing 3-way moneyline odds")
+                return None
+        elif home_odds is None or away_odds is None:
+            await self._increment_stat("missing_fields")
+            if home_odds is None:
+                await self._increment_filtering_metric("missing_home_odds")
+            if away_odds is None:
+                await self._increment_filtering_metric("missing_away_odds")
+            if moneyline is None or not isinstance(moneyline, dict):
+                await self._increment_filtering_metric("missing_moneyline")
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(f"Event {event_id} missing moneyline odds")
+            return None
+
+        try:
+            if is_three_way:
+                home_decimal = self._american_to_decimal(home_odds)
+                away_decimal = self._american_to_decimal(away_odds)
+                draw_decimal = self._american_to_decimal(draw_odds)
+            else:
+                home_decimal = self._american_to_decimal(home_odds)
+                away_decimal = self._american_to_decimal(away_odds)
+                draw_decimal = None
+        except (ValueError, ZeroDivisionError) as e:
+            await self._increment_stat("invalid_odds")
+            await self._increment_filtering_metric("odds_conversion_failed")
+            logger.warning(f"Invalid odds for event {event_id}: {e}")
+            return None
+
+        if is_three_way:
+            if home_decimal is None or away_decimal is None or draw_decimal is None:
+                await self._increment_stat("invalid_odds")
+                await self._increment_filtering_metric("odds_between_minus100_and_plus100")
+                return None
+        elif home_decimal is None or away_decimal is None:
+            await self._increment_stat("invalid_odds")
+            await self._increment_filtering_metric("odds_between_minus100_and_plus100")
+            return None
+
+        try:
+            if is_three_way:
+                fair_home_decimal, fair_draw_decimal, fair_away_decimal = (
+                    self.vig_remover.remove_vig_three_way(
+                        home_decimal, draw_decimal, away_decimal
+                    )
+                )
+                if (
+                    fair_home_decimal is None
+                    or fair_draw_decimal is None
+                    or fair_away_decimal is None
+                    or fair_home_decimal <= 1.0
+                    or fair_draw_decimal <= 1.0
+                    or fair_away_decimal <= 1.0
+                    or fair_home_decimal > 1000
+                    or fair_draw_decimal > 1000
+                    or fair_away_decimal > 1000
+                ):
+                    await self._increment_stat("invalid_odds")
+                    await self._increment_filtering_metric("vig_removal_failed")
+                    return None
+
+                fair_home_prob = self.vig_remover.decimal_to_probability(fair_home_decimal)
+                fair_draw_prob = self.vig_remover.decimal_to_probability(fair_draw_decimal)
+                fair_away_prob = self.vig_remover.decimal_to_probability(fair_away_decimal)
+            else:
+                fair_home_decimal, fair_away_decimal = self.vig_remover.remove_vig_two_way(
+                    home_decimal, away_decimal
+                )
+                fair_draw_decimal = None
+                fair_draw_prob = None
+
+                if (
+                    fair_home_decimal is None
+                    or fair_away_decimal is None
+                    or fair_home_decimal <= 1.0
+                    or fair_away_decimal <= 1.0
+                    or fair_home_decimal > 1000
+                    or fair_away_decimal > 1000
+                ):
+                    await self._increment_stat("invalid_odds")
+                    await self._increment_filtering_metric("vig_removal_failed")
+                    return None
+
+                fair_home_prob = self.vig_remover.decimal_to_probability(fair_home_decimal)
+                fair_away_prob = self.vig_remover.decimal_to_probability(fair_away_decimal)
+        except Exception as e:
+            await self._increment_stat("invalid_odds")
+            await self._increment_filtering_metric("vig_removal_failed")
+            logger.error(f"Vig removal failed for event {event_id}: {e}", exc_info=True)
+            return None
+
+        if is_three_way:
+            if (
+                fair_home_prob is None
+                or fair_draw_prob is None
+                or fair_away_prob is None
+                or not (0 < fair_home_prob < 1)
+                or not (0 < fair_draw_prob < 1)
+                or not (0 < fair_away_prob < 1)
+            ):
+                await self._increment_stat("invalid_odds")
+                await self._increment_filtering_metric("vig_removal_failed")
+                return None
+            prob_sum = fair_home_prob + fair_draw_prob + fair_away_prob
+        else:
+            if (
+                fair_home_prob is None
+                or fair_away_prob is None
+                or not (0 < fair_home_prob < 1)
+                or not (0 < fair_away_prob < 1)
+            ):
+                await self._increment_stat("invalid_odds")
+                await self._increment_filtering_metric("vig_removal_failed")
+                return None
+            prob_sum = fair_home_prob + fair_away_prob
+
+        if not (0.99 <= prob_sum <= 1.01):
+            await self._increment_stat("invalid_odds")
+            await self._increment_filtering_metric("probability_sum_invalid")
+            return None
+
+        if abs(prob_sum - 1.0) > 1e-10:
+            if is_three_way:
+                fair_home_prob /= prob_sum
+                fair_draw_prob /= prob_sum
+                fair_away_prob /= prob_sum
+            else:
+                fair_home_prob /= prob_sum
+                fair_away_prob /= prob_sum
+            await self._increment_filtering_metric("probability_normalized")
+
+        if is_three_way:
+            if probabilities_have_extreme_values(
+                fair_home_prob, fair_away_prob, fair_draw_prob
+            ):
+                await self._increment_stat("invalid_odds")
+                await self._increment_filtering_metric("extreme_probability")
+                return None
+        elif probabilities_have_extreme_values(fair_home_prob, fair_away_prob):
+            await self._increment_stat("invalid_odds")
+            await self._increment_filtering_metric("extreme_probability")
+            return None
+
+        result = {
+            "home_odds": home_odds,
+            "away_odds": away_odds,
+            "fair_home_prob": fair_home_prob,
+            "fair_away_prob": fair_away_prob,
+            "is_three_way_market": is_three_way,
+        }
+        if is_three_way:
+            result["draw_odds"] = draw_odds
+            result["fair_draw_prob"] = fair_draw_prob
+        return result
 
     @staticmethod
     def _extract_game_number(pinnacle_message: Dict) -> int:

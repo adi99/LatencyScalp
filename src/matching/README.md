@@ -299,7 +299,7 @@ The pipeline exposes health and stats helpers:
 ```python
 health = await pipeline.health_check()
 stats = await pipeline.get_stats()
-unmapped = pipeline.get_unmapped_events(limit=100)
+unmapped = await pipeline.get_unmapped_events(limit=100)
 ```
 
 ## Dependencies

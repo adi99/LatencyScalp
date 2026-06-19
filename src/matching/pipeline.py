@@ -203,7 +203,7 @@ class MarketMappingPipeline:
             logger.info("Stage 1: Building market index...")
             await self.market_index.build_index()
             initialized_components.append("market_index")
-            logger.info(f"Market index built: {len(self.market_index.markets)} markets")
+            logger.info(f"Market index built: {len(self.market_index.market_metadata)} markets")
             
             # Stage 3: Initialize matcher
             logger.info("Stage 3: Initializing matcher...")
@@ -289,6 +289,7 @@ class MarketMappingPipeline:
             
             logger.info("Starting background tasks...")
             await self.cache_manager.start()
+            await self.cache_manager.warm_cache()
             self._started = True
             logger.info("✅ Background tasks started")
     
@@ -829,10 +830,14 @@ class MarketMappingPipeline:
         # Use cache_manager's refresh lock to ensure consistent stats
         # This prevents reading stats while a refresh is in progress
         async with self.cache_manager._refresh_lock:
+            normalizer_stats, matcher_stats = await asyncio.gather(
+                self.normalizer.get_stats(),
+                self.matcher.get_stats(),
+            )
             stats = {
                 "market_index": self.market_index.get_stats(),
-                "normalizer": self.normalizer.get_stats(),
-                "matcher": self.matcher.get_stats(),
+                "normalizer": normalizer_stats,
+                "matcher": matcher_stats,
                 "assigner": self.assigner.get_stats(),
                 "cache": self.cache_manager.get_stats(),
                 "circuit_breaker": self.get_circuit_breaker_state(),
@@ -866,7 +871,7 @@ class MarketMappingPipeline:
         self.cache_manager.clear_cache()
         logger.info("Cache cleared")
     
-    def invalidate_cache_entry(self, pinnacle_event_id: str) -> None:
+    def invalidate_cache_entry(self, cache_key_or_event_id: str) -> bool:
         """
         Invalidate a specific cache entry.
         
@@ -876,7 +881,11 @@ class MarketMappingPipeline:
         - Manual correction needed
         
         Args:
-            pinnacle_event_id: Pinnacle event ID to invalidate
+            cache_key_or_event_id: Composite cache key
+                (e.g. ``KXNBA:GSW:MEM:2026-05-11:1``) or Pinnacle event ID
+        
+        Returns:
+            True if a cache entry was removed, False if nothing matched
         
         Raises:
             RuntimeError: If pipeline not initialized
@@ -884,8 +893,12 @@ class MarketMappingPipeline:
         if not self._initialized:
             raise RuntimeError("Pipeline not initialized. Call initialize() first.")
         
-        self.cache_manager.invalidate(pinnacle_event_id)
-        logger.info(f"Cache entry invalidated: {pinnacle_event_id}")
+        removed = self.cache_manager.invalidate_entry(cache_key_or_event_id)
+        if removed:
+            logger.info(f"Cache entry invalidated: {cache_key_or_event_id}")
+        else:
+            logger.debug(f"No cache entry found for: {cache_key_or_event_id}")
+        return removed
     
     def is_market_index_stale(self, max_age_hours: float = 6.0) -> bool:
         """
@@ -989,7 +1002,7 @@ class MarketMappingPipeline:
         
         logger.info("✅ Market index refreshed")
     
-    def get_unmapped_events(self, limit: Optional[int] = None) -> List[Dict]:
+    async def get_unmapped_events(self, limit: Optional[int] = None) -> List[Dict]:
         """
         Get list of events that failed to match.
         
@@ -1026,7 +1039,7 @@ class MarketMappingPipeline:
         if not self._initialized:
             raise RuntimeError("Pipeline not initialized. Call initialize() first.")
         
-        unmapped = self.matcher.get_unmapped_events()
+        unmapped = await self.matcher.get_unmapped_events()
         
         # Apply limit if specified
         if limit is not None and limit > 0:

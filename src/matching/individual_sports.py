@@ -1,8 +1,9 @@
 """Helpers for title/ticker participant matching."""
 
+import hashlib
 import re
 import unicodedata
-from typing import Optional
+from typing import List, Optional
 
 
 TENNIS_CANONICAL_SPORT = "KXTENNIS"
@@ -159,6 +160,22 @@ def series_matches_sport(normalized_sport: Optional[str], series_ticker: Optiona
     return False
 
 
+def canonical_sports_for_series(series_ticker: Optional[str]) -> List[str]:
+    """Return canonical sport keys that should alias this Kalshi series in Tier 1 lookups."""
+    if not series_ticker:
+        return []
+
+    series = str(series_ticker).upper()
+    canonicals: List[str] = []
+
+    for canonical, prefixes in SPORT_SERIES_PREFIX_GROUPS.items():
+        if series == canonical or series.startswith(prefixes):
+            if canonical not in canonicals:
+                canonicals.append(canonical)
+
+    return canonicals
+
+
 def supports_title_participant_matching(sport: Optional[str]) -> bool:
     """Return True when this sport family can use title/ticker participant matching."""
     if not sport:
@@ -201,7 +218,8 @@ def player_cache_code(name: str) -> Optional[str]:
     if not compact:
         return None
 
-    return f"PLYR_{compact[:24]}"
+    digest = hashlib.sha256(compact.encode("utf-8")).hexdigest()[:8].upper()
+    return f"PLYR_{compact}_{digest}"
 
 
 def participant_cache_code(name: str) -> Optional[str]:

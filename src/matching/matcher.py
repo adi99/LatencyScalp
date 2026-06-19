@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Tuple
 from rapidfuzz import process, fuzz
 
 from src.utils.logger import get_logger
+from .market_index import StaleCloseTimeError
 from .team_aliases import get_team_code, ALIASES_BY_SPORT
 from .individual_sports import (
     series_matches_sport,
@@ -143,6 +144,7 @@ class MarketMatcher:
         self._tier2_consecutive_failures = 0
         self._tier2_max_consecutive_failures = 10
         self._tier2_circuit_open = False
+        self._tier2_circuit_lock = asyncio.Lock()
         
         # Thread-safe statistics using asyncio.Lock
         self._stats_lock = asyncio.Lock()
@@ -216,7 +218,10 @@ class MarketMatcher:
                 return result
         
         # Tier 2: Fuzzy title matching (with circuit breaker)
-        if self._tier2_circuit_open:
+        async with self._tier2_circuit_lock:
+            tier2_circuit_open = self._tier2_circuit_open
+
+        if tier2_circuit_open:
             logger.warning(
                 f"Tier 2 circuit breaker OPEN (too many failures), skipping fuzzy match for event {event_id}"
             )
@@ -227,36 +232,44 @@ class MarketMatcher:
                 result = await asyncio.wait_for(
                     asyncio.to_thread(
                         self._tier2_fuzzy_match,
-                        sport, home_cleaned, away_cleaned, game_date_et, event_id
+                        sport, home_cleaned, away_cleaned, game_date_et, event_id, game_number
                     ),
                     timeout=self._tier2_timeout_seconds
                 )
-                
-                # Success - reset failure counter
-                self._tier2_consecutive_failures = 0
-                
+
+                async with self._tier2_circuit_lock:
+                    self._tier2_consecutive_failures = 0
+
             except asyncio.TimeoutError:
                 logger.error(
                     f"Tier 2 fuzzy match TIMEOUT ({self._tier2_timeout_seconds}s) for event {event_id}"
                 )
                 result = None
-                self._tier2_consecutive_failures += 1
-                
+                async with self._tier2_circuit_lock:
+                    self._tier2_consecutive_failures += 1
+                    if self._tier2_consecutive_failures >= self._tier2_max_consecutive_failures:
+                        self._tier2_circuit_open = True
+                        logger.critical(
+                            f"Tier 2 circuit breaker OPENED after "
+                            f"{self._tier2_consecutive_failures} consecutive failures. "
+                            "Fuzzy matching is now disabled to prevent performance degradation."
+                        )
+
             except Exception as e:
                 logger.error(
                     f"Tier 2 fuzzy match ERROR for event {event_id}: {e}",
                     exc_info=True
                 )
                 result = None
-                self._tier2_consecutive_failures += 1
-            
-            # Check if circuit breaker should open
-            if self._tier2_consecutive_failures >= self._tier2_max_consecutive_failures:
-                self._tier2_circuit_open = True
-                logger.critical(
-                    f"Tier 2 circuit breaker OPENED after {self._tier2_consecutive_failures} consecutive failures. "
-                    "Fuzzy matching is now disabled to prevent performance degradation."
-                )
+                async with self._tier2_circuit_lock:
+                    self._tier2_consecutive_failures += 1
+                    if self._tier2_consecutive_failures >= self._tier2_max_consecutive_failures:
+                        self._tier2_circuit_open = True
+                        logger.critical(
+                            f"Tier 2 circuit breaker OPENED after "
+                            f"{self._tier2_consecutive_failures} consecutive failures. "
+                            "Fuzzy matching is now disabled to prevent performance degradation."
+                        )
         
         if result:
             # Validate markets are not closing soon
@@ -425,59 +438,15 @@ class MarketMatcher:
                     event_ticker=event_ticker_1
                 )
             else:
-                # Different games returned by different orderings
-                # This could be:
-                # 1. Doubleheader (same teams, same day, different games)
-                # 2. Data quality issue (ambiguous match)
-                # 3. Multi-game event
-                
-                # Strategy: Prefer the ordering with more markets (higher liquidity)
-                # or the one with later close time (more recent/relevant)
-                
-                num_markets_1 = len(tickers_order1) if tickers_order1 else 0
-                num_markets_2 = len(tickers_order2) if tickers_order2 else 0
-                
-                if num_markets_1 > num_markets_2:
-                    logger.warning(
-                        f"Ambiguous match: Both orderings returned different games. "
-                        f"Ordering 1 ({pinnacle_away_code} at {pinnacle_home_code}): {event_ticker_1} ({num_markets_1} markets). "
-                        f"Ordering 2 ({pinnacle_home_code} at {pinnacle_away_code}): {event_ticker_2} ({num_markets_2} markets). "
-                        f"Preferring ordering 1 (more markets)."
-                    )
-                    # Downgrade confidence due to ambiguity, but keep tier 1
-                    return MatchResult(
-                        tickers=tickers_order1,
-                        confidence="high",  # Keep high since we have strong signal (more markets)
-                        tier=1,
-                        event_ticker=event_ticker_1
-                    )
-                elif num_markets_2 > num_markets_1:
-                    logger.warning(
-                        f"Ambiguous match: Both orderings returned different games. "
-                        f"Ordering 1 ({pinnacle_away_code} at {pinnacle_home_code}): {event_ticker_1} ({num_markets_1} markets). "
-                        f"Ordering 2 ({pinnacle_home_code} at {pinnacle_away_code}): {event_ticker_2} ({num_markets_2} markets). "
-                        f"Preferring ordering 2 (more markets)."
-                    )
-                    return MatchResult(
-                        tickers=tickers_order2,
-                        confidence="high",  # Keep high since we have strong signal (more markets)
-                        tier=1,
-                        event_ticker=event_ticker_2
-                    )
-                else:
-                    # Same number of markets - prefer ordering 1 (Kalshi convention)
-                    logger.warning(
-                        f"Ambiguous match: Both orderings returned different games with same market count. "
-                        f"Ordering 1 ({pinnacle_away_code} at {pinnacle_home_code}): {event_ticker_1}. "
-                        f"Ordering 2 ({pinnacle_home_code} at {pinnacle_away_code}): {event_ticker_2}. "
-                        f"Preferring ordering 1 (Kalshi convention)."
-                    )
-                    return MatchResult(
-                        tickers=tickers_order1,
-                        confidence="high",  # Keep high - we're using Kalshi's standard convention
-                        tier=1,
-                        event_ticker=event_ticker_1
-                    )
+                # Different events for the same team pairing/date usually means an
+                # unresolved doubleheader. Reject rather than guess wrong game.
+                logger.error(
+                    f"REJECTED: Ambiguous Tier 1 match - both orderings returned different games. "
+                    f"Ordering 1 ({pinnacle_away_code} at {pinnacle_home_code}): {event_ticker_1}. "
+                    f"Ordering 2 ({pinnacle_home_code} at {pinnacle_away_code}): {event_ticker_2}. "
+                    f"Require explicit game_number or Tier 2 match."
+                )
+                return None
         
         # ========== DETERMINISTIC ORDERING PREFERENCE ==========
         # Only one ordering returned valid results (or neither)
@@ -567,11 +536,11 @@ class MarketMatcher:
         
         # Graceful degradation if ticker_utils not available
         if not TICKER_UTILS_AVAILABLE:
-            logger.warning(
-                "ticker_utils not available, skipping team validation. "
-                "This may result in false positives."
+            logger.error(
+                "ticker_utils not available, rejecting team validation. "
+                "Tier 1 matches are blocked until ticker parsing is restored."
             )
-            return True  # Assume valid to allow matching to continue
+            return False
         
         # Extract team codes from ticker suffixes
         found_teams = set()
@@ -592,6 +561,24 @@ class MarketMatcher:
             return False
         
         return True
+
+    def _metadata_matches_game_context(
+        self,
+        metadata: Dict,
+        sport: str,
+        game_date_et: str,
+        game_number: int,
+    ) -> bool:
+        """Return True when market metadata matches sport, date, and game number."""
+        if not metadata:
+            return False
+        if not series_matches_sport(sport, metadata.get("series_ticker")):
+            return False
+        if metadata.get("game_date_et") != game_date_et:
+            return False
+        if metadata.get("game_number", 1) != game_number:
+            return False
+        return True
     
     def _tier2_fuzzy_match(
         self,
@@ -599,7 +586,8 @@ class MarketMatcher:
         home_cleaned: str,
         away_cleaned: str,
         game_date_et: str,
-        event_id: str
+        event_id: str,
+        game_number: int = 1,
     ) -> Optional[MatchResult]:
         """
         Tier 2: Fuzzy title matching using RapidFuzz.
@@ -619,6 +607,7 @@ class MarketMatcher:
             away_cleaned: Cleaned away team name
             game_date_et: Game date in ET
             event_id: Pinnacle event ID (for logging)
+            game_number: Game number for doubleheaders (1 or 2)
             
         Returns:
             MatchResult or None
@@ -642,7 +631,8 @@ class MarketMatcher:
                 home_cleaned,
                 away_cleaned,
                 game_date_et,
-                event_id
+                event_id,
+                game_number,
             )
             if participant_result:
                 return participant_result
@@ -653,10 +643,9 @@ class MarketMatcher:
             if not metadata:
                 continue
 
-            if metadata.get("series_ticker") != sport:
-                continue
-
-            if metadata.get("game_date_et") != game_date_et:
+            if not self._metadata_matches_game_context(
+                metadata, sport, game_date_et, game_number
+            ):
                 continue
 
             candidate_entries.append((title, ticker, metadata))
@@ -664,7 +653,7 @@ class MarketMatcher:
         if not candidate_entries:
             logger.debug(
                 f"No Tier 2 fuzzy candidates for event {event_id}: "
-                f"sport={sport}, date={game_date_et}"
+                f"sport={sport}, date={game_date_et}, game_number={game_number}"
             )
             return None
         
@@ -714,12 +703,15 @@ class MarketMatcher:
 
         # Defensive assertion: the chosen candidate must still match the
         # normalized sport/date even if the title list changes concurrently.
-        if metadata.get("series_ticker") != sport or metadata.get("game_date_et") != game_date_et:
+        if not self._metadata_matches_game_context(
+            metadata, sport, game_date_et, game_number
+        ):
             logger.warning(
                 f"Fuzzy match rejected for event {event_id}: metadata mismatch. "
-                f"Expected sport={sport}, date={game_date_et}; "
+                f"Expected sport={sport}, date={game_date_et}, game_number={game_number}; "
                 f"got sport={metadata.get('series_ticker')}, "
-                f"date={metadata.get('game_date_et')}"
+                f"date={metadata.get('game_date_et')}, "
+                f"game_number={metadata.get('game_number', 1)}"
             )
             return None
         
@@ -839,7 +831,8 @@ class MarketMatcher:
         home_cleaned: str,
         away_cleaned: str,
         game_date_et: str,
-        event_id: str
+        event_id: str,
+        game_number: int = 1,
     ) -> Optional[MatchResult]:
         """
         Match dynamic participants by names rather than static team aliases.
@@ -857,10 +850,9 @@ class MarketMatcher:
             if not metadata:
                 continue
 
-            if not series_matches_sport(sport, metadata.get("series_ticker")):
-                continue
-
-            if metadata.get("game_date_et") != game_date_et:
+            if not self._metadata_matches_game_context(
+                metadata, sport, game_date_et, game_number
+            ):
                 continue
 
             candidate_entries.append((title, ticker, metadata))
@@ -868,7 +860,7 @@ class MarketMatcher:
         if not candidate_entries:
             logger.debug(
                 f"No participant-title fuzzy candidates for event {event_id}: "
-                f"sport={sport}, date={game_date_et}"
+                f"sport={sport}, date={game_date_et}, game_number={game_number}"
             )
             return None
 
@@ -1225,14 +1217,17 @@ class MarketMatcher:
                 f"Market may be closed or index needs refresh."
             )
             return None
+        except StaleCloseTimeError as e:
+            logger.warning(
+                f"Stale close time data for event {event_id}: {e}. Rejecting match."
+            )
+            return None
         except Exception as e:
-            # Unexpected error - log but don't block trading
             logger.error(
                 f"Unexpected error validating market freshness for event {event_id}: {e}",
                 exc_info=True
             )
-            # Return result anyway (don't block on validation errors)
-            return result
+            return None
     
     async def get_stats(self) -> Dict:
         """
@@ -1282,8 +1277,9 @@ class MarketMatcher:
         
         Use this after resolving performance issues that caused the circuit to open.
         """
-        self._tier2_circuit_open = False
-        self._tier2_consecutive_failures = 0
+        async with self._tier2_circuit_lock:
+            self._tier2_circuit_open = False
+            self._tier2_consecutive_failures = 0
         logger.info("Tier 2 circuit breaker manually RESET. Fuzzy matching re-enabled.")
     
     async def reset_stats(self) -> None:

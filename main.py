@@ -10,6 +10,7 @@ from src.kalshi.async_client import KalshiAsyncClient
 from src.kalshi.websocket import KalshiOrderbookManager
 from src.pinnacle.sse import PinnoddsSSEClient
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
+from src.matching.market_index import StaleCloseTimeError
 from src.strategy.edge_calculator import EdgeCalculator
 from src.strategy.position_manager import PositionManager
 from src.strategy.executor import TradeExecutor
@@ -246,10 +247,13 @@ class LatencyBot:
             await self.mapping_pipeline.start()
             
             # Get statistics
-            stats = await self.mapping_pipeline.get_statistics()
+            stats = await self.mapping_pipeline.get_stats()
             logger.info(f"Pipeline initialized successfully!")
             logger.info(f"  Market index: {stats['market_index']['total_markets']} markets")
-            logger.info(f"  Supported sports: {len(stats['market_index']['markets_by_series'])} series")
+            logger.info(
+                f"  Supported sports: "
+                f"{len(stats['market_index']['metrics']['markets_by_series'])} series"
+            )
             
             # PRE-SUBSCRIBE to orderbooks for all indexed markets
             # This prevents race condition where we try to trade before snapshot arrives
@@ -317,7 +321,7 @@ class LatencyBot:
             # Process through market mapping pipeline with circuit breaker protection
             try:
                 assignment = await self.circuit_breaker.call(
-                    self.mapping_pipeline.process_event,
+                    self.mapping_pipeline.process,
                     odds_data
                 )
             except CircuitBreakerOpenError as e:
@@ -381,14 +385,17 @@ class LatencyBot:
             
             # Log match with confidence-based level
             if confidence == 'medium':
-                # Medium confidence matches logged as info with warning emoji for visibility
                 logger.info(
                     f"⚠️  MEDIUM CONFIDENCE MATCH (Tier {tier}): {home_team} vs {away_team} → "
                     f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
                     + (f" [score: {match_score:.1f}]" if match_score else "")
                 )
+                logger.warning(
+                    f"Skipping trade for medium-confidence match: {home_team} vs {away_team} "
+                    f"(tier={tier}, score={match_score})"
+                )
+                return
             else:
-                # High confidence matches logged as info
                 logger.info(
                     f"✅ Matched (Tier {tier}, {confidence}): {home_team} vs {away_team} → "
                     f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
@@ -405,14 +412,24 @@ class LatencyBot:
                     f"(home_metadata: {bool(home_metadata)}, away_metadata: {bool(away_metadata)})"
                 )
                 return
+
+            try:
+                home_closing = await self.mapping_pipeline.market_index.check_market_closing_soon(
+                    home_ticker,
+                    buffer_seconds=Config.MARKET_STALENESS_BUFFER_SECONDS,
+                )
+                away_closing = await self.mapping_pipeline.market_index.check_market_closing_soon(
+                    away_ticker,
+                    buffer_seconds=Config.MARKET_STALENESS_BUFFER_SECONDS,
+                )
+            except StaleCloseTimeError as e:
+                self._staleness_rejection_count += 1
+                logger.warning(
+                    f"Stale close time data for {home_ticker} or {away_ticker}, skipping trade: {e}"
+                )
+                return
             
-            if self.mapping_pipeline.market_index.is_market_closing_soon(
-                home_ticker, 
-                buffer_seconds=Config.MARKET_STALENESS_BUFFER_SECONDS
-            ) or self.mapping_pipeline.market_index.is_market_closing_soon(
-                away_ticker,
-                buffer_seconds=Config.MARKET_STALENESS_BUFFER_SECONDS
-            ):
+            if home_closing or away_closing:
                 self._staleness_rejection_count += 1
                 logger.warning(
                     f"Market {home_ticker} or {away_ticker} is closing soon "
@@ -1294,7 +1311,7 @@ class LatencyBot:
         # Print final statistics
         stats = await self.position_manager.get_statistics()
         exit_stats = self.exit_monitor.get_statistics()
-        pipeline_stats = await self.mapping_pipeline.get_statistics()
+        pipeline_stats = await self.mapping_pipeline.get_stats()
         circuit_stats = self.circuit_breaker.get_stats()
         
         logger.info("=" * 60)

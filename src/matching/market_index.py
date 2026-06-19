@@ -18,6 +18,7 @@ from .ticker_utils import (
     build_composite_key,
     detect_doubleheader,
     extract_team_codes_from_event_ticker,
+    parse_game_date_from_event_ticker,
 )
 
 logger = get_logger(__name__)
@@ -68,6 +69,13 @@ def validate_market_dict(market: Dict[str, Any]) -> bool:
 
 # Eastern timezone for date conversions
 ET = ZoneInfo("America/New_York")
+
+# Close times older than this since last index/refresh are treated as untrusted
+CLOSE_TIME_MAX_AGE_SECONDS = 4 * 3600
+
+
+class StaleCloseTimeError(Exception):
+    """Raised when market close time data cannot be trusted for trading."""
 
 # Kalshi series tickers for sports we support
 # Source: https://docs.kalshi.com/api-reference/market/get-series-list
@@ -368,68 +376,34 @@ class KalshiMarketIndex:
         and constructs the three lookup structures.
         
         Should be called at startup (6 AM ET) and periodically (every 2 hours).
+        
+        Uses build-then-swap: staging structures are populated while the active
+        index remains readable, then atomically swapped when complete.
         """
-        # Use lock to prevent race conditions from concurrent refresh calls
         async with self.refresh_lock:
             if self.refresh_in_progress:
                 logger.warning("Index refresh already in progress, skipping")
                 return
-                
             self.refresh_in_progress = True
-            
-            start_time = datetime.now(timezone.utc)
-            build_successful = False
-            
-            try:
-                logger.info("Starting Kalshi market index build")
+
+        start_time = datetime.now(timezone.utc)
+
+        try:
+            logger.info("Starting Kalshi market index build")
+
+            staging = await self._build_staging_index()
+
+            elapsed = (datetime.now(timezone.utc) - start_time).total_seconds()
+            total_markets = len(staging["market_metadata"])
+
+            async with self.refresh_lock:
                 self.metrics["total_builds"] += 1
-                
-                # Clear existing lookups
-                self.composite_lookup.clear()
-                self.title_list.clear()
-                self.event_lookup.clear()
-                self.market_metadata.clear()
-                
-                # Reset per-build metrics
-                self.metrics["markets_by_series"] = {}
-                self.metrics["series_with_zero_markets"] = []
-                self.metrics["invalid_markets_filtered"] = 0
-                self.metrics["pagination_stats"]["total_pages_fetched"] = 0
-                self.metrics["pagination_stats"]["series_with_pagination"] = []
-                
-                total_markets = 0
-                
-                # Pull markets for each supported series
-                for series_ticker in SUPPORTED_SERIES:
-                    try:
-                        markets = await self._fetch_all_markets_for_series(series_ticker)
-                        processed = self._process_markets(markets, series_ticker)
-                        total_markets += processed
-                        
-                        # Track markets per series
-                        self.metrics["markets_by_series"][series_ticker] = processed
-                        
-                        if processed == 0:
-                            self.metrics["series_with_zero_markets"].append(series_ticker)
-                            logger.debug(f"No markets found for {series_ticker}")
-                        else:
-                            logger.info(f"Indexed {processed} markets from {series_ticker}")
-                        
-                    except Exception as e:
-                        logger.error(f"Failed to fetch markets for {series_ticker}: {e}")
-                        self.metrics["markets_by_series"][series_ticker] = 0
-                        self.metrics["series_with_zero_markets"].append(series_ticker)
-                        # Continue with other series even if one fails
-                        continue
-                
-                # Convert title_list to format expected by RapidFuzz
-                # (just the titles as strings, we'll map back via dict)
-                self._finalize_title_list()
-                
-                elapsed = (datetime.now(timezone.utc) - start_time).total_seconds()
+                self.composite_lookup = staging["composite_lookup"]
+                self.title_list = staging["title_list"]
+                self.event_lookup = staging["event_lookup"]
+                self.market_metadata = staging["market_metadata"]
                 self.last_refresh = datetime.now(timezone.utc)
-                
-                # Update metrics
+
                 self.metrics["last_build_duration_seconds"] = elapsed
                 self.metrics["total_build_time_seconds"] += elapsed
                 self.metrics["avg_build_duration_seconds"] = (
@@ -443,32 +417,88 @@ class KalshiMarketIndex:
                 )
                 self.metrics["last_build_timestamp"] = self.last_refresh.isoformat()
                 self.metrics["successful_builds"] += 1
-                
-                build_successful = True
-                
-                logger.info(
-                    f"Market index build complete: {total_markets} markets indexed "
-                    f"in {elapsed:.2f}s"
-                )
-                logger.info(
-                    f"Lookup stats - Composite keys: {len(self.composite_lookup)}, "
-                    f"Titles: {len(self.title_list)}, "
-                    f"Events: {len(self.event_lookup)}"
-                )
-                
-                # Log performance metrics
-                self._log_build_metrics()
-                
-            except Exception as e:
-                logger.error(f"Market index build failed: {e}", exc_info=True)
+
+            logger.info(
+                f"Market index build complete: {total_markets} markets indexed "
+                f"in {elapsed:.2f}s"
+            )
+            logger.info(
+                f"Lookup stats - Composite keys: {len(self.composite_lookup)}, "
+                f"Titles: {len(self.title_list)}, "
+                f"Events: {len(self.event_lookup)}"
+            )
+            self._log_build_metrics()
+
+        except Exception as e:
+            logger.error(f"Market index build failed: {e}", exc_info=True)
+            async with self.refresh_lock:
                 self.metrics["failed_builds"] += 1
-                raise
-                
-            finally:
-                # CRITICAL: Reset flag inside lock to prevent permanent blocking
+            raise
+
+        finally:
+            async with self.refresh_lock:
                 self.refresh_in_progress = False
+
+    async def _build_staging_index(self) -> Dict[str, Any]:
+        """
+        Populate fresh lookup structures without disturbing the active index.
+
+        Returns:
+            Dict with composite_lookup, title_list, event_lookup, market_metadata
+        """
+        composite_lookup: Dict[Tuple[str, str, str, str, int], List[str]] = {}
+        title_list: List[Tuple[str, str]] = []
+        event_lookup: Dict[str, List[str]] = defaultdict(list)
+        market_metadata: Dict[str, dict] = {}
+
+        self.metrics["markets_by_series"] = {}
+        self.metrics["series_with_zero_markets"] = []
+        self.metrics["invalid_markets_filtered"] = 0
+        self.metrics["pagination_stats"]["total_pages_fetched"] = 0
+        self.metrics["pagination_stats"]["series_with_pagination"] = []
+
+        for series_ticker in SUPPORTED_SERIES:
+            try:
+                seen_tickers: set[str] = set()
+                markets = await self._fetch_all_markets_for_series(
+                    series_ticker, seen_tickers
+                )
+                processed = self._process_markets(
+                    markets,
+                    series_ticker,
+                    composite_lookup,
+                    title_list,
+                    event_lookup,
+                    market_metadata,
+                )
+                self.metrics["markets_by_series"][series_ticker] = processed
+
+                if processed == 0:
+                    self.metrics["series_with_zero_markets"].append(series_ticker)
+                    logger.debug(f"No markets found for {series_ticker}")
+                else:
+                    logger.info(f"Indexed {processed} markets from {series_ticker}")
+
+            except Exception as e:
+                logger.error(f"Failed to fetch markets for {series_ticker}: {e}")
+                self.metrics["markets_by_series"][series_ticker] = 0
+                self.metrics["series_with_zero_markets"].append(series_ticker)
+                continue
+
+        title_list.sort(key=lambda x: x[0])
+
+        return {
+            "composite_lookup": composite_lookup,
+            "title_list": title_list,
+            "event_lookup": dict(event_lookup),
+            "market_metadata": market_metadata,
+        }
     
-    async def _fetch_all_markets_for_series(self, series_ticker: str) -> List[MarketDict]:
+    async def _fetch_all_markets_for_series(
+        self,
+        series_ticker: str,
+        seen_tickers: set[str],
+    ) -> List[MarketDict]:
         """
         Fetch all open markets for a given series, handling pagination.
         
@@ -537,8 +567,18 @@ class KalshiMarketIndex:
                     f"Filtered out {invalid_count} invalid markets "
                     f"from {series_ticker} page {page}"
                 )
-            
-            all_markets.extend(valid_markets)
+
+            for market in valid_markets:
+                ticker = market["ticker"]
+                if ticker in seen_tickers:
+                    logger.warning(
+                        f"Duplicate market ticker detected across pagination for "
+                        f"{series_ticker}: {ticker}, skipping"
+                    )
+                    continue
+                seen_tickers.add(ticker)
+                all_markets.append(market)
+
             logger.debug(
                 f"Fetched page {page}: {len(valid_markets)}/{len(markets)} valid markets "
                 f"for {series_ticker}"
@@ -580,31 +620,34 @@ class KalshiMarketIndex:
         
         return all_markets
     
-    def _process_markets(self, markets: List[MarketDict], series_ticker: str) -> int:
+    def _process_markets(
+        self,
+        markets: List[MarketDict],
+        series_ticker: str,
+        composite_lookup: Dict[Tuple[str, str, str, str, int], List[str]],
+        title_list: List[Tuple[str, str]],
+        event_lookup: Dict[str, List[str]],
+        market_metadata: Dict[str, dict],
+    ) -> int:
         """
         Process a batch of markets and add them to all three lookup structures.
         
         Args:
             markets: List of validated market dicts from Kalshi API
             series_ticker: The series these markets belong to
+            composite_lookup: Target composite key index
+            title_list: Target title list for fuzzy matching
+            event_lookup: Target event ticker index
+            market_metadata: Target market metadata store
             
         Returns:
             Number of markets successfully processed
         """
         processed_count = 0
-        seen_tickers = set()  # Track tickers to prevent duplicates within this batch
         
         for market in markets:
             try:
-                # Extract required fields (already validated by validate_market_dict)
                 ticker = market["ticker"]
-                
-                # Skip duplicates within this batch (can happen with pagination bugs)
-                if ticker in seen_tickers:
-                    logger.warning(f"Duplicate market ticker detected in batch: {ticker}, skipping")
-                    continue
-                
-                seen_tickers.add(ticker)
                 
                 event_ticker = market["event_ticker"]
                 title = market["title"]
@@ -621,13 +664,23 @@ class KalshiMarketIndex:
                     )
                     continue
                 
-                # Convert close_time to Eastern date (this is the game date)
+                # Prefer the scheduled game date encoded in the event ticker (YYMMMDD).
+                # close_time can roll into the next ET calendar day for late games.
                 close_time_et = close_time_utc.astimezone(ET)
-                game_date_et = close_time_et.strftime("%Y-%m-%d")
+                close_date_et = close_time_et.strftime("%Y-%m-%d")
+                ticker_date_et = parse_game_date_from_event_ticker(event_ticker)
+                game_date_et = ticker_date_et or close_date_et
+
+                if ticker_date_et and ticker_date_et != close_date_et:
+                    logger.debug(
+                        f"Using ticker game date {ticker_date_et} for {ticker} "
+                        f"(close_time ET date was {close_date_et})"
+                    )
                 
                 # Store metadata
-                self.market_metadata[ticker] = {
+                market_metadata[ticker] = {
                     "close_time_utc": close_time_utc,
+                    "close_time_refreshed_at": datetime.now(timezone.utc),
                     "event_ticker": event_ticker,
                     "title": title,
                     "series_ticker": series_ticker,
@@ -636,10 +689,10 @@ class KalshiMarketIndex:
                 }
                 
                 # Add to Lookup C (event_ticker -> markets)
-                self.event_lookup[event_ticker].append(ticker)
+                event_lookup[event_ticker].append(ticker)
                 
                 # Add to Lookup B (title list for fuzzy matching)
-                self.title_list.append((title, ticker))
+                title_list.append((title, ticker))
                 
                 # Try to add to Lookup A (composite key)
                 # This requires parsing team codes from the ticker
@@ -648,27 +701,14 @@ class KalshiMarketIndex:
                 )
                 
                 if composite_key:
-                    if composite_key not in self.composite_lookup:
-                        self.composite_lookup[composite_key] = []
-                    else:
-                        # Potential doubleheader collision - log for investigation
-                        existing_tickers = self.composite_lookup[composite_key]
-                        existing_events = set(
-                            self.market_metadata.get(t, {}).get("event_ticker", "")
-                            for t in existing_tickers
-                        )
-                        
-                        # If same event ticker, this is expected (multiple markets per game)
-                        # If different event ticker, this might be a doubleheader collision
-                        if event_ticker not in existing_events:
-                            logger.warning(
-                                f"Composite key collision detected: {composite_key}. "
-                                f"New event: {event_ticker}, existing events: {existing_events}. "
-                                f"This may indicate a doubleheader that wasn't properly detected. "
-                                f"Title: '{title}'"
-                            )
-                    
-                    self.composite_lookup[composite_key].append(ticker)
+                    self._register_composite_lookup(
+                        composite_key=composite_key,
+                        ticker=ticker,
+                        event_ticker=event_ticker,
+                        title=title,
+                        composite_lookup=composite_lookup,
+                        market_metadata=market_metadata,
+                    )
                 
                 processed_count += 1
                 
@@ -684,6 +724,45 @@ class KalshiMarketIndex:
                 continue
         
         return processed_count
+    
+    def _register_composite_lookup(
+        self,
+        composite_key: Tuple[str, str, str, str, int],
+        ticker: str,
+        event_ticker: str,
+        title: str,
+        composite_lookup: Dict[Tuple[str, str, str, str, int], List[str]],
+        market_metadata: Dict[str, dict],
+    ) -> None:
+        """Register a market under its series key and canonical sport-family aliases."""
+        from .individual_sports import canonical_sports_for_series
+
+        series, away_code, home_code, game_date_et, game_number = composite_key
+        lookup_keys = {composite_key}
+        for canonical in canonical_sports_for_series(series):
+            lookup_keys.add(
+                (canonical, away_code, home_code, game_date_et, game_number)
+            )
+
+        for key in lookup_keys:
+            if key not in composite_lookup:
+                composite_lookup[key] = []
+            else:
+                existing_tickers = composite_lookup[key]
+                existing_events = set(
+                    market_metadata.get(t, {}).get("event_ticker", "")
+                    for t in existing_tickers
+                )
+
+                if event_ticker not in existing_events:
+                    logger.warning(
+                        f"Composite key collision detected: {key}. "
+                        f"New event: {event_ticker}, existing events: {existing_events}. "
+                        f"This may indicate a doubleheader that wasn't properly detected. "
+                        f"Title: '{title}'"
+                    )
+
+            composite_lookup[key].append(ticker)
     
     def _extract_composite_key(
         self, 
@@ -749,15 +828,6 @@ class KalshiMarketIndex:
         except Exception as e:
             logger.debug(f"Failed to extract composite key from {ticker}: {e}")
             return None
-    
-    def _finalize_title_list(self) -> None:
-        """
-        Finalize the title list for fuzzy matching.
-        
-        Sorts the list for better cache locality during fuzzy searches.
-        """
-        # Sort by title for better performance
-        self.title_list.sort(key=lambda x: x[0])
     
     def _log_build_metrics(self) -> None:
         """
@@ -863,16 +933,17 @@ class KalshiMarketIndex:
             ["KXMLB-26JUL041900NYYBOS-NYY", "KXMLB-26JUL041900NYYBOS-BOS"]
         """
         key = (series, away_code, home_code, game_date_et, game_number)
-        return self.composite_lookup.get(key, [])
+        composite_lookup = self.composite_lookup
+        return list(composite_lookup.get(key, ()))
     
     def get_title_list(self) -> List[Tuple[str, str]]:
         """
         Get the title list for Tier 2 fuzzy matching.
         
         Returns:
-            List of (title, ticker) tuples
+            Snapshot list of (title, ticker) tuples
         """
-        return self.title_list
+        return list(self.title_list)
     
     def lookup_by_event_ticker(self, event_ticker: str) -> List[str]:
         """
@@ -884,7 +955,8 @@ class KalshiMarketIndex:
         Returns:
             List of market tickers for that event
         """
-        return self.event_lookup.get(event_ticker, [])
+        event_lookup = self.event_lookup
+        return list(event_lookup.get(event_ticker, ()))
     
     def get_market_metadata(self, ticker: str) -> Optional[Dict[str, Any]]:
         """
@@ -897,7 +969,9 @@ class KalshiMarketIndex:
             Metadata dict with keys: close_time_utc, event_ticker, title, 
             series_ticker, game_date_et. Returns None if not found.
         """
-        return self.market_metadata.get(ticker)
+        market_metadata = self.market_metadata
+        meta = market_metadata.get(ticker)
+        return dict(meta) if meta is not None else None
     
     def get_todays_events(self) -> List[Dict[str, Any]]:
         """
@@ -928,13 +1002,57 @@ class KalshiMarketIndex:
         
         return events
     
+    def _close_time_is_trusted(self, ticker: str) -> bool:
+        """Return True when close_time_utc for ticker is fresh enough to trade on."""
+        now = datetime.now(timezone.utc)
+
+        if self.last_refresh:
+            age = (now - self.last_refresh).total_seconds()
+            if age <= CLOSE_TIME_MAX_AGE_SECONDS:
+                return True
+
+        metadata = self.market_metadata.get(ticker)
+        if not metadata:
+            return False
+
+        refreshed_at = metadata.get("close_time_refreshed_at")
+        if refreshed_at and (now - refreshed_at).total_seconds() <= CLOSE_TIME_MAX_AGE_SECONDS:
+            return True
+
+        return False
+
+    def _seconds_until_close(self, ticker: str) -> float:
+        metadata = self.market_metadata.get(ticker)
+        if not metadata:
+            raise ValueError(
+                f"Market {ticker} not found in index. "
+                f"This could indicate: (1) market is closed, (2) pagination bug, "
+                f"(3) series not in SUPPORTED_SERIES, or (4) index needs refresh."
+            )
+
+        close_time = metadata["close_time_utc"]
+        now = datetime.now(timezone.utc)
+        return (close_time - now).total_seconds()
+
+    async def ensure_trusted_close_time(self, ticker: str) -> None:
+        """
+        Refresh close time when stale, or raise if it cannot be made trustworthy.
+        """
+        if self._close_time_is_trusted(ticker):
+            return
+
+        logger.info(f"Refreshing stale close time for {ticker}")
+        refreshed = await self.refresh_close_times([ticker])
+        if refreshed == 0 or not self._close_time_is_trusted(ticker):
+            raise StaleCloseTimeError(
+                f"Close time for {ticker} is stale and could not be refreshed"
+            )
+
     def is_market_closing_soon(self, ticker: str, buffer_seconds: int = 60) -> bool:
         """
         Check if a market is closing within the buffer window.
         
         This is the staleness guard from Stage 5.
-        
-        **ENHANCED**: Now checks if close time data is stale and triggers refresh if needed.
         
         Args:
             ticker: Market ticker to check
@@ -945,33 +1063,35 @@ class KalshiMarketIndex:
             
         Raises:
             ValueError: If ticker is not found in index (forces investigation)
+            StaleCloseTimeError: If close time data is too old to trust
         """
-        metadata = self.market_metadata.get(ticker)
-        if not metadata:
-            # Raise exception instead of silently blocking unknown markets
-            # This forces investigation of why the market is missing
-            raise ValueError(
-                f"Market {ticker} not found in index. "
-                f"This could indicate: (1) market is closed, (2) pagination bug, "
-                f"(3) series not in SUPPORTED_SERIES, or (4) index needs refresh."
-            )
-        
-        close_time = metadata["close_time_utc"]
-        now = datetime.now(timezone.utc)
-        
-        seconds_until_close = (close_time - now).total_seconds()
-        
-        # Check if close time data might be stale (older than 4 hours)
-        # This helps detect if we're using outdated close times
-        if self.last_refresh:
-            time_since_refresh = (now - self.last_refresh).total_seconds()
-            if time_since_refresh > 14400:  # 4 hours
-                logger.warning(
-                    f"Market index data is {time_since_refresh/3600:.1f}h old. "
-                    f"Close times may be stale. Consider refreshing index."
+        if not self._close_time_is_trusted(ticker):
+            if self.last_refresh:
+                age_hours = (
+                    datetime.now(timezone.utc) - self.last_refresh
+                ).total_seconds() / 3600
+                message = (
+                    f"Close time for {ticker} is stale "
+                    f"(index age={age_hours:.1f}h)"
                 )
-        
-        return seconds_until_close <= buffer_seconds
+            else:
+                message = (
+                    f"Close time for {ticker} is stale (index never refreshed)"
+                )
+            raise StaleCloseTimeError(message)
+
+        return self._seconds_until_close(ticker) <= buffer_seconds
+
+    async def check_market_closing_soon(
+        self,
+        ticker: str,
+        buffer_seconds: int = 60,
+    ) -> bool:
+        """
+        Ensure close time is trustworthy, then check the closing-soon buffer.
+        """
+        await self.ensure_trusted_close_time(ticker)
+        return self._seconds_until_close(ticker) <= buffer_seconds
     
     async def refresh_close_times(self, tickers: Optional[List[str]] = None) -> int:
         """
@@ -1000,6 +1120,16 @@ class KalshiMarketIndex:
             >>> # Refresh all close times (faster than full rebuild)
             >>> await index.refresh_close_times()
         """
+        async with self.refresh_lock:
+            if self.refresh_in_progress:
+                logger.info(
+                    "Skipping close time refresh while index rebuild is in progress"
+                )
+                return 0
+            return await self._refresh_close_times_unlocked(tickers)
+
+    async def _refresh_close_times_unlocked(self, tickers: Optional[List[str]] = None) -> int:
+        """Refresh close times; caller must hold refresh_lock."""
         start_time = datetime.now(timezone.utc)
         
         # Determine which tickers to refresh
@@ -1052,6 +1182,9 @@ class KalshiMarketIndex:
                         # Update metadata
                         if ticker in self.market_metadata:
                             self.market_metadata[ticker]["close_time_utc"] = close_time_utc
+                            self.market_metadata[ticker]["close_time_refreshed_at"] = (
+                                datetime.now(timezone.utc)
+                            )
                             refreshed_count += 1
                         else:
                             logger.warning(f"Ticker {ticker} not in metadata (may have been removed)")

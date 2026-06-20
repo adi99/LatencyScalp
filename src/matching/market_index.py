@@ -1015,6 +1015,11 @@ class KalshiMarketIndex:
         if not metadata:
             return False
 
+        # Close-time refresh is skipped while the index rebuilds. Use the active
+        # snapshot instead of failing closed for the entire rebuild window.
+        if self.refresh_in_progress and metadata.get("close_time_utc"):
+            return True
+
         refreshed_at = metadata.get("close_time_refreshed_at")
         if refreshed_at and (now - refreshed_at).total_seconds() <= CLOSE_TIME_MAX_AGE_SECONDS:
             return True

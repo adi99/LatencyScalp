@@ -9,6 +9,7 @@ Three-tier matching cascade:
 
 import asyncio
 import re
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 from rapidfuzz import process, fuzz
 
@@ -24,7 +25,11 @@ from .individual_sports import (
 
 # Graceful import handling for ticker_utils
 try:
-    from .ticker_utils import extract_team_codes_from_event_ticker, extract_ticker_suffix
+    from .ticker_utils import (
+        extract_team_codes_from_event_ticker,
+        extract_ticker_suffix,
+        parse_event_start_time_et,
+    )
     TICKER_UTILS_AVAILABLE = True
 except ImportError as e:
     TICKER_UTILS_AVAILABLE = False
@@ -121,7 +126,8 @@ class MarketMatcher:
         fuzzy_high_threshold: int = 85,
         fuzzy_medium_threshold: int = 70,
         market_freshness_buffer_seconds: int = 60,
-        max_unmapped_events: int = 100
+        max_unmapped_events: int = 100,
+        allow_tier1_ambiguous_ordering_match: bool = False,
     ):
         """
         Initialize the matcher.
@@ -138,6 +144,7 @@ class MarketMatcher:
         self.fuzzy_medium_threshold = fuzzy_medium_threshold
         self.market_freshness_buffer_seconds = market_freshness_buffer_seconds
         self.max_unmapped_events = max_unmapped_events
+        self.allow_tier1_ambiguous_ordering_match = allow_tier1_ambiguous_ordering_match
         
         # Circuit breaker for Tier 2 fuzzy matching
         self._tier2_timeout_seconds = 5.0  # Max time for fuzzy match
@@ -200,7 +207,12 @@ class MarketMatcher:
         
         # Tier 1: Direct TEAM_ALIASES lookup
         result = self._tier1_direct_lookup(
-            sport, home_cleaned, away_cleaned, game_date_et, game_number
+            sport,
+            home_cleaned,
+            away_cleaned,
+            game_date_et,
+            game_number,
+            pinnacle_starts_utc=normalized_event.get("starts_utc"),
         )
         
         if result:
@@ -210,7 +222,10 @@ class MarketMatcher:
             if result:
                 async with self._stats_lock:
                     self.stats["tier1_hits"] += 1
-                    self.stats["high_confidence"] += 1
+                    if result.confidence == "high":
+                        self.stats["high_confidence"] += 1
+                    else:
+                        self.stats["medium_confidence"] += 1
                 logger.debug(
                     f"Tier 1 match for event {event_id}: {home_cleaned} vs {away_cleaned} "
                     f"→ {len(result.tickers)} tickers"
@@ -310,7 +325,8 @@ class MarketMatcher:
         home_cleaned: str,
         away_cleaned: str,
         game_date_et: str,
-        game_number: int = 1
+        game_number: int = 1,
+        pinnacle_starts_utc: Optional[datetime] = None,
     ) -> Optional[MatchResult]:
         """
         Tier 1: Direct lookup using TEAM_ALIASES.
@@ -438,13 +454,24 @@ class MarketMatcher:
                     event_ticker=event_ticker_1
                 )
             else:
-                # Different events for the same team pairing/date usually means an
-                # unresolved doubleheader. Reject rather than guess wrong game.
+                resolved = self._resolve_ambiguous_tier1_orderings(
+                    tickers_order1=tickers_order1,
+                    tickers_order2=tickers_order2,
+                    event_ticker_1=event_ticker_1,
+                    event_ticker_2=event_ticker_2,
+                    pinnacle_away_code=pinnacle_away_code,
+                    pinnacle_home_code=pinnacle_home_code,
+                    pinnacle_starts_utc=pinnacle_starts_utc,
+                )
+                if resolved is not None:
+                    return resolved
+
                 logger.error(
                     f"REJECTED: Ambiguous Tier 1 match - both orderings returned different games. "
                     f"Ordering 1 ({pinnacle_away_code} at {pinnacle_home_code}): {event_ticker_1}. "
                     f"Ordering 2 ({pinnacle_home_code} at {pinnacle_away_code}): {event_ticker_2}. "
-                    f"Require explicit game_number or Tier 2 match."
+                    f"Require explicit game_number, start-time alignment, Tier 2 match, or "
+                    f"ALLOW_TIER1_AMBIGUOUS_ORDERING_MATCH=true."
                 )
                 return None
         
@@ -561,6 +588,154 @@ class MarketMatcher:
             return False
         
         return True
+
+    def _resolve_ambiguous_tier1_orderings(
+        self,
+        *,
+        tickers_order1: List[str],
+        tickers_order2: List[str],
+        event_ticker_1: str,
+        event_ticker_2: str,
+        pinnacle_away_code: str,
+        pinnacle_home_code: str,
+        pinnacle_starts_utc: Optional[datetime],
+    ) -> Optional[MatchResult]:
+        """Resolve same-day doubleheaders before falling back to rejection or guessing."""
+        start_time_match = self._pick_tier1_ordering_by_start_time(
+            pinnacle_starts_utc=pinnacle_starts_utc,
+            candidates=(
+                (tickers_order1, event_ticker_1),
+                (tickers_order2, event_ticker_2),
+            ),
+        )
+        if start_time_match is not None:
+            tickers, event_ticker, method = start_time_match
+            logger.info(
+                "Resolved ambiguous Tier 1 doubleheader by %s: %s "
+                "(%s at %s)",
+                method,
+                event_ticker,
+                pinnacle_away_code,
+                pinnacle_home_code,
+            )
+            return MatchResult(
+                tickers=tickers,
+                confidence="high",
+                tier=1,
+                event_ticker=event_ticker,
+            )
+
+        if not self.allow_tier1_ambiguous_ordering_match:
+            return None
+
+        return self._guess_ambiguous_tier1_ordering(
+            tickers_order1=tickers_order1,
+            tickers_order2=tickers_order2,
+            event_ticker_1=event_ticker_1,
+            event_ticker_2=event_ticker_2,
+            pinnacle_away_code=pinnacle_away_code,
+            pinnacle_home_code=pinnacle_home_code,
+        )
+
+    def _pick_tier1_ordering_by_start_time(
+        self,
+        *,
+        pinnacle_starts_utc: Optional[datetime],
+        candidates: Tuple[Tuple[List[str], str], Tuple[List[str], str]],
+        max_delta_seconds: float = 5400.0,
+        min_margin_seconds: float = 1800.0,
+    ) -> Optional[Tuple[List[str], str, str]]:
+        """Pick the candidate event whose start time best matches Pinnacle."""
+        if pinnacle_starts_utc is None:
+            return None
+
+        if pinnacle_starts_utc.tzinfo is None:
+            pinnacle_starts_utc = pinnacle_starts_utc.replace(tzinfo=timezone.utc)
+
+        from .ticker_utils import ET
+
+        pinnacle_et = pinnacle_starts_utc.astimezone(ET)
+        scored: List[Tuple[float, List[str], str, str]] = []
+
+        for tickers, event_ticker in candidates:
+            if not tickers:
+                continue
+
+            start_et = parse_event_start_time_et(event_ticker)
+            if start_et is not None:
+                delta = abs((start_et - pinnacle_et).total_seconds())
+                scored.append((delta, tickers, event_ticker, "ticker_start_time"))
+                continue
+
+            metadata = self.market_index.get_market_metadata(tickers[0]) or {}
+            close_time_utc = metadata.get("close_time_utc")
+            if close_time_utc is not None:
+                close_et = close_time_utc.astimezone(ET)
+                delta = abs((close_et - pinnacle_et).total_seconds())
+                scored.append((delta, tickers, event_ticker, "close_time"))
+
+        if len(scored) < 2:
+            return None
+
+        scored.sort(key=lambda item: item[0])
+        best_delta, best_tickers, best_event, method = scored[0]
+        second_delta = scored[1][0]
+
+        if best_delta > max_delta_seconds:
+            return None
+        if (second_delta - best_delta) < min_margin_seconds:
+            return None
+
+        return best_tickers, best_event, method
+
+    def _guess_ambiguous_tier1_ordering(
+        self,
+        *,
+        tickers_order1: List[str],
+        tickers_order2: List[str],
+        event_ticker_1: str,
+        event_ticker_2: str,
+        pinnacle_away_code: str,
+        pinnacle_home_code: str,
+    ) -> MatchResult:
+        """Legacy fallback: prefer the ordering with more markets."""
+        num_markets_1 = len(tickers_order1)
+        num_markets_2 = len(tickers_order2)
+
+        if num_markets_2 > num_markets_1:
+            preferred_tickers = tickers_order2
+            preferred_event = event_ticker_2
+            preference = "ordering 2 (more markets)"
+        else:
+            preferred_tickers = tickers_order1
+            preferred_event = event_ticker_1
+            preference = (
+                "ordering 1 (more markets)"
+                if num_markets_1 > num_markets_2
+                else "ordering 1 (Kalshi convention)"
+            )
+
+        logger.warning(
+            "Ambiguous Tier 1 match: both orderings returned different games. "
+            "Ordering 1 (%s at %s): %s (%s markets). "
+            "Ordering 2 (%s at %s): %s (%s markets). "
+            "Preferring %s with medium confidence.",
+            pinnacle_away_code,
+            pinnacle_home_code,
+            event_ticker_1,
+            num_markets_1,
+            pinnacle_home_code,
+            pinnacle_away_code,
+            event_ticker_2,
+            num_markets_2,
+            preference,
+        )
+        return MatchResult(
+            tickers=preferred_tickers,
+            confidence="medium",
+            tier=1,
+            event_ticker=preferred_event,
+        )
 
     def _metadata_matches_game_context(
         self,

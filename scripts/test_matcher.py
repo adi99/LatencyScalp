@@ -4,6 +4,7 @@ Test script for Stage 3: Market Matcher
 This script tests the three-tier matching cascade.
 """
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -72,7 +73,7 @@ def test_team_aliases():
     return failed == 0
 
 
-def test_matcher_mock():
+async def test_matcher_mock():
     """Test the matcher with mock data (no actual Kalshi connection)."""
     
     logger.info("\n" + "=" * 60)
@@ -84,11 +85,11 @@ def test_matcher_mock():
         def __init__(self):
             # Mock some markets
             self.composite_lookup = {
-                ("KXNBA", "GSW", "LAL", "2026-05-11"): [
+                ("KXNBA", "GSW", "LAL", "2026-05-11", 1): [
                     "KXNBA-26MAY11GSWLAL-GSW",
                     "KXNBA-26MAY11GSWLAL-LAL"
                 ],
-                ("KXNFL", "KC", "BUF", "2026-05-11"): [
+                ("KXNFL", "KC", "BUF", "2026-05-11", 1): [
                     "KXNFL-26MAY11KCBUF-KC",
                     "KXNFL-26MAY11KCBUF-BUF"
                 ]
@@ -121,8 +122,14 @@ def test_matcher_mock():
                 }
             }
         
-        def lookup_by_composite_key(self, series, home, away, date):
-            return self.composite_lookup.get((series, home, away, date), [])
+        def lookup_by_composite_key(self, series, away_code, home_code, date, game_number=1):
+            return self.composite_lookup.get(
+                (series, away_code, home_code, date, game_number),
+                [],
+            )
+
+        def is_market_closing_soon(self, ticker, buffer_seconds):
+            return False
         
         def get_title_list(self):
             return self.title_list
@@ -204,7 +211,7 @@ def test_matcher_mock():
         logger.info(f"\nTest: {test_case['name']}")
         logger.info("-" * 60)
         
-        result = matcher.match(test_case["event"])
+        result = await matcher.match(test_case["event"])
         
         if test_case["should_match"]:
             if result:
@@ -236,12 +243,12 @@ def test_matcher_mock():
     logger.info("\n" + "=" * 60)
     logger.info("Matcher Statistics")
     logger.info("=" * 60)
-    stats = matcher.get_stats()
+    stats = await matcher.get_stats()
     for key, value in stats.items():
         logger.info(f"  {key}: {value}")
     
     # Show unmapped events
-    unmapped = matcher.get_unmapped_events()
+    unmapped = await matcher.get_unmapped_events()
     if unmapped:
         logger.info(f"\nUnmapped events: {len(unmapped)}")
         for event in unmapped:
@@ -251,7 +258,7 @@ def test_matcher_mock():
     return failed == 0
 
 
-def main():
+async def main_async():
     """Run all tests."""
     
     logger.info("=" * 60)
@@ -262,7 +269,7 @@ def main():
     aliases_ok = test_team_aliases()
     
     # Test matcher
-    matcher_ok = test_matcher_mock()
+    matcher_ok = await test_matcher_mock()
     
     # Summary
     logger.info("\n" + "=" * 60)
@@ -275,6 +282,10 @@ def main():
     else:
         logger.error("✗ Some tests failed")
         return 1
+
+
+def main():
+    return asyncio.run(main_async())
 
 
 if __name__ == "__main__":

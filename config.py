@@ -49,7 +49,10 @@ class Config:
     
     # Pinnodds API
     PINNODDS_API_KEY = os.getenv("PINNODDS_API_KEY")
-    PINNODDS_SSE_URL = (os.getenv("PINNODDS_SSE_URL") or "").rstrip("/")
+    PINNODDS_SSE_URL = os.getenv(
+        "PINNODDS_SSE_URL",
+        "https://pinnodds.com/odds-drop-prematch",
+    ).rstrip("/")
     PINNODDS_DROP_BOOK_COHERENCE_SECONDS = float(
         os.getenv("PINNODDS_DROP_BOOK_COHERENCE_SECONDS", "10")
     )
@@ -72,6 +75,12 @@ class Config:
     MAX_TOTAL_EXPOSURE = int(os.getenv("MAX_TOTAL_EXPOSURE", "1000"))
     # User-friendly aliases are resolved to Pinnodds dropping-odds sport_id values.
     SPORTS_TO_MONITOR = os.getenv("SPORTS_TO_MONITOR", "NFL,NBA,MLB,NHL").split(",")
+    ALLOW_MEDIUM_CONFIDENCE_TRADES = (
+        os.getenv("ALLOW_MEDIUM_CONFIDENCE_TRADES", "false").lower() == "true"
+    )
+    ALLOW_TIER1_AMBIGUOUS_ORDERING_MATCH = (
+        os.getenv("ALLOW_TIER1_AMBIGUOUS_ORDERING_MATCH", "false").lower() == "true"
+    )
     
     # Vig Removal (CRITICAL: Pinnacle odds include ~2% vig)
     REMOVE_VIG = os.getenv("REMOVE_VIG", "true").lower() == "true"  # Always remove vig
@@ -240,12 +249,9 @@ class Config:
         if not cls.PINNODDS_API_KEY:
             errors.append("PINNODDS_API_KEY is required")
 
-        if not cls.PINNODDS_SSE_URL:
-            errors.append("PINNODDS_SSE_URL is required")
-        else:
-            parsed_pinnodds_url = urlparse(cls.PINNODDS_SSE_URL)
-            if parsed_pinnodds_url.scheme not in {"http", "https"} or not parsed_pinnodds_url.netloc:
-                errors.append("PINNODDS_SSE_URL must be an HTTP(S) SSE endpoint")
+        parsed_pinnodds_url = urlparse(cls.PINNODDS_SSE_URL)
+        if parsed_pinnodds_url.scheme not in {"http", "https"} or not parsed_pinnodds_url.netloc:
+            errors.append("PINNODDS_SSE_URL must be an HTTP(S) SSE endpoint")
 
         if cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS <= 0:
             errors.append(

@@ -65,6 +65,7 @@ class PipelineConfig:
     # Matching settings
     fuzzy_high_threshold: int = 85
     fuzzy_medium_threshold: int = 70
+    allow_tier1_ambiguous_ordering_match: bool = False
     
     # Normalization settings
     devig_method: str = "multiplicative"
@@ -211,7 +212,10 @@ class MarketMappingPipeline:
                 market_index=self.market_index,
                 fuzzy_high_threshold=self.config.fuzzy_high_threshold,
                 fuzzy_medium_threshold=self.config.fuzzy_medium_threshold,
-                max_unmapped_events=self.config.max_unmapped_events
+                max_unmapped_events=self.config.max_unmapped_events,
+                allow_tier1_ambiguous_ordering_match=(
+                    self.config.allow_tier1_ambiguous_ordering_match
+                ),
             )
             initialized_components.append("matcher")
             logger.info("Matcher initialized")
@@ -445,6 +449,43 @@ class MarketMappingPipeline:
         finally:
             # Always remove task from tracking, even if exception occurs
             self._active_tasks.discard(current_task)
+
+    async def get_fresh_fair_prob_for_ticker(
+        self,
+        pinnacle_event: Dict,
+        ticker: str,
+    ) -> Optional[float]:
+        """
+        Rebuild fair probability for a ticker from the latest Pinnodds odds.
+
+        Uses cached static mappings with fresh odds normalization, matching the
+        cache-hit path in the hot odds callback.
+        """
+        if not self._initialized or self._shutdown_event.is_set():
+            return None
+
+        try:
+            assignment = await asyncio.wait_for(
+                self.cache_manager.get_or_create(pinnacle_event),
+                timeout=self.config.process_timeout_seconds,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to refresh fair probability for %s",
+                ticker,
+                exc_info=True,
+            )
+            return None
+
+        if not assignment:
+            return None
+
+        for team_data in assignment.get("team_assignments", {}).values():
+            if team_data.get("ticker") == ticker:
+                fair_prob = team_data.get("fair_prob")
+                if isinstance(fair_prob, (int, float)) and fair_prob > 0:
+                    return float(fair_prob)
+        return None
     
     async def process_batch(self, pinnacle_events: List[Dict]) -> List[Optional[Dict]]:
         """

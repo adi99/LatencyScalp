@@ -169,6 +169,99 @@ async def test_latency_orders_are_submitted_as_ioc_limits():
     assert executor.kalshi_client.created_order_kwargs["time_in_force"] == "immediate_or_cancel"
 
 
+class _MetricsTracker:
+    def __init__(self):
+        self.open_trades = {}
+        self.entries = []
+        self.pending_writes = 0
+
+    async def record_trade_entry(self, **kwargs):
+        self.entries.append(kwargs)
+
+    async def _maybe_write(self):
+        return
+
+
+@pytest.mark.asyncio
+async def test_partial_ioc_entry_fill_sizes_position_not_requested_quantity():
+    """IOC entries may partially fill; exposure and exits must follow actual fills."""
+    manager = PositionManager(
+        max_position_size=100,
+        max_total_exposure=1000,
+        max_correlated_exposure=500,
+    )
+    await manager.reserve_pending_order(
+        client_order_id="entry-1",
+        ticker="TEST-MARKET",
+        side="yes",
+        action="buy",
+        size=10,
+        price=50,
+        edge=0.05,
+        max_pending_orders=10,
+        kelly_fraction=1.0,
+    )
+
+    metrics = _MetricsTracker()
+    executor = object.__new__(TradeExecutor)
+    executor.position_manager = manager
+    executor.metrics_tracker = metrics
+    executor.trade_metadata = {
+        "entry-1": {
+            "client_order_id": "entry-1",
+            "order_id": "order-1",
+            "ticker": "TEST-MARKET",
+            "side": "yes",
+            "action": "buy",
+            "price": 50,
+            "quantity": 10,
+            "edge": 0.05,
+            "pinnacle_price": 0.60,
+            "kalshi_price": 0.50,
+            "filled_size": 0,
+            "fees_paid": 0.0,
+            "exit_monitor": None,
+        }
+    }
+    executor.order_metadata_by_order_id = {
+        "order-1": executor.trade_metadata["entry-1"]
+    }
+    executor.unmatched_fills_by_order_id = {}
+    executor.unmatched_fill_ids = set()
+    executor.processed_fill_ids = set()
+    executor.pending_lock = __import__("asyncio").Lock()
+    executor.pending_client_order_ids = {"entry-1": (time.time(), 0)}
+    executor.fill_mismatch_count = 0
+    executor.fill_mismatch_callbacks = []
+    executor._fee_config_value = lambda name, default: default
+
+    await executor._apply_fill_update({
+        "type": "fill",
+        "msg": {
+            "trade_id": "fill-partial-1",
+            "order_id": "order-1",
+            "market_ticker": "TEST-MARKET",
+            "outcome_side": "yes",
+            "book_side": "bid",
+            "count_fp": "4.00",
+            "yes_price_dollars": "0.5000",
+            "fee_cost": "0.00",
+        },
+    })
+
+    position = await manager.get_position("TEST-MARKET", side="yes")
+    pending = await manager.get_pending_orders()
+    metadata = executor.trade_metadata["entry-1"]
+
+    assert position["size"] == 4
+    assert pending[0]["size"] == 6
+    assert metadata["filled_size"] == 4
+    assert metadata["quantity"] == 10
+    assert metrics.entries[0]["quantity"] == 4
+    assert "entry-1" in executor.pending_client_order_ids
+    assert "entry-1" in executor.trade_metadata
+
+
 @pytest.mark.asyncio
 async def test_timed_out_accepted_order_is_canceled_and_reservation_released():
     executor = _executor_with_order_metadata()

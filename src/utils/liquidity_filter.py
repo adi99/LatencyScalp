@@ -387,6 +387,39 @@ class FeeCalculator:
         
         return total_fees
     
+    def calculate_one_way_fees(
+        self,
+        size: int,
+        price: int,
+        side: str = "yes",
+        is_maker: bool = False,
+    ) -> float:
+        """Calculate one-way exit fees for an open position."""
+        return self.calculate_fees(size, price, side, is_maker=is_maker) / 2.0
+
+    def estimate_unrealized_pnl(
+        self,
+        entry_price: int,
+        mark_price: int,
+        size: int,
+        side: str = "yes",
+        is_maker: bool = False,
+    ) -> float:
+        """
+        Estimate net unrealized P&L if the position were closed at mark_price.
+
+        Entry fees are excluded because realized daily P&L already deducts them
+        when fills are recorded.
+        """
+        gross_pnl = (mark_price - entry_price) * size / 100.0
+        exit_fees = self.calculate_one_way_fees(
+            size,
+            mark_price,
+            side,
+            is_maker=is_maker,
+        )
+        return gross_pnl - exit_fees
+
     def calculate_profit_after_fees(
         self,
         edge: float,

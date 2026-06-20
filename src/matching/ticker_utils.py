@@ -10,9 +10,11 @@ from Kalshi ticker formats to avoid code duplication.
 from datetime import datetime
 from typing import Optional, Tuple, List, NamedTuple
 from functools import lru_cache
+from zoneinfo import ZoneInfo
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+ET = ZoneInfo("America/New_York")
 
 # ============================================================================
 # CACHE CONFIGURATION
@@ -1062,6 +1064,35 @@ def parse_game_date_from_event_ticker(event_ticker: str) -> Optional[str]:
         return None
 
     return parsed.strftime("%Y-%m-%d")
+
+
+def parse_event_start_time_et(event_ticker: str) -> Optional[datetime]:
+    """
+    Parse an optional HHMM start time encoded in a Kalshi event ticker.
+
+    Returns an timezone-aware Eastern Time datetime on the ticker's game date,
+    or None when the ticker does not include a start-time component.
+    """
+    parts = (event_ticker or "").split("-")
+    if len(parts) < 2:
+        return None
+
+    date_segment = parts[1]
+    if len(date_segment) < 11 or not date_segment[7:11].isdigit():
+        return None
+
+    game_date = parse_game_date_from_event_ticker(event_ticker)
+    if not game_date:
+        return None
+
+    year, month, day = (int(part) for part in game_date.split("-"))
+    hour = int(date_segment[7:9])
+    minute = int(date_segment[9:11])
+
+    try:
+        return datetime(year, month, day, hour, minute, tzinfo=ET)
+    except ValueError:
+        return None
 
 
 def team_codes_segment_after_date(date_and_teams: str) -> str:

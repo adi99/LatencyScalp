@@ -543,6 +543,72 @@ async def test_soccer_drop_requires_draw_side(ws_client):
     assert calls[0]["moneyline"] == {"home": 125, "away": 190, "draw": 230}
 
 
+def test_get_latest_pipeline_event_returns_fresh_book(ws_client):
+    now = time.time()
+    ws_client._event_books["1001"] = {
+        "id": "1001",
+        "event_id": "1001",
+        "sport_id": 3,
+        "home": "Lakers",
+        "away": "Warriors",
+        "starts": "2026-05-12T02:00:00Z",
+        "period": 0,
+        "liveStatus": 0,
+        "source": "pinnodds_sse_drop",
+        "moneyline": {"home": -110, "away": 105},
+        "outcome_updated_at": {"home": now, "away": now},
+    }
+
+    event = ws_client.get_latest_pipeline_event("1001", max_age_seconds=5.0)
+
+    assert event is not None
+    assert event["id"] == "1001"
+    assert event["moneyline"] == {"home": -110, "away": 105}
+
+
+def test_get_latest_pipeline_event_rejects_stale_book(ws_client):
+    now = time.time()
+    ws_client._event_books["1001"] = {
+        "id": "1001",
+        "event_id": "1001",
+        "sport_id": 3,
+        "home": "Lakers",
+        "away": "Warriors",
+        "starts": "2026-05-12T02:00:00Z",
+        "period": 0,
+        "liveStatus": 0,
+        "source": "pinnodds_sse_drop",
+        "moneyline": {"home": -110, "away": 105},
+        "outcome_updated_at": {"home": now - 10.0, "away": now - 10.0},
+    }
+
+    assert ws_client.get_latest_pipeline_event("1001", max_age_seconds=5.0) is None
+
+
+def test_get_latest_pipeline_event_rejects_incoherent_book():
+    client = PinnoddsSSEClient(
+        sse_url="https://test.example.com/odds-drop-prematch",
+        api_key="test_key",
+        drop_book_coherence_seconds=1.0,
+    )
+    now = time.time()
+    client._event_books["1001"] = {
+        "id": "1001",
+        "event_id": "1001",
+        "sport_id": 3,
+        "home": "Lakers",
+        "away": "Warriors",
+        "starts": "2026-05-12T02:00:00Z",
+        "period": 0,
+        "liveStatus": 0,
+        "source": "pinnodds_sse_drop",
+        "moneyline": {"home": -110, "away": 105},
+        "outcome_updated_at": {"home": now - 5.0, "away": now},
+    }
+
+    assert client.get_latest_pipeline_event("1001", max_age_seconds=30.0) is None
+
+
 def test_documented_event_object_is_adapted_to_pipeline_shape(ws_client):
     message = ws_client._event_object_to_pipeline_message(
         {

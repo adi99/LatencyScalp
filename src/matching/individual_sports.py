@@ -3,7 +3,7 @@
 import hashlib
 import re
 import unicodedata
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 
 TENNIS_CANONICAL_SPORT = "KXTENNIS"
@@ -202,6 +202,19 @@ def normalize_person_name(name: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def legacy_player_cache_code(name: str) -> Optional[str]:
+    """Legacy participant cache code kept for backward-compatible cache hits."""
+    normalized = normalize_person_name(name)
+    if not normalized:
+        return None
+
+    compact = re.sub(r"[^A-Z0-9]", "", normalized.upper())
+    if not compact:
+        return None
+
+    return f"PLYR_{compact[:24]}"
+
+
 def player_cache_code(name: str) -> Optional[str]:
     """
     Build a deterministic local code for a tennis player.
@@ -220,6 +233,15 @@ def player_cache_code(name: str) -> Optional[str]:
 
     digest = hashlib.sha256(compact.encode("utf-8")).hexdigest()[:8].upper()
     return f"PLYR_{compact}_{digest}"
+
+
+def participant_code_aliases(name: str) -> Tuple[str, ...]:
+    """Return current and legacy participant codes for cache lookup."""
+    codes: List[str] = []
+    for code in (player_cache_code(name), legacy_player_cache_code(name)):
+        if code and code not in codes:
+            codes.append(code)
+    return tuple(codes)
 
 
 def participant_cache_code(name: str) -> Optional[str]:

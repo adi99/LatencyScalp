@@ -49,6 +49,26 @@ def test_daily_loss_does_not_trip_when_unrealized_offsets_realized_loss():
     assert trip is None
 
 
+def test_kill_switch_mark_price_uses_bid_when_available():
+    from main import LatencyBot
+
+    assert LatencyBot._resolve_kill_switch_mark_price(
+        entry_price=55,
+        best_bid=52,
+    ) == 52
+
+
+def test_kill_switch_mark_price_uses_stop_floor_without_bid(monkeypatch):
+    from main import LatencyBot
+
+    monkeypatch.setattr("config.Config.MAX_LOSS_CENTS", 5)
+
+    assert LatencyBot._resolve_kill_switch_mark_price(
+        entry_price=55,
+        best_bid=None,
+    ) == 50
+
+
 def test_unmapped_events_trip_inside_window():
     manager = KillSwitchManager(
         KillSwitchConfig(max_unmapped_events=3, window_seconds=60)

@@ -3,7 +3,7 @@
 import asyncio
 import signal
 import sys
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 from config import Config
 from src.kalshi.async_client import KalshiAsyncClient
@@ -70,7 +70,8 @@ class LatencyBot:
         # Initialize market mapping pipeline (Stages 1-5)
         mapping_config = PipelineConfig(
             cache_ttl_hours=24,
-            devig_method="multiplicative"
+            devig_method="multiplicative",
+            allow_tier1_ambiguous_ordering_match=Config.ALLOW_TIER1_AMBIGUOUS_ORDERING_MATCH,
         )
         self.mapping_pipeline = MarketMappingPipeline(
             kalshi_client=self.kalshi_client,
@@ -369,14 +370,18 @@ class LatencyBot:
             away_ticker = None
             home_fair_prob = None
             away_fair_prob = None
+            home_team_code = None
+            away_team_code = None
             
             for team_code, team_data in team_assignments.items():
                 if team_data.get('pinnacle_role') == 'home':
                     home_ticker = team_data['ticker']
                     home_fair_prob = team_data['fair_prob']
+                    home_team_code = team_code
                 elif team_data.get('pinnacle_role') == 'away':
                     away_ticker = team_data['ticker']
                     away_fair_prob = team_data['fair_prob']
+                    away_team_code = team_code
             
             # Validate we have both sides
             if not home_ticker or not away_ticker:
@@ -390,11 +395,17 @@ class LatencyBot:
                     f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
                     + (f" [score: {match_score:.1f}]" if match_score else "")
                 )
+                if not Config.ALLOW_MEDIUM_CONFIDENCE_TRADES:
+                    logger.warning(
+                        f"Skipping trade for medium-confidence match: {home_team} vs {away_team} "
+                        f"(tier={tier}, score={match_score}). "
+                        "Set ALLOW_MEDIUM_CONFIDENCE_TRADES=true to evaluate Tier 2 fuzzy matches."
+                    )
+                    return
                 logger.warning(
-                    f"Skipping trade for medium-confidence match: {home_team} vs {away_team} "
+                    f"Proceeding with medium-confidence match: {home_team} vs {away_team} "
                     f"(tier={tier}, score={match_score})"
                 )
-                return
             else:
                 logger.info(
                     f"✅ Matched (Tier {tier}, {confidence}): {home_team} vs {away_team} → "
@@ -503,6 +514,7 @@ class LatencyBot:
                 team_name=home_team,
                 is_home=True,
                 odds_data=odds_data,
+                team_code=home_team_code,
                 allow_no_side=not is_two_outcome_event
             )
             
@@ -528,6 +540,7 @@ class LatencyBot:
                 team_name=away_team,
                 is_home=False,
                 odds_data=odds_data,
+                team_code=away_team_code,
                 allow_no_side=not is_two_outcome_event
             )
         
@@ -593,6 +606,7 @@ class LatencyBot:
         team_name: str,
         is_home: bool,
         odds_data: Dict[str, Any] | None = None,
+        team_code: str | None = None,
         allow_no_side: bool = True
     ):
         """
@@ -712,6 +726,8 @@ class LatencyBot:
                                     opportunity,
                                     pinnacle_price=fair_prob,
                                     kalshi_price=kalshi_yes_prob,
+                                    pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
+                                    team_code=team_code,
                                 )
                             elif opportunity:
                                 logger.info(
@@ -808,6 +824,8 @@ class LatencyBot:
                                 opportunity,
                                 pinnacle_price=no_fair_prob,
                                 kalshi_price=kalshi_no_prob,
+                                pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
+                                team_code=team_code,
                             )
                         elif opportunity:
                             logger.info(
@@ -832,37 +850,82 @@ class LatencyBot:
                 else:
                     logger.info(f"{ticker} NO: Skipped - {reason}")
 
+    @staticmethod
+    def _pinnacle_event_id_from_odds(odds_data: Dict[str, Any] | None) -> str | None:
+        if not odds_data:
+            return None
+        event_id = odds_data.get("id") or odds_data.get("event_id")
+        return str(event_id) if event_id is not None else None
+
     def _queue_selective_opportunity(
         self,
         opportunity,
         *,
         pinnacle_price: float,
-        kalshi_price: float
+        kalshi_price: float,
+        pinnacle_event_id: str | None = None,
+        team_code: str | None = None,
     ) -> None:
         """Track a scored opportunity for ranked selective execution."""
         opportunity.execution = {
             'pinnacle_price': pinnacle_price,
             'kalshi_price': kalshi_price,
+            'pinnacle_event_id': pinnacle_event_id,
+            'team_code': team_code,
             'exit_monitor': self.exit_monitor,
         }
         self.opportunity_scorer.add_opportunity(opportunity)
         if self._opportunity_flush_event:
             self._opportunity_flush_event.set()
 
+    async def _resolve_fresh_pinnacle_price(
+        self,
+        opportunity,
+        side: str,
+    ) -> Optional[float]:
+        """Refresh Pinnacle fair value for a queued selective opportunity."""
+        execution = opportunity.execution or {}
+        event_id = execution.get('pinnacle_event_id')
+        team_code = execution.get('team_code')
+        if not event_id or not team_code:
+            return None
+
+        max_age_seconds = min(
+            Config.OPPORTUNITY_TTL_SECONDS,
+            Config.PINNODDS_STALENESS_SECONDS,
+        )
+        pinnacle_event = self.pinnodds_feed.get_latest_pipeline_event(
+            str(event_id),
+            max_age_seconds=max_age_seconds,
+        )
+        if not pinnacle_event:
+            return None
+
+        fair_prob = await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(
+            pinnacle_event,
+            opportunity.ticker,
+        )
+        if fair_prob is None or fair_prob <= 0:
+            return None
+
+        if side == "yes":
+            return fair_prob
+        return 1.0 - fair_prob
+
     async def _revalidate_selective_opportunity(self, opportunity) -> Optional[Dict[str, Any]]:
         """
         Re-check fresh orderbook, edge, liquidity, and size before executing.
 
         Queued opportunities can age briefly while ranked; this mirrors the hot-path
-        entry guards using current book prices instead of the snapshot at queue time.
+        entry guards using current Kalshi and Pinnacle prices instead of queue-time
+        snapshots.
         """
         from src.utils.liquidity_filter import check_market_liquidity_and_fees
 
         ticker = opportunity.ticker
         side = opportunity.side
-        execution = opportunity.execution or {}
-        pinnacle_price = execution.get('pinnacle_price', 0.0)
-        if pinnacle_price <= 0:
+        pinnacle_price = await self._resolve_fresh_pinnacle_price(opportunity, side)
+        if pinnacle_price is None or pinnacle_price <= 0:
             return None
 
         market_metadata = self.mapping_pipeline.market_index.get_market_metadata(ticker)
@@ -1093,30 +1156,62 @@ class LatencyBot:
             except Exception as e:
                 logger.error(f"Error in stats logging loop: {e}", exc_info=True)
 
+    @staticmethod
+    def _resolve_kill_switch_mark_price(
+        *,
+        entry_price: int,
+        best_bid: int | None,
+    ) -> int:
+        """
+        Choose a conservative executable exit price for kill-switch MTM.
+
+        Uses the current bid when available. When no bid exists, assume the
+        position would be stopped out at MAX_LOSS_CENTS rather than ignoring it.
+        """
+        if best_bid is not None:
+            return best_bid
+        return max(0, entry_price - Config.MAX_LOSS_CENTS)
+
+    def _estimate_position_unrealized_pnl(self, position: Dict[str, Any]) -> float:
+        """Estimate net unrealized P&L for one open position."""
+        ticker = position.get('ticker')
+        side = position.get('side')
+        if not ticker or side not in ("yes", "no"):
+            return 0.0
+
+        entry_price = int(position.get('entry_price') or 0)
+        size = int(position.get('size') or 0)
+        if size <= 0:
+            return 0.0
+
+        best_bid = None
+        try:
+            best_bid, _best_ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+        except Exception:
+            logger.warning(
+                f"Could not mark position to market for {ticker} {side}; "
+                f"using stop-loss floor",
+                exc_info=True,
+            )
+
+        mark_price = self._resolve_kill_switch_mark_price(
+            entry_price=entry_price,
+            best_bid=best_bid,
+        )
+        return self.fee_calculator.estimate_unrealized_pnl(
+            entry_price=entry_price,
+            mark_price=mark_price,
+            size=size,
+            side=side,
+            is_maker=False,
+        )
+
     async def _kill_switch_state(self) -> Dict[str, Any]:
         """Build the current state snapshot evaluated by kill switches."""
         positions = await self.position_manager.get_all_positions()
         unrealized_pnl = 0.0
         for position in positions:
-            ticker = position.get('ticker')
-            side = position.get('side')
-            if not ticker or side not in ("yes", "no"):
-                continue
-
-            try:
-                best_bid, _best_ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
-            except Exception:
-                logger.warning(f"Could not mark position to market for {ticker} {side}", exc_info=True)
-                continue
-
-            if best_bid is None:
-                continue
-
-            unrealized_pnl += (
-                (best_bid - int(position.get('entry_price') or 0))
-                * int(position.get('size') or 0)
-                / 100.0
-            )
+            unrealized_pnl += self._estimate_position_unrealized_pnl(position)
         kalshi_stream = getattr(self.kalshi_client, "stream_ws", None)
         kalshi_connected = (
             bool(getattr(self.kalshi_client, "connected", False))

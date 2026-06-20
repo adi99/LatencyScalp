@@ -47,6 +47,32 @@ def test_adjust_edge_for_fees_returns_per_contract_net_edge():
     assert adjusted == pytest.approx(0.06)
 
 
+def test_estimate_unrealized_pnl_subtracts_exit_fee_only():
+    calculator = FeeCalculator()
+
+    unrealized = calculator.estimate_unrealized_pnl(
+        entry_price=50,
+        mark_price=52,
+        size=1,
+        side="yes",
+    )
+
+    assert unrealized == pytest.approx(0.00)
+
+
+def test_estimate_unrealized_pnl_counts_loss_at_bid_with_exit_fee():
+    calculator = FeeCalculator()
+
+    unrealized = calculator.estimate_unrealized_pnl(
+        entry_price=55,
+        mark_price=50,
+        size=2,
+        side="yes",
+    )
+
+    assert unrealized == pytest.approx(-0.14)
+
+
 def test_liquidity_fee_check_accepts_raw_edge_and_subtracts_fees_once():
     calculator = FeeCalculator(min_profit_after_fees=0.05)
     liquidity_filter = LiquidityFilter(

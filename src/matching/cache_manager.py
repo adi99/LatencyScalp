@@ -387,31 +387,35 @@ class CacheManager:
             return None
         
         # Build composite cache key from game identity
-        cache_key = self._build_cache_key(normalized)
-        
-        if not cache_key:
+        cache_keys = self._cache_lookup_keys(normalized)
+
+        if not cache_keys:
             logger.warning("Failed to build cache key, running pipeline without cache")
             return await self._run_pipeline_from_normalized(normalized)
 
+        primary_cache_key = cache_keys[0]
         inflight_task: Optional[asyncio.Task] = None
         with self._cache_lock:
-            assignment = self._get_valid_cached_assignment(cache_key, normalized)
-            if assignment is not None:
-                return assignment
+            for cache_key in cache_keys:
+                assignment = self._get_valid_cached_assignment(cache_key, normalized)
+                if assignment is not None:
+                    if cache_key != primary_cache_key:
+                        self._migrate_cache_key_unlocked(cache_key, primary_cache_key)
+                    return assignment
 
-            inflight_task = self._inflight.get(cache_key)
+            inflight_task = self._inflight.get(primary_cache_key)
             if inflight_task is None:
                 inflight_task = asyncio.create_task(
-                    self._run_pipeline_and_cache(cache_key, normalized)
+                    self._run_pipeline_and_cache(primary_cache_key, normalized)
                 )
-                self._inflight[cache_key] = inflight_task
+                self._inflight[primary_cache_key] = inflight_task
 
         try:
             return await inflight_task
         finally:
             with self._cache_lock:
-                if self._inflight.get(cache_key) is inflight_task:
-                    del self._inflight[cache_key]
+                if self._inflight.get(primary_cache_key) is inflight_task:
+                    del self._inflight[primary_cache_key]
 
     def _get_valid_cached_assignment(
         self,
@@ -474,7 +478,83 @@ class CacheManager:
 
         return assignment
     
-    def _build_cache_key(self, normalized: Dict) -> Optional[str]:
+    def _resolve_team_code_for_cache(
+        self,
+        name: str,
+        sport: str,
+        *,
+        legacy_participant_codes: bool = False,
+        team_map: Optional[Dict[str, str]] = None,
+    ) -> Optional[str]:
+        """Resolve a cache key or team-map code for a participant or team."""
+        from .team_aliases import get_team_code
+        from .individual_sports import (
+            legacy_player_cache_code,
+            participant_cache_code,
+            participant_code_aliases,
+        )
+
+        alias_code = get_team_code(name, sport)
+        if alias_code:
+            return alias_code
+
+        if team_map is not None:
+            available = set(team_map.keys())
+            for code in participant_code_aliases(name):
+                if code in available:
+                    return code
+
+        if legacy_participant_codes:
+            return legacy_player_cache_code(name)
+        return participant_cache_code(name)
+
+    def _cache_lookup_keys(self, normalized: Dict) -> List[str]:
+        """Return primary and legacy cache keys for participant-based sports."""
+        keys: List[str] = []
+        primary = self._build_cache_key(normalized)
+        if primary:
+            keys.append(primary)
+
+        legacy = self._build_cache_key(
+            normalized,
+            legacy_participant_codes=True,
+        )
+        if legacy and legacy not in keys:
+            keys.append(legacy)
+        return keys
+
+    def _migrate_cache_key_unlocked(
+        self,
+        legacy_cache_key: str,
+        primary_cache_key: str,
+    ) -> None:
+        """Move a legacy participant cache entry onto the current key format."""
+        if legacy_cache_key == primary_cache_key:
+            return
+        if primary_cache_key in self.cache:
+            self._invalidate_unlocked(legacy_cache_key)
+            return
+
+        entry = self.cache.pop(legacy_cache_key, None)
+        if entry is None:
+            return
+
+        entry.cache_key = primary_cache_key
+        self.cache[primary_cache_key] = entry
+        if entry.pinnacle_event_id:
+            self._event_id_to_cache_key[entry.pinnacle_event_id] = primary_cache_key
+        logger.debug(
+            "Migrated participant cache entry from %s to %s",
+            legacy_cache_key,
+            primary_cache_key,
+        )
+
+    def _build_cache_key(
+        self,
+        normalized: Dict,
+        *,
+        legacy_participant_codes: bool = False,
+    ) -> Optional[str]:
         """
         Build composite cache key from game identity.
         
@@ -503,20 +583,22 @@ class CacheManager:
             >>> _build_cache_key(...)  # Returns "KXNBA:GSW:LAL:2026-05-11:1" (same!)
         """
         try:
-            from .team_aliases import get_team_code
-            from .individual_sports import participant_cache_code
-            
             sport = normalized["sport"]
             home_name = normalized["home_name_cleaned"]
             away_name = normalized["away_name_cleaned"]
             game_date = normalized["game_date_et"]
             game_number = normalized.get("game_number", 1)
-            
-            # Get team codes. If this sport/league does not have static aliases,
-            # fall back to deterministic participant codes after the matcher has
-            # proven the ticker mapping.
-            home_code = get_team_code(home_name, sport) or participant_cache_code(home_name)
-            away_code = get_team_code(away_name, sport) or participant_cache_code(away_name)
+
+            home_code = self._resolve_team_code_for_cache(
+                home_name,
+                sport,
+                legacy_participant_codes=legacy_participant_codes,
+            )
+            away_code = self._resolve_team_code_for_cache(
+                away_name,
+                sport,
+                legacy_participant_codes=legacy_participant_codes,
+            )
             
             if not home_code or not away_code:
                 logger.debug(f"Cannot build cache key: missing team codes for {home_name} vs {away_name}")
@@ -561,19 +643,16 @@ class CacheManager:
         mapping = entry.mapping
         team_map = mapping.get("team_map", {})
 
-        # Recompute current Pinnacle team identity on every hit. The cache key is
-        # order-independent, so Pinnacle may flip home/away between updates.
-        from .team_aliases import get_team_code
-        from .individual_sports import participant_cache_code
-
         sport = normalized["sport"]
-        current_home_code = (
-            get_team_code(normalized["home_name_cleaned"], sport)
-            or participant_cache_code(normalized["home_name_cleaned"])
+        current_home_code = self._resolve_team_code_for_cache(
+            normalized["home_name_cleaned"],
+            sport,
+            team_map=team_map,
         )
-        current_away_code = (
-            get_team_code(normalized["away_name_cleaned"], sport)
-            or participant_cache_code(normalized["away_name_cleaned"])
+        current_away_code = self._resolve_team_code_for_cache(
+            normalized["away_name_cleaned"],
+            sport,
+            team_map=team_map,
         )
 
         if not current_home_code or not current_away_code:

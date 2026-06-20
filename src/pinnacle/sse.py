@@ -383,6 +383,55 @@ class PinnoddsSSEClient:
             "pinnodds_drop": book.get("pinnodds_drop"),
         }
 
+    @staticmethod
+    def _book_to_pipeline_message(book: dict[str, Any]) -> Dict[str, Any]:
+        """Convert an accumulated drop book into a pipeline-ready event payload."""
+        return {
+            "id": book["id"],
+            "event_id": book["event_id"],
+            "sport_id": book["sport_id"],
+            "home": book["home"],
+            "away": book["away"],
+            "starts": book["starts"],
+            "period": book.get("period", 0),
+            "liveStatus": book.get("liveStatus", 0),
+            "moneyline": dict(book["moneyline"]),
+            "source": book["source"],
+            "pinnodds_drop": book.get("pinnodds_drop"),
+        }
+
+    def get_latest_pipeline_event(
+        self,
+        event_id: str,
+        *,
+        max_age_seconds: float,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Return the latest coherent Pinnodds moneyline for an event if still fresh.
+
+        Used by selective execution revalidation to refresh fair probabilities
+        without replaying the full odds callback hot path.
+        """
+        book = self._event_books.get(str(event_id))
+        if not book or not self._book_ready(book):
+            return None
+
+        updated_at = book.get("outcome_updated_at") or {}
+        required_sides = ["home", "away"]
+        if book.get("sport_id") == self.SOCCER_SPORT_ID:
+            required_sides.append("draw")
+
+        side_timestamps = [updated_at.get(side) for side in required_sides]
+        if any(ts is None for ts in side_timestamps):
+            return None
+
+        now = time.time()
+        newest = max(side_timestamps)
+        if now - newest > max_age_seconds:
+            return None
+
+        return self._book_to_pipeline_message(book)
+
     def _nvp_drop_to_pipeline_message(
         self,
         *,

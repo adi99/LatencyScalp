@@ -8,6 +8,7 @@ Trade API WebSocket for streaming orderbook/order/fill updates.
 import asyncio
 import time
 import uuid
+from decimal import Decimal, InvalidOperation
 from typing import Dict, List, Optional, Any, Callable, Awaitable
 
 try:
@@ -90,6 +91,7 @@ class KalshiAsyncClient:
         # Connection state
         self.connected = False
         self._closing = False
+        self._entries_blocked = False
         self.connection_lock = asyncio.Lock()
         
         # WebSocket callbacks
@@ -552,7 +554,13 @@ class KalshiAsyncClient:
             markets = self._extract_list_payload(payload, "markets", "market")
 
             if series_ticker:
-                markets = [m for m in markets if m.get("series_ticker") == series_ticker]
+                # The SDK's Market model need not expose series_ticker. The
+                # server already filtered these rows; retain the request's
+                # series as local metadata so the cache can index them.
+                markets = [
+                    {**market, "series_ticker": market.get("series_ticker") or series_ticker}
+                    for market in markets
+                ]
 
             # Cache markets (only if not paginating)
             if not cursor and markets:
@@ -674,6 +682,22 @@ class KalshiAsyncClient:
         )
     
     # Trading Methods
+
+    def block_new_entries(self) -> None:
+        """Synchronously stop new buys without cancelling in-flight requests."""
+        self._entries_blocked = True
+
+    def _blocked_order_result(
+        self, action: Optional[str], *, submission_attempted: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """Distinguish an unsent order from a blocked retry of an uncertain send."""
+        if getattr(self, "_closing", False):
+            reason = "Kalshi client is closing; order submission blocked"
+        elif action == "buy" and getattr(self, "_entries_blocked", False):
+            reason = "New entries are blocked; buy order submission blocked"
+        else:
+            return None
+        return {"error": reason, "not_submitted": not submission_attempted}
     
     async def create_order(
         self,
@@ -717,8 +741,16 @@ class KalshiAsyncClient:
                 "immediate_or_cancel" for latency orders that must not rest.
             
         Returns:
-            Order response from V2 API
+            Order response from V2 API, or a blocked-submission error.
+            not_submitted is True only when no SDK submission was attempted.
+
+        Raises:
+            RuntimeError: Shutdown blocks a retry after an SDK submission was
+                attempted; the executor must reconcile the uncertain outcome.
         """
+        blocked = self._blocked_order_result(action)
+        if blocked is not None:
+            return blocked
         self._update_activity()
         
         from kalshi_python_async.models import CreateOrderV2Request
@@ -783,7 +815,19 @@ class KalshiAsyncClient:
             exchange_index=0
         )
         
+        submission_attempted = False
+
         async def _create_order_v2():
+            nonlocal submission_attempted
+            # Recheck after every token wait/backoff, immediately before the SDK.
+            # Returning normally stops retries; an earlier HTTP attempt may have
+            # reached the exchange, so never label that case definitively unsent.
+            blocked = self._blocked_order_result(
+                action, submission_attempted=submission_attempted
+            )
+            if blocked is not None:
+                return blocked
+            submission_attempted = True
             return await self.client.create_order_v2(**order_request.to_dict())
         
         try:
@@ -798,7 +842,16 @@ class KalshiAsyncClient:
                 initial_delay=2.0,
                 max_delay=120.0,
             )
-            
+
+            if isinstance(response, dict) and "error" in response:
+                if response.get("not_submitted") is False:
+                    # Raise outside backoff so shutdown does not retry this
+                    # error, and the executor retains the uncertain order.
+                    raise RuntimeError(
+                        f"{response['error']}; earlier HTTP attempt has an uncertain outcome"
+                    )
+                return response
+
             logger.info(
                 f"✓ Order created: {ticker} {book_side} {count_fp} @ "
                 f"{price_dollars} (client_order_id: {client_order_id})"
@@ -930,23 +983,35 @@ class KalshiAsyncClient:
             raise
     
     async def get_positions(self, ticker: Optional[str] = None) -> Dict[str, Any]:
-        """Get current positions via documented REST/SDK path."""
+        """Get all position pages, failing closed before applying a local filter."""
         self._update_activity()
         try:
-            async def _get_positions():
-                return await self.client.get_positions()
+            cursor = None
+            seen_cursors = set()
+            positions = []
 
-            response = await self._execute_with_rate_limit(
-                _get_positions,
-                bucket="read",
-                endpoint="get_positions",
-                method="GET",
-                path="/portfolio/positions",
-                max_retries=4,
-                initial_delay=1.0,
-                max_delay=30.0,
-            )
-            positions = self._extract_list_payload(response, "positions", "position")
+            async def _get_positions():
+                return await self.client.get_positions(cursor=cursor)
+
+            while True:
+                response = await self._execute_with_rate_limit(
+                    _get_positions,
+                    bucket="read",
+                    endpoint="get_positions",
+                    method="GET",
+                    path="/portfolio/positions",
+                    max_retries=4,
+                    initial_delay=1.0,
+                    max_delay=30.0,
+                )
+                page_positions, cursor = self._parse_positions_page(response)
+                positions.extend(page_positions)
+                if not cursor:
+                    break
+                if cursor in seen_cursors:
+                    raise RuntimeError("Malformed positions response: repeated cursor")
+                seen_cursors.add(cursor)
+
             if ticker:
                 positions = [
                     pos for pos in positions
@@ -956,6 +1021,46 @@ class KalshiAsyncClient:
         except Exception as e:
             logger.error(f"Error getting positions: {e}")
             raise
+
+    @classmethod
+    def _parse_positions_page(cls, response: Any) -> tuple[List[Dict[str, Any]], Optional[str]]:
+        """Validate REST positions without the streaming helpers' lossy defaults."""
+        payload = cls._as_dict(response)
+        # Only fall back when the current field is absent, not when malformed.
+        key = "market_positions" if "market_positions" in payload else "positions"
+        rows = payload.get(key)
+        if not isinstance(rows, list):
+            raise RuntimeError("Malformed positions response: expected a positions list")
+
+        cursor = payload.get("cursor")
+        if cursor is not None and not isinstance(cursor, str):
+            raise RuntimeError("Malformed positions response: cursor must be a string")
+
+        positions = []
+        for index, raw in enumerate(rows):
+            row = cls._as_dict(raw)
+            ticker = row.get("ticker") or row.get("market_ticker")
+            if not isinstance(ticker, str) or not ticker.strip():
+                raise RuntimeError(f"Malformed positions response: row {index} has no valid ticker")
+            quantities = [
+                row[field] for field in ("position_fp", "position", "yes_position", "no_position")
+                if field in row
+            ]
+            if not quantities:
+                raise RuntimeError(f"Malformed positions response: row {index} has no quantity")
+            for quantity in quantities:
+                try:
+                    valid = (
+                        isinstance(quantity, (str, int, float, Decimal))
+                        and not isinstance(quantity, bool)
+                        and Decimal(str(quantity)).is_finite()
+                    )
+                except InvalidOperation:
+                    valid = False
+                if not valid:
+                    raise RuntimeError(f"Malformed positions response: row {index} has invalid quantity")
+            positions.append(row)
+        return positions, cursor
     
     async def get_fills(
         self,
@@ -1147,16 +1252,31 @@ class KalshiAsyncClient:
     
     # Batch Order Operations
     
-    async def queue_order(self, order_params: Dict[str, Any]):
+    async def queue_order(self, order_params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
         Queue an order for batch execution.
         
         Args:
             order_params: Order parameters (ticker, side, action, count, etc.)
+
+        Returns:
+            None when queued, or a definitively-unsent error when blocked.
         """
         async with self.order_queue_lock:
+            blocked = self._blocked_order_result(order_params.get('action'))
+            if blocked is not None:
+                return blocked
             self.order_queue.append(order_params)
             logger.debug(f"Queued order: {order_params.get('ticker')} (queue size: {len(self.order_queue)})")
+
+    async def discard_queued_entries(self) -> List[Dict[str, Any]]:
+        """Remove queued buys and return their requests for executor cleanup."""
+        async with self.order_queue_lock:
+            removed = [order for order in self.order_queue if order.get('action') == 'buy']
+            self.order_queue[:] = [
+                order for order in self.order_queue if order.get('action') != 'buy'
+            ]
+            return removed
     
     async def flush_order_queue(self) -> List[Dict[str, Any]]:
         """
@@ -1194,16 +1314,19 @@ class KalshiAsyncClient:
         """Close persistent connection gracefully."""
         logger.info("Closing Kalshi persistent connection...")
 
-        # Mark shutdown before flushing so create_order() never re-enters
-        # _reconnect() while close() is in progress.
+        # Stop new submissions before yielding. The executor owns awaiting any
+        # already-started HTTP requests; closing must never flush queued trades.
+        self.block_new_entries()
         self._closing = True
         self.connected = False
 
-        # Flush queued orders outside connection_lock to avoid deadlock with
-        # reconnection paths that also need this lock.
-        if self.order_queue:
-            logger.info(f"Flushing {len(self.order_queue)} pending orders before shutdown")
-            await self.flush_order_queue()
+        async with self.order_queue_lock:
+            if self.order_queue:
+                logger.warning(
+                    "Discarding %d queued orders without submission during shutdown",
+                    len(self.order_queue),
+                )
+                self.order_queue.clear()
 
         async with self.connection_lock:
             # Cancel heartbeat

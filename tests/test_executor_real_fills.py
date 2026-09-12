@@ -37,7 +37,7 @@ class _KalshiClient:
 
     async def cancel_order(self, order_id):
         self.canceled.append(order_id)
-        return {"order_id": order_id, "status": "canceled"}
+        return {"order_id": order_id, "status": "canceled", "fill_count_fp": "0.00"}
 
 
 class _FlatKalshiClient(_KalshiClient):

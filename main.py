@@ -1238,17 +1238,32 @@ class LatencyBot:
             'pinnodds_last_message_at': pinnodds_last_message_at,
         }
 
+    def request_shutdown(self):
+        """Signal-safe entry barrier; let run() unwind without cancelling tracking."""
+        if getattr(self, '_shutdown_requested', False):
+            return
+        self._shutdown_requested = True
+        self.running = False
+        self.executor.block_new_entries()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # A signal before asyncio.run starts must not resume startup.
+            return
+        self._signal_close_task = loop.create_task(self.pinnodds_feed.close())
+        self._signal_close_task.add_done_callback(self.executor._log_background_task_result)
+
     async def _request_kill_switch_shutdown(self, trip):
-        """Stop external feeds so the main run loop unwinds into shutdown."""
+        """Stop the signal feed, retaining exchange tracking for risk resolution."""
         if self.kill_switch_trip:
             return
 
         self.kill_switch_trip = trip
         self.running = False
+        self.executor.block_new_entries()
         logger.critical(f"KILL SWITCH TRIPPED: {trip.reason} - {trip.details}")
 
         await self.pinnodds_feed.close()
-        await self.kalshi_client.close()
 
     async def _kill_switch_loop(self):
         """Periodically evaluate kill switches."""
@@ -1284,6 +1299,9 @@ class LatencyBot:
     
     async def run(self):
         """Run the bot."""
+        if getattr(self, '_shutdown_requested', False):
+            await self.shutdown()
+            return
         self.running = True
         logger.info("Starting Kalshi Latency Bot with async SDK...")
         
@@ -1352,13 +1370,48 @@ class LatencyBot:
     
 
     
+    async def _resolve_shutdown_exposure(self):
+        """Remain exit-only until safe; unavailable liquidity requires intervention.
+
+        Do not replace a missing fill with an assumed cancellation and do not
+        disconnect from the only stream that can resolve pending exposure.
+        """
+        last_report = None
+        last_logged_at = 0.0
+        while True:
+            report = await self.executor.emergency_stop()
+            if report['safe_to_disconnect']:
+                return
+            # Startup may have failed before exit monitoring started. Restored
+            # or late-filled positions must still get stop-loss/timeout coverage.
+            for position in report['positions']:
+                key = self.exit_monitor._position_key(position['ticker'], position['side'])
+                if key not in self.exit_monitor.position_targets:
+                    self.exit_monitor.register_reconciled_position(position)
+            if not self.exit_monitor.running:
+                await self.exit_monitor.start()
+            summary = (
+                tuple((p['ticker'], p['side'], p['size']) for p in report['positions']),
+                tuple(report['pending_order_ids']), report['busy'],
+            )
+            now = asyncio.get_running_loop().time()
+            if summary != last_report or now - last_logged_at >= 30.0:
+                logger.critical(
+                    "Shutdown incomplete: retaining exchange stream and exit monitoring; "
+                    "positions=%s, pending orders=%s, busy=%s. "
+                    "If liquidity or reconciliation remains unavailable, operator intervention is required.",
+                    summary[0], report['pending_order_ids'], report['busy'],
+                )
+                last_report, last_logged_at = summary, now
+            await asyncio.sleep(1.0)
+
     async def shutdown(self):
-        """Shutdown bot gracefully."""
+        """Stop entries, resolve exposure with tracking alive, then disconnect."""
         logger.info("Shutting down bot...")
         self.running = False
-        
-        # Stop exit monitor first (to prevent new exits during shutdown)
-        await self.exit_monitor.stop()
+        # The barrier must precede every await: already-running opportunity
+        # callbacks may still try to enqueue trades after their feed is closed.
+        self.executor.block_new_entries()
 
         if self.opportunity_execution_task and self.opportunity_execution_task is not asyncio.current_task():
             self.opportunity_execution_task.cancel()
@@ -1367,8 +1420,9 @@ class LatencyBot:
             except asyncio.CancelledError:
                 pass
         
-        # Stop executor (flushes pending orders)
-        await self.executor.stop()
+        await self.pinnodds_feed.close()
+        await self._resolve_shutdown_exposure()
+        await self.exit_monitor.stop()
         
         # Shutdown market mapping pipeline (only if started)
         if self.mapping_pipeline._started:
@@ -1516,7 +1570,9 @@ def main():
     # Setup signal handlers
     def signal_handler(sig, frame):
         logger.info("Received interrupt signal")
-        sys.exit(0)
+        # SystemExit would make asyncio.run cancel the stream and workers
+        # before their pending fills are resolved.
+        bot.request_shutdown()
     
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)

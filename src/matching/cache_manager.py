@@ -43,6 +43,7 @@ class CacheEntry:
         close_time_utc: datetime,
         match_metadata: Optional[Dict] = None,
         pinnacle_event_id: Optional[str] = None,
+        pinnacle_starts_utc: Optional[datetime] = None,
     ):
         """
         Initialize cache entry.
@@ -62,7 +63,8 @@ class CacheEntry:
             event_ticker: Kalshi event ticker
             close_time_utc: When markets close (for freshness checks)
             match_metadata: Static match quality fields (confidence, tier, match_score)
-            pinnacle_event_id: Latest Pinnacle event ID that populated this entry
+            pinnacle_event_id: Pinnacle event ID validated by the matcher
+            pinnacle_starts_utc: Pinnacle start time validated by the matcher
         """
         self.mapping = mapping
         self.timestamp = timestamp
@@ -71,6 +73,7 @@ class CacheEntry:
         self.close_time_utc = close_time_utc
         self.match_metadata = match_metadata or {}
         self.pinnacle_event_id = pinnacle_event_id
+        self.pinnacle_starts_utc = pinnacle_starts_utc
         self.hit_count = 0
         self.last_accessed = timestamp
     
@@ -101,6 +104,10 @@ class CacheEntry:
             "close_time_utc": self.close_time_utc.isoformat(),
             "match_metadata": self.match_metadata,
             "pinnacle_event_id": self.pinnacle_event_id,
+            "pinnacle_starts_utc": (
+                self.pinnacle_starts_utc.isoformat()
+                if self.pinnacle_starts_utc is not None else None
+            ),
             "hit_count": self.hit_count,
             "last_accessed": self.last_accessed.isoformat()
         }
@@ -190,8 +197,8 @@ class CacheManager:
 
         # Protect cache dict mutations and check-then-act lookups
         self._cache_lock = threading.RLock()
-        # Coalesce concurrent cache misses for the same game identity
-        self._inflight: Dict[str, asyncio.Task] = {}
+        # Tasks return assignments, so only identical event/odds snapshots may share one.
+        self._inflight: Dict[tuple, asyncio.Task] = {}
         # Pinnacle event_id -> composite cache key
         self._event_id_to_cache_key: Dict[str, str] = {}
         
@@ -394,6 +401,7 @@ class CacheManager:
             return await self._run_pipeline_from_normalized(normalized)
 
         primary_cache_key = cache_keys[0]
+        inflight_key = self._build_inflight_key(primary_cache_key, normalized)
         inflight_task: Optional[asyncio.Task] = None
         with self._cache_lock:
             for cache_key in cache_keys:
@@ -403,26 +411,52 @@ class CacheManager:
                         self._migrate_cache_key_unlocked(cache_key, primary_cache_key)
                     return assignment
 
-            inflight_task = self._inflight.get(primary_cache_key)
+            inflight_task = self._inflight.get(inflight_key)
             if inflight_task is None:
                 inflight_task = asyncio.create_task(
                     self._run_pipeline_and_cache(primary_cache_key, normalized)
                 )
-                self._inflight[primary_cache_key] = inflight_task
+                self._inflight[inflight_key] = inflight_task
 
         try:
             return await inflight_task
         finally:
             with self._cache_lock:
-                if self._inflight.get(primary_cache_key) is inflight_task:
-                    del self._inflight[primary_cache_key]
+                if self._inflight.get(inflight_key) is inflight_task:
+                    del self._inflight[inflight_key]
+
+    @staticmethod
+    def _event_identity(normalized: Dict) -> tuple:
+        """Return the source identity; a team/date alias alone is not identity."""
+        event_id = normalized.get("event_id")
+        starts = normalized.get("starts_utc")
+        if not isinstance(starts, datetime) or starts.utcoffset() is None:
+            starts = None
+        else:
+            starts = starts.astimezone(timezone.utc)
+        return (str(event_id) if event_id is not None else None, starts)
+
+    def _build_inflight_key(self, cache_key: str, normalized: Dict) -> tuple:
+        """Do not share the first caller's assignment with different odds or roles."""
+        event_id, starts = self._event_identity(normalized)
+        return (
+            cache_key,
+            event_id or object(),  # Unknown source identities must not coalesce.
+            starts,
+            normalized["home_name_cleaned"],
+            normalized["away_name_cleaned"],
+            normalized["fair_home_prob"],
+            normalized["fair_away_prob"],
+            normalized.get("is_three_way_market", False),
+            normalized.get("fair_draw_prob"),
+        )
 
     def _get_valid_cached_assignment(
         self,
         cache_key: str,
         normalized: Dict,
     ) -> Optional[Dict]:
-        """Return a cache hit or None after evicting stale/closed entries."""
+        """Return a hit only for the source event/start previously matched."""
         if cache_key not in self.cache:
             return None
 
@@ -438,6 +472,20 @@ class CacheManager:
             logger.debug(f"Markets closed for {cache_key}, evicting")
             self._invalidate_unlocked(cache_key)
             self.stats["cache_closed_evictions"] += 1
+            return None
+
+        event_id, starts = self._event_identity(normalized)
+        if (
+            not event_id
+            or starts is None
+            or entry.pinnacle_event_id != event_id
+            or entry.pinnacle_starts_utc != starts
+        ):
+            # Includes warmed/legacy entries without a validated Pinnacle identity.
+            # Let the matcher resolve start-time ambiguity; never infer a new binding
+            # from the shared teams/date/default-game-1 cache alias.
+            logger.debug("Cache identity/start mismatch for %s; rematching", cache_key)
+            self._invalidate_unlocked(cache_key)
             return None
 
         assignment = self._build_assignment_from_cache(entry, normalized)
@@ -856,7 +904,7 @@ class CacheManager:
                 for key in ("confidence", "tier", "match_score")
                 if key in assignment
             }
-            pinnacle_event_id = str(normalized.get("event_id", "")) or None
+            pinnacle_event_id, pinnacle_starts_utc = self._event_identity(normalized)
             
             # Create cache entry
             entry = CacheEntry(
@@ -867,6 +915,7 @@ class CacheManager:
                 close_time_utc=close_time_utc,
                 match_metadata=match_metadata,
                 pinnacle_event_id=pinnacle_event_id,
+                pinnacle_starts_utc=pinnacle_starts_utc,
             )
             
             self.cache[cache_key] = entry

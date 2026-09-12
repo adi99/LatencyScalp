@@ -223,7 +223,10 @@ class TestReconciledPositionHoldTimer:
         # Check that entry_time is recent (fallback to current time)
         entry_time = position['entry_time']
         
-        assert before_reconcile <= entry_time <= after_reconcile, \
+        # Epoch float -> datetime rounds to microseconds, whereas datetime.now
+        # can truncate the same clock tick. Allow that one-unit precision loss.
+        precision = timedelta(microseconds=1)
+        assert before_reconcile - precision <= entry_time <= after_reconcile + precision, \
             "Position entry_time should be current time when no exchange timestamp available"
 
 

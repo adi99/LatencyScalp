@@ -215,8 +215,10 @@ RECHECK_INTERVAL_MS=100
 # ============================================
 LOG_LEVEL=INFO
 LOG_FILE=./logs/bot.log
-ENABLE_METRICS=true
-METRICS_PORT=9090
+CONTROL_PLANE_ENABLED=true
+CONTROL_PLANE_HOST=127.0.0.1
+CONTROL_PLANE_PORT=9090
+CONTROL_PLANE_TOKEN=replace-with-a-random-token
 
 # ============================================
 # ADVANCED SETTINGS

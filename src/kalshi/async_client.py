@@ -54,7 +54,9 @@ class KalshiAsyncClient:
                  write_token_capacity: Optional[int] = None,
                  auto_refresh_rate_limits: bool = True,
                  orderbook_manager: Optional['KalshiOrderbookManager'] = None,
-                 ws_url: Optional[str] = None):
+                 ws_url: Optional[str] = None,
+                 subaccount: int = 0,
+                 order_group_id: Optional[str] = None):
         """
         Initialize Kalshi async client with persistent connection and rate limiting.
         
@@ -73,6 +75,9 @@ class KalshiAsyncClient:
         self.base_url = base_url
         self.ws_url = ws_url or self._derive_ws_url(base_url)
         self.key_id = key_id
+        self.subaccount = subaccount
+        self.order_group_id = order_group_id
+        self.order_group_state: Dict[str, Any] = {}
         
         # Load private key
         with open(private_key_path, 'r') as f:
@@ -113,6 +118,7 @@ class KalshiAsyncClient:
         self.fill_callbacks = []
         self.trade_callbacks = []
         self.api_error_callbacks = []
+        self.auth_error_count = 0
         
         # Local orderbook mirror. Source-of-truth is orderbook_manager.
         self.orderbooks: Dict[str, Dict[str, Any]] = {}
@@ -406,6 +412,9 @@ class KalshiAsyncClient:
 
     def _notify_api_error(self, endpoint: str, error: Exception):
         """Notify observers about a REST API failure."""
+        normalized = str(error).lower()
+        if any(marker in normalized for marker in ("401", "403", "unauthorized", "forbidden", "signature", "authentication")):
+            self.auth_error_count = getattr(self, "auth_error_count", 0) + 1
         for callback in self.api_error_callbacks:
             try:
                 callback({
@@ -824,7 +833,8 @@ class KalshiAsyncClient:
             post_only=False,
             reduce_only=False,
             cancel_order_on_pause=True,  # Cancel if trading paused
-            subaccount=0,
+            subaccount=getattr(self, "subaccount", 0),
+            order_group_id=getattr(self, "order_group_id", None),
             exchange_index=0
         )
         
@@ -881,7 +891,7 @@ class KalshiAsyncClient:
         self._update_activity()
 
         async def _cancel_order():
-            return await self.client.cancel_order_v2(order_id=order_id, subaccount=0)
+            return await self.client.cancel_order_v2(order_id=order_id, subaccount=getattr(self, "subaccount", 0))
         
         try:
             response = await self._execute_with_rate_limit(
@@ -916,6 +926,7 @@ class KalshiAsyncClient:
                     ticker=ticker,
                     status=status,
                     limit=limit,
+                    **({"subaccount": self.subaccount} if hasattr(self, "subaccount") else {}),
                 )
 
             response = await self._execute_with_rate_limit(
@@ -1002,7 +1013,9 @@ class KalshiAsyncClient:
         self._update_activity()
         try:
             async def _get_balance():
-                return await self.client.get_balance()
+                return await self.client.get_balance(
+                    **({"subaccount": self.subaccount} if hasattr(self, "subaccount") else {})
+                )
 
             response = await self._execute_with_rate_limit(
                 _get_balance,
@@ -1032,7 +1045,10 @@ class KalshiAsyncClient:
             positions = []
 
             async def _get_positions():
-                return await self.client.get_positions(cursor=cursor)
+                return await self.client.get_positions(
+                    cursor=cursor,
+                    **({"subaccount": self.subaccount} if hasattr(self, "subaccount") else {}),
+                )
 
             while True:
                 response = await self._execute_with_rate_limit(
@@ -1116,6 +1132,7 @@ class KalshiAsyncClient:
                     ticker=ticker,
                     order_id=order_id,
                     limit=limit,
+                    **({"subaccount": self.subaccount} if hasattr(self, "subaccount") else {}),
                 )
 
             response = await self._execute_with_rate_limit(
@@ -1133,6 +1150,63 @@ class KalshiAsyncClient:
         except Exception as e:
             logger.error(f"Error getting fills: {e}")
             raise
+
+    async def get_order_group(self) -> Dict[str, Any]:
+        """Fetch this strategy's exchange-native order-group circuit breaker."""
+        if not self.order_group_id:
+            raise RuntimeError("KALSHI_ORDER_GROUP_ID is not configured")
+
+        async def _get():
+            return await self.client.get_order_group(
+                self.order_group_id, subaccount=self.subaccount
+            )
+
+        response = await self._execute_with_rate_limit(
+            _get, bucket="read", endpoint="get_order_group", method="GET",
+            path="/portfolio/order_groups/{order_group_id}", max_retries=3,
+            initial_delay=0.5, max_delay=5.0,
+        )
+        state = self._as_dict(response)
+        if "is_auto_cancel_enabled" not in state:
+            raise RuntimeError("Malformed order-group response")
+        self.order_group_state = {
+            **state,
+            "order_group_id": self.order_group_id,
+            "subaccount": self.subaccount,
+        }
+        return dict(self.order_group_state)
+
+    async def trigger_order_group(self) -> None:
+        """Trigger Kalshi's group kill switch, cancelling all resting orders."""
+        if not self.order_group_id:
+            raise RuntimeError("KALSHI_ORDER_GROUP_ID is not configured")
+
+        async def _trigger():
+            return await self.client.trigger_order_group(
+                self.order_group_id, subaccount=self.subaccount, exchange_index=0, body={}
+            )
+
+        await self._execute_with_rate_limit(
+            _trigger, bucket="write", endpoint="trigger_order_group", method="POST",
+            path="/portfolio/order_groups/{order_group_id}/trigger", priority=True,
+            max_retries=3, initial_delay=0.5, max_delay=5.0,
+        )
+        self.order_group_state["is_auto_cancel_enabled"] = False
+
+    async def cancel_all_resting_orders(self) -> Dict[str, Any]:
+        """Best-effort explicit cancellation in addition to the group trigger."""
+        response = await self.get_orders(status="open", limit=1000)
+        cancelled, failed = [], []
+        for order in response.get("orders", []):
+            order_id = order.get("order_id") or order.get("id")
+            if not order_id:
+                continue
+            try:
+                await self.cancel_order(str(order_id))
+                cancelled.append(str(order_id))
+            except Exception as exc:
+                failed.append({"order_id": str(order_id), "error": str(exc)})
+        return {"cancelled": cancelled, "failed": failed}
     
     # WebSocket Subscription Methods
     

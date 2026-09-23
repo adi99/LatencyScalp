@@ -266,6 +266,7 @@ class PositionManager:
         price: int,
         edge: float,
         max_pending_orders: Optional[int] = None,
+        max_pending_notional: Optional[float] = None,
         kelly_fraction: float = 0.25
     ) -> int:
         """
@@ -305,6 +306,20 @@ class PositionManager:
                     requested_size=size
                 )
                 exposure = self._exposure(approved_size, price)
+                pending_notional = sum(
+                    float(order.get('exposure', 0.0))
+                    for order in self.pending_orders.values()
+                    if order.get('action') == "buy"
+                )
+                if (
+                    max_pending_notional is not None
+                    and pending_notional + exposure > max_pending_notional
+                ):
+                    logger.warning(
+                        "Pending buy notional limit reached ($%.2f/$%.2f); rejecting %s",
+                        pending_notional, max_pending_notional, ticker,
+                    )
+                    return 0
             else:
                 position_key = self._position_key(ticker, side)
                 held_size = self.positions.get(position_key, {}).get('size', 0)

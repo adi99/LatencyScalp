@@ -52,6 +52,8 @@ The strategy is long-only. Entries buy YES or NO contracts at the ask; exits sel
 - Exact cost-basis accounting across partial fills and exits.
 - Automatic convergence, stop-loss, break-even, and timeout exits.
 - Circuit breakers, operational kill switches, metrics, and structured logging.
+- Dedicated-subaccount execution with a Kalshi order-group circuit breaker.
+- Authenticated local control plane with readiness, status, Prometheus, pause, and kill endpoints.
 - Exit-only safe shutdown that does not abandon known exchange exposure.
 
 ## Architecture
@@ -162,6 +164,13 @@ Important settings:
 | `MAX_TOTAL_EXPOSURE` | `1000` | Maximum filled plus reserved buy exposure in dollars |
 | `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
 | `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |
+| `KALSHI_SUBACCOUNT` | `0` in code | Dedicated strategy subaccount; live mode requires `1`-`63` |
+| `KALSHI_ORDER_GROUP_ID` | unset | Existing Kalshi order group attached to every live strategy order |
+| `KALSHI_ORDER_GROUP_CONTRACT_LIMIT` | `100` | Expected exchange-side rolling 15-second matched-contract limit |
+| `MAX_OPEN_ORDER_NOTIONAL` | `500` | Maximum reserved entry-order notional in dollars |
+| `MAX_OPEN_ORDER_COUNT` | `10` | Maximum concurrent entry orders |
+| `MAX_CONTRACTS_PER_MINUTE` | `250` | Rolling local matched-contract admission limit |
+| `MAX_TURNOVER_DOLLARS` | `5000` | Rolling turnover admission limit |
 | `LEDGER_DATABASE_URL` | local SQLite file | Durable transactional ledger; use `postgresql+asyncpg://...` in production |
 | `RECONCILIATION_INTERVAL_SECONDS` | `5` | Interval between live ledger/exchange reconciliation cycles |
 | `RECONCILIATION_LAG_TIMEOUT_SECONDS` | `5` | Time to wait for Kalshi's user-data view to catch up before classifying expected lag |
@@ -174,6 +183,10 @@ Important settings:
 | `MAX_LOSS_CENTS` | `5` | Stop-loss movement per contract, in cents |
 | `SELECTIVE_EXECUTION` | `true` | Rank qualifying opportunities before execution |
 | `KILL_SWITCH_ENABLED` | `true` | Enable operational and loss safety checks |
+| `CONTROL_PLANE_ENABLED` | `false` in code | Run the local operator/metrics HTTP service; required in live mode |
+| `CONTROL_PLANE_HOST` | `127.0.0.1` | Bind locally unless a trusted authenticated reverse proxy is used |
+| `CONTROL_PLANE_PORT` | `9090` | Control-plane HTTP port |
+| `CONTROL_PLANE_TOKEN` | unset | Bearer token required by `/pause`, `/resume`, and `/kill` |
 
 See `.env.example` and `config.py` for the complete list, validation rules, endpoint settings, rate limits, fee assumptions, and kill-switch thresholds.
 
@@ -200,6 +213,37 @@ It force-terminates a child process after every fill-transaction write boundary,
 ### Continuous reconciliation
 
 Live mode also runs a reconciliation daemon every five seconds. Each cycle waits for Kalshi's user-data validation timestamp, then compares open orders, positions, recent fills, reservations, balance, and portfolio value with the durable ledger. Missing fills with known durable order intent are replayed idempotently. API lag is recorded separately from recoverable drift; any caught-up position/order/fill divergence or invalid account equity blocks new entries immediately while exits remain enabled. Every cycle and discrepancy is stored in the reconciliation tables for operator review.
+
+### Exchange-native risk controls
+
+Live mode fails configuration unless it is assigned a dedicated Kalshi subaccount and an existing order group. Every order carries both identifiers. At startup, the bot verifies that the group is enabled and its rolling 15-second contract limit matches `KALSHI_ORDER_GROUP_CONTRACT_LIMIT`; reconciliation polls the group thereafter. A triggered or mismatched group permanently puts that process in exit-only mode.
+
+The local hard-risk gate additionally limits open-order notional, open-order count, contracts matched per minute, and rolling turnover. Fill activity is reconstructed from the transactional ledger after restart, so restarting does not replenish these rolling allowances. These checks never prevent position-reducing sells.
+
+Create the group in the dedicated subaccount before live startup and configure its returned ID. Use a subaccount-restricted API key when possible. Do not reset a triggered group while the old process is running; investigate the trigger, reconcile, then restart deliberately.
+
+### Control plane and observability
+
+When enabled, the service binds to `CONTROL_PLANE_HOST:CONTROL_PLANE_PORT` and exposes:
+
+| Endpoint | Method | Authentication | Meaning |
+| --- | --- | --- | --- |
+| `/healthz` | GET | none | Process is alive |
+| `/readyz` | GET | none | Credentials/feeds/books/reconciliation permit entries |
+| `/metrics` | GET | none | Prometheus text exposition |
+| `/status` | GET | none | Positions, orders, risk utilization, feed age, mode, and alerts |
+| `/pause` | POST | bearer token | Reversibly stop entries and discard queued entries |
+| `/resume` | POST | bearer token | Resume only if no hard halt is active |
+| `/kill` | POST | bearer token | Trigger the Kalshi order group, cancel resting orders, and remain exit-only |
+
+Example operator command:
+
+```bash
+curl -X POST http://127.0.0.1:9090/kill \
+  -H "Authorization: Bearer $CONTROL_PLANE_TOKEN"
+```
+
+Prometheus gauges and `/status` alerts cover reconciliation drift, unmanaged positions, fill conflicts, sequence gaps, feed age, repeated API errors, rejection spikes, daily-loss utilization, pipeline/order-ack P95 and P99 latency, unresolved exit-only exposure, persistence failures, and disk space. Newly active alerts are also logged at critical level. Logs include the process `strategy_run_id` and add order/fill/event correlation fields on the corresponding execution paths.
 
 `DRY_RUN` is the live-trading switch. There is no separate `ENABLE_TRADING` setting in the current implementation.
 

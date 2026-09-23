@@ -4,13 +4,14 @@ import asyncio
 import uuid
 import time
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Optional, List, Dict, Any, Tuple
 from ..kalshi.async_client import KalshiAsyncClient
 from .position_manager import PositionManager
 from ..utils.logger import get_logger
 from ..utils.metrics_tracker import MetricsTracker
+from .hard_risk import HardRiskController, HardRiskLimits
 
 logger = get_logger(__name__)
 
@@ -86,6 +87,9 @@ class TradeExecutor:
         self.batch_task = None
         self.running = False
         self._entries_blocked = False
+        self._operator_paused = False
+        self._entry_block_reason: Optional[str] = None
+        self._order_group_triggered = False
         self._stopped = False
         self._active_batch_flush = None
         self._background_tasks = set()
@@ -116,6 +120,18 @@ class TradeExecutor:
         self.reconciliation_alert_callbacks = []
         self._latest_user_event_ts = 0.0
         self._reconciliation_failures = 0
+        self.order_rejection_count = 0
+        self.persistence_failure_count = 0
+        from collections import deque
+        self.order_ack_latencies_ms = deque(maxlen=1000)
+        self.order_rejection_times = deque(maxlen=1000)
+        self.hard_risk = HardRiskController(HardRiskLimits(
+            max_open_order_notional=Decimal(str(self._config_value("MAX_OPEN_ORDER_NOTIONAL", 500))),
+            max_open_order_count=int(self._config_value("MAX_OPEN_ORDER_COUNT", 10)),
+            max_contracts_per_minute=int(self._config_value("MAX_CONTRACTS_PER_MINUTE", 250)),
+            max_turnover=Decimal(str(self._config_value("MAX_TURNOVER_DOLLARS", 5000))),
+            turnover_window_seconds=float(self._config_value("TURNOVER_WINDOW_SECONDS", 86400)),
+        ))
         self.reconciliation_interval_seconds = float(self._config_value(
             "RECONCILIATION_INTERVAL_SECONDS", 5.0
         ))
@@ -152,6 +168,12 @@ class TradeExecutor:
         """Register an operator-facing callback for unsafe divergence."""
         self.reconciliation_alert_callbacks.append(callback)
 
+    def _record_order_rejection(self) -> None:
+        self.order_rejection_count = getattr(self, 'order_rejection_count', 0) + 1
+        rejection_times = getattr(self, 'order_rejection_times', None)
+        if rejection_times is not None:
+            rejection_times.append(time.time())
+
     def _notify_fill_mismatch(self, payload: Dict[str, Any], metadata: Dict[str, Any]):
         """Notify kill switches/monitors that a fill did not match order intent."""
         self.fill_mismatch_count += 1
@@ -184,6 +206,19 @@ class TradeExecutor:
 
         await self.ledger.initialize()
         restored = await self.ledger.load_runtime_state()
+        if not hasattr(self, "hard_risk"):
+            self.hard_risk = HardRiskController(HardRiskLimits(
+                max_open_order_notional=Decimal(str(self._config_value("MAX_OPEN_ORDER_NOTIONAL", 500))),
+                max_open_order_count=int(self._config_value("MAX_OPEN_ORDER_COUNT", 10)),
+                max_contracts_per_minute=int(self._config_value("MAX_CONTRACTS_PER_MINUTE", 250)),
+                max_turnover=Decimal(str(self._config_value("MAX_TURNOVER_DOLLARS", 5000))),
+                turnover_window_seconds=float(self._config_value("TURNOVER_WINDOW_SECONDS", 86400)),
+            ))
+        activity_since = datetime.now(timezone.utc) - timedelta(
+            seconds=max(60.0, self.hard_risk.limits.turnover_window_seconds)
+        )
+        if hasattr(self.ledger, "recent_fill_activity"):
+            self.hard_risk.restore(await self.ledger.recent_fill_activity(activity_since))
         await self.position_manager.restore_durable_state(restored)
         self.processed_fill_ids = set(restored.get('processed_fill_ids', set()))
         self.pending_client_order_ids.clear()
@@ -206,6 +241,21 @@ class TradeExecutor:
                 self.pending_client_order_ids[client_order_id] = (now, 0)
 
         await self.reconcile_state()
+        if not self.dry_run and hasattr(self.kalshi_client, "get_order_group"):
+            group_state = await self.kalshi_client.get_order_group()
+            configured_limit = Decimal(str(self._config_value(
+                "KALSHI_ORDER_GROUP_CONTRACT_LIMIT", 100
+            )))
+            actual_limit = Decimal(str(group_state.get("contracts_limit_fp") or 0))
+            if not group_state.get("is_auto_cancel_enabled"):
+                self._order_group_triggered = True
+                self.block_new_entries("order_group_triggered")
+                raise RuntimeError("Kalshi order group is triggered; entries remain halted")
+            if actual_limit != configured_limit:
+                self.block_new_entries("order_group_limit_mismatch")
+                raise RuntimeError(
+                    f"Kalshi order-group limit is {actual_limit}, expected {configured_limit}"
+                )
         await self._drain_ledger_outbox()
 
         self.running = True
@@ -875,6 +925,16 @@ class TradeExecutor:
         discrepancies: List[Dict[str, Any]] = []
         repaired_fill_ids = []
 
+        if not self.dry_run and hasattr(self.kalshi_client, "get_order_group"):
+            group_state = await self.kalshi_client.get_order_group()
+            if not group_state.get("is_auto_cancel_enabled"):
+                self._order_group_triggered = True
+                discrepancies.append({
+                    "kind": "order_group_triggered",
+                    "entity_key": group_state.get("order_group_id"),
+                    "classification": "unsafe_divergence",
+                })
+
         reconciled_orders = []
         malformed_open_orders = 0
         for raw in raw_orders:
@@ -1175,13 +1235,30 @@ class TradeExecutor:
         if client_order_id is None:
             client_order_id = str(uuid.uuid4())
 
-        if getattr(self, '_stopped', False) or (action == 'buy' and getattr(self, '_entries_blocked', False)):
+        if getattr(self, '_stopped', False) or (
+            action == 'buy' and (getattr(self, '_entries_blocked', False) or getattr(self, '_operator_paused', False))
+        ):
             logger.warning("Order rejected during shutdown: %s %s", action, ticker)
+            self._record_order_rejection()
             await self.ledger.record_decision(
                 f"{client_order_id}:shutdown-rejected", "rejected", "shutdown_barrier",
                 {"ticker": ticker, "side": side, "action": action, "price": price, "size": size},
             )
             return None
+
+        if action == "buy" and hasattr(self, "hard_risk"):
+            pending_orders = await self.position_manager.get_pending_orders()
+            risk_reason = self.hard_risk.reject_reason(
+                size=size, price_cents=price, pending_orders=pending_orders
+            )
+            if risk_reason:
+                self._record_order_rejection()
+                await self.ledger.record_decision(
+                    f"{client_order_id}:hard-risk-rejected", "rejected", risk_reason,
+                    {"ticker": ticker, "side": side, "action": action, "price": price, "size": size},
+                )
+                logger.warning("Hard risk rejected %s: %s", client_order_id, risk_reason)
+                return None
 
         expired_existing_order = False
 
@@ -1233,14 +1310,19 @@ class TradeExecutor:
             size=size,
             price=price,
             edge=(sizing_edge if sizing_edge is not None else edge),
-            max_pending_orders=self.max_concurrent_orders
+            max_pending_orders=self.max_concurrent_orders,
+            max_pending_notional=float(self.hard_risk.limits.max_open_order_notional)
+            if hasattr(self, "hard_risk") else None,
         )
         # Admission may have been suspended while waiting on the risk lock.
-        if getattr(self, '_stopped', False) or (action == 'buy' and getattr(self, '_entries_blocked', False)):
+        if getattr(self, '_stopped', False) or (
+            action == 'buy' and (getattr(self, '_entries_blocked', False) or getattr(self, '_operator_paused', False))
+        ):
             await self._clear_pending_client_order_id(client_order_id)
             await self.position_manager.release_pending_order(client_order_id)
             return None
         if approved_size <= 0:
+            self._record_order_rejection()
             async with self.pending_lock:
                 self.pending_client_order_ids.pop(client_order_id, None)
             logger.warning(
@@ -1330,6 +1412,7 @@ class TradeExecutor:
                 logger.debug(f"Order queued: {client_order_id} (queue size: {self.order_queue.qsize()})")
             return client_order_id
         except asyncio.QueueFull:
+            self._record_order_rejection()
             logger.error(
                 f"Order queue full ({self.order_queue.maxsize} orders)! "
                 f"Cannot queue order {client_order_id}. "
@@ -1785,6 +1868,8 @@ class TradeExecutor:
 
         fills = self._link_order_id(str(client_order_id), str(order_id))
         status = str(payload.get('status') or payload.get('state') or "").lower()
+        if status == "rejected":
+            self._record_order_rejection()
         if status in self.TERMINAL_ORDER_STATUSES:
             metadata = self.trade_metadata.get(str(client_order_id))
             if metadata:
@@ -2064,10 +2149,16 @@ class TradeExecutor:
                     self.processed_fill_ids.add(fill_key)
                     return
                 self.processed_fill_ids.add(fill_key)
+                if hasattr(self, "hard_risk"):
+                    self.hard_risk.record_fill(
+                        fill_key, applied_size, Decimal(str(fill_price)),
+                        self._event_timestamp_seconds(payload) or time.time(),
+                    )
                 self.unmatched_fill_ids.discard(fill_key)
                 self._fill_effect_states.pop(fill_key, None)
                 await self._drain_ledger_outbox()
             except Exception:
+                self.persistence_failure_count = getattr(self, 'persistence_failure_count', 0) + 1
                 await self.position_manager.restore_durable_state(before_position_state)
                 self._restore_executor_fill_state(before_executor_state)
                 raise
@@ -2117,6 +2208,10 @@ class TradeExecutor:
                     logger.info(
                         "Durable fill committed: %s",
                         event['payload'].get('fill_id'),
+                        extra={
+                            "fill_id": event['payload'].get('fill_id'),
+                            "client_order_id": event['payload'].get('client_order_id'),
+                        },
                     )
                 else:
                     logger.warning("Unknown ledger outbox topic remains pending: %s", event['topic'])
@@ -2430,7 +2525,9 @@ class TradeExecutor:
         Args:
             order_request: Order parameters from queue
         """
-        if getattr(self, '_entries_blocked', False) and order_request.get('action') != 'sell':
+        if (
+            getattr(self, '_entries_blocked', False) or getattr(self, '_operator_paused', False)
+        ) and order_request.get('action') != 'sell':
             await self._discard_unsent_order(order_request['client_order_id'])
             return
         ticker = order_request['ticker']
@@ -2477,7 +2574,7 @@ class TradeExecutor:
             return
         
         # If using batch mode, queue the order
-        if self.use_batch and not getattr(self, '_entries_blocked', False):
+        if self.use_batch and not getattr(self, '_entries_blocked', False) and not getattr(self, '_operator_paused', False):
             order_params = {
                 'ticker': ticker,
                 'side': side,
@@ -2513,6 +2610,7 @@ class TradeExecutor:
             metadata = self.trade_metadata.get(client_order_id)
             if metadata:
                 metadata['submission_started'] = True
+                metadata['submission_started_at'] = time.perf_counter()
             # Place order on Kalshi via async SDK with UUID4 client_order_id
             # Uses V2 API with bid/ask sides
             order_response = await self.kalshi_client.create_order(
@@ -2531,11 +2629,20 @@ class TradeExecutor:
             order_id = order_payload.get('order_id') or order_payload.get('id')
             
             if order_id:
+                if metadata and metadata.get('submission_started_at'):
+                    latencies = getattr(self, 'order_ack_latencies_ms', None)
+                    if latencies is not None:
+                        latencies.append(
+                            (time.perf_counter() - metadata['submission_started_at']) * 1000
+                        )
                 self._latest_user_event_ts = max(
                     getattr(self, '_latest_user_event_ts', 0.0),
                     self._event_timestamp_seconds(order_payload) or time.time(),
                 )
-                logger.info(f"Order placed: {order_id} (client_order_id: {client_order_id})")
+                logger.info(
+                    "Order placed: %s (client_order_id: %s)", order_id, client_order_id,
+                    extra={"order_id": order_id, "client_order_id": client_order_id, "market_ticker": ticker},
+                )
                 
                 unmatched_fills = self._link_order_id(client_order_id, order_id)
                 if metadata:
@@ -2730,12 +2837,65 @@ class TradeExecutor:
                 'pending_orders': pending_orders[:10]  # Return top 10 oldest
             }
     
-    def block_new_entries(self):
+    def block_new_entries(self, reason: str = "exit_only"):
         """Synchronous admission barrier, before shutdown's first await."""
         self._entries_blocked = True
+        self._entry_block_reason = reason
         client = getattr(self, 'kalshi_client', None)
         if client is not None and hasattr(client, 'block_new_entries'):
             client.block_new_entries()
+
+    async def pause_entries(self) -> Dict[str, Any]:
+        """Reversibly pause new entries without disrupting exit management."""
+        self._operator_paused = True
+        await self._discard_queued_entries()
+        return {"mode": self.trading_mode(), "reason": "operator_pause"}
+
+    def resume_entries(self) -> Dict[str, Any]:
+        """Resume a reversible pause, refusing to override a hard halt."""
+        if self._entries_blocked or self._order_group_triggered:
+            raise RuntimeError(
+                f"Cannot resume while exit-only: {self._entry_block_reason or 'hard_halt'}"
+            )
+        self._operator_paused = False
+        return {"mode": self.trading_mode()}
+
+    def trading_mode(self) -> str:
+        if self._entries_blocked or self._order_group_triggered:
+            return "exit_only"
+        if getattr(self, '_operator_paused', False):
+            return "paused"
+        return "active"
+
+    async def operator_kill(self) -> Dict[str, Any]:
+        """Trigger exchange-native cancellation and remain in exit-only mode."""
+        self.block_new_entries("operator_kill")
+        await self._discard_queued_entries()
+        errors = []
+        if not self.dry_run:
+            try:
+                await self.kalshi_client.trigger_order_group()
+                self._order_group_triggered = True
+            except Exception as exc:
+                errors.append(f"order_group_trigger: {exc}")
+            try:
+                cancellation = await self.kalshi_client.cancel_all_resting_orders()
+                if cancellation.get("failed"):
+                    errors.append(f"order_cancellations: {cancellation['failed']}")
+            except Exception as exc:
+                errors.append(f"cancel_all: {exc}")
+        if errors:
+            logger.critical("Operator kill entered exit-only with errors: %s", errors)
+        return {"mode": self.trading_mode(), "errors": errors}
+
+    async def risk_snapshot(self) -> Dict[str, Any]:
+        snapshot = self.hard_risk.snapshot(await self.position_manager.get_pending_orders())
+        snapshot.update({
+            "mode": self.trading_mode(),
+            "block_reason": self._entry_block_reason,
+            "order_group_triggered": self._order_group_triggered,
+        })
+        return snapshot
 
     async def _discard_unsent_order(self, client_order_id: str):
         metadata = self.trade_metadata.get(client_order_id)

@@ -2,8 +2,12 @@
 
 import asyncio
 import math
+import shutil
 import signal
 import sys
+import time
+import uuid
+from pathlib import Path
 from typing import Dict, Any, Optional
 
 from config import Config
@@ -18,10 +22,11 @@ from src.strategy.executor import TradeExecutor
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.opportunity_scorer import OpportunityScorer
 from src.storage import TransactionalLedger
-from src.utils.logger import get_logger
+from src.utils.logger import get_logger, set_log_context
 from src.utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpenError
 from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager
 from src.utils.orderbook_guard import OrderbookGuard
+from src.utils.health_check import ControlPlaneServer
 
 logger = get_logger(__name__, log_file=Config.LOG_FILE, level=Config.LOG_LEVEL)
 
@@ -32,6 +37,8 @@ class LatencyBot:
     def __init__(self):
         """Initialize bot components."""
         logger.info("Initializing Kalshi Latency Bot...")
+        self.strategy_run_id = str(uuid.uuid4())
+        set_log_context(strategy_run_id=self.strategy_run_id)
         
         # Validate configuration
         errors = Config.validate()
@@ -57,7 +64,9 @@ class LatencyBot:
             write_rate_limit=Config.KALSHI_WRITE_RATE_LIMIT,
             read_token_capacity=Config.KALSHI_READ_TOKEN_CAPACITY,
             write_token_capacity=Config.KALSHI_WRITE_TOKEN_CAPACITY,
-            orderbook_manager=self.orderbook_manager
+            orderbook_manager=self.orderbook_manager,
+            subaccount=Config.KALSHI_SUBACCOUNT,
+            order_group_id=Config.KALSHI_ORDER_GROUP_ID,
         )
         
         logger.info("Pinnodds SSE feed enabled")
@@ -139,6 +148,7 @@ class LatencyBot:
             dry_run=Config.DRY_RUN,
             use_batch=False,  # Set to True to enable batch order execution
             ledger=self.ledger,
+            max_concurrent_orders=Config.MAX_OPEN_ORDER_COUNT,
         )
         
         # Initialize exit monitor for latency arbitrage
@@ -207,6 +217,19 @@ class LatencyBot:
         self._unmapped_event_count = 0
         self._staleness_rejection_count = 0
         self._orderbook_staleness_rejection_count = 0
+        self._control_plane_started = False
+        self._active_alert_codes = set()
+        self.control_plane = (
+            ControlPlaneServer(
+                status_provider=self._control_plane_status,
+                pause_handler=self.executor.pause_entries,
+                resume_handler=self.executor.resume_entries,
+                kill_handler=self.executor.operator_kill,
+                auth_token=Config.CONTROL_PLANE_TOKEN,
+                host=Config.CONTROL_PLANE_HOST,
+                port=Config.CONTROL_PLANE_PORT,
+            ) if Config.CONTROL_PLANE_ENABLED else None
+        )
 
     @staticmethod
     def _unmapped_event_key(odds_data: Dict[str, Any]) -> str:
@@ -1308,6 +1331,117 @@ class LatencyBot:
                 f"{restored['positions']}/{len(positions)} positions, "
                 f"{restored['pending_exits']} pending exits"
             )
+
+    @staticmethod
+    def _nearest_percentile(samples, percentile: float) -> float:
+        if not samples:
+            return 0.0
+        values = sorted(float(value) for value in samples)
+        return values[max(0, math.ceil(percentile * len(values)) - 1)]
+
+    async def _control_plane_status(self) -> Dict[str, Any]:
+        """Return a safe, correlated operational snapshot and active alerts."""
+        now = time.time()
+        positions = await self.position_manager.get_all_positions()
+        pending = await self.position_manager.get_pending_orders()
+        risk = await self.executor.risk_snapshot()
+        reconciliation = self.executor.last_reconciliation or {}
+        feed_last = getattr(self.pinnodds_feed, "last_odds_message_at", None)
+        feed_age = now - feed_last if feed_last else float("inf")
+        kalshi_stream = getattr(self.kalshi_client, "stream_ws", None)
+        kalshi_connected = bool(
+            getattr(self.kalshi_client, "connected", False)
+            and getattr(kalshi_stream, "websocket", None)
+        )
+        pinnodds_connected = bool(getattr(self.pinnodds_feed, "connected", False))
+        pending_resync = getattr(self.orderbook_manager, "pending_resync", {})
+        books_synchronized = bool(getattr(self.orderbook_manager, "snapshot_received", {})) and not any(
+            pending_resync.values()
+        )
+        managed = set(self.exit_monitor.position_targets) | set(self.exit_monitor.pending_exit_orders)
+        unmanaged = [
+            f"{row.get('ticker')}:{row.get('side')}" for row in positions
+            if f"{row.get('ticker')}:{row.get('side')}" not in managed
+            and row.get("ticker") not in managed
+        ]
+        daily_pnl = float(getattr(self.position_manager, "daily_pnl", 0.0) or 0.0)
+        daily_loss_utilization = max(0.0, -daily_pnl / abs(Config.MAX_DAILY_LOSS))
+        pipeline_p95 = self._nearest_percentile(self._pipeline_latencies, 0.95)
+        pipeline_p99 = self._nearest_percentile(self._pipeline_latencies, 0.99)
+        ack_p95 = self._nearest_percentile(self.executor.order_ack_latencies_ms, 0.95)
+        ack_p99 = self._nearest_percentile(self.executor.order_ack_latencies_ms, 0.99)
+        disk_free = shutil.disk_usage(Path(Config.LOG_FILE).resolve().anchor or ".").free
+        auth_error_count = int(getattr(self.kalshi_client, "auth_error_count", 0))
+        recent_rejections = sum(
+            1 for timestamp in getattr(self.executor, "order_rejection_times", ())
+            if now - timestamp <= 60
+        )
+        gap_count = int(getattr(self.orderbook_manager, "sequence_gap_count", 0))
+
+        alerts = []
+        def alert(condition: bool, code: str, details: Any) -> None:
+            if condition:
+                alerts.append({"code": code, "details": details})
+
+        alert(bool(reconciliation.get("discrepancy_count")), "reconciliation_mismatch", reconciliation.get("discrepancies"))
+        alert(bool(unmanaged), "position_without_exit_management", unmanaged)
+        alert(self.executor.fill_mismatch_count > 0, "unknown_or_conflicting_fill", self.executor.fill_mismatch_count)
+        alert(gap_count > 0, "websocket_sequence_gap", gap_count)
+        alert(feed_age > Config.PINNODDS_STALENESS_SECONDS, "feed_staleness", feed_age)
+        alert(auth_error_count >= Config.MAX_API_ERRORS, "repeated_authentication_errors", auth_error_count)
+        alert(recent_rejections >= 5, "order_rejection_spike", recent_rejections)
+        alert(daily_loss_utilization >= 0.8, "daily_loss_utilization", daily_loss_utilization)
+        alert(pipeline_p95 >= Config.MAX_PIPELINE_LATENCY_MS, "pipeline_latency", {"p95_ms": pipeline_p95, "p99_ms": pipeline_p99})
+        alert(ack_p95 >= Config.MAX_PIPELINE_LATENCY_MS, "order_ack_latency", {"p95_ms": ack_p95, "p99_ms": ack_p99})
+        alert(self.executor.persistence_failure_count > 0, "state_persistence_failure", self.executor.persistence_failure_count)
+        alert(disk_free < Config.MIN_DISK_FREE_BYTES, "disk_space_exhaustion", disk_free)
+        alert(self.executor.trading_mode() == "exit_only" and bool(positions or pending), "unresolved_shutdown_exposure", {"positions": len(positions), "orders": len(pending)})
+        alert_codes = {item["code"] for item in alerts}
+        for item in alerts:
+            if item["code"] not in self._active_alert_codes:
+                logger.critical(
+                    "Operational alert: %s - %s", item["code"], item["details"],
+                    extra={"event_id": f"alert:{item['code']}"},
+                )
+        self._active_alert_codes = alert_codes
+
+        reasons = []
+        if not kalshi_connected: reasons.append("kalshi_disconnected")
+        if not pinnodds_connected: reasons.append("pinnodds_disconnected")
+        if not books_synchronized: reasons.append("books_unsynchronized")
+        if reconciliation.get("status") not in {"completed", "recoverable_drift"}: reasons.append("reconciliation_unhealthy")
+        if self.executor.trading_mode() != "active": reasons.append(f"trading_{self.executor.trading_mode()}")
+        ready = not reasons
+        metric_values = {
+            "latency_scalp_ready": int(ready),
+            "latency_scalp_open_positions": len(positions),
+            "latency_scalp_open_orders": len(pending),
+            "latency_scalp_reconciliation_discrepancies": reconciliation.get("discrepancy_count", 0),
+            "latency_scalp_websocket_sequence_gaps_total": gap_count,
+            "latency_scalp_feed_age_seconds": feed_age if feed_age != float("inf") else -1,
+            "latency_scalp_order_rejections_total": self.executor.order_rejection_count,
+            "latency_scalp_daily_loss_utilization": daily_loss_utilization,
+            "latency_scalp_pipeline_latency_p95_ms": pipeline_p95,
+            "latency_scalp_pipeline_latency_p99_ms": pipeline_p99,
+            "latency_scalp_order_ack_latency_p95_ms": ack_p95,
+            "latency_scalp_order_ack_latency_p99_ms": ack_p99,
+            "latency_scalp_state_persistence_failures_total": self.executor.persistence_failure_count,
+            "latency_scalp_disk_free_bytes": disk_free,
+            "latency_scalp_active_alerts": len(alerts),
+        }
+        return {
+            "strategy_run_id": self.strategy_run_id,
+            "ready": ready,
+            "not_ready_reasons": reasons,
+            "trading_mode": self.executor.trading_mode(),
+            "positions": positions,
+            "orders": pending,
+            "risk": risk,
+            "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "books_synchronized": books_synchronized},
+            "reconciliation": reconciliation,
+            "alerts": alerts,
+            "metric_values": metric_values,
+        }
     
     async def run(self):
         """Run the bot."""
@@ -1318,6 +1452,9 @@ class LatencyBot:
         logger.info("Starting Kalshi Latency Bot with async SDK...")
         
         try:
+            if self.control_plane and not self._control_plane_started:
+                await self.control_plane.start()
+                self._control_plane_started = True
             # Connect to Kalshi async client
             await self.kalshi_client.connect()
             
@@ -1468,6 +1605,10 @@ class LatencyBot:
         # Close clients
         await self.kalshi_client.close()
         await self.pinnodds_feed.close()
+        control_plane = getattr(self, "control_plane", None)
+        if control_plane and getattr(self, "_control_plane_started", False):
+            await control_plane.stop()
+            self._control_plane_started = False
         
         # Print final statistics
         stats = await self.position_manager.get_statistics()

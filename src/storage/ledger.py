@@ -203,6 +203,27 @@ class TransactionalLedger:
             rows = await connection.execute(select(fills.c.exchange_fill_id))
             return set(rows.scalars())
 
+    async def recent_fill_activity(self, since: datetime) -> List[Dict[str, Any]]:
+        """Load committed fills used to reconstruct rolling risk windows."""
+        async with self.engine.connect() as connection:
+            rows = (await connection.execute(
+                select(fills).where(fills.c.processed_at >= since).order_by(fills.c.processed_at)
+            )).mappings().all()
+        activity = []
+        for row in rows:
+            processed_at = row["processed_at"]
+            if processed_at.tzinfo is None:
+                # SQLite returns DateTime(timezone=True) values without tzinfo;
+                # ledger timestamps are always written in UTC.
+                processed_at = processed_at.replace(tzinfo=timezone.utc)
+            activity.append({
+                "fill_id": row["exchange_fill_id"],
+                "size": row["size"],
+                "price_cents": row["price_cents"],
+                "timestamp": processed_at.timestamp(),
+            })
+        return activity
+
     async def load_runtime_state(self) -> Dict[str, Any]:
         """Load the authoritative state used to warm in-memory caches."""
         async with self.engine.connect() as connection:

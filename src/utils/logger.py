@@ -1,12 +1,38 @@
 """Logging configuration."""
 
 import logging
+import json
 import sys
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Optional
 
 
-class _ConsoleSafeFormatter(logging.Formatter):
+_log_context: ContextVar[dict] = ContextVar("log_context", default={})
+CORRELATION_FIELDS = (
+    "strategy_run_id", "client_order_id", "order_id", "fill_id", "event_id", "market_ticker"
+)
+
+
+def set_log_context(**fields) -> None:
+    """Set process/task correlation fields included by every project formatter."""
+    current = dict(_log_context.get())
+    current.update({key: value for key, value in fields.items() if value is not None})
+    _log_context.set(current)
+
+
+class _CorrelationFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        message = super().format(record)
+        fields = dict(_log_context.get())
+        fields.update({
+            key: getattr(record, key) for key in CORRELATION_FIELDS
+            if getattr(record, key, None) is not None
+        })
+        return f"{message} | {json.dumps(fields, default=str, sort_keys=True)}" if fields else message
+
+
+class _ConsoleSafeFormatter(_CorrelationFormatter):
     """Keep logging operational when a Windows console cannot encode Unicode."""
 
     def format(self, record: logging.LogRecord) -> str:
@@ -52,7 +78,7 @@ def get_logger(name: str, log_file: Optional[str] = None, level: str = "INFO") -
             
             file_handler = logging.FileHandler(log_file, encoding="utf-8")
             file_handler.setLevel(logging.DEBUG)
-            file_format = logging.Formatter(
+            file_format = _CorrelationFormatter(
                 '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
             )
             file_handler.setFormatter(file_format)

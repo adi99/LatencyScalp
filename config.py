@@ -71,6 +71,11 @@ class Config:
         "https://external-api.kalshi.com/trade-api/v2"
     ).rstrip("/")
     KALSHI_WS_URL = os.getenv("KALSHI_WS_URL", _derive_kalshi_ws_url(KALSHI_BASE_URL)).rstrip("/")
+    # Live deployments must use a dedicated strategy subaccount and an existing
+    # exchange order group. The API key should be restricted to that subaccount.
+    KALSHI_SUBACCOUNT = int(os.getenv("KALSHI_SUBACCOUNT", "0"))
+    KALSHI_ORDER_GROUP_ID = os.getenv("KALSHI_ORDER_GROUP_ID", "").strip() or None
+    KALSHI_ORDER_GROUP_CONTRACT_LIMIT = int(os.getenv("KALSHI_ORDER_GROUP_CONTRACT_LIMIT", "100"))
     
     # Pinnodds API
     PINNODDS_API_KEY = os.getenv("PINNODDS_API_KEY")
@@ -172,6 +177,11 @@ class Config:
     MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "500"))
     MAX_CORRELATED_EXPOSURE = float(os.getenv("MAX_CORRELATED_EXPOSURE", "300"))
     STOP_LOSS_THRESHOLD = float(os.getenv("STOP_LOSS_THRESHOLD", "-100"))
+    MAX_OPEN_ORDER_NOTIONAL = float(os.getenv("MAX_OPEN_ORDER_NOTIONAL", "500"))
+    MAX_OPEN_ORDER_COUNT = int(os.getenv("MAX_OPEN_ORDER_COUNT", "10"))
+    MAX_CONTRACTS_PER_MINUTE = int(os.getenv("MAX_CONTRACTS_PER_MINUTE", "250"))
+    MAX_TURNOVER_DOLLARS = float(os.getenv("MAX_TURNOVER_DOLLARS", "5000"))
+    TURNOVER_WINDOW_SECONDS = float(os.getenv("TURNOVER_WINDOW_SECONDS", "86400"))
 
     # Kill Switches
     KILL_SWITCH_ENABLED = os.getenv("KILL_SWITCH_ENABLED", "true").lower() == "true"
@@ -207,8 +217,11 @@ class Config:
         "LEDGER_DATABASE_URL",
         "sqlite+aiosqlite:///./data/ledger.db",
     ))
-    ENABLE_METRICS = os.getenv("ENABLE_METRICS", "true").lower() == "true"
-    METRICS_PORT = int(os.getenv("METRICS_PORT", "9090"))
+    CONTROL_PLANE_ENABLED = os.getenv("CONTROL_PLANE_ENABLED", "false").lower() == "true"
+    CONTROL_PLANE_HOST = os.getenv("CONTROL_PLANE_HOST", "127.0.0.1")
+    CONTROL_PLANE_PORT = int(os.getenv("CONTROL_PLANE_PORT", "9090"))
+    CONTROL_PLANE_TOKEN = os.getenv("CONTROL_PLANE_TOKEN", "")
+    MIN_DISK_FREE_BYTES = int(os.getenv("MIN_DISK_FREE_BYTES", str(1024 ** 3)))
     
     # Advanced Settings
     ENABLE_LIVE_BETTING = os.getenv("ENABLE_LIVE_BETTING", "false").lower() == "true"
@@ -422,6 +435,33 @@ class Config:
         if cls.STOP_LOSS_THRESHOLD >= 0:
             errors.append(f"STOP_LOSS_THRESHOLD must be negative (loss), got {cls.STOP_LOSS_THRESHOLD}")
 
+        if not 0 <= cls.KALSHI_SUBACCOUNT <= 63:
+            errors.append("KALSHI_SUBACCOUNT must be between 0 and 63")
+        if not cls.DRY_RUN and cls.KALSHI_SUBACCOUNT == 0:
+            errors.append("Live trading requires a dedicated KALSHI_SUBACCOUNT (1-63)")
+        if not cls.DRY_RUN and not cls.KALSHI_ORDER_GROUP_ID:
+            errors.append("Live trading requires KALSHI_ORDER_GROUP_ID")
+        elif not cls.DRY_RUN and cls.KALSHI_ORDER_GROUP_ID and _looks_like_placeholder(cls.KALSHI_ORDER_GROUP_ID):
+            errors.append("KALSHI_ORDER_GROUP_ID still contains an example placeholder")
+        if not 1 <= cls.KALSHI_ORDER_GROUP_CONTRACT_LIMIT <= 1_000_000:
+            errors.append("KALSHI_ORDER_GROUP_CONTRACT_LIMIT must be between 1 and 1000000")
+        if cls.MAX_OPEN_ORDER_NOTIONAL <= 0:
+            errors.append("MAX_OPEN_ORDER_NOTIONAL must be positive")
+        if cls.MAX_OPEN_ORDER_COUNT <= 0:
+            errors.append("MAX_OPEN_ORDER_COUNT must be positive")
+        if cls.MAX_CONTRACTS_PER_MINUTE <= 0:
+            errors.append("MAX_CONTRACTS_PER_MINUTE must be positive")
+        if cls.MAX_TURNOVER_DOLLARS <= 0 or cls.TURNOVER_WINDOW_SECONDS <= 0:
+            errors.append("Turnover limit and window must be positive")
+        if cls.CONTROL_PLANE_ENABLED and not cls.CONTROL_PLANE_TOKEN:
+            errors.append("CONTROL_PLANE_TOKEN is required when CONTROL_PLANE_ENABLED=true")
+        elif cls.CONTROL_PLANE_ENABLED and cls.CONTROL_PLANE_TOKEN and _looks_like_placeholder(cls.CONTROL_PLANE_TOKEN):
+            errors.append("CONTROL_PLANE_TOKEN still contains an example placeholder")
+        if not cls.DRY_RUN and not cls.CONTROL_PLANE_ENABLED:
+            errors.append("Live trading requires CONTROL_PLANE_ENABLED=true")
+        if not 1 <= cls.CONTROL_PLANE_PORT <= 65535:
+            errors.append("CONTROL_PLANE_PORT must be between 1 and 65535")
+
         # Kill switches
         if cls.KILL_SWITCH_CHECK_INTERVAL_SECONDS <= 0:
             errors.append(
@@ -557,10 +597,6 @@ class Config:
             errors.append(
                 "LEDGER_DATABASE_URL must use postgresql+asyncpg:// or sqlite+aiosqlite:///"
             )
-        
-        # Metrics port (must be valid port number)
-        if not 1024 <= cls.METRICS_PORT <= 65535:
-            errors.append(f"METRICS_PORT must be between 1024 and 65535, got {cls.METRICS_PORT}")
         
         # Devig method (must be valid)
         valid_devig_methods = ["multiplicative", "power", "additive"]

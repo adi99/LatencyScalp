@@ -57,6 +57,8 @@ Thumbs.db
 .pytest_cache/
 .ledger-test-data/
 .coverage
+coverage.xml
+junit.xml
 htmlcov/
 
 # Jupyter

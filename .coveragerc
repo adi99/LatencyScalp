@@ -1,0 +1,18 @@
+[run]
+relative_files = True
+
+[report]
+fail_under = 59
+precision = 1
+show_missing = True
+skip_covered = True
+exclude_lines =
+    pragma: no cover
+    if TYPE_CHECKING:
+    if __name__ == .__main__.:
+
+[xml]
+output = coverage.xml
+
+[html]
+directory = htmlcov

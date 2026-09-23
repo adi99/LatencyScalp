@@ -1,5 +1,8 @@
 # LatencyScalp
 
+[![CI](https://github.com/adi99/LatencyScalp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/adi99/LatencyScalp/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/adi99/LatencyScalp/branch/main/graph/badge.svg)](https://codecov.io/gh/adi99/LatencyScalp)
+
 LatencyScalp is an asynchronous Python bot for sports-market latency arbitrage on Kalshi. It consumes Pinnacle-derived moneyline updates from the Pinnodds SSE feed, maps each event to the corresponding Kalshi markets, estimates fair outcome probabilities, and buys contracts when the expected edge remains attractive after fees and execution constraints.
 
 The bot is designed around conservative failure behavior: ambiguous event matches, stale order books, markets near closing, insufficient liquidity, and breached risk limits are rejected rather than guessed through.
@@ -310,6 +313,12 @@ tail -f logs/bot.log
 Startup initializes the Kalshi connection and market index before opening the Pinnodds feed. It also subscribes to order and fill updates, reconciles existing exchange state, restores exit monitoring, and starts the cache, statistics, selective-execution, and kill-switch tasks.
 
 ## Testing
+
+### Verifiability
+
+Every push and pull request to `main` runs the complete test suite on Python 3.13 with line coverage. CI enforces a 59% repository coverage floor, publishes the exact pass rate and coverage in the GitHub Actions run summary, and retains JUnit XML, Cobertura XML, and browsable HTML coverage reports for 30 days. Codecov reports project and changed-line coverage on GitHub; its badge above tracks the latest `main` result.
+
+The verification workflow requires no trading credentials and makes no exchange submissions.
 
 Run the automated test suite:
 

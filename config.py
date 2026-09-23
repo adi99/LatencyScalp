@@ -1,6 +1,7 @@
 """Configuration management for Kalshi latency bot."""
 
 import os
+import sys
 from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlparse
@@ -27,6 +28,20 @@ def _resolve_project_path(path_value: Optional[str]) -> Optional[Path]:
     if path.is_absolute():
         return path
     return PROJECT_ROOT / path
+
+
+def _looks_like_placeholder(value: Optional[str]) -> bool:
+    """Reject example credentials before making authenticated network calls."""
+    normalized = (value or "").strip().lower()
+    return normalized.startswith((
+        "your-",
+        "your_",
+        "replace-me",
+        "replace_me",
+        "changeme",
+        "example-",
+        "example_",
+    ))
 
 
 class Config:
@@ -171,6 +186,16 @@ class Config:
     # Logging
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
     LOG_FILE = os.getenv("LOG_FILE", "./logs/bot.log")
+    DAILY_PNL_STATE_FILE_RAW = os.getenv(
+        "DAILY_PNL_STATE_FILE",
+        "./logs/daily_pnl_state.json",
+    )
+    DAILY_PNL_STATE_FILE_RESOLVED = _resolve_project_path(DAILY_PNL_STATE_FILE_RAW)
+    DAILY_PNL_STATE_FILE = (
+        str(DAILY_PNL_STATE_FILE_RESOLVED)
+        if DAILY_PNL_STATE_FILE_RESOLVED is not None
+        else ""
+    )
     ENABLE_METRICS = os.getenv("ENABLE_METRICS", "true").lower() == "true"
     METRICS_PORT = int(os.getenv("METRICS_PORT", "9090"))
     
@@ -222,10 +247,18 @@ class Config:
             List of error messages (empty if valid)
         """
         errors = []
+
+        if sys.version_info < (3, 13):
+            errors.append(
+                "Python 3.13 or later is required by kalshi-python-async; "
+                f"running {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+            )
         
         # Required credentials
         if not cls.KALSHI_API_KEY_ID:
             errors.append("KALSHI_API_KEY_ID is required")
+        elif _looks_like_placeholder(cls.KALSHI_API_KEY_ID):
+            errors.append("KALSHI_API_KEY_ID still contains an example placeholder")
 
         if not cls.KALSHI_PRIVATE_KEY_PATH_RAW:
             errors.append("KALSHI_PRIVATE_KEY_PATH is required")
@@ -248,6 +281,8 @@ class Config:
         
         if not cls.PINNODDS_API_KEY:
             errors.append("PINNODDS_API_KEY is required")
+        elif _looks_like_placeholder(cls.PINNODDS_API_KEY):
+            errors.append("PINNODDS_API_KEY still contains an example placeholder")
 
         parsed_pinnodds_url = urlparse(cls.PINNODDS_SSE_URL)
         if parsed_pinnodds_url.scheme not in {"http", "https"} or not parsed_pinnodds_url.netloc:

@@ -117,7 +117,8 @@ async def test_reconciled_exit_order_cleanup_on_cancel(mock_kalshi_client, mock_
         'msg': {
             'order': {
                 'order_id': 'exchange-order-123',
-                'status': 'canceled'
+                'status': 'canceled',
+                'fill_count_fp': '0.00',
             }
         }
     }
@@ -281,7 +282,8 @@ async def test_reconciled_exit_with_client_order_id_in_update(mock_kalshi_client
             'order': {
                 'order_id': 'exchange-order-789',
                 'client_order_id': 'reconciled-exit-999',
-                'status': 'rejected'
+                'status': 'rejected',
+                'fill_count_fp': '0.00',
             }
         }
     }

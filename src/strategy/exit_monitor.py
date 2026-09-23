@@ -9,6 +9,7 @@ Monitors open positions via WebSocket orderbook updates and exits when:
 import asyncio
 import time
 import logging
+import math
 from typing import Dict, Any, Optional, Tuple
 from datetime import datetime
 
@@ -20,11 +21,15 @@ logger = get_logger(__name__)
 class ExitCondition:
     """Exit condition result."""
     
-    def __init__(self, should_exit: bool, exit_price: Optional[int], reason: str, details: str = ""):
+    def __init__(
+        self, should_exit: bool, exit_price: Optional[int], reason: str,
+        details: str = "", exit_size: Optional[int] = None,
+    ):
         self.should_exit = should_exit
         self.exit_price = exit_price
         self.reason = reason
         self.details = details
+        self.exit_size = exit_size
 
 
 class PositionExitMonitor:
@@ -139,7 +144,10 @@ class PositionExitMonitor:
             logger.warning(f"Cannot register invalid reconciled position: {position}")
             return False
 
-        target_price = position.get('pinnacle_target_price') or entry_price
+        # Cost-weighted entry averages can be fractional cents. Do not round
+        # either the restored basis or its fallback profit target to a tick.
+        entry_price = float(entry_price)
+        target_price = float(position.get('pinnacle_target_price') or entry_price)
         entry_time = position.get('entry_time')
         if not isinstance(entry_time, datetime):
             entry_time = datetime.now()
@@ -148,8 +156,8 @@ class PositionExitMonitor:
         self.position_targets[position_key] = {
             'ticker': ticker,
             'side': side,
-            'entry_price': int(entry_price),
-            'target_price': int(target_price),
+            'entry_price': entry_price,
+            'target_price': target_price,
             'entry_time': entry_time,
             'client_order_id': position.get('client_order_id'),
             'reconciled_from_exchange': True
@@ -157,7 +165,7 @@ class PositionExitMonitor:
 
         logger.info(
             f"Registered reconciled position for exit monitoring: {ticker} {side} "
-            f"size={size} entry={int(entry_price)}c target={int(target_price)}c"
+            f"size={size} entry={entry_price}c target={target_price}c"
         )
         return True
 
@@ -310,26 +318,14 @@ class PositionExitMonitor:
                             logger.debug(f"Position {ticker} not registered for exit monitoring")
                         continue
 
-                    # Check for stale pending exit orders and clear them
+                    # Age is not evidence that an order cannot still fill.
+                    # Reconciliation/explicit cleanup owns releasing this block,
+                    # including terminal orders whose fills are not accounted yet.
                     pending = self.pending_exit_orders.get(position_key)
                     if pending:
-                        pending_order_id, pending_timestamp = (
-                            pending if isinstance(pending, tuple) else (pending, time.time())
-                        )
-                        age_seconds = time.time() - pending_timestamp
-                        
-                        # If pending exit is older than 5 minutes, it's likely stale
-                        # (order was canceled/rejected but cleanup failed)
-                        if age_seconds > 300:
-                            logger.warning(
-                                f"Clearing stale pending exit for {ticker} "
-                                f"(age: {age_seconds:.1f}s, order_id: {pending_order_id})"
-                            )
-                            self.pending_exit_orders.pop(position_key, None)
-                        else:
-                            if logger.isEnabledFor(logging.DEBUG):
-                                logger.debug(f"Position {ticker} has pending exit order")
-                            continue
+                        if logger.isEnabledFor(logging.DEBUG):
+                            logger.debug(f"Position {ticker} has pending exit order")
+                        continue
                     
                     # Check exit conditions
                     exit_condition = await self._check_exit_conditions(position)
@@ -337,6 +333,11 @@ class PositionExitMonitor:
                     if exit_condition.should_exit:
                         # Execute exit
                         await self._execute_exit(position, exit_condition)
+                    elif exit_condition.reason in ("exit_liquidity_unavailable", "exit_liquidity_empty"):
+                        logger.warning(
+                            "Urgent exit deferred for %s %s (%s): %s",
+                            ticker, position['side'], exit_condition.reason, exit_condition.details,
+                        )
                 
                 # Sleep until next check
                 await asyncio.sleep(self.config.EXIT_MONITOR_INTERVAL)
@@ -353,9 +354,9 @@ class PositionExitMonitor:
         Check if position should be exited.
         
         Exit Triggers (in priority order):
-        1. CONVERGENCE: Kalshi price converged to within threshold of Pinnacle target
-        2. STOP LOSS: Price moved against us beyond max loss
-        3. TIMEOUT: Held too long without convergence
+        1. STOP LOSS: Price moved against us beyond max loss (no minimum hold)
+        2. TIMEOUT: Held too long, even when entry-quality filters fail
+        3. CONVERGENCE: Fresh, sufficiently deep book near Pinnacle target
         4. BREAK EVEN: Small profit after minimum hold time
         
         Args:
@@ -379,17 +380,23 @@ class PositionExitMonitor:
         
         # Calculate hold time
         hold_time = (datetime.now() - entry_time).total_seconds()
+        timed_out = hold_time >= self.config.MAX_HOLD_TIME_SECONDS
 
-        validation = self._validate_exit_orderbook(position)
+        validation = self._validate_emergency_exit_orderbook(position)
         stale_price_fallback = False
+        current_bid = None
         if validation.ok:
             current_bid = validation.best_bid
         elif self._can_use_stale_price_for_forced_exit(validation):
             current_bid = self._last_known_exit_bid(ticker, side)
-            if current_bid is None:
-                return ExitCondition(False, None, "fresh_orderbook_failed", validation.reason)
-            stale_price_fallback = True
-        else:
+            stale_price_fallback = current_bid is not None
+        if current_bid is None:
+            if timed_out:
+                return ExitCondition(
+                    False, None, "exit_liquidity_unavailable",
+                    f"timeout: no executable structured bid ({validation.reason}); "
+                    "retaining monitoring and pending exits",
+                )
             return ExitCondition(False, None, "fresh_orderbook_failed", validation.reason)
         
         # IMPORTANT: This bot is LONG-ONLY (latency arbitrage strategy)
@@ -410,15 +417,36 @@ class PositionExitMonitor:
         
         # Calculate distance from target
         distance_from_target = abs(current_price - target_price)
+
+        # Risk-reducing exits are not entries: wide spreads, a nearby close,
+        # and depth below the entry threshold must not suppress a stop/timeout.
+        # The executable quantity is bounded by actual same-contract bid depth.
+        if price_change <= -self.config.MAX_LOSS_CENTS:
+            return self._emergency_exit_at_bid(
+                position, current_price, "stop_loss",
+                f"Stop loss triggered: loss={price_change}¢ (max={-self.config.MAX_LOSS_CENTS}¢)",
+            )
+        if timed_out:
+            return self._emergency_exit_at_bid(
+                position, current_price, "timeout",
+                f"Max hold time reached: {hold_time:.1f}s",
+            )
+
+        # Profit taking retains the original entry-quality guard and full-size
+        # depth requirement. Stale-but-structured quotes are emergency-only.
+        if not stale_price_fallback:
+            validation = self._validate_exit_orderbook(position)
+            if not validation.ok:
+                return ExitCondition(False, None, "fresh_orderbook_failed", validation.reason)
         
-        # 1. CHECK MINIMUM HOLD TIME (don't exit too quickly)
+        # Minimum hold applies only to ordinary profit taking.
         if hold_time < self.config.MIN_HOLD_TIME_SECONDS:
             return ExitCondition(
                 False, None, "min_hold_not_reached",
                 f"Hold time {hold_time:.1f}s < minimum {self.config.MIN_HOLD_TIME_SECONDS}s"
             )
         
-        # 2. CONVERGENCE TARGET: Kalshi price converged to Pinnacle target
+        # CONVERGENCE TARGET: Kalshi price converged to Pinnacle target
         if not stale_price_fallback and distance_from_target <= self.config.CONVERGENCE_THRESHOLD_CENTS:
             # Exit estimates are conservative: selling into the bid is taker-like
             # unless a later fill explicitly confirms the order rested first.
@@ -438,25 +466,7 @@ class PositionExitMonitor:
                     f"${self.config.MIN_NET_PROFIT_DOLLARS}"
                 )
         
-        # 3. STOP LOSS: Price moved against us
-        if price_change <= -self.config.MAX_LOSS_CENTS:
-            return ExitCondition(
-                True, current_price, "stop_loss",
-                f"Stop loss triggered: loss={price_change}¢ (max={-self.config.MAX_LOSS_CENTS}¢)"
-            )
-        
-        # 4. TIMEOUT: Held too long without convergence
-        if hold_time >= self.config.MAX_HOLD_TIME_SECONDS:
-            net_profit = self._calculate_net_profit(
-                entry_price, current_price, size, side, is_maker=False
-            )
-            
-            return ExitCondition(
-                True, current_price, "timeout",
-                f"Max hold time reached: {hold_time:.1f}s (profit=${net_profit:.2f})"
-            )
-        
-        # 5. BREAK EVEN: Small profit after reasonable hold time
+        # BREAK EVEN: Small profit after reasonable hold time
         if not stale_price_fallback and hold_time >= 5.0:  # At least 5 seconds
             net_profit = self._calculate_net_profit(
                 entry_price, current_price, size, side, is_maker=False
@@ -475,6 +485,74 @@ class PositionExitMonitor:
             f"hold_time={hold_time:.1f}s"
         )
     
+    def _validate_emergency_exit_orderbook(self, position: Dict[str, Any]):
+        """Require a ready executable bid, without entry-quality filters.
+
+        Keep the shared guard unchanged for entries and ordinary profit taking.
+        A fresh bid-only book can liquidate a held contract; an ask, when
+        present, must still be valid and uncrossed. Stale quotes keep the
+        existing two-sided structure requirement in _last_known_exit_bid.
+        Depth is checked separately only after a stop or timeout is triggered.
+        """
+        from src.utils.orderbook_guard import OrderbookValidation
+
+        try:
+            ticker, side = position['ticker'], position['side']
+            if side not in ("yes", "no"):
+                return OrderbookValidation(False, f"Invalid exit side: {side}")
+            if not self.orderbook_manager.is_ready(ticker):
+                return OrderbookValidation(False, "Orderbook snapshot not received or resync pending")
+            max_age = getattr(
+                self.orderbook_guard, "max_age_seconds",
+                getattr(self.config, "ORDERBOOK_STALENESS_SECONDS", 2.0),
+            )
+            age = self.orderbook_manager.get_age_seconds(ticker)
+            if age is None or age > max_age:
+                return OrderbookValidation(False, f"Orderbook stale: age={age}", age_seconds=age)
+            bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+            if bid is None or isinstance(bid, bool) or not 0 < bid < 100:
+                return OrderbookValidation(False, f"Missing/invalid exit bid: {bid}", age_seconds=age)
+            if ask is not None and (
+                isinstance(ask, bool) or not 0 < ask < 100 or ask <= bid
+            ):
+                return OrderbookValidation(
+                    False, f"Invalid/crossed exit quote: bid={bid}, ask={ask}", age_seconds=age,
+                )
+            return OrderbookValidation(
+                True, "fresh executable exit bid", age_seconds=age,
+                best_bid=bid, best_ask=ask,
+            )
+        except Exception:
+            logger.warning("Could not validate emergency exit orderbook", exc_info=True)
+            # Exception text must not accidentally activate the stale fallback.
+            return OrderbookValidation(False, "Exit orderbook unavailable")
+
+    def _emergency_exit_at_bid(
+        self, position: Dict[str, Any], bid: int, reason: str, details: str,
+    ) -> ExitCondition:
+        """Liquidate only visible whole-contract liquidity; retry when unavailable."""
+        try:
+            depth = self.orderbook_manager.get_depth(position['ticker'], position['side'], bid)
+            if isinstance(depth, bool) or not isinstance(depth, (int, float)) or not math.isfinite(depth):
+                raise ValueError(f"Invalid bid depth: {depth!r}")
+        except Exception as exc:
+            return ExitCondition(
+                False, None, "exit_liquidity_unavailable",
+                f"{reason}: bid liquidity unavailable ({exc}); retaining monitoring",
+            )
+
+        size = min(position['size'], math.floor(depth))
+        if size <= 0:
+            return ExitCondition(
+                False, None, "exit_liquidity_empty",
+                f"{reason}: no executable bid liquidity at {bid}¢; retaining monitoring",
+            )
+        return ExitCondition(
+            True, bid, reason,
+            f"{details}; liquidating {size}/{position['size']} contracts at visible bid",
+            exit_size=size,
+        )
+
     @staticmethod
     def _can_use_stale_price_for_forced_exit(validation) -> bool:
         """Allow forced stop/timeout decisions on stale-but-structured books."""
@@ -633,6 +711,30 @@ class PositionExitMonitor:
         entry_price = position['entry_price']
         exit_price = exit_condition.exit_price
         reason = exit_condition.reason
+
+        if not exit_condition.should_exit:
+            return
+        if self.pending_exit_orders.get(self._position_key(ticker, side)):
+            return
+        if reason in ("stop_loss", "timeout"):
+            validation = self._validate_emergency_exit_orderbook(position)
+            if not validation.ok and (
+                not self._can_use_stale_price_for_forced_exit(validation)
+                or self._last_known_exit_bid(ticker, side) is None
+            ):
+                logger.warning("Emergency exit deferred for %s: %s", ticker, validation.reason)
+                return
+            # Recheck depth at the limit immediately before submitting. A quote
+            # disappearing since the decision must not become a full-size sell.
+            executable = self._emergency_exit_at_bid(position, exit_price, reason, exit_condition.details)
+            if not executable.should_exit:
+                logger.warning(executable.details)
+                return
+            size = min(size, executable.exit_size)
+        if exit_condition.exit_size is not None:
+            size = min(size, exit_condition.exit_size)
+        if size <= 0:
+            return
         
         logger.info(
             f"EXITING POSITION: {ticker} {side} {size} contracts @ {exit_price}¢ "

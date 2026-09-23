@@ -54,7 +54,7 @@ async def _sleeping_cleanup():
 
 
 @pytest.mark.asyncio
-async def test_shutdown_drains_queued_order_before_stopping_worker():
+async def test_shutdown_drains_queued_exit_before_stopping_worker():
     executor = _bare_executor()
     processed = []
 
@@ -63,7 +63,7 @@ async def test_shutdown_drains_queued_order_before_stopping_worker():
 
     executor._process_order = _process_order
     executor.order_worker_task = asyncio.create_task(executor._order_worker_loop())
-    await executor.order_queue.put({"client_order_id": "order-1"})
+    await executor.order_queue.put({"client_order_id": "order-1", "action": "sell"})
 
     await asyncio.wait_for(executor.shutdown(), timeout=1.0)
 
@@ -83,7 +83,7 @@ async def test_shutdown_does_not_hang_after_worker_processing_error():
 
     executor._process_order = _process_order
     executor.order_worker_task = asyncio.create_task(executor._order_worker_loop())
-    await executor.order_queue.put({"client_order_id": "order-1"})
+    await executor.order_queue.put({"client_order_id": "order-1", "action": "sell"})
 
     await asyncio.wait_for(executor.shutdown(), timeout=1.0)
 

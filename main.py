@@ -1,6 +1,7 @@
 """Main entry point for Kalshi latency sports bot."""
 
 import asyncio
+import math
 import signal
 import sys
 from typing import Dict, Any, Optional
@@ -103,7 +104,8 @@ class LatencyBot:
         self.position_manager = PositionManager(
             max_position_size=Config.MAX_POSITION_SIZE,
             max_total_exposure=Config.MAX_TOTAL_EXPOSURE,
-            max_correlated_exposure=Config.MAX_CORRELATED_EXPOSURE
+            max_correlated_exposure=Config.MAX_CORRELATED_EXPOSURE,
+            daily_pnl_state_path=Config.DAILY_PNL_STATE_FILE,
         )
         
         # Initialize liquidity filter and fee calculator
@@ -668,7 +670,7 @@ class LatencyBot:
             
             size = await self.position_manager.calculate_position_size(
                 ticker=ticker,
-                edge=yes_edge,
+                edge=yes_edge_raw,
                 price=kalshi_yes_ask
             )
 
@@ -728,6 +730,7 @@ class LatencyBot:
                                     kalshi_price=kalshi_yes_prob,
                                     pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
                                     team_code=team_code,
+                                    sizing_edge=yes_edge_raw,
                                 )
                             elif opportunity:
                                 logger.info(
@@ -745,6 +748,7 @@ class LatencyBot:
                                 price=kalshi_yes_ask,
                                 size=size,
                                 edge=yes_edge,
+                                sizing_edge=yes_edge_raw,
                                 pinnacle_price=fair_prob,
                                 kalshi_price=kalshi_yes_prob,
                                 exit_monitor=self.exit_monitor
@@ -767,7 +771,7 @@ class LatencyBot:
             
             size = await self.position_manager.calculate_position_size(
                 ticker=ticker,
-                edge=no_edge,
+                edge=no_edge_raw,
                 price=kalshi_no_ask
             )
 
@@ -826,6 +830,7 @@ class LatencyBot:
                                 kalshi_price=kalshi_no_prob,
                                 pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
                                 team_code=team_code,
+                                sizing_edge=no_edge_raw,
                             )
                         elif opportunity:
                             logger.info(
@@ -843,6 +848,7 @@ class LatencyBot:
                             price=kalshi_no_ask,
                             size=size,
                             edge=no_edge,
+                            sizing_edge=no_edge_raw,
                             pinnacle_price=no_fair_prob,
                             kalshi_price=kalshi_no_prob,
                             exit_monitor=self.exit_monitor
@@ -865,6 +871,7 @@ class LatencyBot:
         kalshi_price: float,
         pinnacle_event_id: str | None = None,
         team_code: str | None = None,
+        sizing_edge: float | None = None,
     ) -> None:
         """Track a scored opportunity for ranked selective execution."""
         opportunity.execution = {
@@ -872,6 +879,7 @@ class LatencyBot:
             'kalshi_price': kalshi_price,
             'pinnacle_event_id': pinnacle_event_id,
             'team_code': team_code,
+            'sizing_edge': sizing_edge,
             'exit_monitor': self.exit_monitor,
         }
         self.opportunity_scorer.add_opportunity(opportunity)
@@ -953,7 +961,7 @@ class LatencyBot:
 
         size = await self.position_manager.calculate_position_size(
             ticker=ticker,
-            edge=edge,
+            edge=edge_raw,
             price=ask,
         )
         if size <= 0:
@@ -990,6 +998,7 @@ class LatencyBot:
             'price': ask,
             'size': size,
             'edge': edge,
+            'sizing_edge': edge_raw,
             'pinnacle_price': pinnacle_price,
             'kalshi_price': kalshi_prob,
         }
@@ -1026,6 +1035,7 @@ class LatencyBot:
                 price=validated['price'],
                 size=validated['size'],
                 edge=validated['edge'],
+                sizing_edge=validated['sizing_edge'],
                 pinnacle_price=validated['pinnacle_price'],
                 kalshi_price=validated['kalshi_price'],
                 exit_monitor=execution.get('exit_monitor', self.exit_monitor),
@@ -1238,17 +1248,32 @@ class LatencyBot:
             'pinnodds_last_message_at': pinnodds_last_message_at,
         }
 
+    def request_shutdown(self):
+        """Signal-safe entry barrier; let run() unwind without cancelling tracking."""
+        if getattr(self, '_shutdown_requested', False):
+            return
+        self._shutdown_requested = True
+        self.running = False
+        self.executor.block_new_entries()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # A signal before asyncio.run starts must not resume startup.
+            return
+        self._signal_close_task = loop.create_task(self.pinnodds_feed.close())
+        self._signal_close_task.add_done_callback(self.executor._log_background_task_result)
+
     async def _request_kill_switch_shutdown(self, trip):
-        """Stop external feeds so the main run loop unwinds into shutdown."""
+        """Stop the signal feed, retaining exchange tracking for risk resolution."""
         if self.kill_switch_trip:
             return
 
         self.kill_switch_trip = trip
         self.running = False
+        self.executor.block_new_entries()
         logger.critical(f"KILL SWITCH TRIPPED: {trip.reason} - {trip.details}")
 
         await self.pinnodds_feed.close()
-        await self.kalshi_client.close()
 
     async def _kill_switch_loop(self):
         """Periodically evaluate kill switches."""
@@ -1284,6 +1309,9 @@ class LatencyBot:
     
     async def run(self):
         """Run the bot."""
+        if getattr(self, '_shutdown_requested', False):
+            await self.shutdown()
+            return
         self.running = True
         logger.info("Starting Kalshi Latency Bot with async SDK...")
         
@@ -1352,13 +1380,48 @@ class LatencyBot:
     
 
     
+    async def _resolve_shutdown_exposure(self):
+        """Remain exit-only until safe; unavailable liquidity requires intervention.
+
+        Do not replace a missing fill with an assumed cancellation and do not
+        disconnect from the only stream that can resolve pending exposure.
+        """
+        last_report = None
+        last_logged_at = 0.0
+        while True:
+            report = await self.executor.emergency_stop()
+            if report['safe_to_disconnect']:
+                return
+            # Startup may have failed before exit monitoring started. Restored
+            # or late-filled positions must still get stop-loss/timeout coverage.
+            for position in report['positions']:
+                key = self.exit_monitor._position_key(position['ticker'], position['side'])
+                if key not in self.exit_monitor.position_targets:
+                    self.exit_monitor.register_reconciled_position(position)
+            if not self.exit_monitor.running:
+                await self.exit_monitor.start()
+            summary = (
+                tuple((p['ticker'], p['side'], p['size']) for p in report['positions']),
+                tuple(report['pending_order_ids']), report['busy'],
+            )
+            now = asyncio.get_running_loop().time()
+            if summary != last_report or now - last_logged_at >= 30.0:
+                logger.critical(
+                    "Shutdown incomplete: retaining exchange stream and exit monitoring; "
+                    "positions=%s, pending orders=%s, busy=%s. "
+                    "If liquidity or reconciliation remains unavailable, operator intervention is required.",
+                    summary[0], report['pending_order_ids'], report['busy'],
+                )
+                last_report, last_logged_at = summary, now
+            await asyncio.sleep(1.0)
+
     async def shutdown(self):
-        """Shutdown bot gracefully."""
+        """Stop entries, resolve exposure with tracking alive, then disconnect."""
         logger.info("Shutting down bot...")
         self.running = False
-        
-        # Stop exit monitor first (to prevent new exits during shutdown)
-        await self.exit_monitor.stop()
+        # The barrier must precede every await: already-running opportunity
+        # callbacks may still try to enqueue trades after their feed is closed.
+        self.executor.block_new_entries()
 
         if self.opportunity_execution_task and self.opportunity_execution_task is not asyncio.current_task():
             self.opportunity_execution_task.cancel()
@@ -1367,8 +1430,9 @@ class LatencyBot:
             except asyncio.CancelledError:
                 pass
         
-        # Stop executor (flushes pending orders)
-        await self.executor.stop()
+        await self.pinnodds_feed.close()
+        await self._resolve_shutdown_exposure()
+        await self.exit_monitor.stop()
         
         # Shutdown market mapping pipeline (only if started)
         if self.mapping_pipeline._started:
@@ -1457,7 +1521,11 @@ class LatencyBot:
             median_latency = statistics.median(self._pipeline_latencies)
             min_latency = min(self._pipeline_latencies)
             max_latency = max(self._pipeline_latencies)
-            p95_latency = statistics.quantiles(self._pipeline_latencies, n=20)[18]  # 95th percentile
+            sorted_latencies = sorted(self._pipeline_latencies)
+            # Nearest-rank works for every non-empty sample set, including a
+            # one-event run where statistics.quantiles() raises StatisticsError.
+            p95_index = math.ceil(0.95 * len(sorted_latencies)) - 1
+            p95_latency = sorted_latencies[p95_index]
             
             logger.info(f"Pipeline Latency:")
             logger.info(f"  - Average: {avg_latency:.2f}ms")
@@ -1516,7 +1584,9 @@ def main():
     # Setup signal handlers
     def signal_handler(sig, frame):
         logger.info("Received interrupt signal")
-        sys.exit(0)
+        # SystemExit would make asyncio.run cancel the stream and workers
+        # before their pending fills are resolved.
+        bot.request_shutdown()
     
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)

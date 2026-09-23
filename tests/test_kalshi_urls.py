@@ -83,6 +83,18 @@ def test_pinnodds_api_key_is_required(monkeypatch):
     assert "PINNODDS_API_KEY is required" in module.Config.validate()
 
 
+def test_example_credentials_are_rejected_before_network_calls(monkeypatch):
+    monkeypatch.setenv("KALSHI_API_KEY_ID", "your-key-id-here")
+    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "tests/test_kalshi_urls.py")
+    monkeypatch.setenv("PINNODDS_API_KEY", "your-pinnodds-key-here")
+
+    module = importlib.reload(config_module)
+    errors = module.Config.validate()
+
+    assert "KALSHI_API_KEY_ID still contains an example placeholder" in errors
+    assert "PINNODDS_API_KEY still contains an example placeholder" in errors
+
+
 def test_allow_medium_confidence_trades_defaults_false(monkeypatch):
     monkeypatch.delenv("ALLOW_MEDIUM_CONFIDENCE_TRADES", raising=False)
 

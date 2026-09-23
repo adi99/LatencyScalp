@@ -37,7 +37,7 @@ class _KalshiClient:
 
     async def cancel_order(self, order_id):
         self.canceled.append(order_id)
-        return {"order_id": order_id, "status": "canceled"}
+        return {"order_id": order_id, "status": "canceled", "fill_count_fp": "0.00"}
 
 
 class _FlatKalshiClient(_KalshiClient):
@@ -260,6 +260,95 @@ async def test_partial_ioc_entry_fill_sizes_position_not_requested_quantity():
     assert metrics.entries[0]["quantity"] == 4
     assert "entry-1" in executor.pending_client_order_ids
     assert "entry-1" in executor.trade_metadata
+
+
+@pytest.mark.asyncio
+async def test_failed_fill_effect_resumes_without_duplicating_position():
+    manager = PositionManager(
+        max_position_size=100,
+        max_total_exposure=1000,
+        max_correlated_exposure=500,
+    )
+    await manager.reserve_pending_order(
+        client_order_id="entry-1",
+        ticker="TEST-MARKET",
+        side="yes",
+        action="buy",
+        size=4,
+        price=50,
+        edge=0.10,
+        max_pending_orders=10,
+        kelly_fraction=1.0,
+    )
+
+    executor = object.__new__(TradeExecutor)
+    executor.position_manager = manager
+    executor.metrics_tracker = _MetricsTracker()
+    executor.trade_metadata = {
+        "entry-1": {
+            "client_order_id": "entry-1",
+            "order_id": "order-1",
+            "ticker": "TEST-MARKET",
+            "side": "yes",
+            "action": "buy",
+            "price": 50,
+            "quantity": 4,
+            "edge": 0.05,
+            "pinnacle_price": 0.60,
+            "kalshi_price": 0.50,
+            "filled_size": 0,
+            "fees_paid": 0.0,
+            "exit_monitor": None,
+        }
+    }
+    executor.order_metadata_by_order_id = {"order-1": executor.trade_metadata["entry-1"]}
+    executor.unmatched_fills_by_order_id = {}
+    executor.unmatched_fill_ids = set()
+    executor.processed_fill_ids = set()
+    executor._fill_effect_states = {}
+    executor.pending_lock = __import__("asyncio").Lock()
+    executor.pending_client_order_ids = {"entry-1": (time.time(), 0)}
+    executor.fill_mismatch_count = 0
+    executor.fill_mismatch_callbacks = []
+    executor._fee_config_value = lambda name, default: default
+
+    attempts = 0
+
+    async def fail_metrics_once(_self, *args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("injected metrics failure")
+
+    executor._record_entry_metrics_fill = types.MethodType(fail_metrics_once, executor)
+    fill = {
+        "type": "fill",
+        "msg": {
+            "trade_id": "fill-retry-1",
+            "order_id": "order-1",
+            "market_ticker": "TEST-MARKET",
+            "outcome_side": "yes",
+            "book_side": "bid",
+            "count_fp": "4.00",
+            "yes_price_dollars": "0.5000",
+            "fee_cost": "0.00",
+        },
+    }
+
+    with pytest.raises(RuntimeError, match="injected metrics failure"):
+        await executor._apply_fill_update(fill)
+
+    position = await manager.get_position("TEST-MARKET", side="yes")
+    assert position["size"] == 4
+    assert "fill-retry-1" not in executor.processed_fill_ids
+
+    await executor._apply_fill_update(fill)
+
+    position = await manager.get_position("TEST-MARKET", side="yes")
+    assert position["size"] == 4
+    assert executor.trade_metadata["entry-1"]["filled_size"] == 4
+    assert "fill-retry-1" in executor.processed_fill_ids
+    assert "fill-retry-1" not in executor._fill_effect_states
 
 
 @pytest.mark.asyncio

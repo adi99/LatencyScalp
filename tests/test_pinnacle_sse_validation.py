@@ -585,6 +585,25 @@ def test_get_latest_pipeline_event_rejects_stale_book(ws_client):
     assert ws_client.get_latest_pipeline_event("1001", max_age_seconds=5.0) is None
 
 
+def test_get_latest_pipeline_event_rejects_one_stale_required_side(ws_client):
+    now = time.time()
+    ws_client._event_books["1001"] = {
+        "id": "1001",
+        "event_id": "1001",
+        "sport_id": 3,
+        "home": "Lakers",
+        "away": "Warriors",
+        "starts": "2026-05-12T02:00:00Z",
+        "period": 0,
+        "liveStatus": 0,
+        "source": "pinnodds_sse_drop",
+        "moneyline": {"home": -110, "away": 105},
+        "outcome_updated_at": {"home": now, "away": now - 9.0},
+    }
+
+    assert ws_client.get_latest_pipeline_event("1001", max_age_seconds=5.0) is None
+
+
 def test_get_latest_pipeline_event_rejects_incoherent_book():
     client = PinnoddsSSEClient(
         sse_url="https://test.example.com/odds-drop-prematch",

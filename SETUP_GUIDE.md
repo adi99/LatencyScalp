@@ -97,13 +97,14 @@ git clone <your-repo-url> kalshi-latency-bot
 cd kalshi-latency-bot
 
 # 2. Create virtual environment
-python -m venv venv
+python --version  # must report Python 3.13+
+python -m venv .venv
 
 # 3. Activate virtual environment
 # On Windows:
-venv\Scripts\activate
+.venv\Scripts\activate
 # On macOS/Linux:
-source venv/bin/activate
+source .venv/bin/activate
 
 # 4. Install dependencies
 pip install --upgrade pip

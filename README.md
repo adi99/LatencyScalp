@@ -1,2 +1,315 @@
 # LatencyScalp
-It is used for Latency scalping in Kalshi
+
+LatencyScalp is an asynchronous Python bot for sports-market latency arbitrage on Kalshi. It consumes Pinnacle-derived moneyline updates from the Pinnodds SSE feed, maps each event to the corresponding Kalshi markets, estimates fair outcome probabilities, and buys contracts when the expected edge remains attractive after fees and execution constraints.
+
+The bot is designed around conservative failure behavior: ambiguous event matches, stale order books, markets near closing, insufficient liquidity, and breached risk limits are rejected rather than guessed through.
+
+> [!CAUTION]
+> This software can place real-money orders when `DRY_RUN=false`. Trading can lose money, and software safeguards cannot eliminate execution, liquidity, API, or market risk. Start in dry-run mode, inspect the logs, and independently verify the strategy and configuration before enabling live trading.
+
+## How it works
+
+```text
+Pinnodds SSE update
+        |
+        v
+Normalize event and remove bookmaker vig
+        |
+        v
+Match teams, date, and sport to Kalshi tickers
+        |
+        v
+Read fresh Kalshi WebSocket order books
+        |
+        v
+Calculate edge after estimated round-trip fees
+        |
+        v
+Apply liquidity, staleness, scoring, and exposure checks
+        |
+        v
+Queue a limit buy and reconcile exchange fills
+        |
+        v
+Exit on convergence, stop loss, break-even, or timeout
+```
+
+For example, if Pinnacle's vig-adjusted probability is 60% and the corresponding Kalshi YES ask is 52 cents, the raw edge is approximately 8%. The bot estimates fees, checks the current order book and risk limits, and only considers the entry if the remaining edge passes the configured threshold.
+
+The strategy is long-only. Entries buy YES or NO contracts at the ask; exits sell the same contracts at the bid. For ordinary two-outcome events, mirrored economic exposure is suppressed so the bot does not treat one team's YES and the opposing team's NO as independent opportunities.
+
+## Features
+
+- Asynchronous Pinnodds SSE and Kalshi WebSocket processing.
+- Five-stage market-mapping pipeline with direct and fuzzy matching.
+- Vig removal and fresh probability calculation on every odds update.
+- Freshness, spread, depth, volume, and market-close guards.
+- Fee-aware edge and expected-profit calculations.
+- Selective opportunity ranking under a limited write-token budget.
+- Atomic position sizing with per-market, total, and correlated exposure limits.
+- Non-blocking order queue with UUID client order IDs and duplicate protection.
+- Fill, terminal-order, open-order, and exchange-position reconciliation.
+- Exact cost-basis accounting across partial fills and exits.
+- Automatic convergence, stop-loss, break-even, and timeout exits.
+- Circuit breakers, operational kill switches, metrics, and structured logging.
+- Exit-only safe shutdown that does not abandon known exchange exposure.
+
+## Architecture
+
+The main process is orchestrated by `LatencyBot` in `main.py`.
+
+| Area | Main files | Responsibility |
+| --- | --- | --- |
+| Application lifecycle | `main.py`, `config.py` | Startup, configuration, background tasks, signal handling, and shutdown |
+| Kalshi integration | `src/kalshi/async_client.py`, `src/kalshi/websocket.py`, `src/kalshi/auth.py` | REST requests, authentication, subscriptions, local order books, order updates, and fills |
+| Pinnodds feed | `src/pinnacle/sse.py`, `src/pinnacle/sports.py` | SSE connection, payload adaptation, event state, and callback dispatch |
+| Market matching | `src/matching/` | Kalshi index, normalization, event matching, side assignment, aliases, and caching |
+| Trading strategy | `src/strategy/` | Edge calculation, opportunity ranking, execution, positions, and exits |
+| Safety and operations | `src/utils/` | Order-book guards, liquidity checks, kill switches, circuit breakers, retries, logging, and metrics |
+| Verification | `tests/`, `scripts/` | Automated unit tests and focused connectivity/integration checks |
+
+### Market-mapping pipeline
+
+Pinnodds and Kalshi identify the same event differently. A Pinnodds message may contain full team names, while Kalshi uses encoded tickers such as `KXNBA-26MAY11GSWMEM-GSW`.
+
+The mapping pipeline performs five stages:
+
+1. Build an in-memory index of open Kalshi sports markets.
+2. Validate and normalize the Pinnodds event, convert its start time, and remove vig.
+3. Match the event using team aliases and composite keys, with fuzzy title matching as a fallback.
+4. Assign probabilities by team identity rather than relying on fragile home/away ordering.
+5. Cache static event-to-ticker mappings while rebuilding probabilities from every fresh odds update.
+
+See `src/matching/README.md` for the matching model and maintenance guidance.
+
+### Entry path
+
+Before an entry is queued, the bot requires:
+
+- A valid high-confidence match, unless medium-confidence trading is explicitly enabled.
+- Trusted close-time metadata and enough time before market close.
+- A ready, structured, and sufficiently fresh WebSocket order book.
+- An edge above `MIN_EDGE_THRESHOLD` after estimated fees.
+- Acceptable volume, depth, and bid/ask spread.
+- Positive expected profit after fees.
+- Available per-position, total, and correlated exposure capacity.
+- A passing opportunity score when selective execution is enabled.
+
+Queued orders reserve risk capacity before they fill. This prevents concurrent signals from sizing against the same available exposure.
+
+### Exit path
+
+Open positions are checked on `EXIT_MONITOR_INTERVAL`. Exit triggers are evaluated in this order:
+
+1. Stop loss: the executable bid moved against the position by `MAX_LOSS_CENTS`.
+2. Timeout: the position reached `MAX_HOLD_TIME_SECONDS`.
+3. Convergence: Kalshi moved close to the stored Pinnacle target and the exit is profitable after fees.
+4. Break-even/profit-taking: a small qualifying profit exists after the minimum hold period.
+
+Stop-loss and timeout exits may sell only the quantity available at the visible bid. Missing liquidity is reported and retried; it is never counted as a completed exit.
+
+## Requirements
+
+- Python 3.13 or later is required by the supported Kalshi async SDK.
+- A Kalshi API key ID and RSA private key.
+- A Pinnodds API key with access to the configured SSE endpoint.
+- Network access to the selected Kalshi and Pinnodds endpoints.
+
+Install dependencies:
+
+```bash
+python --version  # must report Python 3.13+
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# macOS/Linux: source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Virtual environments are machine-specific. Recreate `.venv` after moving or
+copying the project; do not reuse one created under another Python installation.
+
+## Configuration
+
+Copy the example environment file and edit it:
+
+```bash
+# macOS/Linux
+cp .env.example .env
+
+# PowerShell
+Copy-Item .env.example .env
+```
+
+At minimum, configure:
+
+```env
+KALSHI_API_KEY_ID=your-key-id
+KALSHI_PRIVATE_KEY_PATH=./kalshi-private-key.pem
+PINNODDS_API_KEY=your-pinnodds-key
+DRY_RUN=true
+```
+
+Relative private-key, log, and daily P&L state paths are resolved from the project directory.
+
+Important settings:
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `DRY_RUN` | `true` | Logs and simulates order processing when true; sends real orders when false |
+| `SPORTS_TO_MONITOR` | `NFL,NBA,MLB,NHL` | Comma-separated sports requested from Pinnodds |
+| `MIN_EDGE_THRESHOLD` | `0.05` | Minimum fee-adjusted edge required for consideration |
+| `MAX_POSITION_SIZE` | `100` | Maximum contracts associated with one market |
+| `MAX_TOTAL_EXPOSURE` | `1000` | Maximum filled plus reserved buy exposure in dollars |
+| `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
+| `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |
+| `DAILY_PNL_STATE_FILE` | `./logs/daily_pnl_state.json` | Durable UTC-day P&L ledger used across restarts |
+| `MIN_DAILY_VOLUME` | `10000` | Minimum accepted Kalshi market volume |
+| `MIN_ORDERBOOK_DEPTH` | `50` | Minimum required depth for ordinary entries and exits |
+| `MAX_BID_ASK_SPREAD` | `0.05` | Maximum accepted spread in dollars |
+| `ORDERBOOK_STALENESS_SECONDS` | `2.0` | Maximum order-book age for normal trading |
+| `MARKET_STALENESS_BUFFER_SECONDS` | `300` | Do not enter shortly before a market closes |
+| `MAX_HOLD_TIME_SECONDS` | `60.0` | Force an exit attempt after this holding time |
+| `MAX_LOSS_CENTS` | `5` | Stop-loss movement per contract, in cents |
+| `SELECTIVE_EXECUTION` | `true` | Rank qualifying opportunities before execution |
+| `KILL_SWITCH_ENABLED` | `true` | Enable operational and loss safety checks |
+
+See `.env.example` and `config.py` for the complete list, validation rules, endpoint settings, rate limits, fee assumptions, and kill-switch thresholds.
+
+`DRY_RUN` is the live-trading switch. There is no separate `ENABLE_TRADING` setting in the current implementation.
+
+## Running
+
+Validate the configuration first:
+
+```bash
+python config.py
+```
+
+Start the bot:
+
+```bash
+python main.py
+```
+
+Keep `DRY_RUN=true` during initial testing. To enable real orders, explicitly set:
+
+```env
+DRY_RUN=false
+```
+
+Follow the log on PowerShell:
+
+```powershell
+Get-Content logs/bot.log -Wait
+```
+
+Or on macOS/Linux:
+
+```bash
+tail -f logs/bot.log
+```
+
+Startup initializes the Kalshi connection and market index before opening the Pinnodds feed. It also subscribes to order and fill updates, reconciles existing exchange state, restores exit monitoring, and starts the cache, statistics, selective-execution, and kill-switch tasks.
+
+## Testing
+
+Run the automated test suite:
+
+```bash
+python -m pytest
+```
+
+Useful focused checks include:
+
+```bash
+python scripts/test_connection.py
+python scripts/test_kalshi_websocket.py
+python scripts/test_market_index.py
+python scripts/test_matcher.py
+python scripts/test_sse_integration.py
+python scripts/test_integration.py
+python scripts/verify_implementation.py
+```
+
+Some scripts require valid credentials and make external API connections. Review a script before running it against a production account.
+
+## Safe shutdown
+
+Ctrl+C, SIGTERM, and kill-switch shutdown block new entries and discard unsent buys. Already-submitted orders are reconciled while the Kalshi stream and exit monitor remain active. Shutdown does not flush fresh buys.
+
+If positions or uncertain orders remain, the bot stays in exit-only mode until they are resolved. Stops and timeouts can sell partial visible bid liquidity; missing liquidity is reported and retried, not treated as a successful exit. Repeated `Shutdown incomplete` warnings require operator attention.
+
+Do not force-kill the process merely because shutdown is taking longer than expected. Force-killing stops fill tracking and exit management and can leave exchange exposure unmanaged. Confirm positions and open orders directly on Kalshi if manual intervention is necessary.
+
+`TradeExecutor.stop()`, `shutdown()`, and `emergency_stop()` return a risk report. Callers embedding the executor must keep the event loop, exchange stream, and exit monitor alive whenever `safe_to_disconnect` is false; `LatencyBot` implements this lifecycle.
+
+## Kill switches and circuit breakers
+
+The bot can stop admitting new positions when it detects conditions such as:
+
+- Excessive daily loss.
+- Repeated API failures.
+- Too many unmapped events.
+- A high stale-order-book rate.
+- Excessive mapping latency.
+- Pinnodds disconnection or stale messages.
+- Loss of position-exit management.
+- A disagreement between expected and reported fill direction.
+
+The market-mapping pipeline also has a circuit breaker. Repeated failures temporarily stop mapping calls, after which a limited half-open recovery is attempted.
+
+## Monitoring and diagnostics
+
+Runtime logs include:
+
+- Mapping confidence and matching tier.
+- Fee-adjusted edges and rejection reasons.
+- Order-book freshness and liquidity failures.
+- Queued orders, exchange acknowledgements, fills, and reconciliation.
+- Position exits and realized P&L.
+- Circuit-breaker and kill-switch transitions.
+- Periodic cache, matching, latency, queue, and exposure statistics.
+
+Final statistics are printed after a safe shutdown. Prometheus metrics support is included in the dependency set, while trade metrics are also recorded through the local metrics tracker.
+
+## Docker
+
+The included Compose configuration mounts the log directory and private key into the container:
+
+```bash
+docker compose up --build
+```
+
+Before starting it, create `.env` and place the private key at the path expected by `docker-compose.yml`. The supplied container uses the production endpoint values from your environment; Docker does not add a separate safety layer, so keep `DRY_RUN=true` until live execution is intentional.
+
+## Troubleshooting
+
+### Configuration validation fails
+
+Run `python config.py` and address every reported error. Check that `.env` is in the project root, the API keys are present, and `KALSHI_PRIVATE_KEY_PATH` points to a readable file.
+
+### No events are matched
+
+Not every Pinnodds event has a corresponding Kalshi market. If the unmapped rate is unexpectedly high, inspect the logs, confirm the configured sports, and review aliases in `src/matching/team_aliases.py`.
+
+### Order book is not ready or is stale
+
+The bot intentionally has no REST fallback entry path. It waits for a valid WebSocket snapshot and rejects entries when the local book is stale, resynchronizing, malformed, too shallow, or too wide.
+
+### Circuit breaker opens
+
+Inspect preceding errors for invalid feed messages, mapping failures, Kalshi connectivity problems, or an unhealthy market index. The breaker attempts recovery after its configured timeout.
+
+### Shutdown does not finish
+
+The process is retaining connectivity because positions, submitted orders, or unresolved fills remain. Read the `Shutdown incomplete` message, inspect the Kalshi account, and restore liquidity or intervene manually rather than assuming the exposure is gone.
+
+## Additional documentation
+
+- `GETTING_STARTED.md` — abbreviated setup walkthrough; some examples may lag the current implementation.
+- `SETUP_GUIDE.md` — detailed environment and credential setup.
+- `RUN_BOT_GUIDE.md` — operational examples and troubleshooting.
+- `KALSHI_COMPLIANCE.md` — exchange-specific considerations.
+- `src/matching/README.md` — detailed mapping-pipeline design.
+
+Documentation and example performance figures are not guarantees of profitability or future results.

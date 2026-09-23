@@ -173,7 +173,7 @@ SPORTS_TO_MONITOR=NFL,NBA  # Only NFL and NBA
 
 ```bash
 # 1. Activate virtual environment
-source venv/bin/activate  # or venv\Scripts\activate on Windows
+source .venv/bin/activate  # or .venv\Scripts\activate on Windows
 
 # 2. Test connections
 python scripts/test_connection.py

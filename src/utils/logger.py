@@ -6,6 +6,15 @@ from pathlib import Path
 from typing import Optional
 
 
+class _ConsoleSafeFormatter(logging.Formatter):
+    """Keep logging operational when a Windows console cannot encode Unicode."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        message = super().format(record)
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        return message.encode(encoding, errors="backslashreplace").decode(encoding)
+
+
 def get_logger(name: str, log_file: Optional[str] = None, level: str = "INFO") -> logging.Logger:
     """
     Get configured logger.
@@ -29,7 +38,7 @@ def get_logger(name: str, log_file: Optional[str] = None, level: str = "INFO") -
         console_handler.setLevel(logging.DEBUG)
         
         # Format with colors
-        console_format = logging.Formatter(
+        console_format = _ConsoleSafeFormatter(
             '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
             datefmt='%Y-%m-%d %H:%M:%S'
         )
@@ -41,7 +50,7 @@ def get_logger(name: str, log_file: Optional[str] = None, level: str = "INFO") -
             log_path = Path(log_file)
             log_path.parent.mkdir(parents=True, exist_ok=True)
             
-            file_handler = logging.FileHandler(log_file)
+            file_handler = logging.FileHandler(log_file, encoding="utf-8")
             file_handler.setLevel(logging.DEBUG)
             file_format = logging.Formatter(
                 '%(asctime)s - %(name)s - %(levelname)s - %(message)s'

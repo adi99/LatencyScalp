@@ -1,11 +1,24 @@
 """Position and risk management."""
 
 import asyncio
+import json
+import os
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
 from typing import Dict, List, Optional, Any
-from datetime import datetime
+from datetime import datetime, timezone
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class _PositionAccounting:
+    """Exact held cost in cents; never reconstruct it from a float average."""
+
+    cost_cents: Decimal
+    realized_pnl: Decimal = Decimal("0")
 
 
 class PositionManager:
@@ -15,7 +28,8 @@ class PositionManager:
         self,
         max_position_size: int,
         max_total_exposure: float,
-        max_correlated_exposure: float
+        max_correlated_exposure: float,
+        daily_pnl_state_path: Optional[str] = None,
     ):
         """
         Initialize position manager.
@@ -28,9 +42,16 @@ class PositionManager:
         self.max_position_size = max_position_size
         self.max_total_exposure = max_total_exposure
         self.max_correlated_exposure = max_correlated_exposure
+        self._daily_pnl_state_path = (
+            Path(daily_pnl_state_path).resolve()
+            if daily_pnl_state_path
+            else None
+        )
+        self._daily_pnl_day = self._utc_day()
         
         # Track positions
         self.positions: Dict[str, Dict] = {}
+        self._position_accounting: Dict[str, _PositionAccounting] = {}
 
         # Track queued/accepted orders before fills update positions. These
         # reservations prevent bursty signals from repeatedly sizing against
@@ -41,13 +62,91 @@ class PositionManager:
         self.trades: List[Dict] = []
         
         # Track daily P&L
-        self.daily_pnl = 0.0
+        self._daily_pnl = Decimal("0")
         self.daily_trades = 0
+        self._load_daily_pnl_state()
         
         # Thread-safe locks for atomic operations
         # Use per-ticker locks to allow concurrent updates to different positions
         self._position_locks: Dict[str, asyncio.Lock] = {}
         self._global_lock = asyncio.Lock()  # For operations affecting multiple positions
+
+    @property
+    def daily_pnl(self) -> float:
+        """Keep the public dollar amount numeric without accumulating float drift."""
+        self._rollover_daily_pnl_if_needed()
+        return float(self._daily_pnl)
+
+    @daily_pnl.setter
+    def daily_pnl(self, value: float) -> None:
+        self._daily_pnl = Decimal(str(value))
+
+    @staticmethod
+    def _utc_day() -> str:
+        """Return the accounting-day key used by the persisted loss limit."""
+        return datetime.now(timezone.utc).date().isoformat()
+
+    def _rollover_daily_pnl_if_needed(self) -> None:
+        """Reset realized P&L exactly once when the UTC trading day changes."""
+        current_day = self._utc_day()
+        if current_day == self._daily_pnl_day:
+            return
+        previous_state = (
+            self._daily_pnl_day,
+            self._daily_pnl,
+            self.daily_trades,
+        )
+        self._daily_pnl_day = current_day
+        self._daily_pnl = Decimal("0")
+        self.daily_trades = 0
+        try:
+            self._persist_daily_pnl_state()
+        except Exception:
+            (
+                self._daily_pnl_day,
+                self._daily_pnl,
+                self.daily_trades,
+            ) = previous_state
+            raise
+
+    def _load_daily_pnl_state(self) -> None:
+        """Restore today's realized P&L so a restart cannot reset the loss limit."""
+        path = self._daily_pnl_state_path
+        if path is None or not path.exists():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            day = payload.get("utc_day")
+            pnl = Decimal(str(payload.get("daily_pnl", "0")))
+            if day == self._daily_pnl_day and pnl.is_finite():
+                self._daily_pnl = pnl
+                self.daily_trades = int(payload.get("daily_trades", 0) or 0)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            logger.exception("Could not restore daily P&L state from %s", path)
+            raise RuntimeError(f"Cannot safely restore daily P&L state from {path}")
+
+    def _persist_daily_pnl_state(self) -> None:
+        """Atomically persist the loss-limit ledger after every realized change."""
+        path = self._daily_pnl_state_path
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = path.with_name(f"{path.name}.tmp")
+        payload = {
+            "utc_day": self._daily_pnl_day,
+            "daily_pnl": str(self._daily_pnl),
+            "daily_trades": self.daily_trades,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            temporary_path.write_text(
+                json.dumps(payload, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+            os.replace(temporary_path, path)
+        except OSError:
+            logger.exception("Could not persist daily P&L state to %s", path)
+            raise
     
     def _get_position_lock(self, ticker: str) -> asyncio.Lock:
         """Get or create lock for a specific ticker."""
@@ -56,9 +155,9 @@ class PositionManager:
         return self._position_locks[ticker]
 
     @staticmethod
-    def _exposure(size: int, price: int) -> float:
+    def _exposure(size: int, price: float) -> float:
         """Return dollar exposure for contracts priced in cents."""
-        return (price * size) / 100
+        return float(Decimal(str(price)) * size / 100)
 
     @staticmethod
     def _correlation_key(ticker: str) -> str:
@@ -80,23 +179,29 @@ class PositionManager:
         return f"{ticker}:{side}"
 
     def _filled_exposure_unlocked(self) -> float:
+        return float(self._filled_cost_cents_unlocked() / 100)
+
+    def _filled_cost_cents_unlocked(self) -> Decimal:
         return sum(
-            self._exposure(pos['size'], pos['entry_price'])
-            for pos in self.positions.values()
+            (basis.cost_cents for basis in self._position_accounting.values()),
+            Decimal("0"),
         )
 
-    def _pending_buy_exposure_unlocked(self) -> float:
-        return sum(
-            order.get('exposure', 0.0)
+    def _pending_buy_cost_cents_unlocked(self) -> Decimal:
+        return sum((
+            Decimal(str(order['price'])) * order['size']
             for order in self.pending_orders.values()
             if order.get('action') == "buy"
-        )
+        ), Decimal("0"))
+
+    def _pending_buy_exposure_unlocked(self) -> float:
+        return float(self._pending_buy_cost_cents_unlocked() / 100)
 
     def _total_exposure_unlocked(self, include_pending: bool = True) -> float:
-        total = self._filled_exposure_unlocked()
+        total = self._filled_cost_cents_unlocked()
         if include_pending:
-            total += self._pending_buy_exposure_unlocked()
-        return total
+            total += self._pending_buy_cost_cents_unlocked()
+        return float(total / 100)
 
     def _ticker_size_unlocked(self, ticker: str, include_pending: bool = True) -> int:
         size = sum(
@@ -117,10 +222,10 @@ class PositionManager:
         correlation_key: str,
         include_pending: bool = True
     ) -> float:
-        total = 0.0
-        for pos in self.positions.values():
+        total = Decimal("0")
+        for key, pos in self.positions.items():
             if self._correlation_key(pos.get('ticker')) == correlation_key:
-                total += self._exposure(pos['size'], pos['entry_price'])
+                total += self._position_accounting[key].cost_cents
 
         if include_pending:
             for order in self.pending_orders.values():
@@ -128,9 +233,9 @@ class PositionManager:
                     order.get('action') == "buy" and
                     order.get('correlation_key') == correlation_key
                 ):
-                    total += order.get('exposure', 0.0)
+                    total += Decimal(str(order['price'])) * order['size']
 
-        return total
+        return float(total / 100)
 
     def _calculate_position_size_unlocked(
         self,
@@ -161,8 +266,12 @@ class PositionManager:
         if available_capital <= 0:
             return 0
 
-        odds_ratio = (100 - price) / price
-        kelly = (edge * odds_ratio) * kelly_fraction
+        price_probability = price / 100.0
+        # For a binary contract costing p with fair probability q, the Kelly
+        # fraction of bankroll spent on premium is (q - p) / (1 - p).
+        # ``edge`` must therefore be the raw probability difference q - p,
+        # not a fee-adjusted return or odds ratio.
+        kelly = (edge / (1.0 - price_probability)) * kelly_fraction
         cost_per_contract = price / 100
         kelly_contracts = int((kelly * available_capital) / cost_per_contract)
 
@@ -334,7 +443,7 @@ class PositionManager:
         ticker: str,
         side: str,
         size: int,
-        price: int,
+        price: float,
         edge: float,
         pinnacle_target_price: Optional[int] = None,
         client_order_id: Optional[str] = None
@@ -353,12 +462,14 @@ class PositionManager:
         """
         async with self._global_lock:
             position_key = self._position_key(ticker, side)
+            fill_cost = Decimal(str(price)) * size
             if position_key not in self.positions:
+                self._position_accounting[position_key] = _PositionAccounting(fill_cost)
                 self.positions[position_key] = {
                     'ticker': ticker,
                     'side': side,
                     'size': size,
-                    'entry_price': price,
+                    'entry_price': float(price),
                     'entry_edge': edge,
                     'entry_time': datetime.now(),
                     'realized_pnl': 0.0,
@@ -369,12 +480,13 @@ class PositionManager:
                 # Update existing position (ATOMIC)
                 pos = self.positions[position_key]
                 
-                # Average entry price
+                # Add actual fill cost, not the rounded/display average of prior fills.
+                basis = self._position_accounting[position_key]
+                basis.cost_cents += fill_cost
                 total_size = pos['size'] + size
-                avg_price = ((pos['entry_price'] * pos['size']) + (price * size)) / total_size
                 
                 pos['size'] = total_size
-                pos['entry_price'] = int(avg_price)
+                pos['entry_price'] = float(basis.cost_cents / total_size)
                 
                 # Update target price if provided
                 if pinnacle_target_price is not None:
@@ -385,7 +497,7 @@ class PositionManager:
     async def close_position(
         self,
         ticker: str,
-        exit_price: int,
+        exit_price: float,
         size: Optional[int] = None,
         side: Optional[str] = None
     ) -> float:
@@ -422,7 +534,7 @@ class PositionManager:
                 return 0.0
             
             pos = self.positions[position_key]
-            requested_close_size = size if size else pos['size']
+            requested_close_size = size if size is not None else pos['size']
             if requested_close_size <= 0:
                 return 0.0
 
@@ -433,28 +545,46 @@ class PositionManager:
                     f"for {ticker} {pos.get('side')}; capping to held size"
                 )
             
-            # Calculate P&L
-            entry_cost = (pos['entry_price'] * close_size) / 100
-            exit_value = (exit_price * close_size) / 100
-            pnl = exit_value - entry_cost
+            # Allocate average cost proportionally. The final exit consumes the
+            # entire remaining basis, including any Decimal division residual.
+            basis = self._position_accounting[position_key]
+            entry_cost_cents = (
+                basis.cost_cents if close_size == pos['size']
+                else basis.cost_cents * close_size / pos['size']
+            )
+            pnl = (Decimal(str(exit_price)) * close_size - entry_cost_cents) / 100
             
+            # Commit the loss-limit ledger before changing the local position.
+            # If persistence fails, leave the position untouched so a replay can
+            # safely retry the entire fill without realizing the P&L twice.
+            self._rollover_daily_pnl_if_needed()
+            previous_daily_pnl = self._daily_pnl
+            self._daily_pnl += pnl
+            try:
+                self._persist_daily_pnl_state()
+            except Exception:
+                self._daily_pnl = previous_daily_pnl
+                raise
+
             # Update position (ATOMIC)
             pos['size'] -= close_size
-            pos['realized_pnl'] += pnl
+            basis.cost_cents -= entry_cost_cents
+            basis.realized_pnl += pnl
+            pos['realized_pnl'] = float(basis.realized_pnl)
+            if pos['size'] > 0:
+                pos['entry_price'] = float(basis.cost_cents / pos['size'])
             
             # Remove if fully closed
             if pos['size'] <= 0:
                 del self.positions[position_key]
+                del self._position_accounting[position_key]
                 # Clean up lock (optional - prevents memory leak)
                 if position_key in self._position_locks:
                     del self._position_locks[position_key]
             
-            # Update daily P&L
-            self.daily_pnl += pnl
-            
             logger.info(f"Position closed: {ticker} {close_size} contracts, P&L: ${pnl:.2f}")
             
-            return pnl
+            return float(pnl)
     
     async def deduct_fees_from_daily_pnl(self, fees: float):
         """
@@ -467,7 +597,14 @@ class PositionManager:
             fees: Fee amount in dollars to deduct
         """
         async with self._global_lock:
-            self.daily_pnl -= fees
+            self._rollover_daily_pnl_if_needed()
+            previous_daily_pnl = self._daily_pnl
+            self._daily_pnl -= Decimal(str(fees))
+            try:
+                self._persist_daily_pnl_state()
+            except Exception:
+                self._daily_pnl = previous_daily_pnl
+                raise
             logger.debug(f"Deducted ${fees:.2f} fees from daily P&L, new daily P&L: ${self.daily_pnl:.2f}")
     
     async def get_total_exposure(self, include_pending: bool = True) -> float:
@@ -488,25 +625,42 @@ class PositionManager:
         async with self._global_lock:
             return self._total_exposure_unlocked(include_pending=include_pending)
     
-    async def get_position(self, ticker: str, side: Optional[str] = None) -> Optional[Dict]:
-        """Get position for a ticker (thread-safe read)."""
+    def _position_snapshot_unlocked(self, key: str, include_cost_basis: bool) -> Dict:
+        snapshot = self.positions[key].copy()
+        if include_cost_basis:
+            basis = self._position_accounting[key]
+            # Opt-in decimal strings allow lossless JSON round trips without
+            # changing the legacy snapshot shape or leaking Decimal objects.
+            snapshot['total_cost_cents'] = str(basis.cost_cents)
+            snapshot['realized_pnl_exact'] = str(basis.realized_pnl)
+        return snapshot
+
+    async def get_position(
+        self, ticker: str, side: Optional[str] = None, *, include_cost_basis: bool = False
+    ) -> Optional[Dict]:
+        """Read a position; opt into lossless cost fields for persistence."""
         async with self._global_lock:
             if side:
-                position = self.positions.get(self._position_key(ticker, side))
-                return position.copy() if position else None
+                key = self._position_key(ticker, side)
+                if key not in self.positions:
+                    return None
+                return self._position_snapshot_unlocked(key, include_cost_basis)
 
             matches = [
-                position for position in self.positions.values()
+                key for key, position in self.positions.items()
                 if position.get('ticker') == ticker
             ]
             if len(matches) == 1:
-                return matches[0].copy()
+                return self._position_snapshot_unlocked(matches[0], include_cost_basis)
             return None
     
-    async def get_all_positions(self) -> List[Dict]:
-        """Get all open positions (thread-safe snapshot)."""
+    async def get_all_positions(self, *, include_cost_basis: bool = False) -> List[Dict]:
+        """Get snapshots, optionally with lossless JSON-safe cost fields."""
         async with self._global_lock:
-            return [pos.copy() for pos in self.positions.values()]
+            return [
+                self._position_snapshot_unlocked(key, include_cost_basis)
+                for key in self.positions
+            ]
 
     async def replace_positions(self, positions: List[Dict[str, Any]]) -> None:
         """
@@ -514,10 +668,12 @@ class PositionManager:
 
         Used during restart reconciliation. Pending orders are cleared because
         they must be rebuilt from live order state/fills, not stale memory.
+        Prefer total_cost_cents (decimal string) or market_exposure_dollars
+        when available; legacy entry_price remains a fractional-cent float.
         """
         async with self._global_lock:
-            self.positions = {}
-            self.pending_orders.clear()
+            replacements = {}
+            accounting = {}
 
             for position in positions:
                 ticker = position.get('ticker')
@@ -527,18 +683,34 @@ class PositionManager:
 
                 side = position.get('side', 'yes')
                 position_key = self._position_key(ticker, side)
-                self.positions[position_key] = {
+                if position.get('total_cost_cents') is not None:
+                    cost_cents = Decimal(str(position['total_cost_cents']))
+                elif position.get('market_exposure_dollars') is not None:
+                    cost_cents = Decimal(str(position['market_exposure_dollars'])) * 100
+                else:
+                    cost_cents = Decimal(str(position.get('entry_price') or 0)) * size
+                realized_pnl = Decimal(str(
+                    position.get('realized_pnl_exact', position.get('realized_pnl')) or 0
+                ))
+                if not cost_cents.is_finite() or cost_cents < 0 or not realized_pnl.is_finite():
+                    raise ValueError(f"Invalid position cost/P&L for {ticker} {side}")
+                accounting[position_key] = _PositionAccounting(cost_cents, realized_pnl)
+                replacements[position_key] = {
                     'ticker': ticker,
                     'side': side,
                     'size': size,
-                    'entry_price': int(position.get('entry_price') or 0),
+                    # Recovered dollar exposure can imply fractional-cent cost.
+                    'entry_price': float(cost_cents / size),
                     'entry_edge': float(position.get('entry_edge') or 0.0),
                     'entry_time': position.get('entry_time') or datetime.now(),
-                    'realized_pnl': float(position.get('realized_pnl') or 0.0),
+                    'realized_pnl': float(realized_pnl),
                     'pinnacle_target_price': position.get('pinnacle_target_price'),
                     'client_order_id': position.get('client_order_id')
                 }
 
+            self.positions = replacements
+            self._position_accounting = accounting
+            self.pending_orders.clear()
             self._position_locks = {
                 position_key: asyncio.Lock()
                 for position_key in self.positions
@@ -595,6 +767,7 @@ class PositionManager:
     ):
         """Record a trade for analysis (thread-safe)."""
         async with self._global_lock:
+            self._rollover_daily_pnl_if_needed()
             trade = {
                 'timestamp': datetime.now(),
                 'ticker': ticker,
@@ -608,6 +781,12 @@ class PositionManager:
             
             self.trades.append(trade)
             self.daily_trades += 1
+            try:
+                self._persist_daily_pnl_state()
+            except Exception:
+                self.trades.pop()
+                self.daily_trades -= 1
+                raise
     
     async def get_statistics(self) -> Dict:
         """Get trading statistics (thread-safe)."""

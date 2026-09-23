@@ -176,8 +176,8 @@ class TestReconciledPositionHoldTimer:
             f"Position age should be ~7200 seconds, got {age_seconds:.0f} seconds"
     
     @pytest.mark.asyncio
-    async def test_reconciled_position_without_timestamp_uses_current_time(self):
-        """Test fallback to current time when exchange doesn't provide timestamp."""
+    async def test_reconciled_position_without_timestamp_is_immediately_aged(self):
+        """A restart must not grant an unknown-age position a fresh hold window."""
         
         # Mock Kalshi client
         mock_client = AsyncMock()
@@ -211,20 +211,43 @@ class TestReconciledPositionHoldTimer:
         )
         
         # Reconcile
-        before_reconcile = datetime.now()
         await executor.reconcile_state()
-        after_reconcile = datetime.now()
         
         # Get the reconciled position
         position = await position_manager.get_position('TEST-MARKET-2', side='yes')
         
         assert position is not None, "Position should be reconciled"
         
-        # Check that entry_time is recent (fallback to current time)
         entry_time = position['entry_time']
-        
-        assert before_reconcile <= entry_time <= after_reconcile, \
-            "Position entry_time should be current time when no exchange timestamp available"
+        assert entry_time == datetime.fromtimestamp(0)
+
+    @pytest.mark.asyncio
+    async def test_reconciled_position_recognizes_last_updated_ts(self):
+        """Use Kalshi's update timestamp as a conservative latest-entry bound."""
+        mock_client = AsyncMock()
+        mock_client.on_fill = MagicMock()
+        mock_client.on_order_update = MagicMock()
+        last_updated = time.time() - 3600
+        mock_client.get_positions = AsyncMock(return_value={
+            'positions': [{
+                'ticker': 'TEST-MARKET-3',
+                'yes_position': 2,
+                'no_position': 0,
+                'entry_price': 0.40,
+                'last_updated_ts': last_updated,
+            }]
+        })
+        mock_client.get_orders = AsyncMock(return_value={'orders': []})
+        mock_client.get_fills = AsyncMock(return_value={'fills': []})
+        mock_client.get_balance = AsyncMock(return_value={'balance': 10000})
+        position_manager = PositionManager(100, 1000, 500)
+        executor = TradeExecutor(mock_client, position_manager, dry_run=False)
+
+        await executor.reconcile_state()
+
+        position = await position_manager.get_position('TEST-MARKET-3', side='yes')
+        assert position is not None
+        assert position['entry_time'].timestamp() == pytest.approx(last_updated)
 
 
 class TestDailyPnlNetOfFees:

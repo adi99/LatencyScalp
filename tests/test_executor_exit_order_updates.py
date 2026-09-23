@@ -83,6 +83,7 @@ async def test_canceled_exit_order_clears_pending_exit_monitor_block():
             "order_id": "exchange-order-1",
             "ticker": "TEST-MARKET",
             "status": "canceled",
+            "fill_count_fp": "0.00",
         },
     })
     await asyncio.sleep(0)
@@ -94,7 +95,7 @@ async def test_canceled_exit_order_clears_pending_exit_monitor_block():
 
 
 @pytest.mark.asyncio
-async def test_partially_filled_expired_exit_order_keeps_metadata_but_resumes_monitoring():
+async def test_partially_filled_expired_exit_resumes_only_after_reported_fills_are_applied():
     executor = _executor_with_exit_metadata(filled_size=4)
 
     executor._handle_order_update({
@@ -104,6 +105,7 @@ async def test_partially_filled_expired_exit_order_keeps_metadata_but_resumes_mo
             "order_id": "exchange-order-1",
             "ticker": "TEST-MARKET",
             "status": "expired",
+            "fill_count_fp": "4.00",
         },
     })
     await asyncio.sleep(0)
@@ -111,4 +113,4 @@ async def test_partially_filled_expired_exit_order_keeps_metadata_but_resumes_mo
     assert executor.exit_monitor.cleared == [("TEST-MARKET", "exit-1")]
     assert executor.exit_monitor.pending_exit_orders == {}
     assert executor.position_manager.released == [("exit-1", None)]
-    assert "exit-1" in executor.trade_metadata
+    assert "exit-1" not in executor.trade_metadata

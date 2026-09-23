@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -22,6 +23,10 @@ class PinnoddsSSEClient:
 
     SOCCER_SPORT_ID = 1
     MONEYLINE_MARKETS = {"moneyline", "money_line", "ml"}
+    GAME_IDENTITY_FIELDS = (
+        "game_number", "gameNumber", "game", "matchup_number",
+        "description", "event_description", "name", "title",
+    )
 
     def __init__(
         self,
@@ -74,6 +79,7 @@ class PinnoddsSSEClient:
         self.filtered_sport_count = 0
         self.incomplete_drop_count = 0
         self.unsupported_market_count = 0
+        self.unsupported_period_count = 0
         self._message_sequence = 0
         self._latest_event_sequence: Dict[str, int] = {}
         self._event_locks: Dict[str, asyncio.Lock] = {}
@@ -237,7 +243,13 @@ class PinnoddsSSEClient:
         """Convert documented Pinnodds payloads into the normalizer's input shape."""
         full_event = self._event_object_to_pipeline_message(data)
         if full_event is not None:
+            self._replace_event_book(full_event)
             return [full_event]
+
+        # An invalid/unsupported full event must not fall through into the
+        # side-specific drop adapter, even if it also contains drop fields.
+        if "periods" in data:
+            return []
 
         drop_event = self._drop_to_pipeline_message(data)
         if drop_event is not None:
@@ -251,7 +263,9 @@ class PinnoddsSSEClient:
         if not isinstance(periods, dict):
             return None
 
-        period = periods.get("num_0") or periods.get("0")
+        # Both spellings identify full game. An explicitly malformed num_0
+        # must not be rescued by a conflicting alias or side-specific drop.
+        period = periods.get("num_0") if "num_0" in periods else periods.get("0")
         if not isinstance(period, dict):
             return None
 
@@ -282,6 +296,7 @@ class PinnoddsSSEClient:
             return None
 
         return {
+            **self._game_identity(data),
             "id": str(event_id),
             "event_id": str(event_id),
             "sport_id": sport_id,
@@ -297,6 +312,13 @@ class PinnoddsSSEClient:
 
     def _drop_to_pipeline_message(self, drop: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Accumulate documented drop alerts until a coherent moneyline book exists."""
+        # Legacy drop payloads omit period; only omission defaults to full game.
+        # Explicit null, booleans, fractional values and unknown tokens are not
+        # full-game prices. Gate before NVP synthesis or any per-event mutation.
+        if not self._is_full_game_drop(drop):
+            self.unsupported_period_count += 1
+            return None
+
         event_id = self._first_present(drop, "event_id", "id")
         sport_id = self._coerce_int(drop.get("sport_id"))
         if event_id is None or sport_id is None:
@@ -328,11 +350,23 @@ class PinnoddsSSEClient:
             side=side,
         )
         if nvp_message is not None:
+            self._replace_event_book(nvp_message)
             return nvp_message
 
         now = time.time()
         key = str(event_id)
         self._event_state_seen_at[key] = now
+        previous = self._event_books.get(key)
+        if previous is not None and (
+            previous.get("source") == "pinnodds_sse_event"
+            or "pinnodds_nvp_side" in previous
+            or self._raw_identity_changed(previous, drop, sport_id)
+        ):
+            # Raw drops must rebuild their own coherent book, not blend with
+            # a complete snapshot (especially synthetic no-vig NVP prices).
+            # Replacing even on an incomplete drop prevents stale fallback.
+            # Reused event IDs must also rebuild after a start/game change.
+            self._event_books.pop(key)
         book = self._event_books.setdefault(
             key,
             {
@@ -343,6 +377,7 @@ class PinnoddsSSEClient:
 
         book.update(
             {
+                **self._game_identity(drop),
                 "id": key,
                 "event_id": key,
                 "sport_id": sport_id,
@@ -352,10 +387,10 @@ class PinnoddsSSEClient:
                     self._first_present(drop, "starts", "start_ts", "start_time")
                 )
                 or book.get("starts"),
-                "period": self._coerce_int(drop.get("period"), default=0),
+                "period": 0,
                 "liveStatus": 1 if drop.get("is_live") is True else 0,
                 "source": "pinnodds_sse_drop",
-                "pinnodds_drop": drop,
+                "pinnodds_drop": deepcopy(drop),
                 "updated_at": now,
             }
         )
@@ -369,24 +404,24 @@ class PinnoddsSSEClient:
             self.incomplete_drop_count += 1
             return None
 
-        return {
-            "id": book["id"],
-            "event_id": book["event_id"],
-            "sport_id": book["sport_id"],
-            "home": book["home"],
-            "away": book["away"],
-            "starts": book["starts"],
-            "period": book.get("period", 0),
-            "liveStatus": book.get("liveStatus", 0),
-            "moneyline": dict(book["moneyline"]),
-            "source": book["source"],
-            "pinnodds_drop": book.get("pinnodds_drop"),
-        }
+        return self._book_to_pipeline_message(book)
 
-    @staticmethod
-    def _book_to_pipeline_message(book: dict[str, Any]) -> Dict[str, Any]:
-        """Convert an accumulated drop book into a pipeline-ready event payload."""
-        return {
+    def _replace_event_book(self, message: Dict[str, Any]) -> None:
+        """Store an atomic snapshot in the same bounded cache as raw drops."""
+        now = time.time()
+        key = str(message["event_id"])
+        book = deepcopy(message)
+        book["outcome_updated_at"] = {side: now for side in book["moneyline"]}
+        book["updated_at"] = now
+        self._event_books[key] = book
+        self._event_state_seen_at[key] = now
+        self._cleanup_event_state(now)
+
+    @classmethod
+    def _book_to_pipeline_message(cls, book: dict[str, Any]) -> Dict[str, Any]:
+        """Return a detached pipeline payload, retaining format-specific metadata."""
+        message = {
+            **cls._game_identity(book),
             "id": book["id"],
             "event_id": book["event_id"],
             "sport_id": book["sport_id"],
@@ -397,8 +432,11 @@ class PinnoddsSSEClient:
             "liveStatus": book.get("liveStatus", 0),
             "moneyline": dict(book["moneyline"]),
             "source": book["source"],
-            "pinnodds_drop": book.get("pinnodds_drop"),
         }
+        for field in ("pinnodds_drop", "pinnodds_nvp_side", "pinnodds_event_type"):
+            if field in book:
+                message[field] = deepcopy(book[field])
+        return message
 
     def get_latest_pipeline_event(
         self,
@@ -413,7 +451,12 @@ class PinnoddsSSEClient:
         without replaying the full odds callback hot path.
         """
         book = self._event_books.get(str(event_id))
-        if not book or not self._book_ready(book):
+        if not book:
+            return None
+
+        now = time.time()
+        self._purge_old_book_prices(book, now)
+        if not self._book_ready(book):
             return None
 
         updated_at = book.get("outcome_updated_at") or {}
@@ -425,9 +468,11 @@ class PinnoddsSSEClient:
         if any(ts is None for ts in side_timestamps):
             return None
 
-        now = time.time()
-        newest = max(side_timestamps)
-        if now - newest > max_age_seconds:
+        # Every price entering de-vigging must satisfy the caller's freshness
+        # budget. Checking only the latest side lets an older cached opponent
+        # manufacture an apparent edge.
+        oldest = min(side_timestamps)
+        if now - oldest > max_age_seconds:
             return None
 
         return self._book_to_pipeline_message(book)
@@ -448,6 +493,8 @@ class PinnoddsSSEClient:
         opposing fair probability is the complement. Soccer is three-way, so a
         single ``nvp`` does not define the other two outcomes safely.
         """
+        if not self._is_full_game_drop(drop):
+            return None
         if sport_id == self.SOCCER_SPORT_ID or side == "draw":
             return None
 
@@ -479,20 +526,21 @@ class PinnoddsSSEClient:
             return None
 
         return {
+            **self._game_identity(drop),
             "id": event_id,
             "event_id": event_id,
             "sport_id": sport_id,
             "home": str(home),
             "away": str(away),
             "starts": starts,
-            "period": self._coerce_int(drop.get("period"), default=0),
+            "period": 0,
             "liveStatus": 1 if drop.get("is_live") is True else 0,
             "moneyline": {
                 "home": self._decimal_to_american(home_decimal),
                 "away": self._decimal_to_american(away_decimal),
             },
             "source": "pinnodds_sse_drop",
-            "pinnodds_drop": drop,
+            "pinnodds_drop": deepcopy(drop),
             "pinnodds_nvp_side": side,
         }
 
@@ -756,6 +804,36 @@ class PinnoddsSSEClient:
             self.session = None
 
     @staticmethod
+    def _is_full_game_drop(drop: Dict[str, Any]) -> bool:
+        period = drop.get("period", 0)
+        return (type(period) is int and period == 0) or (
+            isinstance(period, str) and period.strip() == "0"
+        )
+
+    @classmethod
+    def _game_identity(cls, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep the normalizer's explicit and descriptive doubleheader aliases."""
+        return {
+            field: deepcopy(data[field])
+            for field in cls.GAME_IDENTITY_FIELDS if field in data
+        }
+
+    @classmethod
+    def _raw_identity_changed(
+        cls, book: Dict[str, Any], drop: Dict[str, Any], sport_id: int,
+    ) -> bool:
+        # Fail closed on added, removed or changed game metadata, including
+        # alias switches. Never inherit an old higher-priority game alias.
+        if cls._game_identity(book) != cls._game_identity(drop):
+            return True
+        starts = cls._format_starts(cls._first_present(drop, "starts", "start_ts", "start_time"))
+        return (
+            sport_id != book.get("sport_id")
+            or (starts is not None and starts != book.get("starts"))
+            or any(drop.get(side) and drop[side] != book.get(side) for side in ("home", "away"))
+        )
+
+    @staticmethod
     def _first_present(data: Dict[str, Any], *keys: str) -> Any:
         for key in keys:
             value = data.get(key)
@@ -875,6 +953,7 @@ class PinnoddsSSEClient:
             "filtered_sports": self.filtered_sport_count,
             "incomplete_drops": self.incomplete_drop_count,
             "unsupported_markets": self.unsupported_market_count,
+            "unsupported_periods": self.unsupported_period_count,
             "last_message_at": self.last_message_at,
             "last_odds_message_at": self.last_odds_message_at,
             "drop_rate": round(drop_rate, 2),

@@ -45,7 +45,8 @@ class TradeExecutor:
         use_batch: bool = False,
         metrics_file: str = "logs/metrics.json",
         max_queue_size: int = 1000,
-        max_concurrent_orders: Optional[int] = None
+        max_concurrent_orders: Optional[int] = None,
+        ledger=None,
     ):
         """
         Initialize trade executor.
@@ -68,6 +69,7 @@ class TradeExecutor:
             if max_concurrent_orders is not None
             else self._config_value("MAX_CONCURRENT_ORDERS", 10)
         )
+        self.ledger = ledger
         
         # Metrics tracking
         self.metrics_tracker = MetricsTracker(metrics_file=metrics_file)
@@ -156,7 +158,27 @@ class TradeExecutor:
             logger.warning("Trade executor already running")
             return
 
+        if getattr(self, 'ledger', None):
+            await self.ledger.initialize()
+            restored = await self.ledger.load_runtime_state()
+            await self.position_manager.restore_durable_state(restored)
+            self.processed_fill_ids = set(restored.get('processed_fill_ids', set()))
+            for order in restored.get('orders', []):
+                client_order_id = order.get('client_order_id')
+                if not client_order_id:
+                    continue
+                self._store_order_metadata(client_order_id, order)
+                if order.get('order_id'):
+                    self.order_metadata_by_order_id[str(order['order_id'])] = self.trade_metadata[client_order_id]
+            now = time.time()
+            for reservation in restored.get('reservations', []):
+                client_order_id = reservation.get('client_order_id')
+                if client_order_id:
+                    self.pending_client_order_ids[client_order_id] = (now, 0)
+
         await self.reconcile_state()
+        if getattr(self, 'ledger', None):
+            await self._drain_ledger_outbox()
 
         self.running = True
         self.order_worker_task = asyncio.create_task(self._order_worker_loop())
@@ -598,6 +620,56 @@ class TradeExecutor:
             else []
         )
 
+        if getattr(self, 'ledger', None):
+            # Complete fills that reached Kalshi but crashed before the local SQL
+            # commit. Replay against the ledger-restored state *before* adopting
+            # the exchange position snapshot, otherwise the fill would be
+            # applied twice locally.
+            def fill_timestamp(raw):
+                payload = self._message_payload(raw) if isinstance(raw, dict) else {}
+                return payload.get('ts_ms') or payload.get('ts') or payload.get('created_time') or 0
+
+            for raw_fill in sorted(
+                (raw for raw in raw_fills if isinstance(raw, dict)), key=fill_timestamp
+            ):
+                payload = self._message_payload(raw_fill)
+                fill_key = self._extract_fill_key(payload)
+                if fill_key in self.processed_fill_ids:
+                    continue
+                fill_metadata = self._find_fill_metadata(payload)
+                if fill_metadata:
+                    await self._apply_fill_update(raw_fill, fill_metadata)
+
+            local_positions = await self.position_manager.get_all_positions(
+                include_cost_basis=True
+            )
+            local_by_key = {
+                (row['ticker'], row['side']): int(row['size'])
+                for row in local_positions
+            }
+            exchange_by_key = {
+                (row['ticker'], row['side']): int(row['size'])
+                for row in normalized_positions
+            }
+            if local_by_key != exchange_by_key:
+                discrepancies = [{
+                    'kind': 'position_quantity_mismatch',
+                    'entity_key': f"{ticker}:{side}",
+                    'ledger_size': local_by_key.get((ticker, side), 0),
+                    'exchange_size': exchange_by_key.get((ticker, side), 0),
+                } for ticker, side in sorted(set(local_by_key) | set(exchange_by_key))
+                if local_by_key.get((ticker, side), 0) != exchange_by_key.get((ticker, side), 0)]
+                summary = {
+                    'timestamp': datetime.now(), 'status': 'discrepancy',
+                    'positions': len(normalized_positions), 'open_orders': len(reconciled_orders),
+                    'recent_fills': len(raw_fills), 'dry_run': False,
+                }
+                await self.ledger.record_reconciliation(summary, discrepancies)
+                raise RuntimeError(
+                    "Ledger/exchange position mismatch remains after recent-fill replay; "
+                    "startup stopped before trading"
+                )
+
         self.account_balance = balance_response if isinstance(balance_response, dict) else None
 
         if hasattr(self.position_manager, "replace_positions"):
@@ -643,7 +715,12 @@ class TradeExecutor:
             if order_id:
                 self.order_metadata_by_order_id[order_id] = self.trade_metadata[client_order_id]
 
-        seeded_fills = self._seed_recent_fill_idempotency(raw_fills)
+        # With a ledger, only committed fills are duplicates. Merely appearing
+        # in a recent-fills response does not prove local effects committed.
+        seeded_fills = (
+            0 if getattr(self, 'ledger', None)
+            else self._seed_recent_fill_idempotency(raw_fills)
+        )
         self.last_reconciliation = {
             'timestamp': datetime.now(),
             'positions': len(normalized_positions),
@@ -652,6 +729,12 @@ class TradeExecutor:
             'balance': self.account_balance,
             'dry_run': False,
         }
+        if getattr(self, 'ledger', None):
+            await self.ledger.sync_runtime_state(
+                await self.position_manager.export_durable_state(),
+                [self.trade_metadata[order['client_order_id']] for order in reconciled_orders],
+            )
+            await self.ledger.record_reconciliation(self.last_reconciliation)
 
         logger.info(
             "Startup reconciliation complete: "
@@ -708,13 +791,19 @@ class TradeExecutor:
         Returns:
             client_order_id if queued successfully, None if duplicate or queue full
         """
-        if getattr(self, '_stopped', False) or (action == 'buy' and getattr(self, '_entries_blocked', False)):
-            logger.warning("Order rejected during shutdown: %s %s", action, ticker)
-            return None
-
-        # Generate UUID4 client_order_id if not provided
+        # Generate UUID4 client_order_id if not provided. It also serves as the
+        # stable strategy-decision ID for accepted and rejected attempts.
         if client_order_id is None:
             client_order_id = str(uuid.uuid4())
+
+        if getattr(self, '_stopped', False) or (action == 'buy' and getattr(self, '_entries_blocked', False)):
+            logger.warning("Order rejected during shutdown: %s %s", action, ticker)
+            if getattr(self, 'ledger', None):
+                await self.ledger.record_decision(
+                    f"{client_order_id}:shutdown-rejected", "rejected", "shutdown_barrier",
+                    {"ticker": ticker, "side": side, "action": action, "price": price, "size": size},
+                )
+            return None
 
         expired_existing_order = False
 
@@ -724,6 +813,10 @@ class TradeExecutor:
                 tracked = self.trade_metadata.get(client_order_id, {})
                 if tracked.get('terminal_status') and not tracked.get('terminal_reconciled'):
                     logger.warning("Cannot reuse unreconciled terminal order ID %s", client_order_id)
+                    if getattr(self, 'ledger', None):
+                        await self.ledger.record_decision(
+                            f"{client_order_id}:terminal-rejected", "rejected", "unreconciled_terminal_order", tracked
+                        )
                     return None
                 timestamp, retry_count = self.pending_client_order_ids[client_order_id]
                 age_seconds = time.time() - timestamp
@@ -735,6 +828,10 @@ class TradeExecutor:
                         f"(age: {age_seconds:.1f}s, retries: {retry_count}). "
                         f"Skipping order to prevent duplicate fill."
                     )
+                    if getattr(self, 'ledger', None):
+                        await self.ledger.record_decision(
+                            f"{client_order_id}:duplicate-rejected", "rejected", "duplicate_client_order_id", tracked
+                        )
                     return None
                 else:
                     # Order expired, allow retry with same ID
@@ -774,6 +871,13 @@ class TradeExecutor:
                 f"Risk limits rejected order: {ticker} {side} {action} "
                 f"{size}@{price} (client_order_id: {client_order_id})"
             )
+            if getattr(self, 'ledger', None):
+                await self.ledger.record_decision(
+                    f"{client_order_id}:risk-rejected", "rejected", "risk_limits", {
+                        "ticker": ticker, "side": side, "action": action,
+                        "requested_size": size, "price": price, "edge": edge,
+                    }
+                )
             return None
 
         if approved_size < size:
@@ -811,10 +915,22 @@ class TradeExecutor:
                     'fees_paid': 0.0
                 }
             )
+            if getattr(self, 'ledger', None):
+                await self.ledger.sync_runtime_state(
+                    await self.position_manager.export_durable_state(),
+                    [self.trade_metadata[client_order_id]],
+                )
+                await self.ledger.record_decision(
+                    f"{client_order_id}:accepted", "accepted", None, self.trade_metadata[client_order_id]
+                )
         except RuntimeError as exc:
             await self._clear_pending_client_order_id(client_order_id)
             await self.position_manager.release_pending_order(client_order_id)
             logger.error(f"Cannot track new order safely: {exc}")
+            if getattr(self, 'ledger', None):
+                await self.ledger.record_decision(
+                    f"{client_order_id}:metadata-rejected", "rejected", "metadata_capacity", {"error": str(exc)}
+                )
             return None
         
         # Create order request
@@ -858,6 +974,10 @@ class TradeExecutor:
                 f"Order {client_order_id} dropped due to queue full. "
                 f"Consider increasing max_queue_size or reducing opportunity threshold."
             )
+            if getattr(self, 'ledger', None):
+                await self.ledger.record_decision(
+                    f"{client_order_id}:queue-rejected", "rejected", "order_queue_full", order_request
+                )
             return None
 
     def _store_order_metadata(self, client_order_id: str, metadata: Dict[str, Any]):
@@ -896,6 +1016,11 @@ class TradeExecutor:
 
         if not metadata or metadata.get('filled_size', 0) <= 0:
             self._remove_order_metadata(client_order_id)
+        if getattr(self, 'ledger', None):
+            await self.ledger.sync_runtime_state(
+                await self.position_manager.export_durable_state(),
+                [metadata] if metadata else [],
+            )
 
     async def _clear_pending_client_order_id(self, client_order_id: str):
         """Clear duplicate/pending tracking when available."""
@@ -1261,6 +1386,21 @@ class TradeExecutor:
         client_order_id = payload.get('client_order_id')
         order_id = payload.get('order_id') or payload.get('id')
 
+        if getattr(self, 'ledger', None) and order_id:
+            status_key = payload.get('status') or payload.get('state') or 'unknown'
+            version_key = (
+                payload.get('ts_ms') or payload.get('ts') or payload.get('updated_time')
+                or payload.get('fill_count_fp') or payload.get('filled_count_fp') or 'snapshot'
+            )
+            try:
+                task = asyncio.create_task(self._persist_order_websocket_event(
+                    f"order:{order_id}:{status_key}:{version_key}", update,
+                    str(client_order_id) if client_order_id else None,
+                ))
+                self._track_background_task(task)
+            except RuntimeError as exc:
+                logger.error("Could not persist raw order update: %s", exc)
+
         # For reconciled orders that may only have order_id, try to find metadata
         if not client_order_id and order_id:
             metadata = self.order_metadata_by_order_id.get(str(order_id))
@@ -1295,6 +1435,15 @@ class TradeExecutor:
                 self._track_background_task(task)
             except RuntimeError as e:
                 logger.error(f"Could not schedule unmatched fill drain: {e}")
+
+    async def _persist_order_websocket_event(
+        self, event_id: str, update: Dict[str, Any], client_order_id: Optional[str]
+    ) -> None:
+        await self.ledger.record_raw_message(event_id, "order", update)
+        if client_order_id:
+            order = self.trade_metadata.get(client_order_id)
+            if order:
+                await self.ledger.record_order(order)
 
     @staticmethod
     def _terminal_fill_count(payload: Dict[str, Any]) -> Optional[int]:
@@ -1494,13 +1643,117 @@ class TradeExecutor:
             metadata = metadata or self._find_fill_metadata(self._message_payload(update))
             if metadata:
                 metadata.setdefault('applied_fill_size', metadata.get('filled_size', 0))
-            applied_size = await self._apply_fill_update_unlocked(update, metadata)
-            if metadata and applied_size is not None:
-                # Count only completed effects. A duplicate after an interrupted
-                # fill must not promote the early filled_size counter to applied.
+            if not getattr(self, 'ledger', None):
+                applied_size = await self._apply_fill_update_unlocked(update, metadata)
+                if metadata and applied_size is not None:
+                    metadata['applied_fill_size'] += applied_size
+                if metadata and metadata.get('terminal_status'):
+                    await self._finalize_terminal_order(metadata)
+                return
+
+            payload = self._message_payload(update)
+            fill_key = self._extract_fill_key(payload)
+            if fill_key in self.processed_fill_ids:
+                return
+            before_position_state = await self.position_manager.export_durable_state()
+            before_executor_state = self._snapshot_executor_fill_state()
+            try:
+                applied_size = await self._apply_fill_update_unlocked(update, metadata)
+                if metadata is None or applied_size is None:
+                    return
                 metadata['applied_fill_size'] += applied_size
-            if metadata and metadata.get('terminal_status'):
-                await self._finalize_terminal_order(metadata)
+                if metadata.get('terminal_status'):
+                    await self._finalize_terminal_order(metadata)
+
+                state = self._fill_effect_states.get(fill_key, {})
+                side, action = self._extract_fill_direction(payload, metadata)
+                fill_price = self._extract_fill_price(payload, side)
+                reported_fee = self._extract_reported_fill_fee(payload)
+                fee = reported_fee if reported_fee is not None else self._calculate_estimated_fill_fee(
+                    fill_price, applied_size, self._fill_is_maker(payload)
+                )
+                runtime_state = await self.position_manager.export_durable_state()
+                committed = await self.ledger.commit_fill(
+                    fill={
+                        'exchange_fill_id': fill_key,
+                        'event_id': f'fill:{fill_key}',
+                        'client_order_id': metadata.get('client_order_id'),
+                        'exchange_order_id': payload.get('order_id'),
+                        'ticker': payload.get('market_ticker') or payload.get('ticker') or metadata['ticker'],
+                        'side': side, 'action': action, 'size': applied_size,
+                        'price_cents': fill_price, 'fee': fee,
+                        'trade': runtime_state.get('trades', [])[-1] if runtime_state.get('trades') else {},
+                    },
+                    raw_payload=update,
+                    checkpoints=[key for key, value in state.items() if value is True],
+                    runtime_state=runtime_state,
+                    order=metadata,
+                    outbox_events=[{
+                        'topic': 'fill_committed',
+                        'payload': {'fill_id': fill_key, 'client_order_id': metadata.get('client_order_id')},
+                    }],
+                )
+                if not committed:
+                    await self.position_manager.restore_durable_state(before_position_state)
+                    self._restore_executor_fill_state(before_executor_state)
+                    self.processed_fill_ids.add(fill_key)
+                    return
+                self.processed_fill_ids.add(fill_key)
+                self.unmatched_fill_ids.discard(fill_key)
+                self._fill_effect_states.pop(fill_key, None)
+                await self._drain_ledger_outbox()
+            except Exception:
+                await self.position_manager.restore_durable_state(before_position_state)
+                self._restore_executor_fill_state(before_executor_state)
+                raise
+
+    def _snapshot_executor_fill_state(self) -> Dict[str, Any]:
+        """Snapshot mutable cache state while preserving runtime object references."""
+        def clone(value):
+            if isinstance(value, dict):
+                return {key: clone(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [clone(item) for item in value]
+            if isinstance(value, set):
+                return set(value)
+            if isinstance(value, tuple):
+                return tuple(clone(item) for item in value)
+            return value
+
+        return {
+            'trade_metadata': clone(self.trade_metadata),
+            'order_metadata_by_order_id': clone(self.order_metadata_by_order_id),
+            'pending_client_order_ids': clone(self.pending_client_order_ids),
+            'fill_effect_states': clone(self._fill_effect_states),
+            'processed_fill_ids': set(self.processed_fill_ids),
+            'unmatched_fill_ids': set(self.unmatched_fill_ids),
+        }
+
+    def _restore_executor_fill_state(self, state: Dict[str, Any]) -> None:
+        self.trade_metadata = state['trade_metadata']
+        self.order_metadata_by_order_id = state['order_metadata_by_order_id']
+        self.pending_client_order_ids = state['pending_client_order_ids']
+        self._fill_effect_states = state['fill_effect_states']
+        self.processed_fill_ids = state['processed_fill_ids']
+        self.unmatched_fill_ids = state['unmatched_fill_ids']
+
+    async def _drain_ledger_outbox(self) -> None:
+        """Deliver committed side effects; retries remain pending after failure."""
+        if not getattr(self, 'ledger', None):
+            return
+        for event in await self.ledger.pending_outbox():
+            try:
+                if event['topic'] == 'fill_committed':
+                    logger.info(
+                        "Durable fill committed: %s",
+                        event['payload'].get('fill_id'),
+                    )
+                else:
+                    logger.warning("Unknown ledger outbox topic remains pending: %s", event['topic'])
+                    continue
+                await self.ledger.mark_outbox_delivered(event['id'])
+            except Exception:
+                logger.exception("Could not deliver ledger outbox event %s", event['id'])
 
     async def _apply_fill_update_unlocked(
         self,
@@ -1653,9 +1906,10 @@ class TradeExecutor:
                     keep_trade_metadata=True
                 )
                 state['order_finalized'] = True
-            self.processed_fill_ids.add(fill_key)
-            self.unmatched_fill_ids.discard(fill_key)
-            self._fill_effect_states.pop(fill_key, None)
+            if not getattr(self, 'ledger', None):
+                self.processed_fill_ids.add(fill_key)
+                self.unmatched_fill_ids.discard(fill_key)
+                self._fill_effect_states.pop(fill_key, None)
             return fill_size
 
         if 'position_before' not in state:
@@ -1745,9 +1999,10 @@ class TradeExecutor:
                 keep_trade_metadata=False
             )
             state['order_finalized'] = True
-        self.processed_fill_ids.add(fill_key)
-        self.unmatched_fill_ids.discard(fill_key)
-        self._fill_effect_states.pop(fill_key, None)
+        if not getattr(self, 'ledger', None):
+            self.processed_fill_ids.add(fill_key)
+            self.unmatched_fill_ids.discard(fill_key)
+            self._fill_effect_states.pop(fill_key, None)
         return fill_size
     
     async def _order_worker_loop(self):
@@ -1919,6 +2174,8 @@ class TradeExecutor:
                 logger.info(f"Order placed: {order_id} (client_order_id: {client_order_id})")
                 
                 unmatched_fills = self._link_order_id(client_order_id, order_id)
+                if getattr(self, 'ledger', None) and metadata:
+                    await self.ledger.record_order(metadata)
                 if unmatched_fills:
                     await self._drain_unmatched_fills(client_order_id, unmatched_fills)
                 if str(order_payload.get('status') or '').lower() in self.TERMINAL_ORDER_STATUSES:

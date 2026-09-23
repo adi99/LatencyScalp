@@ -44,6 +44,16 @@ def _looks_like_placeholder(value: Optional[str]) -> bool:
     ))
 
 
+def _resolve_ledger_url(url: str) -> str:
+    prefix = "sqlite+aiosqlite:///"
+    if not url.startswith(prefix):
+        return url
+    database_path = Path(url[len(prefix):]).expanduser()
+    if not database_path.is_absolute():
+        database_path = PROJECT_ROOT / database_path
+    return f"{prefix}{database_path.resolve().as_posix()}"
+
+
 class Config:
     """Application configuration."""
     
@@ -196,6 +206,12 @@ class Config:
         if DAILY_PNL_STATE_FILE_RESOLVED is not None
         else ""
     )
+    # PostgreSQL is recommended for live deployment. The SQLite default keeps
+    # local dry runs self-contained while using the identical ledger API.
+    LEDGER_DATABASE_URL = _resolve_ledger_url(os.getenv(
+        "LEDGER_DATABASE_URL",
+        "sqlite+aiosqlite:///./data/ledger.db",
+    ))
     ENABLE_METRICS = os.getenv("ENABLE_METRICS", "true").lower() == "true"
     METRICS_PORT = int(os.getenv("METRICS_PORT", "9090"))
     
@@ -528,6 +544,13 @@ class Config:
                 f"ORDERBOOK_STALENESS_SECONDS too high ({cls.ORDERBOOK_STALENESS_SECONDS}s), "
                 "must be <= 2s for live trading"
             )
+
+        if not cls.LEDGER_DATABASE_URL.startswith((
+            "postgresql+asyncpg://", "sqlite+aiosqlite:///"
+        )):
+            errors.append(
+                "LEDGER_DATABASE_URL must use postgresql+asyncpg:// or sqlite+aiosqlite:///"
+            )
         
         # Metrics port (must be valid port number)
         if not 1024 <= cls.METRICS_PORT <= 65535:
@@ -562,6 +585,7 @@ class Config:
         print(f"Max Total Exposure: ${cls.MAX_TOTAL_EXPOSURE}")
         print(f"Sports Monitored: {', '.join(cls.SPORTS_TO_MONITOR)}")
         print(f"Trading Mode: {'DRY RUN (Testing Only)' if cls.DRY_RUN else 'LIVE TRADING (Real Money)'}")
+        print(f"Ledger Backend: {cls.LEDGER_DATABASE_URL.split(':', 1)[0]}")
         print("=" * 60)
 
 if __name__ == "__main__":

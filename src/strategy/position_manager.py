@@ -63,6 +63,7 @@ class PositionManager:
         
         # Track daily P&L
         self._daily_pnl = Decimal("0")
+        self._daily_fees = Decimal("0")
         self.daily_trades = 0
         self._load_daily_pnl_state()
         
@@ -94,10 +95,12 @@ class PositionManager:
         previous_state = (
             self._daily_pnl_day,
             self._daily_pnl,
+            self._daily_fees,
             self.daily_trades,
         )
         self._daily_pnl_day = current_day
         self._daily_pnl = Decimal("0")
+        self._daily_fees = Decimal("0")
         self.daily_trades = 0
         try:
             self._persist_daily_pnl_state()
@@ -105,6 +108,7 @@ class PositionManager:
             (
                 self._daily_pnl_day,
                 self._daily_pnl,
+                self._daily_fees,
                 self.daily_trades,
             ) = previous_state
             raise
@@ -120,6 +124,7 @@ class PositionManager:
             pnl = Decimal(str(payload.get("daily_pnl", "0")))
             if day == self._daily_pnl_day and pnl.is_finite():
                 self._daily_pnl = pnl
+                self._daily_fees = Decimal(str(payload.get("daily_fees", "0")))
                 self.daily_trades = int(payload.get("daily_trades", 0) or 0)
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             logger.exception("Could not restore daily P&L state from %s", path)
@@ -135,6 +140,7 @@ class PositionManager:
         payload = {
             "utc_day": self._daily_pnl_day,
             "daily_pnl": str(self._daily_pnl),
+            "daily_fees": str(self._daily_fees),
             "daily_trades": self.daily_trades,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -599,11 +605,14 @@ class PositionManager:
         async with self._global_lock:
             self._rollover_daily_pnl_if_needed()
             previous_daily_pnl = self._daily_pnl
+            previous_daily_fees = self._daily_fees
             self._daily_pnl -= Decimal(str(fees))
+            self._daily_fees += Decimal(str(fees))
             try:
                 self._persist_daily_pnl_state()
             except Exception:
                 self._daily_pnl = previous_daily_pnl
+                self._daily_fees = previous_daily_fees
                 raise
             logger.debug(f"Deducted ${fees:.2f} fees from daily P&L, new daily P&L: ${self.daily_pnl:.2f}")
     
@@ -662,6 +671,50 @@ class PositionManager:
                 for key in self.positions
             ]
 
+    async def export_durable_state(self) -> Dict[str, Any]:
+        """Return a lossless, JSON-safe snapshot for an atomic ledger commit."""
+        async with self._global_lock:
+            self._rollover_daily_pnl_if_needed()
+
+            def encode(value: Any) -> Any:
+                if isinstance(value, datetime):
+                    return value.isoformat()
+                if isinstance(value, Decimal):
+                    return str(value)
+                if isinstance(value, dict):
+                    return {key: encode(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [encode(item) for item in value]
+                return value
+
+            return {
+                'positions': [
+                    encode(self._position_snapshot_unlocked(key, include_cost_basis=True))
+                    for key in self.positions
+                ],
+                'reservations': [encode(order.copy()) for order in self.pending_orders.values()],
+                'daily': {
+                    'utc_day': self._daily_pnl_day,
+                    'daily_pnl': str(self._daily_pnl),
+                    'fees': str(self._daily_fees),
+                    'daily_trades': self.daily_trades,
+                },
+                'trades': encode(list(self.trades)),
+            }
+
+    async def restore_durable_state(self, state: Dict[str, Any]) -> None:
+        """Warm in-memory caches from the authoritative transactional ledger."""
+        await self.replace_positions(state.get('positions', []))
+        await self.replace_pending_orders(state.get('reservations', []))
+        async with self._global_lock:
+            daily = state.get('daily')
+            if daily and daily.get('utc_day') == self._utc_day():
+                self._daily_pnl_day = daily['utc_day']
+                self._daily_pnl = Decimal(str(daily.get('daily_pnl', 0)))
+                self._daily_fees = Decimal(str(daily.get('fees', 0)))
+                self.daily_trades = int(daily.get('daily_trades', 0))
+            self.trades = list(state.get('trades', self.trades))
+
     async def replace_positions(self, positions: List[Dict[str, Any]]) -> None:
         """
         Replace local open positions with an exchange-derived snapshot.
@@ -695,6 +748,12 @@ class PositionManager:
                 if not cost_cents.is_finite() or cost_cents < 0 or not realized_pnl.is_finite():
                     raise ValueError(f"Invalid position cost/P&L for {ticker} {side}")
                 accounting[position_key] = _PositionAccounting(cost_cents, realized_pnl)
+                entry_time = position.get('entry_time')
+                if isinstance(entry_time, str):
+                    try:
+                        entry_time = datetime.fromisoformat(entry_time.replace('Z', '+00:00'))
+                    except ValueError:
+                        entry_time = None
                 replacements[position_key] = {
                     'ticker': ticker,
                     'side': side,
@@ -702,7 +761,7 @@ class PositionManager:
                     # Recovered dollar exposure can imply fractional-cent cost.
                     'entry_price': float(cost_cents / size),
                     'entry_edge': float(position.get('entry_edge') or 0.0),
-                    'entry_time': position.get('entry_time') or datetime.now(),
+                    'entry_time': entry_time or datetime.now(),
                     'realized_pnl': float(realized_pnl),
                     'pinnacle_target_price': position.get('pinnacle_target_price'),
                     'client_order_id': position.get('client_order_id')
@@ -737,6 +796,12 @@ class PositionManager:
                 if not client_order_id or not ticker or size <= 0 or price <= 0:
                     continue
 
+                created_at = order.get('created_at') or order.get('entry_time')
+                if isinstance(created_at, str):
+                    try:
+                        created_at = datetime.fromisoformat(created_at.replace('Z', '+00:00'))
+                    except ValueError:
+                        created_at = None
                 self.pending_orders[client_order_id] = {
                     'client_order_id': client_order_id,
                     'ticker': ticker,
@@ -751,7 +816,7 @@ class PositionManager:
                         else 0.0
                     ),
                     'correlation_key': self._correlation_key(ticker),
-                    'created_at': order.get('entry_time') or datetime.now(),
+                    'created_at': created_at or datetime.now(),
                     'reconciled_from_exchange': True,
                 }
     

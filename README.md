@@ -149,7 +149,7 @@ PINNODDS_API_KEY=your-pinnodds-key
 DRY_RUN=true
 ```
 
-Relative private-key, log, and daily P&L state paths are resolved from the project directory.
+Relative private-key and log paths are resolved from the project directory.
 
 Important settings:
 
@@ -162,7 +162,7 @@ Important settings:
 | `MAX_TOTAL_EXPOSURE` | `1000` | Maximum filled plus reserved buy exposure in dollars |
 | `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
 | `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |
-| `DAILY_PNL_STATE_FILE` | `./logs/daily_pnl_state.json` | Durable UTC-day P&L ledger used across restarts |
+| `LEDGER_DATABASE_URL` | local SQLite file | Durable transactional ledger; use `postgresql+asyncpg://...` in production |
 | `MIN_DAILY_VOLUME` | `10000` | Minimum accepted Kalshi market volume |
 | `MIN_ORDERBOOK_DEPTH` | `50` | Minimum required depth for ordinary entries and exits |
 | `MAX_BID_ASK_SPREAD` | `0.05` | Maximum accepted spread in dollars |
@@ -174,6 +174,26 @@ Important settings:
 | `KILL_SWITCH_ENABLED` | `true` | Enable operational and loss safety checks |
 
 See `.env.example` and `config.py` for the complete list, validation rules, endpoint settings, rate limits, fee assumptions, and kill-switch thresholds.
+
+### Durable transactional ledger
+
+Every fill is committed in one database transaction. The transaction records the unique exchange fill and inbox event, all completed fill-effect checkpoints, order state, exact position cost lots, capital reservations, daily net P&L and fees, the trade record, and pending outbox work. The fill is added to the in-memory duplicate cache only after that commit succeeds. After a crash, the executor restores its caches from the database and replays any fill that was never committed.
+
+SQLite is the zero-setup default for local dry runs. PostgreSQL is the production backend and is configured automatically by `docker compose up --build`. Set a non-default `POSTGRES_PASSWORD` in `.env` before deployment. For a process launched outside Docker, configure, for example:
+
+```env
+LEDGER_DATABASE_URL=postgresql+asyncpg://latencyscalp:secret@localhost:5432/latencyscalp
+```
+
+The legacy `DAILY_PNL_STATE_FILE` setting remains accepted for code using `PositionManager` without a ledger, but the bot itself now treats the SQL ledger as the source of truth.
+
+The crash-recovery acceptance matrix is executable with:
+
+```bash
+python -m pytest tests/test_transactional_ledger.py -q
+```
+
+It force-terminates a child process after every fill-transaction write boundary, reopens the database, replays the fill, and compares the recovered state with an uninterrupted commit.
 
 `DRY_RUN` is the live-trading switch. There is no separate `ENABLE_TRADING` setting in the current implementation.
 

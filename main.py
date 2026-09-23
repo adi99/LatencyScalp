@@ -17,6 +17,7 @@ from src.strategy.position_manager import PositionManager
 from src.strategy.executor import TradeExecutor
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.opportunity_scorer import OpportunityScorer
+from src.storage import TransactionalLedger
 from src.utils.logger import get_logger
 from src.utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpenError
 from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager
@@ -101,11 +102,13 @@ class LatencyBot:
             devig_method="multiplicative"
         )
         
+        self.ledger = TransactionalLedger(Config.LEDGER_DATABASE_URL)
         self.position_manager = PositionManager(
             max_position_size=Config.MAX_POSITION_SIZE,
             max_total_exposure=Config.MAX_TOTAL_EXPOSURE,
             max_correlated_exposure=Config.MAX_CORRELATED_EXPOSURE,
-            daily_pnl_state_path=Config.DAILY_PNL_STATE_FILE,
+            # The database supersedes the legacy JSON file as source of truth.
+            daily_pnl_state_path=None,
         )
         
         # Initialize liquidity filter and fee calculator
@@ -136,7 +139,8 @@ class LatencyBot:
             kalshi_client=self.kalshi_client,
             position_manager=self.position_manager,
             dry_run=Config.DRY_RUN,
-            use_batch=False  # Set to True to enable batch order execution
+            use_batch=False,  # Set to True to enable batch order execution
+            ledger=self.ledger,
         )
         
         # Initialize exit monitor for latency arbitrage
@@ -1575,6 +1579,8 @@ class LatencyBot:
         if circuit_stats.last_failure_time:
             logger.info(f"Last Failure: {circuit_stats.last_failure_time.strftime('%Y-%m-%d %H:%M:%S')}")
         logger.info("=" * 60)
+        if getattr(self, 'ledger', None):
+            await self.ledger.close()
 
 
 def main():

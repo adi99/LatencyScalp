@@ -1,0 +1,443 @@
+"""Transactional trading ledger.
+
+The executor treats its Python dictionaries as a write-through cache.  A fill is
+not acknowledged until this module has atomically stored the inbox event, fill,
+effect checkpoints, positions, reservations, accounting, and outbox work.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional
+
+from sqlalchemy import (
+    JSON, Column, Date, DateTime, Integer, MetaData, Numeric, String,
+    Table, UniqueConstraint, delete, insert, select, update,
+)
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+
+metadata = MetaData()
+
+inbox = Table(
+    "event_inbox", metadata,
+    Column("event_id", String(255), primary_key=True),
+    Column("event_type", String(64), nullable=False),
+    Column("payload", JSON, nullable=False),
+    Column("status", String(32), nullable=False, default="received"),
+    Column("received_at", DateTime(timezone=True), nullable=False),
+    Column("processed_at", DateTime(timezone=True)),
+)
+orders = Table(
+    "orders", metadata,
+    Column("client_order_id", String(255), primary_key=True),
+    Column("exchange_order_id", String(255), unique=True),
+    Column("ticker", String(255), nullable=False),
+    Column("side", String(8), nullable=False),
+    Column("action", String(8), nullable=False),
+    Column("price_cents", Numeric(18, 8), nullable=False),
+    Column("quantity", Integer, nullable=False),
+    Column("filled_quantity", Integer, nullable=False, default=0),
+    Column("fees", Numeric(24, 12), nullable=False, default=0),
+    Column("status", String(32), nullable=False),
+    Column("details", JSON, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+fills = Table(
+    "fills", metadata,
+    Column("exchange_fill_id", String(255), primary_key=True),
+    Column("event_id", String(255), nullable=False, unique=True),
+    Column("client_order_id", String(255)),
+    Column("exchange_order_id", String(255)),
+    Column("ticker", String(255), nullable=False),
+    Column("side", String(8), nullable=False),
+    Column("action", String(8), nullable=False),
+    Column("size", Integer, nullable=False),
+    Column("price_cents", Numeric(18, 8), nullable=False),
+    Column("fee", Numeric(24, 12), nullable=False),
+    Column("raw_payload", JSON, nullable=False),
+    Column("processed_at", DateTime(timezone=True), nullable=False),
+)
+fill_effect_checkpoints = Table(
+    "fill_effect_checkpoints", metadata,
+    Column("exchange_fill_id", String(255), primary_key=True),
+    Column("effect", String(64), primary_key=True),
+    Column("completed_at", DateTime(timezone=True), nullable=False),
+    Column("details", JSON, nullable=False),
+)
+position_cost_lots = Table(
+    "position_cost_lots", metadata,
+    Column("position_key", String(512), primary_key=True),
+    Column("ticker", String(255), nullable=False),
+    Column("side", String(8), nullable=False),
+    Column("size", Integer, nullable=False),
+    Column("cost_cents", Numeric(28, 12), nullable=False),
+    Column("realized_pnl", Numeric(28, 12), nullable=False),
+    Column("details", JSON, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+capital_reservations = Table(
+    "capital_reservations", metadata,
+    Column("client_order_id", String(255), primary_key=True),
+    Column("ticker", String(255), nullable=False),
+    Column("side", String(8), nullable=False),
+    Column("action", String(8), nullable=False),
+    Column("size", Integer, nullable=False),
+    Column("price_cents", Numeric(18, 8), nullable=False),
+    Column("exposure", Numeric(24, 12), nullable=False),
+    Column("details", JSON, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+daily_accounting = Table(
+    "daily_accounting", metadata,
+    Column("accounting_day", Date, primary_key=True),
+    Column("net_realized_pnl", Numeric(28, 12), nullable=False),
+    Column("fees", Numeric(28, 12), nullable=False),
+    Column("trade_count", Integer, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+trade_records = Table(
+    "trade_records", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("exchange_fill_id", String(255), nullable=False, unique=True),
+    Column("details", JSON, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+reconciliation_runs = Table(
+    "reconciliation_runs", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("started_at", DateTime(timezone=True), nullable=False),
+    Column("completed_at", DateTime(timezone=True)),
+    Column("status", String(32), nullable=False),
+    Column("summary", JSON, nullable=False),
+)
+reconciliation_discrepancies = Table(
+    "reconciliation_discrepancies", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("run_id", Integer, nullable=False),
+    Column("kind", String(64), nullable=False),
+    Column("entity_key", String(512)),
+    Column("details", JSON, nullable=False),
+)
+strategy_decisions = Table(
+    "strategy_decisions", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("decision_id", String(255), nullable=False, unique=True),
+    Column("decision", String(32), nullable=False),
+    Column("reason", String(255)),
+    Column("details", JSON, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+outbox = Table(
+    "side_effect_outbox", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("event_id", String(255), nullable=False),
+    Column("topic", String(128), nullable=False),
+    Column("payload", JSON, nullable=False),
+    Column("status", String(32), nullable=False, default="pending"),
+    Column("attempts", Integer, nullable=False, default=0),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("delivered_at", DateTime(timezone=True)),
+    UniqueConstraint("event_id", "topic", name="uq_outbox_event_topic"),
+)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def json_safe(value: Any) -> Any:
+    """Return deterministic JSON-compatible data without runtime callbacks."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {
+            str(k): json_safe(v) for k, v in value.items()
+            if not callable(v) and k not in {"exit_monitor"}
+        }
+    if isinstance(value, (list, tuple, set)):
+        return [json_safe(v) for v in value if not callable(v)]
+    # Runtime services, locks, clients, and callbacks are deliberately not
+    # durable state. Keeping their repr would turn them into misleading data
+    # after restart.
+    return None
+
+
+class TransactionalLedger:
+    """Async SQL ledger supporting PostgreSQL and SQLite URLs."""
+
+    COMMIT_STEPS = (
+        "inbox", "fill", "checkpoints", "orders", "positions",
+        "reservations", "accounting", "trade", "outbox", "processed",
+    )
+
+    def __init__(self, database_url: str, *, echo: bool = False):
+        self.database_url = database_url
+        sqlite_prefix = "sqlite+aiosqlite:///"
+        if database_url.startswith(sqlite_prefix):
+            database_path = Path(database_url[len(sqlite_prefix):])
+            if str(database_path) != ":memory:":
+                database_path.parent.mkdir(parents=True, exist_ok=True)
+        self.engine: AsyncEngine = create_async_engine(database_url, echo=echo)
+
+    async def initialize(self) -> None:
+        async with self.engine.begin() as connection:
+            await connection.run_sync(metadata.create_all)
+
+    async def close(self) -> None:
+        await self.engine.dispose()
+
+    @staticmethod
+    def _trip(step: str, failure_injector: Optional[Callable[[str], None]]) -> None:
+        if failure_injector:
+            failure_injector(step)
+
+    async def processed_fill_ids(self) -> set[str]:
+        async with self.engine.connect() as connection:
+            rows = await connection.execute(select(fills.c.exchange_fill_id))
+            return set(rows.scalars())
+
+    async def load_runtime_state(self) -> Dict[str, Any]:
+        """Load the authoritative state used to warm in-memory caches."""
+        async with self.engine.connect() as connection:
+            position_rows = (await connection.execute(select(position_cost_lots))).mappings().all()
+            reservation_rows = (await connection.execute(select(capital_reservations))).mappings().all()
+            order_rows = (await connection.execute(select(orders))).mappings().all()
+            today = datetime.now(timezone.utc).date()
+            accounting_row = (await connection.execute(
+                select(daily_accounting).where(daily_accounting.c.accounting_day == today)
+            )).mappings().first()
+            fill_rows = await connection.execute(select(fills.c.exchange_fill_id))
+        return {
+            "positions": [dict(row["details"]) for row in position_rows],
+            "reservations": [dict(row["details"]) for row in reservation_rows],
+            "orders": [dict(row["details"]) for row in order_rows],
+            "daily": ({
+                "utc_day": accounting_row["accounting_day"].isoformat(),
+                "daily_pnl": str(accounting_row["net_realized_pnl"]),
+                "fees": str(accounting_row["fees"]),
+                "daily_trades": accounting_row["trade_count"],
+            } if accounting_row else None),
+            "processed_fill_ids": set(fill_rows.scalars()),
+        }
+
+    async def record_order(self, order: Dict[str, Any]) -> None:
+        now = _utcnow()
+        values = self._order_values(order, now)
+        async with self.engine.begin() as connection:
+            await connection.execute(delete(orders).where(
+                orders.c.client_order_id == values["client_order_id"]
+            ))
+            await connection.execute(insert(orders).values(**values))
+
+    async def sync_runtime_state(
+        self, runtime_state: Dict[str, Any], order_rows: Iterable[Dict[str, Any]] = ()
+    ) -> None:
+        """Atomically persist non-fill state such as new reservations/orders."""
+        now = _utcnow()
+        async with self.engine.begin() as connection:
+            for order in order_rows:
+                values = self._order_values(order, now)
+                await connection.execute(delete(orders).where(
+                    orders.c.client_order_id == values["client_order_id"]
+                ))
+                await connection.execute(insert(orders).values(**values))
+            await connection.execute(delete(position_cost_lots))
+            for position in runtime_state.get("positions", []):
+                await connection.execute(insert(position_cost_lots).values(
+                    position_key=f"{position['ticker']}:{position['side']}",
+                    ticker=position["ticker"], side=position["side"], size=int(position["size"]),
+                    cost_cents=Decimal(str(position["total_cost_cents"])),
+                    realized_pnl=Decimal(str(position.get("realized_pnl_exact", 0))),
+                    details=json_safe(position), updated_at=now,
+                ))
+            await connection.execute(delete(capital_reservations))
+            for reservation in runtime_state.get("reservations", []):
+                await connection.execute(insert(capital_reservations).values(
+                    client_order_id=reservation["client_order_id"], ticker=reservation["ticker"],
+                    side=reservation["side"], action=reservation["action"],
+                    size=int(reservation["size"]), price_cents=Decimal(str(reservation["price"])),
+                    exposure=Decimal(str(reservation.get("exposure", 0))),
+                    details=json_safe(reservation), updated_at=now,
+                ))
+            daily = runtime_state["daily"]
+            day = date.fromisoformat(daily["utc_day"])
+            await connection.execute(delete(daily_accounting).where(
+                daily_accounting.c.accounting_day == day
+            ))
+            await connection.execute(insert(daily_accounting).values(
+                accounting_day=day, net_realized_pnl=Decimal(str(daily["daily_pnl"])),
+                fees=Decimal(str(daily.get("fees", 0))),
+                trade_count=int(daily["daily_trades"]), updated_at=now,
+            ))
+
+    async def record_decision(
+        self, decision_id: str, decision: str, reason: Optional[str], details: Dict[str, Any]
+    ) -> None:
+        async with self.engine.begin() as connection:
+            existing = await connection.scalar(select(strategy_decisions.c.id).where(
+                strategy_decisions.c.decision_id == decision_id
+            ))
+            if existing is None:
+                await connection.execute(insert(strategy_decisions).values(
+                    decision_id=decision_id, decision=decision, reason=reason,
+                    details=json_safe(details), created_at=_utcnow(),
+                ))
+
+    async def record_raw_message(self, event_id: str, event_type: str, payload: Dict[str, Any]) -> bool:
+        """Persist an inbound message; return False when it already exists."""
+        async with self.engine.begin() as connection:
+            existing = await connection.scalar(select(inbox.c.event_id).where(inbox.c.event_id == event_id))
+            if existing is not None:
+                return False
+            await connection.execute(insert(inbox).values(
+                event_id=event_id, event_type=event_type, payload=json_safe(payload),
+                status="received", received_at=_utcnow(),
+            ))
+            return True
+
+    async def commit_fill(
+        self, *, fill: Dict[str, Any], raw_payload: Dict[str, Any],
+        checkpoints: Iterable[str], runtime_state: Dict[str, Any],
+        order: Dict[str, Any], outbox_events: Optional[List[Dict[str, Any]]] = None,
+        failure_injector: Optional[Callable[[str], None]] = None,
+    ) -> bool:
+        """Atomically commit a fill and every durable trading effect.
+
+        Returns False for a replay of an already committed exchange fill ID.
+        The optional injector is deliberately public for crash-matrix tests.
+        """
+        fill_id = str(fill["exchange_fill_id"])
+        event_id = str(fill.get("event_id") or f"fill:{fill_id}")
+        now = _utcnow()
+        async with self.engine.begin() as connection:
+            if await connection.scalar(select(fills.c.exchange_fill_id).where(
+                fills.c.exchange_fill_id == fill_id
+            )) is not None:
+                return False
+
+            await connection.execute(insert(inbox).values(
+                event_id=event_id, event_type="fill", payload=json_safe(raw_payload),
+                status="processing", received_at=now,
+            ))
+            self._trip("inbox", failure_injector)
+            await connection.execute(insert(fills).values(
+                exchange_fill_id=fill_id, event_id=event_id,
+                client_order_id=fill.get("client_order_id"),
+                exchange_order_id=fill.get("exchange_order_id"),
+                ticker=fill["ticker"], side=fill["side"], action=fill["action"],
+                size=int(fill["size"]), price_cents=Decimal(str(fill["price_cents"])),
+                fee=Decimal(str(fill.get("fee", 0))), raw_payload=json_safe(raw_payload),
+                processed_at=now,
+            ))
+            self._trip("fill", failure_injector)
+            for effect in checkpoints:
+                await connection.execute(insert(fill_effect_checkpoints).values(
+                    exchange_fill_id=fill_id, effect=effect, completed_at=now, details={},
+                ))
+            self._trip("checkpoints", failure_injector)
+
+            await connection.execute(delete(orders).where(
+                orders.c.client_order_id == str(order["client_order_id"])
+            ))
+            await connection.execute(insert(orders).values(**self._order_values(order, now)))
+            self._trip("orders", failure_injector)
+
+            await connection.execute(delete(position_cost_lots))
+            for position in runtime_state.get("positions", []):
+                await connection.execute(insert(position_cost_lots).values(
+                    position_key=f"{position['ticker']}:{position['side']}",
+                    ticker=position["ticker"], side=position["side"], size=int(position["size"]),
+                    cost_cents=Decimal(str(position["total_cost_cents"])),
+                    realized_pnl=Decimal(str(position.get("realized_pnl_exact", 0))),
+                    details=json_safe(position), updated_at=now,
+                ))
+            self._trip("positions", failure_injector)
+
+            await connection.execute(delete(capital_reservations))
+            for reservation in runtime_state.get("reservations", []):
+                await connection.execute(insert(capital_reservations).values(
+                    client_order_id=reservation["client_order_id"], ticker=reservation["ticker"],
+                    side=reservation["side"], action=reservation["action"],
+                    size=int(reservation["size"]), price_cents=Decimal(str(reservation["price"])),
+                    exposure=Decimal(str(reservation.get("exposure", 0))),
+                    details=json_safe(reservation), updated_at=now,
+                ))
+            self._trip("reservations", failure_injector)
+
+            day = date.fromisoformat(runtime_state["daily"]["utc_day"])
+            await connection.execute(delete(daily_accounting).where(
+                daily_accounting.c.accounting_day == day
+            ))
+            await connection.execute(insert(daily_accounting).values(
+                accounting_day=day,
+                net_realized_pnl=Decimal(str(runtime_state["daily"]["daily_pnl"])),
+                fees=Decimal(str(runtime_state["daily"].get("fees", 0))),
+                trade_count=int(runtime_state["daily"]["daily_trades"]), updated_at=now,
+            ))
+            self._trip("accounting", failure_injector)
+            await connection.execute(insert(trade_records).values(
+                exchange_fill_id=fill_id, details=json_safe(fill.get("trade", fill)), created_at=now,
+            ))
+            self._trip("trade", failure_injector)
+            for event in outbox_events or []:
+                await connection.execute(insert(outbox).values(
+                    event_id=event_id, topic=event["topic"], payload=json_safe(event.get("payload", {})),
+                    status="pending", attempts=0, created_at=now,
+                ))
+            self._trip("outbox", failure_injector)
+            await connection.execute(update(inbox).where(inbox.c.event_id == event_id).values(
+                status="processed", processed_at=now,
+            ))
+            self._trip("processed", failure_injector)
+        return True
+
+    async def record_reconciliation(
+        self, summary: Dict[str, Any], discrepancies: Optional[List[Dict[str, Any]]] = None
+    ) -> int:
+        now = _utcnow()
+        async with self.engine.begin() as connection:
+            result = await connection.execute(insert(reconciliation_runs).values(
+                started_at=now, completed_at=now,
+                status=str(summary.get("status", "completed")), summary=json_safe(summary),
+            ))
+            run_id = int(result.inserted_primary_key[0])
+            for discrepancy in discrepancies or []:
+                await connection.execute(insert(reconciliation_discrepancies).values(
+                    run_id=run_id, kind=discrepancy["kind"],
+                    entity_key=discrepancy.get("entity_key"), details=json_safe(discrepancy),
+                ))
+        return run_id
+
+    async def pending_outbox(self, limit: int = 100) -> List[Dict[str, Any]]:
+        async with self.engine.connect() as connection:
+            rows = (await connection.execute(
+                select(outbox).where(outbox.c.status == "pending").order_by(outbox.c.id).limit(limit)
+            )).mappings().all()
+            return [dict(row) for row in rows]
+
+    async def mark_outbox_delivered(self, outbox_id: int) -> None:
+        async with self.engine.begin() as connection:
+            await connection.execute(update(outbox).where(outbox.c.id == outbox_id).values(
+                status="delivered", attempts=outbox.c.attempts + 1, delivered_at=_utcnow(),
+            ))
+
+    @staticmethod
+    def _order_values(order: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+        return {
+            "client_order_id": str(order["client_order_id"]),
+            "exchange_order_id": str(order["order_id"]) if order.get("order_id") else None,
+            "ticker": order["ticker"], "side": order["side"], "action": order["action"],
+            "price_cents": Decimal(str(order["price"])),
+            "quantity": int(order.get("quantity", order.get("size", 0))),
+            "filled_quantity": int(order.get("filled_size", 0)),
+            "fees": Decimal(str(order.get("fees_paid", 0))),
+            "status": str(order.get("status") or order.get("terminal_status") or "pending"),
+            "details": json_safe(order), "updated_at": now,
+        }

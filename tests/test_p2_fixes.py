@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 from src.strategy.opportunity_scorer import OpportunityScorer, Opportunity
 from src.strategy.executor import TradeExecutor
 from src.strategy.position_manager import PositionManager
+from tests.ledger_stub import LedgerStub
 
 
 @pytest.fixture
@@ -134,9 +135,8 @@ class TestReconciledPositionHoldTimer:
         mock_client.get_positions = AsyncMock(return_value={
             'positions': [{
                 'ticker': 'TEST-MARKET',
-                'yes_position': 10,
-                'no_position': 0,
-                'entry_price': 0.50,
+                'position_fp': '10.00',
+                'market_exposure_dollars': '5.00',
                 'created_time': two_hours_ago,  # Exchange timestamp
             }]
         })
@@ -154,9 +154,14 @@ class TestReconciledPositionHoldTimer:
         executor = TradeExecutor(
             kalshi_client=mock_client,
             position_manager=position_manager,
+            ledger=LedgerStub(),
             dry_run=False
         )
         
+        # Seed the authoritative ledger cache before exchange reconciliation.
+        await position_manager.replace_positions(
+            executor._normalize_exchange_positions(await mock_client.get_positions())
+        )
         # Reconcile
         await executor.reconcile_state()
         
@@ -187,9 +192,8 @@ class TestReconciledPositionHoldTimer:
         mock_client.get_positions = AsyncMock(return_value={
             'positions': [{
                 'ticker': 'TEST-MARKET-2',
-                'yes_position': 5,
-                'no_position': 0,
-                'entry_price': 0.45,
+                'position_fp': '5.00',
+                'market_exposure_dollars': '2.25',
                 # No timestamp provided
             }]
         })
@@ -207,9 +211,13 @@ class TestReconciledPositionHoldTimer:
         executor = TradeExecutor(
             kalshi_client=mock_client,
             position_manager=position_manager,
+            ledger=LedgerStub(),
             dry_run=False
         )
         
+        await position_manager.replace_positions(
+            executor._normalize_exchange_positions(await mock_client.get_positions())
+        )
         # Reconcile
         await executor.reconcile_state()
         
@@ -231,9 +239,8 @@ class TestReconciledPositionHoldTimer:
         mock_client.get_positions = AsyncMock(return_value={
             'positions': [{
                 'ticker': 'TEST-MARKET-3',
-                'yes_position': 2,
-                'no_position': 0,
-                'entry_price': 0.40,
+                'position_fp': '2.00',
+                'market_exposure_dollars': '0.80',
                 'last_updated_ts': last_updated,
             }]
         })
@@ -241,8 +248,11 @@ class TestReconciledPositionHoldTimer:
         mock_client.get_fills = AsyncMock(return_value={'fills': []})
         mock_client.get_balance = AsyncMock(return_value={'balance': 10000})
         position_manager = PositionManager(100, 1000, 500)
-        executor = TradeExecutor(mock_client, position_manager, dry_run=False)
+        executor = TradeExecutor(mock_client, position_manager, LedgerStub(), dry_run=False)
 
+        await position_manager.replace_positions(
+            executor._normalize_exchange_positions(await mock_client.get_positions())
+        )
         await executor.reconcile_state()
 
         position = await position_manager.get_position('TEST-MARKET-3', side='yes')

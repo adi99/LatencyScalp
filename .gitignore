@@ -55,6 +55,7 @@ Thumbs.db
 
 # Testing
 .pytest_cache/
+.ledger-test-data/
 .coverage
 htmlcov/
 

@@ -4,8 +4,16 @@ Quick verification script to check if all implementations are ready.
 Runs fast checks without connecting to APIs.
 """
 
+import asyncio
 import sys
 from pathlib import Path
+
+# Windows may otherwise select a legacy console encoding that cannot render
+# this script's status markers.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
 
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -30,8 +38,9 @@ def check_imports():
         return False
     
     try:
-        from src.matching.normalizer import PinnacleNormalizer, SPORT_ID_TO_SERIES
-        print(f"  ✅ normalizer.py ({len(SPORT_ID_TO_SERIES)} sport IDs)")
+        from src.matching.normalizer import PinnacleNormalizer, load_sport_mappings
+        sport_mappings = load_sport_mappings()
+        print(f"  ✅ normalizer.py ({len(sport_mappings)} sport IDs)")
     except Exception as e:
         print(f"  ❌ normalizer.py: {e}")
         return False
@@ -52,6 +61,13 @@ def check_imports():
         print("  ✅ pipeline.py")
     except Exception as e:
         print(f"  ❌ pipeline.py: {e}")
+        return False
+
+    try:
+        from src.storage.ledger import TransactionalLedger
+        print("  ✅ transactional ledger")
+    except Exception as e:
+        print(f"  ❌ transactional ledger: {e}")
         return False
     
     return True
@@ -87,6 +103,15 @@ def check_config():
             print(f"  ✅ PINNODDS_API_KEY configured")
         else:
             print("  ⚠️  PINNODDS_API_KEY not set (expected for testing)")
+
+        if Config.LEDGER_DATABASE_URL.startswith((
+            "postgresql+asyncpg://", "sqlite+aiosqlite:///"
+        )):
+            backend = Config.LEDGER_DATABASE_URL.split(":", 1)[0]
+            print(f"  ✅ LEDGER_DATABASE_URL uses {backend}")
+        else:
+            print("  ❌ LEDGER_DATABASE_URL must use PostgreSQL or SQLite")
+            return False
         
         return True
         
@@ -108,7 +133,9 @@ def check_files():
         "src/matching/pipeline.py",
         "src/matching/cache_manager.py",
         "src/matching/side_assigner.py",
+        "src/storage/ledger.py",
         "scripts/test_sports_expansion.py",
+        "tests/test_transactional_ledger.py",
     ]
     
     all_exist = True
@@ -123,18 +150,49 @@ def check_files():
     return all_exist
 
 
+async def _check_ledger_async(database_url: str) -> bool:
+    """Create, read, and close an isolated ledger database."""
+    from src.storage.ledger import TransactionalLedger
+
+    ledger = TransactionalLedger(database_url)
+    try:
+        await ledger.initialize()
+        state = await ledger.load_runtime_state()
+        required_keys = {
+            "positions", "reservations", "orders", "daily",
+            "processed_fill_ids",
+        }
+        missing = required_keys.difference(state)
+        if missing:
+            print(f"  ❌ Ledger state is missing keys: {sorted(missing)}")
+            return False
+        print("  ✅ Schema initialization and state load")
+        return True
+    finally:
+        await ledger.close()
+
+
+def check_ledger():
+    """Verify the mandatory transactional ledger without touching live data."""
+    print("\nChecking transactional ledger...")
+
+    try:
+        return asyncio.run(_check_ledger_async("sqlite+aiosqlite:///:memory:"))
+    except Exception as e:
+        print(f"  ❌ Ledger verification failed: {e}")
+        return False
+
+
 def check_documentation():
     """Verify documentation files exist."""
     print("\nChecking documentation...")
     
     doc_files = [
-        "CRITICAL_FIXES_APPLIED.md",
-        "ALL_FIXES_COMPLETE.md",
-        "SUPPORTED_SPORTS.md",
-        "SPORTS_EXPANSION_COMPLETE.md",
-        "SPORTS_CONFIGURATION_GUIDE.md",
-        "QUICK_START_SPORTS.md",
-        "IMPLEMENTATION_COMPLETE_SUMMARY.md",
+        "README.md",
+        "GETTING_STARTED.md",
+        "SETUP_GUIDE.md",
+        "RUN_BOT_GUIDE.md",
+        "KALSHI_COMPLIANCE.md",
     ]
     
     all_exist = True
@@ -143,9 +201,10 @@ def check_documentation():
         if path.exists():
             print(f"  ✅ {file_path}")
         else:
-            print(f"  ⚠️  {file_path} missing (optional)")
-    
-    return True  # Documentation is optional
+            print(f"  ❌ {file_path} missing")
+            all_exist = False
+
+    return all_exist
 
 
 def check_ticker_utils():
@@ -168,14 +227,17 @@ def check_ticker_utils():
             return False
         
         # Test extract_team_codes_from_event_ticker
-        home, away = extract_team_codes_from_event_ticker(
+        result = extract_team_codes_from_event_ticker(
             "KXNBA-26MAY11GSWMEM",
             ["KXNBA-26MAY11GSWMEM-GSW", "KXNBA-26MAY11GSWMEM-MEM"]
         )
-        if home == "GSW" and away == "MEM":
+        if result.away_code == "GSW" and result.home_code == "MEM":
             print("  ✅ extract_team_codes_from_event_ticker works")
         else:
-            print(f"  ❌ extract_team_codes returned ({home}, {away}), expected (GSW, MEM)")
+            print(
+                "  ❌ extract_team_codes returned "
+                f"({result.away_code}, {result.home_code}), expected (GSW, MEM)"
+            )
             return False
         
         # Test validate_team_codes
@@ -203,6 +265,7 @@ def main():
         ("Imports", check_imports),
         ("Configuration", check_config),
         ("Files", check_files),
+        ("Transactional Ledger", check_ledger),
         ("Documentation", check_documentation),
         ("Ticker Utilities", check_ticker_utils),
     ]
@@ -232,12 +295,13 @@ def main():
     if all_passed:
         print("✅ ALL CHECKS PASSED")
         print()
-        print("Your implementation is ready for testing!")
+        print("Your implementation and transactional ledger are ready for testing!")
         print()
         print("Next steps:")
         print("1. Run: python scripts/test_sports_expansion.py")
         print("2. Review test output")
-        print("3. Start 24-hour dry-run: python main.py")
+        print("3. Confirm LEDGER_DATABASE_URL points to durable storage")
+        print("4. Start 24-hour dry-run: python main.py")
         print()
         return 0
     else:

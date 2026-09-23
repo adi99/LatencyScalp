@@ -24,60 +24,6 @@ async def test_binary_kelly_uses_probability_edge_without_low_price_overbet():
 
 
 @pytest.mark.asyncio
-async def test_daily_pnl_survives_process_restart(tmp_path):
-    state_path = tmp_path / "daily-pnl.json"
-    manager = PositionManager(
-        max_position_size=100,
-        max_total_exposure=100,
-        max_correlated_exposure=100,
-        daily_pnl_state_path=str(state_path),
-    )
-    await manager.deduct_fees_from_daily_pnl(12.34)
-
-    restarted = PositionManager(
-        max_position_size=100,
-        max_total_exposure=100,
-        max_correlated_exposure=100,
-        daily_pnl_state_path=str(state_path),
-    )
-
-    assert restarted.daily_pnl == pytest.approx(-12.34)
-
-
-def test_corrupt_daily_pnl_state_fails_closed(tmp_path):
-    state_path = tmp_path / "daily-pnl.json"
-    state_path.write_text("not-json", encoding="utf-8")
-
-    with pytest.raises(RuntimeError, match="Cannot safely restore daily P&L"):
-        PositionManager(
-            max_position_size=100,
-            max_total_exposure=100,
-            max_correlated_exposure=100,
-            daily_pnl_state_path=str(state_path),
-        )
-
-
-@pytest.mark.asyncio
-async def test_daily_pnl_mutation_rolls_back_when_persistence_fails(monkeypatch, tmp_path):
-    manager = PositionManager(
-        max_position_size=100,
-        max_total_exposure=100,
-        max_correlated_exposure=100,
-        daily_pnl_state_path=str(tmp_path / "daily-pnl.json"),
-    )
-
-    def fail_persistence():
-        raise OSError("disk unavailable")
-
-    monkeypatch.setattr(manager, "_persist_daily_pnl_state", fail_persistence)
-
-    with pytest.raises(OSError, match="disk unavailable"):
-        await manager.deduct_fees_from_daily_pnl(1.25)
-
-    assert manager.daily_pnl == 0.0
-
-
-@pytest.mark.asyncio
 async def test_pending_buy_reservation_blocks_same_ticker_overbuy():
     manager = PositionManager(
         max_position_size=10,

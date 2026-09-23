@@ -240,6 +240,7 @@ async def test_full_bot_shutdown_handles_one_latency_sample_and_stops_safely():
     )
     bot.pinnodds_feed = SimpleNamespace(close=AsyncMock(), get_stats=lambda: defaultdict(int))
     bot.kalshi_client = SimpleNamespace(close=AsyncMock(side_effect=lambda: calls.append('exchange_closed')))
+    bot.ledger = SimpleNamespace(close=AsyncMock())
     bot.position_manager = SimpleNamespace(get_statistics=AsyncMock(return_value={}))
     bot.mapping_pipeline = SimpleNamespace(_started=False, _initialized=False)
     bot.circuit_breaker = SimpleNamespace(get_stats=lambda: SimpleNamespace(

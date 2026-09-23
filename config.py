@@ -196,16 +196,6 @@ class Config:
     # Logging
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
     LOG_FILE = os.getenv("LOG_FILE", "./logs/bot.log")
-    DAILY_PNL_STATE_FILE_RAW = os.getenv(
-        "DAILY_PNL_STATE_FILE",
-        "./logs/daily_pnl_state.json",
-    )
-    DAILY_PNL_STATE_FILE_RESOLVED = _resolve_project_path(DAILY_PNL_STATE_FILE_RAW)
-    DAILY_PNL_STATE_FILE = (
-        str(DAILY_PNL_STATE_FILE_RESOLVED)
-        if DAILY_PNL_STATE_FILE_RESOLVED is not None
-        else ""
-    )
     # PostgreSQL is recommended for live deployment. The SQLite default keeps
     # local dry runs self-contained while using the identical ledger API.
     LEDGER_DATABASE_URL = _resolve_ledger_url(os.getenv(

@@ -25,11 +25,14 @@ if importlib.util.find_spec("kalshi_python_async") is None:
     sys.modules["kalshi_python_async.models"] = kalshi_models
 
 from src.strategy.executor import TradeExecutor
+from tests.ledger_stub import LedgerStub
 from src.strategy.position_manager import PositionManager
 
 
 def _bare_executor():
     executor = object.__new__(TradeExecutor)
+    executor.ledger = LedgerStub()
+    executor._fill_effect_states = {}
     executor.running = True
     executor.order_queue = asyncio.Queue()
     executor.pending_lock = asyncio.Lock()

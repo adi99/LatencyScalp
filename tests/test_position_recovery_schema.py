@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from src.strategy.executor import TradeExecutor
+from tests.ledger_stub import LedgerStub
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.position_manager import PositionManager
 
@@ -23,6 +24,8 @@ def _position(**changes):
 
 def _executor(response):
     executor = object.__new__(TradeExecutor)
+    executor.ledger = LedgerStub()
+    executor._fill_effect_states = {}
     executor.kalshi_client = SimpleNamespace(
         get_positions=AsyncMock(return_value=response),
         get_orders=AsyncMock(return_value={'orders': []}),
@@ -57,18 +60,7 @@ def test_fixed_point_signed_position_preserves_contract_cost(quantity, side):
 
 
 @pytest.mark.parametrize('row', [
-    {'ticker': 'LEGACY', 'yes_position': 3, 'avg_entry_price': 0.42},
-    {'ticker': 'LEGACY', 'position': 3, 'entry_price': 42},
-])
-def test_legacy_whole_contract_position_remains_supported(row):
-    position = TradeExecutor._extract_exchange_position(row)
-    assert (position['side'], position['size'], position['entry_price']) == ('yes', 3, 42)
-
-
-@pytest.mark.parametrize('row', [
     _position(position_fp='0.00', market_exposure_dollars='0.0000'),
-    {'ticker': 'FLAT', 'position': 0},
-    {'ticker': 'FLAT', 'yes_position': 0, 'no_position': '0.00'},
 ])
 def test_verified_flat_rows_are_skipped(row):
     assert TradeExecutor._extract_exchange_position(row) is None
@@ -81,7 +73,7 @@ def test_verified_flat_rows_are_skipped(row):
     ({'position_fp': 'Infinity'}, 'non-finite'),
     ({'position_fp': 'oops'}, 'invalid position_fp'),
     ({'position_fp': None}, 'invalid position_fp'),
-    ({'position': 9}, 'conflicting quantities'),
+    ({'position': 9}, 'unsupported legacy'),
     ({'ticker': ''}, 'missing ticker'),
     ({'market_exposure_dollars': 'NaN'}, 'non-finite'),
     ({'market_exposure_dollars': '-5.00'}, 'negative exposure'),
@@ -97,8 +89,7 @@ def test_unmanageable_exposure_raises_instead_of_disappearing(changes, error):
 
 @pytest.mark.parametrize('row', [
     {'ticker': 'TEST', 'market_exposure_dollars': '5.00'},
-    {'ticker': 'TEST', 'position': 10},
-    {'ticker': 'TEST', 'yes_position': 2, 'no_position': 3, 'entry_price': 50},
+    {'ticker': 'TEST', 'position_fp': '10.00'},
 ])
 def test_missing_quantity_cost_or_ambiguous_side_fails_closed(row):
     with pytest.raises(RuntimeError, match='Cannot reconcile'):
@@ -112,6 +103,10 @@ async def test_recovery_restores_both_sides_and_registers_exit_management():
         _position(ticker='NO-MARKET', position_fp='-10.00', market_exposure_dollars='3.0500'),
         _position(ticker='FLAT', position_fp='0.00', market_exposure_dollars='0.00'),
     ]})
+    response = await executor.kalshi_client.get_positions()
+    await executor.position_manager.replace_positions(
+        executor._normalize_exchange_positions(response)
+    )
 
     summary = await executor.reconcile_state()
     positions = await executor.position_manager.get_all_positions()
@@ -126,15 +121,6 @@ async def test_recovery_restores_both_sides_and_registers_exit_management():
     assert await executor.position_manager.get_total_exposure() == pytest.approx(8.10)
 
 
-@pytest.mark.asyncio
-async def test_position_only_reconciliation_preserves_fractional_cent_average():
-    executor = _executor({'positions': [_position()]})
-    assert await executor.reconcile_positions() == 1
-    position = await executor.position_manager.get_position('TEST-MARKET', 'yes')
-    assert position['entry_price'] == 50.5
-    assert await executor.position_manager.get_total_exposure() == pytest.approx(5.05)
-
-
 @pytest.mark.parametrize('response', [
     None,
     {},
@@ -144,7 +130,7 @@ async def test_position_only_reconciliation_preserves_fractional_cent_average():
     {'positions': [_position(), _position(ticker='BAD', position_fp='0.50')]},
 ])
 @pytest.mark.asyncio
-async def test_failed_startup_does_not_clear_local_state_or_start_workers(response):
+async def test_failed_startup_discards_non_durable_cache_and_does_not_start_workers(response):
     executor = _executor(response)
     await executor.position_manager.add_position('EXISTING', 'yes', 2, 50, .05)
     executor.pending_client_order_ids['existing-order'] = (0, 0)
@@ -154,9 +140,10 @@ async def test_failed_startup_does_not_clear_local_state_or_start_workers(respon
     with pytest.raises(RuntimeError, match='Cannot reconcile'):
         await executor.start()
 
-    assert await executor.position_manager.get_all_positions() == original_positions
-    assert executor.pending_client_order_ids == {'existing-order': (0, 0)}
-    assert 'existing-order' in executor.trade_metadata
+    assert original_positions
+    assert await executor.position_manager.get_all_positions() == []
+    assert executor.pending_client_order_ids == {}
+    assert executor.trade_metadata == {}
     assert not executor.running
     assert executor.order_worker_task is None
     assert executor.cleanup_task is None

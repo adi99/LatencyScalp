@@ -25,6 +25,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
     sys.modules["kalshi_python_async.models"] = kalshi_models
 
 from src.strategy.executor import TradeExecutor
+from tests.ledger_stub import LedgerStub
 
 
 class _PositionManager:
@@ -33,6 +34,13 @@ class _PositionManager:
 
     async def release_pending_order(self, client_order_id, filled_size=None):
         self.released.append((client_order_id, filled_size))
+
+    async def export_durable_state(self):
+        return {
+            "positions": [], "reservations": [],
+            "daily": {"utc_day": "2026-09-23", "daily_pnl": "0", "daily_trades": 0},
+            "trades": [],
+        }
 
 
 class _ExitMonitor:
@@ -49,6 +57,8 @@ class _ExitMonitor:
 
 def _executor_with_exit_metadata(filled_size=0):
     executor = object.__new__(TradeExecutor)
+    executor.ledger = LedgerStub()
+    executor._fill_effect_states = {}
     executor.pending_lock = asyncio.Lock()
     executor.pending_client_order_ids = {"exit-1": (0.0, 0)}
     executor.position_manager = _PositionManager()

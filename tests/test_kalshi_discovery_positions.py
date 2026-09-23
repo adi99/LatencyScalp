@@ -110,18 +110,6 @@ async def test_positions_fetch_all_sdk_pages_before_filtering(client, ticker):
 
 
 @pytest.mark.asyncio
-async def test_legacy_positions_and_market_ticker_are_supported(client):
-    rows = [{"market_ticker": "TARGET", "position": -2}, {"ticker": "OTHER", "position": 0}]
-    client.client.get_positions.side_effect = [
-        {"positions": [SDKModel(rows[0])], "cursor": "legacy-next"},
-        SDKModel({"positions": [rows[1]]}),
-    ]
-
-    assert await client.get_positions(ticker="TARGET") == {"positions": rows[:1]}
-    assert client.client.get_positions.await_args_list == [call(cursor=None), call(cursor="legacy-next")]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("cursor", [None, ""])
 async def test_explicit_empty_current_positions_are_authoritative(client, cursor):
     client.client.get_positions.return_value = SDKModel({

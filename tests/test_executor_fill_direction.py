@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import copy
 import sys
 import types
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
     sys.modules["kalshi_python_async.models"] = kalshi_models
 
 from src.strategy.executor import TradeExecutor
+from tests.ledger_stub import LedgerStub
 
 
 async def _noop_close_trade(**kwargs):
@@ -62,6 +64,26 @@ class _PositionManager:
     async def get_position(self, ticker, side=None):
         return self.position
 
+    async def export_durable_state(self):
+        return {
+            "positions": [], "reservations": [],
+            "daily": {"utc_day": "2026-09-23", "daily_pnl": "0", "daily_trades": 0},
+            "trades": [],
+            "test_state": copy.deepcopy({
+                "recorded": self.recorded, "added": self.added,
+                "closed": self.closed, "released": self.released,
+                "position": self.position,
+            }),
+        }
+
+    async def restore_durable_state(self, state):
+        restored = state["test_state"]
+        self.recorded = restored["recorded"]
+        self.added = restored["added"]
+        self.closed = restored["closed"]
+        self.released = restored["released"]
+        self.position = restored["position"]
+
 
 class _MetricsTracker:
     def __init__(self):
@@ -78,6 +100,8 @@ class _MetricsTracker:
 
 def _executor(metadata):
     executor = object.__new__(TradeExecutor)
+    executor.ledger = LedgerStub()
+    executor._fill_effect_states = {}
     executor.position_manager = _PositionManager()
     executor.metrics_tracker = _MetricsTracker()
     executor.trade_metadata = {metadata["client_order_id"]: metadata}

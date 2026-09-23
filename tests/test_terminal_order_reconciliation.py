@@ -8,12 +8,15 @@ from unittest.mock import AsyncMock
 import pytest
 
 from src.strategy.executor import TradeExecutor
+from tests.ledger_stub import LedgerStub
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.position_manager import PositionManager
 
 
 async def _executor(action='buy', side='yes'):
     e = object.__new__(TradeExecutor)
+    e.ledger = LedgerStub()
+    e._fill_effect_states = {}
     e.position_manager = PositionManager(100, 1000, 300)
     e.kalshi_client = SimpleNamespace()
     e.pending_lock = asyncio.Lock()
@@ -253,6 +256,7 @@ async def test_failed_fill_replay_resumes_and_then_finalizes_terminal_order():
         PositionManager,
     )
     await e.handle_fill_update(fill)
+    metadata = e.trade_metadata['client-1']
     assert metadata['applied_fill_size'] == 5
     assert metadata['terminal_reconciled']
     assert 'fill-1' in e.processed_fill_ids

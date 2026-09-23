@@ -1039,9 +1039,7 @@ class KalshiAsyncClient:
     def _parse_positions_page(cls, response: Any) -> tuple[List[Dict[str, Any]], Optional[str]]:
         """Validate REST positions without the streaming helpers' lossy defaults."""
         payload = cls._as_dict(response)
-        # Only fall back when the current field is absent, not when malformed.
-        key = "market_positions" if "market_positions" in payload else "positions"
-        rows = payload.get(key)
+        rows = payload.get("market_positions")
         if not isinstance(rows, list):
             raise RuntimeError("Malformed positions response: expected a positions list")
 
@@ -1052,26 +1050,27 @@ class KalshiAsyncClient:
         positions = []
         for index, raw in enumerate(rows):
             row = cls._as_dict(raw)
-            ticker = row.get("ticker") or row.get("market_ticker")
+            legacy_fields = {"position", "yes_position", "no_position", "market_ticker"}
+            if legacy_fields.intersection(row):
+                raise RuntimeError(
+                    f"Malformed positions response: row {index} uses unsupported legacy fields"
+                )
+            ticker = row.get("ticker")
             if not isinstance(ticker, str) or not ticker.strip():
                 raise RuntimeError(f"Malformed positions response: row {index} has no valid ticker")
-            quantities = [
-                row[field] for field in ("position_fp", "position", "yes_position", "no_position")
-                if field in row
-            ]
-            if not quantities:
+            if "position_fp" not in row:
                 raise RuntimeError(f"Malformed positions response: row {index} has no quantity")
-            for quantity in quantities:
-                try:
-                    valid = (
-                        isinstance(quantity, (str, int, float, Decimal))
-                        and not isinstance(quantity, bool)
-                        and Decimal(str(quantity)).is_finite()
-                    )
-                except InvalidOperation:
-                    valid = False
-                if not valid:
-                    raise RuntimeError(f"Malformed positions response: row {index} has invalid quantity")
+            quantity = row["position_fp"]
+            try:
+                valid = (
+                    isinstance(quantity, (str, int, float, Decimal))
+                    and not isinstance(quantity, bool)
+                    and Decimal(str(quantity)).is_finite()
+                )
+            except InvalidOperation:
+                valid = False
+            if not valid:
+                raise RuntimeError(f"Malformed positions response: row {index} has invalid quantity")
             positions.append(row)
         return positions, cursor
     

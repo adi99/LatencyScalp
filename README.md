@@ -179,13 +179,13 @@ See `.env.example` and `config.py` for the complete list, validation rules, endp
 
 Every fill is committed in one database transaction. The transaction records the unique exchange fill and inbox event, all completed fill-effect checkpoints, order state, exact position cost lots, capital reservations, daily net P&L and fees, the trade record, and pending outbox work. The fill is added to the in-memory duplicate cache only after that commit succeeds. After a crash, the executor restores its caches from the database and replays any fill that was never committed.
 
+The ledger is mandatory: there is no JSON P&L store or in-memory-only fill-processing fallback. Startup discards process-local caches, restores SQL state, and then verifies it against Kalshi. Position reconciliation accepts only the current `ticker`, signed `position_fp`, and `market_exposure_dollars` schema; legacy position fields fail closed.
+
 SQLite is the zero-setup default for local dry runs. PostgreSQL is the production backend and is configured automatically by `docker compose up --build`. Set a non-default `POSTGRES_PASSWORD` in `.env` before deployment. For a process launched outside Docker, configure, for example:
 
 ```env
 LEDGER_DATABASE_URL=postgresql+asyncpg://latencyscalp:secret@localhost:5432/latencyscalp
 ```
-
-The legacy `DAILY_PNL_STATE_FILE` setting remains accepted for code using `PositionManager` without a ledger, but the bot itself now treats the SQL ledger as the source of truth.
 
 The crash-recovery acceptance matrix is executable with:
 

@@ -108,6 +108,7 @@ async def test_reconciled_fractional_cent_price_survives_fills_and_exits(side):
     pm = manager()
     await pm.replace_positions([{
         'ticker': TICKER, 'side': side, 'size': 2, 'entry_price': 50.5,
+        'total_cost_cents': '101',
     }])
     assert (await pm.get_position(TICKER, side))['entry_price'] == 50.5
     await pm.add_position(TICKER, side, 1, 51, .05)
@@ -116,15 +117,11 @@ async def test_reconciled_fractional_cent_price_survives_fills_and_exits(side):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cost_field", [
-    {'total_cost_cents': '152'},
-    {'market_exposure_dollars': '1.52'},
-])
-async def test_reconciliation_prefers_actual_cost_over_lossy_average(cost_field):
+async def test_reconciliation_uses_exact_cost_instead_of_lossy_average():
     pm = manager()
     await pm.replace_positions([{
         'ticker': TICKER, 'side': 'yes', 'size': 3,
-        'entry_price': float(Decimal(152) / 3), **cost_field,
+        'entry_price': float(Decimal(152) / 3), 'total_cost_cents': '152',
     }])
     assert await pm.get_total_exposure() == 1.52
     assert await pm.close_position(TICKER, 51, side='yes') == 0.01
@@ -140,6 +137,7 @@ async def test_replacements_clear_old_basis_and_pending_orders():
     }])
     await pm.replace_positions([{
         'ticker': TICKER, 'side': 'no', 'size': 2, 'entry_price': 30.5,
+        'total_cost_cents': '61',
     }])
     assert await pm.get_position(TICKER, 'yes') is None
     assert await pm.get_pending_orders() == []
@@ -151,16 +149,16 @@ async def test_replacements_clear_old_basis_and_pending_orders():
 
 
 @pytest.mark.asyncio
-async def test_lossless_opt_in_snapshots_are_json_safe_and_legacy_shape_is_unchanged():
+async def test_lossless_opt_in_snapshots_are_json_safe():
     pm = manager()
     await buy_fills(pm)
     await pm.close_position(TICKER, 51, size=1, side='yes')
-    legacy = await pm.get_position(TICKER, 'yes')
-    assert 'total_cost_cents' not in legacy
-    assert isinstance(legacy['entry_price'], float)
-    assert isinstance(legacy['realized_pnl'], float)
+    display = await pm.get_position(TICKER, 'yes')
+    assert 'total_cost_cents' not in display
+    assert isinstance(display['entry_price'], float)
+    assert isinstance(display['realized_pnl'], float)
     snapshots = await pm.get_all_positions(include_cost_basis=True)
-    # Dates already require serialization in the legacy API; financial fields do not.
+    # Dates require serialization; exact financial fields already do not.
     for snapshot in snapshots:
         snapshot['entry_time'] = snapshot['entry_time'].isoformat()
     restored = manager()

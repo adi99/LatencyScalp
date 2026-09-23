@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from src.strategy.executor import TradeExecutor
 from src.strategy.position_manager import PositionManager
 from src.strategy.exit_monitor import PositionExitMonitor
+from tests.ledger_stub import LedgerStub
 
 
 @pytest.fixture
@@ -55,6 +56,7 @@ async def test_reconciled_exit_order_cleanup_on_cancel(mock_kalshi_client, mock_
     executor = TradeExecutor(
         kalshi_client=mock_kalshi_client,
         position_manager=position_manager,
+        ledger=LedgerStub(),
         dry_run=False
     )
     
@@ -72,9 +74,8 @@ async def test_reconciled_exit_order_cleanup_on_cancel(mock_kalshi_client, mock_
     mock_kalshi_client.get_positions = AsyncMock(return_value={
         'positions': [{
             'ticker': 'TEST-MARKET',
-            'yes_position': 10,
-            'no_position': 0,
-            'entry_price': 0.50,
+            'position_fp': '10.00',
+            'market_exposure_dollars': '5.00',
         }]
     })
     
@@ -94,6 +95,9 @@ async def test_reconciled_exit_order_cleanup_on_cancel(mock_kalshi_client, mock_
     })
     
     # Reconcile state
+    await position_manager.replace_positions(
+        executor._normalize_exchange_positions(await mock_kalshi_client.get_positions())
+    )
     await executor.reconcile_state()
     
     # Verify exit order was registered in exit monitor
@@ -150,6 +154,7 @@ async def test_stale_pending_exit_cleanup(mock_kalshi_client, mock_config):
     executor = TradeExecutor(
         kalshi_client=mock_kalshi_client,
         position_manager=position_manager,
+        ledger=LedgerStub(),
         dry_run=False
     )
     
@@ -234,6 +239,7 @@ async def test_reconciled_exit_with_client_order_id_in_update(mock_kalshi_client
     executor = TradeExecutor(
         kalshi_client=mock_kalshi_client,
         position_manager=position_manager,
+        ledger=LedgerStub(),
         dry_run=False
     )
     
@@ -250,9 +256,8 @@ async def test_reconciled_exit_with_client_order_id_in_update(mock_kalshi_client
     mock_kalshi_client.get_positions = AsyncMock(return_value={
         'positions': [{
             'ticker': 'TEST-MARKET',
-            'yes_position': 10,
-            'no_position': 0,
-            'entry_price': 0.50,
+            'position_fp': '10.00',
+            'market_exposure_dollars': '5.00',
         }]
     })
     
@@ -270,6 +275,9 @@ async def test_reconciled_exit_with_client_order_id_in_update(mock_kalshi_client
         }]
     })
     
+    await position_manager.replace_positions(
+        executor._normalize_exchange_positions(await mock_kalshi_client.get_positions())
+    )
     await executor.reconcile_state()
     
     # Verify setup

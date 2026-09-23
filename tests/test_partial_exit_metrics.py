@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from src.strategy.executor import TradeExecutor
 from src.strategy.position_manager import PositionManager
 from src.utils.metrics_tracker import MetricsTracker
+from tests.ledger_stub import LedgerStub
 
 
 @pytest.fixture
@@ -32,6 +33,7 @@ async def test_partial_exit_metrics_recorded_separately(mock_kalshi_client, tmp_
     executor = TradeExecutor(
         kalshi_client=mock_kalshi_client,
         position_manager=position_manager,
+        ledger=LedgerStub(),
         dry_run=False,
         metrics_file=str(metrics_file)
     )
@@ -228,6 +230,7 @@ async def test_full_exit_still_works(mock_kalshi_client, tmp_path):
     executor = TradeExecutor(
         kalshi_client=mock_kalshi_client,
         position_manager=position_manager,
+        ledger=LedgerStub(),
         dry_run=False,
         metrics_file=str(metrics_file)
     )

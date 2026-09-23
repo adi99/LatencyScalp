@@ -1,11 +1,8 @@
 """Position and risk management."""
 
 import asyncio
-import json
-import os
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path
 from typing import Dict, List, Optional, Any
 from datetime import datetime, timezone
 from ..utils.logger import get_logger
@@ -29,7 +26,6 @@ class PositionManager:
         max_position_size: int,
         max_total_exposure: float,
         max_correlated_exposure: float,
-        daily_pnl_state_path: Optional[str] = None,
     ):
         """
         Initialize position manager.
@@ -42,11 +38,6 @@ class PositionManager:
         self.max_position_size = max_position_size
         self.max_total_exposure = max_total_exposure
         self.max_correlated_exposure = max_correlated_exposure
-        self._daily_pnl_state_path = (
-            Path(daily_pnl_state_path).resolve()
-            if daily_pnl_state_path
-            else None
-        )
         self._daily_pnl_day = self._utc_day()
         
         # Track positions
@@ -65,7 +56,6 @@ class PositionManager:
         self._daily_pnl = Decimal("0")
         self._daily_fees = Decimal("0")
         self.daily_trades = 0
-        self._load_daily_pnl_state()
         
         # Thread-safe locks for atomic operations
         # Use per-ticker locks to allow concurrent updates to different positions
@@ -92,67 +82,10 @@ class PositionManager:
         current_day = self._utc_day()
         if current_day == self._daily_pnl_day:
             return
-        previous_state = (
-            self._daily_pnl_day,
-            self._daily_pnl,
-            self._daily_fees,
-            self.daily_trades,
-        )
         self._daily_pnl_day = current_day
         self._daily_pnl = Decimal("0")
         self._daily_fees = Decimal("0")
         self.daily_trades = 0
-        try:
-            self._persist_daily_pnl_state()
-        except Exception:
-            (
-                self._daily_pnl_day,
-                self._daily_pnl,
-                self._daily_fees,
-                self.daily_trades,
-            ) = previous_state
-            raise
-
-    def _load_daily_pnl_state(self) -> None:
-        """Restore today's realized P&L so a restart cannot reset the loss limit."""
-        path = self._daily_pnl_state_path
-        if path is None or not path.exists():
-            return
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            day = payload.get("utc_day")
-            pnl = Decimal(str(payload.get("daily_pnl", "0")))
-            if day == self._daily_pnl_day and pnl.is_finite():
-                self._daily_pnl = pnl
-                self._daily_fees = Decimal(str(payload.get("daily_fees", "0")))
-                self.daily_trades = int(payload.get("daily_trades", 0) or 0)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            logger.exception("Could not restore daily P&L state from %s", path)
-            raise RuntimeError(f"Cannot safely restore daily P&L state from {path}")
-
-    def _persist_daily_pnl_state(self) -> None:
-        """Atomically persist the loss-limit ledger after every realized change."""
-        path = self._daily_pnl_state_path
-        if path is None:
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = path.with_name(f"{path.name}.tmp")
-        payload = {
-            "utc_day": self._daily_pnl_day,
-            "daily_pnl": str(self._daily_pnl),
-            "daily_fees": str(self._daily_fees),
-            "daily_trades": self.daily_trades,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-        try:
-            temporary_path.write_text(
-                json.dumps(payload, indent=2, sort_keys=True),
-                encoding="utf-8",
-            )
-            os.replace(temporary_path, path)
-        except OSError:
-            logger.exception("Could not persist daily P&L state to %s", path)
-            raise
     
     def _get_position_lock(self, ticker: str) -> asyncio.Lock:
         """Get or create lock for a specific ticker."""
@@ -560,17 +493,8 @@ class PositionManager:
             )
             pnl = (Decimal(str(exit_price)) * close_size - entry_cost_cents) / 100
             
-            # Commit the loss-limit ledger before changing the local position.
-            # If persistence fails, leave the position untouched so a replay can
-            # safely retry the entire fill without realizing the P&L twice.
             self._rollover_daily_pnl_if_needed()
-            previous_daily_pnl = self._daily_pnl
             self._daily_pnl += pnl
-            try:
-                self._persist_daily_pnl_state()
-            except Exception:
-                self._daily_pnl = previous_daily_pnl
-                raise
 
             # Update position (ATOMIC)
             pos['size'] -= close_size
@@ -604,16 +528,8 @@ class PositionManager:
         """
         async with self._global_lock:
             self._rollover_daily_pnl_if_needed()
-            previous_daily_pnl = self._daily_pnl
-            previous_daily_fees = self._daily_fees
             self._daily_pnl -= Decimal(str(fees))
             self._daily_fees += Decimal(str(fees))
-            try:
-                self._persist_daily_pnl_state()
-            except Exception:
-                self._daily_pnl = previous_daily_pnl
-                self._daily_fees = previous_daily_fees
-                raise
             logger.debug(f"Deducted ${fees:.2f} fees from daily P&L, new daily P&L: ${self.daily_pnl:.2f}")
     
     async def get_total_exposure(self, include_pending: bool = True) -> float:
@@ -638,8 +554,8 @@ class PositionManager:
         snapshot = self.positions[key].copy()
         if include_cost_basis:
             basis = self._position_accounting[key]
-            # Opt-in decimal strings allow lossless JSON round trips without
-            # changing the legacy snapshot shape or leaking Decimal objects.
+            # Opt-in decimal strings allow lossless database round trips
+            # without leaking Decimal objects.
             snapshot['total_cost_cents'] = str(basis.cost_cents)
             snapshot['realized_pnl_exact'] = str(basis.realized_pnl)
         return snapshot
@@ -721,8 +637,7 @@ class PositionManager:
 
         Used during restart reconciliation. Pending orders are cleared because
         they must be rebuilt from live order state/fills, not stale memory.
-        Prefer total_cost_cents (decimal string) or market_exposure_dollars
-        when available; legacy entry_price remains a fractional-cent float.
+        Durable snapshots must include exact ``total_cost_cents``.
         """
         async with self._global_lock:
             replacements = {}
@@ -736,12 +651,9 @@ class PositionManager:
 
                 side = position.get('side', 'yes')
                 position_key = self._position_key(ticker, side)
-                if position.get('total_cost_cents') is not None:
-                    cost_cents = Decimal(str(position['total_cost_cents']))
-                elif position.get('market_exposure_dollars') is not None:
-                    cost_cents = Decimal(str(position['market_exposure_dollars'])) * 100
-                else:
-                    cost_cents = Decimal(str(position.get('entry_price') or 0)) * size
+                if position.get('total_cost_cents') is None:
+                    raise ValueError(f"Missing exact total_cost_cents for {ticker} {side}")
+                cost_cents = Decimal(str(position['total_cost_cents']))
                 realized_pnl = Decimal(str(
                     position.get('realized_pnl_exact', position.get('realized_pnl')) or 0
                 ))
@@ -846,12 +758,6 @@ class PositionManager:
             
             self.trades.append(trade)
             self.daily_trades += 1
-            try:
-                self._persist_daily_pnl_state()
-            except Exception:
-                self.trades.pop()
-                self.daily_trades -= 1
-                raise
     
     async def get_statistics(self) -> Dict:
         """Get trading statistics (thread-safe)."""

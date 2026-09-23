@@ -25,6 +25,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
     sys.modules["kalshi_python_async.models"] = kalshi_models
 
 from src.strategy.executor import TradeExecutor
+from tests.ledger_stub import LedgerStub
 from src.strategy.position_manager import PositionManager
 
 
@@ -72,6 +73,8 @@ class _PositionManager:
 
 def _executor_with_order_metadata():
     executor = object.__new__(TradeExecutor)
+    executor.ledger = LedgerStub()
+    executor._fill_effect_states = {}
     executor.kalshi_client = _KalshiClient()
     executor.position_manager = _PositionManager()
     executor.dry_run = False
@@ -204,6 +207,8 @@ async def test_partial_ioc_entry_fill_sizes_position_not_requested_quantity():
 
     metrics = _MetricsTracker()
     executor = object.__new__(TradeExecutor)
+    executor.ledger = LedgerStub()
+    executor._fill_effect_states = {}
     executor.position_manager = manager
     executor.metrics_tracker = metrics
     executor.trade_metadata = {
@@ -263,7 +268,7 @@ async def test_partial_ioc_entry_fill_sizes_position_not_requested_quantity():
 
 
 @pytest.mark.asyncio
-async def test_failed_fill_effect_resumes_without_duplicating_position():
+async def test_failed_fill_effect_rolls_back_before_retry():
     manager = PositionManager(
         max_position_size=100,
         max_total_exposure=1000,
@@ -282,6 +287,8 @@ async def test_failed_fill_effect_resumes_without_duplicating_position():
     )
 
     executor = object.__new__(TradeExecutor)
+    executor.ledger = LedgerStub()
+    executor._fill_effect_states = {}
     executor.position_manager = manager
     executor.metrics_tracker = _MetricsTracker()
     executor.trade_metadata = {
@@ -339,7 +346,8 @@ async def test_failed_fill_effect_resumes_without_duplicating_position():
         await executor._apply_fill_update(fill)
 
     position = await manager.get_position("TEST-MARKET", side="yes")
-    assert position["size"] == 4
+    assert position is None
+    assert (await manager.get_pending_orders())[0]["size"] == 4
     assert "fill-retry-1" not in executor.processed_fill_ids
 
     await executor._apply_fill_update(fill)
@@ -368,50 +376,7 @@ async def test_timed_out_accepted_order_is_canceled_and_reservation_released():
 
 
 @pytest.mark.asyncio
-async def test_reconcile_positions_replaces_local_positions_from_kalshi_snapshot():
-    class ReconcileClient:
-        async def get_positions(self):
-            return {
-                "positions": [
-                    {
-                        "market_ticker": "KXNBA-26MAY11GSWLAL-GSW",
-                        "yes_position": 3,
-                        "avg_entry_price": 0.42,
-                    }
-                ]
-            }
-
-    manager = PositionManager(
-        max_position_size=100,
-        max_total_exposure=1000,
-        max_correlated_exposure=500,
-    )
-    executor = object.__new__(TradeExecutor)
-    executor.kalshi_client = ReconcileClient()
-    executor.position_manager = manager
-    executor.dry_run = False
-
-    reconciled = await executor.reconcile_positions()
-    positions = await manager.get_all_positions()
-
-    assert reconciled == 1
-    assert positions == [
-        {
-            "ticker": "KXNBA-26MAY11GSWLAL-GSW",
-            "side": "yes",
-            "size": 3,
-            "entry_price": 42,
-            "entry_edge": 0.0,
-            "entry_time": positions[0]["entry_time"],
-            "realized_pnl": 0.0,
-            "pinnacle_target_price": None,
-            "client_order_id": None,
-        }
-    ]
-
-
-@pytest.mark.asyncio
-async def test_startup_reconciliation_rebuilds_exchange_state():
+async def test_startup_reconciliation_rejects_exchange_state_missing_from_ledger():
     class ReconcileClient:
         async def get_orders(self, status=None):
             assert status == "open"
@@ -420,7 +385,7 @@ async def test_startup_reconciliation_rebuilds_exchange_state():
                     {
                         "order_id": "order-open-1",
                         "client_order_id": "entry-open-1",
-                        "market_ticker": "KXNBA-26MAY11GSWLAL-GSW",
+                        "ticker": "KXNBA-26MAY11GSWLAL-GSW",
                         "outcome_side": "yes",
                         "book_side": "bid",
                         "remaining_count": 4,
@@ -435,9 +400,9 @@ async def test_startup_reconciliation_rebuilds_exchange_state():
             return {
                 "positions": [
                     {
-                        "market_ticker": "KXNBA-26MAY11GSWLAL-GSW",
-                        "yes_position": 2,
-                        "avg_entry_price": 0.47,
+                        "ticker": "KXNBA-26MAY11GSWLAL-GSW",
+                        "position_fp": "2.00",
+                        "market_exposure_dollars": "0.94",
                     }
                 ]
             }
@@ -465,6 +430,8 @@ async def test_startup_reconciliation_rebuilds_exchange_state():
         max_correlated_exposure=500,
     )
     executor = object.__new__(TradeExecutor)
+    executor.ledger = LedgerStub()
+    executor._fill_effect_states = {}
     executor.kalshi_client = ReconcileClient()
     executor.position_manager = manager
     executor.dry_run = False
@@ -479,37 +446,14 @@ async def test_startup_reconciliation_rebuilds_exchange_state():
     executor.account_balance = None
     executor.last_reconciliation = {}
 
-    summary = await executor.reconcile_state()
-    positions = await manager.get_all_positions()
-    pending_orders = await manager.get_pending_orders()
+    with pytest.raises(RuntimeError, match="Ledger/exchange position mismatch"):
+        await executor.reconcile_state()
 
-    assert summary["positions"] == 1
-    assert summary["open_orders"] == 1
-    assert summary["recent_fills"] == 1
-    assert executor.account_balance == {"balance": 12345, "portfolio_value": 12500}
-    assert positions[0]["ticker"] == "KXNBA-26MAY11GSWLAL-GSW"
-    assert positions[0]["size"] == 2
-    assert pending_orders == [
-        {
-            "client_order_id": "entry-open-1",
-            "ticker": "KXNBA-26MAY11GSWLAL-GSW",
-            "side": "yes",
-            "action": "buy",
-            "size": 4,
-            "price": 51,
-            "edge": 0.0,
-            "exposure": 2.04,
-            "correlation_key": "KXNBA-26MAY11GSWLAL",
-            "created_at": pending_orders[0]["created_at"],
-            "reconciled_from_exchange": True,
-        }
-    ]
-    assert executor.pending_client_order_ids == {"entry-open-1": (1_765_000_000, 0)}
-    assert set(executor.trade_metadata) == {"entry-open-1"}
-    assert set(executor.order_metadata_by_order_id) == {"order-open-1"}
-    assert executor.unmatched_fills_by_order_id == {}
-    assert executor.unmatched_fill_ids == set()
-    assert "fill-before-restart" in executor.processed_fill_ids
+    assert await manager.get_all_positions() == []
+    summary, discrepancies = executor.ledger.reconciliations[-1]
+    assert summary["status"] == "discrepancy"
+    assert discrepancies[0]["ledger_size"] == 0
+    assert discrepancies[0]["exchange_size"] == 2
 
 
 @pytest.mark.asyncio
@@ -520,6 +464,8 @@ async def test_startup_reconciliation_infers_open_exit_from_position_side():
         max_correlated_exposure=500,
     )
     executor = object.__new__(TradeExecutor)
+    executor.ledger = LedgerStub()
+    executor._fill_effect_states = {}
     executor.position_manager = manager
 
     parsed = executor._extract_open_exchange_order(
@@ -548,6 +494,8 @@ async def test_startup_reconciliation_converts_no_order_yes_book_price():
         max_correlated_exposure=500,
     )
     executor = object.__new__(TradeExecutor)
+    executor.ledger = LedgerStub()
+    executor._fill_effect_states = {}
     executor.position_manager = manager
 
     parsed = executor._extract_open_exchange_order(

@@ -13,6 +13,12 @@ import json
 import sys
 from pathlib import Path
 
+# Keep structured status output usable with the default Windows console.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -140,7 +146,22 @@ async def test_websocket_connection():
                 try:
                     positions_response = await ws.get_positions()
                     positions = positions_response.get('msg', {}).get('market_positions', [])
+                    required_fields = {
+                        'ticker', 'position_fp', 'market_exposure_dollars'
+                    }
+                    invalid_positions = [
+                        position for position in positions
+                        if not required_fields.issubset(position)
+                    ]
+                    if invalid_positions:
+                        raise ValueError(
+                            "Position response does not match the current Kalshi "
+                            "schema (ticker, position_fp, market_exposure_dollars)"
+                        )
                     logger.info(f"✅ Active positions: {len(positions)}")
+                except ValueError as e:
+                    logger.error(f"❌ Invalid position schema: {e}")
+                    return False
                 except Exception as e:
                     logger.warning(f"⚠️  Could not fetch positions: {e}")
                 

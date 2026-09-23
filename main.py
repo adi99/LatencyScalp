@@ -107,8 +107,6 @@ class LatencyBot:
             max_position_size=Config.MAX_POSITION_SIZE,
             max_total_exposure=Config.MAX_TOTAL_EXPOSURE,
             max_correlated_exposure=Config.MAX_CORRELATED_EXPOSURE,
-            # The database supersedes the legacy JSON file as source of truth.
-            daily_pnl_state_path=None,
         )
         
         # Initialize liquidity filter and fee calculator
@@ -1579,8 +1577,7 @@ class LatencyBot:
         if circuit_stats.last_failure_time:
             logger.info(f"Last Failure: {circuit_stats.last_failure_time.strftime('%Y-%m-%d %H:%M:%S')}")
         logger.info("=" * 60)
-        if getattr(self, 'ledger', None):
-            await self.ledger.close()
+        await self.ledger.close()
 
 
 def main():

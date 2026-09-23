@@ -968,6 +968,34 @@ class KalshiAsyncClient:
             raise
     
     # Portfolio Methods
+
+    async def get_user_data_timestamp(self) -> Dict[str, Any]:
+        """Return Kalshi's validation watermark for user-data REST views."""
+        self._update_activity()
+        try:
+            async def _get_user_data_timestamp():
+                return await self.client.get_user_data_timestamp()
+
+            response = await self._execute_with_rate_limit(
+                _get_user_data_timestamp,
+                bucket="read",
+                endpoint="get_user_data_timestamp",
+                method="GET",
+                path="/exchange/user_data_timestamp",
+                max_retries=3,
+                initial_delay=0.5,
+                max_delay=5.0,
+            )
+            payload = self._as_dict(response)
+            as_of_time = payload.get("as_of_time")
+            if not isinstance(as_of_time, str) or not as_of_time.strip():
+                raise RuntimeError(
+                    "Malformed user-data timestamp response: missing as_of_time"
+                )
+            return {"as_of_time": as_of_time}
+        except Exception as e:
+            logger.error(f"Error getting user-data timestamp: {e}")
+            raise
     
     async def get_balance(self) -> Dict[str, Any]:
         """Get account balance via documented REST/SDK path."""

@@ -163,6 +163,8 @@ Important settings:
 | `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
 | `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |
 | `LEDGER_DATABASE_URL` | local SQLite file | Durable transactional ledger; use `postgresql+asyncpg://...` in production |
+| `RECONCILIATION_INTERVAL_SECONDS` | `5` | Interval between live ledger/exchange reconciliation cycles |
+| `RECONCILIATION_LAG_TIMEOUT_SECONDS` | `5` | Time to wait for Kalshi's user-data view to catch up before classifying expected lag |
 | `MIN_DAILY_VOLUME` | `10000` | Minimum accepted Kalshi market volume |
 | `MIN_ORDERBOOK_DEPTH` | `50` | Minimum required depth for ordinary entries and exits |
 | `MAX_BID_ASK_SPREAD` | `0.05` | Maximum accepted spread in dollars |
@@ -194,6 +196,10 @@ python -m pytest tests/test_transactional_ledger.py -q
 ```
 
 It force-terminates a child process after every fill-transaction write boundary, reopens the database, replays the fill, and compares the recovered state with an uninterrupted commit.
+
+### Continuous reconciliation
+
+Live mode also runs a reconciliation daemon every five seconds. Each cycle waits for Kalshi's user-data validation timestamp, then compares open orders, positions, recent fills, reservations, balance, and portfolio value with the durable ledger. Missing fills with known durable order intent are replayed idempotently. API lag is recorded separately from recoverable drift; any caught-up position/order/fill divergence or invalid account equity blocks new entries immediately while exits remain enabled. Every cycle and discrepancy is stored in the reconciliation tables for operator review.
 
 `DRY_RUN` is the live-trading switch. There is no separate `ENABLE_TRADING` setting in the current implementation.
 

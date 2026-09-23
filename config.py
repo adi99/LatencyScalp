@@ -192,6 +192,11 @@ class Config:
     ORDER_TIMEOUT_SECONDS = int(os.getenv("ORDER_TIMEOUT_SECONDS", "5"))
     MAX_SLIPPAGE_PERCENT = float(os.getenv("MAX_SLIPPAGE_PERCENT", "0.01"))
     RECHECK_INTERVAL_MS = int(os.getenv("RECHECK_INTERVAL_MS", "100"))
+    RECONCILIATION_INTERVAL_SECONDS = float(os.getenv("RECONCILIATION_INTERVAL_SECONDS", "5"))
+    RECONCILIATION_LAG_TIMEOUT_SECONDS = float(os.getenv("RECONCILIATION_LAG_TIMEOUT_SECONDS", "5"))
+    RECONCILIATION_LAG_POLL_SECONDS = float(os.getenv("RECONCILIATION_LAG_POLL_SECONDS", "0.25"))
+    RECONCILIATION_MAX_FAILURES = int(os.getenv("RECONCILIATION_MAX_FAILURES", "3"))
+    RECONCILIATION_FILL_LIMIT = int(os.getenv("RECONCILIATION_FILL_LIMIT", "1000"))
     
     # Logging
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
@@ -464,6 +469,17 @@ class Config:
         
         if cls.RECHECK_INTERVAL_MS <= 0:
             errors.append(f"RECHECK_INTERVAL_MS must be positive, got {cls.RECHECK_INTERVAL_MS}")
+
+        if cls.RECONCILIATION_INTERVAL_SECONDS <= 0:
+            errors.append("RECONCILIATION_INTERVAL_SECONDS must be positive")
+        if cls.RECONCILIATION_LAG_TIMEOUT_SECONDS < 0:
+            errors.append("RECONCILIATION_LAG_TIMEOUT_SECONDS must be non-negative")
+        if cls.RECONCILIATION_LAG_POLL_SECONDS <= 0:
+            errors.append("RECONCILIATION_LAG_POLL_SECONDS must be positive")
+        if cls.RECONCILIATION_MAX_FAILURES <= 0:
+            errors.append("RECONCILIATION_MAX_FAILURES must be positive")
+        if not 1 <= cls.RECONCILIATION_FILL_LIMIT <= 1000:
+            errors.append("RECONCILIATION_FILL_LIMIT must be between 1 and 1000")
         
         if cls.MIN_TIME_TO_EVENT_MINUTES < 0:
             errors.append(f"MIN_TIME_TO_EVENT_MINUTES must be non-negative, got {cls.MIN_TIME_TO_EVENT_MINUTES}")

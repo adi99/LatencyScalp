@@ -56,7 +56,8 @@ class KalshiAsyncClient:
                  orderbook_manager: Optional['KalshiOrderbookManager'] = None,
                  ws_url: Optional[str] = None,
                  subaccount: int = 0,
-                 order_group_id: Optional[str] = None):
+                 order_group_id: Optional[str] = None,
+                 event_recorder=None):
         """
         Initialize Kalshi async client with persistent connection and rate limiting.
         
@@ -78,6 +79,7 @@ class KalshiAsyncClient:
         self.subaccount = subaccount
         self.order_group_id = order_group_id
         self.order_group_state: Dict[str, Any] = {}
+        self.event_recorder = event_recorder
         
         # Load private key
         with open(private_key_path, 'r') as f:
@@ -1283,6 +1285,20 @@ class KalshiAsyncClient:
                 except Exception as e:
                     logger.error(f"Error in orderbook callback: {e}")
 
+            if self.event_recorder:
+                raw_type = str(update.get("type") or "orderbook")
+                event_type = (
+                    raw_type if raw_type.startswith("kalshi_")
+                    else f"kalshi_{raw_type}"
+                )
+                self.event_recorder.capture_nowait(
+                    event_type=event_type, source="kalshi", payload=update,
+                    normalized={
+                        "type": raw_type, "seq": update.get("seq"),
+                        "msg": msg,
+                    },
+                )
+
             # Keep the local mirror in sync with WebSocket manager state.
             if hasattr(self.orderbook_manager, "get_orderbook_snapshot"):
                 synced = self.orderbook_manager.get_orderbook_snapshot(ticker)
@@ -1302,6 +1318,11 @@ class KalshiAsyncClient:
             order_id = order.get("order_id") or order.get("id")
             if order_id:
                 self.orders_by_id[str(order_id)] = dict(order)
+        if self.event_recorder:
+            self.event_recorder.capture_nowait(
+                event_type="kalshi_order_update", source="kalshi",
+                payload=update, normalized={"type": "order", "msg": order},
+            )
 
         for callback in self.order_callbacks:
             try:
@@ -1317,6 +1338,11 @@ class KalshiAsyncClient:
             self.fills.append(dict(fill))
             if len(self.fills) > self.max_cached_fills:
                 self.fills = self.fills[-self.max_cached_fills:]
+        if self.event_recorder:
+            self.event_recorder.capture_nowait(
+                event_type="kalshi_fill_update", source="kalshi",
+                payload=update, normalized={"type": "fill", "msg": fill},
+            )
 
         for callback in self.fill_callbacks:
             try:

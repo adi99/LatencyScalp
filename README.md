@@ -5,7 +5,7 @@ LatencyScalp is an asynchronous Python bot for sports-market latency arbitrage o
 The bot is designed around conservative failure behavior: ambiguous event matches, stale order books, markets near closing, insufficient liquidity, and breached risk limits are rejected rather than guessed through.
 
 > [!CAUTION]
-> This software can place real-money orders when `DRY_RUN=false`. Trading can lose money, and software safeguards cannot eliminate execution, liquidity, API, or market risk. Start in dry-run mode, inspect the logs, and independently verify the strategy and configuration before enabling live trading.
+> This software can place real-money orders in `OPERATING_MODE=live`. Trading can lose money, and software safeguards cannot eliminate execution, liquidity, API, or market risk. Start in shadow or demo mode, inspect the logs, and independently verify the strategy and configuration before enabling live trading.
 
 ## How it works
 
@@ -148,7 +148,8 @@ At minimum, configure:
 KALSHI_API_KEY_ID=your-key-id
 KALSHI_PRIVATE_KEY_PATH=./kalshi-private-key.pem
 PINNODDS_API_KEY=your-pinnodds-key
-DRY_RUN=true
+OPERATING_MODE=shadow
+INSTANCE_ROLE=writer
 ```
 
 Relative private-key and log paths are resolved from the project directory.
@@ -157,7 +158,8 @@ Important settings:
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
-| `DRY_RUN` | `true` | Logs and simulates order processing when true; sends real orders when false |
+| `OPERATING_MODE` | `shadow` | `live`, `demo`, `shadow`, or `replay` |
+| `INSTANCE_ROLE` | `writer` | `writer` owns the lease; `standby` is exchange-monitoring-only |
 | `SPORTS_TO_MONITOR` | `NFL,NBA,MLB,NHL` | Comma-separated sports requested from Pinnodds |
 | `MIN_EDGE_THRESHOLD` | `0.05` | Minimum fee-adjusted edge required for consideration |
 | `MAX_POSITION_SIZE` | `100` | Maximum contracts associated with one market |
@@ -172,6 +174,9 @@ Important settings:
 | `MAX_CONTRACTS_PER_MINUTE` | `250` | Rolling local matched-contract admission limit |
 | `MAX_TURNOVER_DOLLARS` | `5000` | Rolling turnover admission limit |
 | `LEDGER_DATABASE_URL` | local SQLite file | Durable transactional ledger; use `postgresql+asyncpg://...` in production |
+| `WRITER_LEASE_TTL_SECONDS` | `15` | Database writer-lease lifetime |
+| `WRITER_LEASE_RENEW_INTERVAL_SECONDS` | `5` | Lease renewal cadence; renewal failure suspends entries |
+| `EVENT_CAPTURE_ENABLED` | `true` | Persist normalized inputs, calculations, decisions, clocks, config hash, and code SHA |
 | `RECONCILIATION_INTERVAL_SECONDS` | `5` | Interval between live ledger/exchange reconciliation cycles |
 | `RECONCILIATION_LAG_TIMEOUT_SECONDS` | `5` | Time to wait for Kalshi's user-data view to catch up before classifying expected lag |
 | `MIN_DAILY_VOLUME` | `10000` | Minimum accepted Kalshi market volume |
@@ -214,6 +219,27 @@ It force-terminates a child process after every fill-transaction write boundary,
 
 Live mode also runs a reconciliation daemon every five seconds. Each cycle waits for Kalshi's user-data validation timestamp, then compares open orders, positions, recent fills, reservations, balance, and portfolio value with the durable ledger. Missing fills with known durable order intent are replayed idempotently. API lag is recorded separately from recoverable drift; any caught-up position/order/fill divergence or invalid account equity blocks new entries immediately while exits remain enabled. Every cycle and discrepancy is stored in the reconciliation tables for operator review.
 
+### Single writer and deterministic replay
+
+A writer must atomically acquire an account/subaccount-scoped database lease before connecting. The lease issues a monotonically increasing fencing token, and every persisted strategy decision and captured event carries that token. A healthy owner makes a second writer refuse startup. Failed renewal immediately blocks entries, and stale-token writes are rejected in the database. Live mode requires PostgreSQL so the lease is shared across hosts and containers; SQLite remains suitable for one-host shadow, demo, and replay work. Set `INSTANCE_ROLE=standby` for a read-only process that continuously monitors exchange positions, orders, and balance but cannot write state, resume entries, or submit orders.
+
+The capture stream stores normalized Pinnodds updates, Kalshi order-book snapshots/deltas, order/fill updates, strategy inputs and rejection reasons, wall and monotonic clocks, a secret-free configuration fingerprint, and the Git commit SHA. `shadow` runs the live feeds and strategy but records deterministic orders without submission. `demo` submits to Kalshi's separate demo API. `replay` reads a capture in durable sequence order and advances a simulated clock through the same registered callbacks.
+
+Replay factories use `package.module:function` syntax and receive `clock=`. They return either the normal bot-like object or an event-handler mapping:
+
+```powershell
+$env:OPERATING_MODE = "replay"
+$env:REPLAY_CAPTURE_SESSION_ID = "capture-session-id"
+$env:REPLAY_STRATEGY_FACTORY = "my_replay_bootstrap:build_bot"
+python main.py
+```
+
+The standalone runner can also emit an order list and stable SHA-256 digest:
+
+```bash
+python scripts/replay_events.py --database-url sqlite+aiosqlite:///./data/ledger.db --session-id SESSION --factory my_replay_bootstrap:build_bot --output replay-result.json
+```
+
 ### Exchange-native risk controls
 
 Live mode fails configuration unless it is assigned a dedicated Kalshi subaccount and an existing order group. Every order carries both identifiers. At startup, the bot verifies that the group is enabled and its rolling 15-second contract limit matches `KALSHI_ORDER_GROUP_CONTRACT_LIMIT`; reconciliation polls the group thereafter. A triggered or mismatched group permanently puts that process in exit-only mode.
@@ -245,7 +271,7 @@ curl -X POST http://127.0.0.1:9090/kill \
 
 Prometheus gauges and `/status` alerts cover reconciliation drift, unmanaged positions, fill conflicts, sequence gaps, feed age, repeated API errors, rejection spikes, daily-loss utilization, pipeline/order-ack P95 and P99 latency, unresolved exit-only exposure, persistence failures, and disk space. Newly active alerts are also logged at critical level. Logs include the process `strategy_run_id` and add order/fill/event correlation fields on the corresponding execution paths.
 
-`DRY_RUN` is the live-trading switch. There is no separate `ENABLE_TRADING` setting in the current implementation.
+`OPERATING_MODE` is the execution switch. `DRY_RUN` remains a deprecated input used only to choose the default mode when `OPERATING_MODE` is absent.
 
 ## Running
 
@@ -261,11 +287,13 @@ Start the bot:
 python main.py
 ```
 
-Keep `DRY_RUN=true` during initial testing. To enable real orders, explicitly set:
+Keep `OPERATING_MODE=shadow` during initial testing. Use Kalshi's demo environment with:
 
 ```env
-DRY_RUN=false
+OPERATING_MODE=demo
 ```
+
+Production submission requires the explicit `OPERATING_MODE=live` setting plus the existing subaccount, order-group, and control-plane validations.
 
 Follow the log on PowerShell:
 
@@ -350,7 +378,7 @@ The included Compose configuration mounts the log directory and private key into
 docker compose up --build
 ```
 
-Before starting it, create `.env` and place the private key at the path expected by `docker-compose.yml`. The supplied container uses the production endpoint values from your environment; Docker does not add a separate safety layer, so keep `DRY_RUN=true` until live execution is intentional.
+Before starting it, create `.env` and place the private key at the path expected by `docker-compose.yml`. The supplied container uses the endpoint selected by your environment; Docker does not add a separate safety layer, so keep `OPERATING_MODE=shadow` until live execution is intentional.
 
 ## Troubleshooting
 

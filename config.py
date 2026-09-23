@@ -56,6 +56,14 @@ def _resolve_ledger_url(url: str) -> str:
 
 class Config:
     """Application configuration."""
+
+    _LEGACY_DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
+    OPERATING_MODE = os.getenv(
+        "OPERATING_MODE", "shadow" if _LEGACY_DRY_RUN else "live"
+    ).strip().lower()
+    INSTANCE_ROLE = os.getenv("INSTANCE_ROLE", "writer").strip().lower()
+    DRY_RUN = OPERATING_MODE in {"shadow", "replay"}
+    SUBMISSIONS_ENABLED = INSTANCE_ROLE == "writer" and OPERATING_MODE in {"live", "demo"}
     
     # Kalshi API
     KALSHI_API_KEY_ID = os.getenv("KALSHI_API_KEY_ID")
@@ -68,7 +76,11 @@ class Config:
     )
     KALSHI_BASE_URL = os.getenv(
         "KALSHI_BASE_URL",
-        "https://external-api.kalshi.com/trade-api/v2"
+        (
+            "https://external-api.demo.kalshi.co/trade-api/v2"
+            if OPERATING_MODE == "demo"
+            else "https://external-api.kalshi.com/trade-api/v2"
+        )
     ).rstrip("/")
     KALSHI_WS_URL = os.getenv("KALSHI_WS_URL", _derive_kalshi_ws_url(KALSHI_BASE_URL)).rstrip("/")
     # Live deployments must use a dedicated strategy subaccount and an existing
@@ -173,7 +185,6 @@ class Config:
     MIN_PROFIT_AFTER_FEES = float(os.getenv("MIN_PROFIT_AFTER_FEES", "0.01"))  # Minimum $0.01 profit per contract
     
     # Risk Management
-    DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
     MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "500"))
     MAX_CORRELATED_EXPOSURE = float(os.getenv("MAX_CORRELATED_EXPOSURE", "300"))
     STOP_LOSS_THRESHOLD = float(os.getenv("STOP_LOSS_THRESHOLD", "-100"))
@@ -222,6 +233,12 @@ class Config:
     CONTROL_PLANE_PORT = int(os.getenv("CONTROL_PLANE_PORT", "9090"))
     CONTROL_PLANE_TOKEN = os.getenv("CONTROL_PLANE_TOKEN", "")
     MIN_DISK_FREE_BYTES = int(os.getenv("MIN_DISK_FREE_BYTES", str(1024 ** 3)))
+    WRITER_LEASE_KEY = os.getenv("WRITER_LEASE_KEY", "").strip() or None
+    WRITER_LEASE_TTL_SECONDS = float(os.getenv("WRITER_LEASE_TTL_SECONDS", "15"))
+    WRITER_LEASE_RENEW_INTERVAL_SECONDS = float(os.getenv("WRITER_LEASE_RENEW_INTERVAL_SECONDS", "5"))
+    EVENT_CAPTURE_ENABLED = os.getenv("EVENT_CAPTURE_ENABLED", "true").lower() == "true"
+    REPLAY_CAPTURE_SESSION_ID = os.getenv("REPLAY_CAPTURE_SESSION_ID", "").strip() or None
+    REPLAY_STRATEGY_FACTORY = os.getenv("REPLAY_STRATEGY_FACTORY", "").strip() or None
     
     # Advanced Settings
     ENABLE_LIVE_BETTING = os.getenv("ENABLE_LIVE_BETTING", "false").lower() == "true"
@@ -278,15 +295,15 @@ class Config:
                 f"running {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
             )
         
-        # Required credentials
-        if not cls.KALSHI_API_KEY_ID:
+        # Required credentials (replay is deliberately offline).
+        if cls.OPERATING_MODE != "replay" and not cls.KALSHI_API_KEY_ID:
             errors.append("KALSHI_API_KEY_ID is required")
-        elif _looks_like_placeholder(cls.KALSHI_API_KEY_ID):
+        elif cls.OPERATING_MODE != "replay" and _looks_like_placeholder(cls.KALSHI_API_KEY_ID):
             errors.append("KALSHI_API_KEY_ID still contains an example placeholder")
 
-        if not cls.KALSHI_PRIVATE_KEY_PATH_RAW:
+        if cls.OPERATING_MODE != "replay" and not cls.KALSHI_PRIVATE_KEY_PATH_RAW:
             errors.append("KALSHI_PRIVATE_KEY_PATH is required")
-        else:
+        elif cls.OPERATING_MODE != "replay":
             private_key_path = Path(cls.KALSHI_PRIVATE_KEY_PATH)
             if not private_key_path.exists():
                 errors.append(
@@ -303,9 +320,9 @@ class Config:
                 except OSError as exc:
                     errors.append(f"KALSHI_PRIVATE_KEY_PATH is not readable at {private_key_path}: {exc}")
         
-        if not cls.PINNODDS_API_KEY:
+        if cls.OPERATING_MODE != "replay" and not cls.PINNODDS_API_KEY:
             errors.append("PINNODDS_API_KEY is required")
-        elif _looks_like_placeholder(cls.PINNODDS_API_KEY):
+        elif cls.OPERATING_MODE != "replay" and _looks_like_placeholder(cls.PINNODDS_API_KEY):
             errors.append("PINNODDS_API_KEY still contains an example placeholder")
 
         parsed_pinnodds_url = urlparse(cls.PINNODDS_SSE_URL)
@@ -435,13 +452,17 @@ class Config:
         if cls.STOP_LOSS_THRESHOLD >= 0:
             errors.append(f"STOP_LOSS_THRESHOLD must be negative (loss), got {cls.STOP_LOSS_THRESHOLD}")
 
+        if cls.OPERATING_MODE not in {"live", "shadow", "demo", "replay"}:
+            errors.append("OPERATING_MODE must be live, shadow, demo, or replay")
+        if cls.INSTANCE_ROLE not in {"writer", "standby"}:
+            errors.append("INSTANCE_ROLE must be writer or standby")
         if not 0 <= cls.KALSHI_SUBACCOUNT <= 63:
             errors.append("KALSHI_SUBACCOUNT must be between 0 and 63")
-        if not cls.DRY_RUN and cls.KALSHI_SUBACCOUNT == 0:
+        if cls.SUBMISSIONS_ENABLED and cls.KALSHI_SUBACCOUNT == 0:
             errors.append("Live trading requires a dedicated KALSHI_SUBACCOUNT (1-63)")
-        if not cls.DRY_RUN and not cls.KALSHI_ORDER_GROUP_ID:
+        if cls.SUBMISSIONS_ENABLED and not cls.KALSHI_ORDER_GROUP_ID:
             errors.append("Live trading requires KALSHI_ORDER_GROUP_ID")
-        elif not cls.DRY_RUN and cls.KALSHI_ORDER_GROUP_ID and _looks_like_placeholder(cls.KALSHI_ORDER_GROUP_ID):
+        elif cls.SUBMISSIONS_ENABLED and cls.KALSHI_ORDER_GROUP_ID and _looks_like_placeholder(cls.KALSHI_ORDER_GROUP_ID):
             errors.append("KALSHI_ORDER_GROUP_ID still contains an example placeholder")
         if not 1 <= cls.KALSHI_ORDER_GROUP_CONTRACT_LIMIT <= 1_000_000:
             errors.append("KALSHI_ORDER_GROUP_CONTRACT_LIMIT must be between 1 and 1000000")
@@ -457,8 +478,24 @@ class Config:
             errors.append("CONTROL_PLANE_TOKEN is required when CONTROL_PLANE_ENABLED=true")
         elif cls.CONTROL_PLANE_ENABLED and cls.CONTROL_PLANE_TOKEN and _looks_like_placeholder(cls.CONTROL_PLANE_TOKEN):
             errors.append("CONTROL_PLANE_TOKEN still contains an example placeholder")
-        if not cls.DRY_RUN and not cls.CONTROL_PLANE_ENABLED:
+        if cls.SUBMISSIONS_ENABLED and not cls.CONTROL_PLANE_ENABLED:
             errors.append("Live trading requires CONTROL_PLANE_ENABLED=true")
+        if cls.OPERATING_MODE == "live" and cls.LEDGER_DATABASE_URL.startswith("sqlite+"):
+            errors.append(
+                "Live mode requires a shared PostgreSQL ledger for cross-host writer fencing"
+            )
+        if cls.OPERATING_MODE == "demo" and "demo" not in cls.KALSHI_BASE_URL.lower():
+            errors.append("Demo mode requires the Kalshi demo REST environment")
+        if cls.OPERATING_MODE == "live" and "demo" in cls.KALSHI_BASE_URL.lower():
+            errors.append("Live mode cannot use the Kalshi demo REST environment")
+        if cls.OPERATING_MODE == "replay" and not cls.REPLAY_CAPTURE_SESSION_ID:
+            errors.append("Replay mode requires REPLAY_CAPTURE_SESSION_ID")
+        if cls.OPERATING_MODE == "replay" and not cls.REPLAY_STRATEGY_FACTORY:
+            errors.append("Replay mode requires REPLAY_STRATEGY_FACTORY (package.module:function)")
+        if cls.WRITER_LEASE_TTL_SECONDS <= 0:
+            errors.append("WRITER_LEASE_TTL_SECONDS must be positive")
+        if not 0 < cls.WRITER_LEASE_RENEW_INTERVAL_SECONDS < cls.WRITER_LEASE_TTL_SECONDS:
+            errors.append("Writer lease renewal interval must be positive and shorter than its TTL")
         if not 1 <= cls.CONTROL_PLANE_PORT <= 65535:
             errors.append("CONTROL_PLANE_PORT must be between 1 and 65535")
 
@@ -626,7 +663,7 @@ class Config:
         print(f"Max Position Size: {cls.MAX_POSITION_SIZE} contracts")
         print(f"Max Total Exposure: ${cls.MAX_TOTAL_EXPOSURE}")
         print(f"Sports Monitored: {', '.join(cls.SPORTS_TO_MONITOR)}")
-        print(f"Trading Mode: {'DRY RUN (Testing Only)' if cls.DRY_RUN else 'LIVE TRADING (Real Money)'}")
+        print(f"Operating Mode: {cls.OPERATING_MODE.upper()} ({cls.INSTANCE_ROLE})")
         print(f"Ledger Backend: {cls.LEDGER_DATABASE_URL.split(':', 1)[0]}")
         print("=" * 60)
 

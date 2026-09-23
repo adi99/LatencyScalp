@@ -1,6 +1,8 @@
 """Main entry point for Kalshi latency sports bot."""
 
 import asyncio
+import hashlib
+import json
 import math
 import shutil
 import signal
@@ -21,7 +23,8 @@ from src.strategy.position_manager import PositionManager
 from src.strategy.executor import TradeExecutor
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.opportunity_scorer import OpportunityScorer
-from src.storage import TransactionalLedger
+from src.storage import DatabaseLeaderLease, LeaseUnavailable, TransactionalLedger
+from src.replay import DeterministicEventRecorder, configuration_fingerprint, git_commit_sha
 from src.utils.logger import get_logger, set_log_context
 from src.utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpenError
 from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager
@@ -49,6 +52,42 @@ class LatencyBot:
             sys.exit(1)
         
         Config.print_config()
+
+        self.ledger = TransactionalLedger(Config.LEDGER_DATABASE_URL)
+        config_version, config_snapshot = configuration_fingerprint(Config)
+        self._capture_config_snapshot = config_snapshot
+        self.event_recorder = DeterministicEventRecorder(
+            self.ledger,
+            capture_session_id=(Config.REPLAY_CAPTURE_SESSION_ID or self.strategy_run_id),
+            config_version=config_version,
+            code_commit_sha=git_commit_sha(Path(__file__).resolve().parent),
+            enabled=(
+                Config.EVENT_CAPTURE_ENABLED
+                and Config.INSTANCE_ROLE == "writer"
+                and Config.OPERATING_MODE != "replay"
+            ),
+        )
+        lease_scope = (
+            Config.WRITER_LEASE_KEY
+            or hashlib.sha256(
+                (
+                    f"{Config.KALSHI_BASE_URL}|{Config.KALSHI_API_KEY_ID}|"
+                    f"{Config.KALSHI_SUBACCOUNT}"
+                ).encode("utf-8")
+            ).hexdigest()[:32]
+        )
+        self.writer_lease = (
+            DatabaseLeaderLease(
+                self.ledger,
+                lease_key=f"kalshi-account:{lease_scope}",
+                owner_id=self.strategy_run_id,
+                ttl_seconds=Config.WRITER_LEASE_TTL_SECONDS,
+                renew_interval_seconds=Config.WRITER_LEASE_RENEW_INTERVAL_SECONDS,
+                on_lost=self._on_writer_lease_lost,
+            )
+            if Config.INSTANCE_ROLE == "writer" and Config.OPERATING_MODE != "replay"
+            else None
+        )
         
         # Orderbook manager for maintaining local orderbook state
         self.orderbook_manager = KalshiOrderbookManager()
@@ -67,6 +106,7 @@ class LatencyBot:
             orderbook_manager=self.orderbook_manager,
             subaccount=Config.KALSHI_SUBACCOUNT,
             order_group_id=Config.KALSHI_ORDER_GROUP_ID,
+            event_recorder=self.event_recorder,
         )
         
         logger.info("Pinnodds SSE feed enabled")
@@ -111,7 +151,6 @@ class LatencyBot:
             devig_method="multiplicative"
         )
         
-        self.ledger = TransactionalLedger(Config.LEDGER_DATABASE_URL)
         self.position_manager = PositionManager(
             max_position_size=Config.MAX_POSITION_SIZE,
             max_total_exposure=Config.MAX_TOTAL_EXPOSURE,
@@ -149,6 +188,14 @@ class LatencyBot:
             use_batch=False,  # Set to True to enable batch order execution
             ledger=self.ledger,
             max_concurrent_orders=Config.MAX_OPEN_ORDER_COUNT,
+            read_only=Config.INSTANCE_ROLE == "standby",
+            simulate_fills=False if Config.OPERATING_MODE in {"shadow", "replay"} else None,
+            submission_guard=(
+                self.writer_lease.assert_held
+                if self.writer_lease and Config.SUBMISSIONS_ENABLED
+                else None
+            ),
+            event_recorder=self.event_recorder,
         )
         
         # Initialize exit monitor for latency arbitrage
@@ -230,6 +277,13 @@ class LatencyBot:
                 port=Config.CONTROL_PLANE_PORT,
             ) if Config.CONTROL_PLANE_ENABLED else None
         )
+
+    async def _on_writer_lease_lost(self, error: Exception) -> None:
+        """Fail closed immediately when this process is no longer the writer."""
+        logger.critical("Writer lease lost; entries suspended immediately: %s", error)
+        executor = getattr(self, "executor", None)
+        if executor is not None:
+            executor.block_new_entries("writer_lease_lost")
 
     @staticmethod
     def _unmapped_event_key(odds_data: Dict[str, Any]) -> str:
@@ -333,6 +387,10 @@ class LatencyBot:
         Args:
             odds_data: Odds update data with fields: id, home, away, sport_id, starts, moneyline
         """
+        await self.event_recorder.capture(
+            "pinnodds_update", source="pinnodds", payload=odds_data,
+            normalized=odds_data,
+        )
         try:
             # Extract event information (using correct field names from WebSocket validator)
             event_id = odds_data.get('id')
@@ -361,6 +419,10 @@ class LatencyBot:
                 # Track dropped events
                 self._unmapped_event_count += 1
                 self.kill_switch.record_unmapped_event(event_key=unmapped_event_key)
+                await self._capture_rejection(
+                    "mapping_circuit_open", event_id=event_id,
+                    home_team=home_team, away_team=away_team,
+                )
                 return
             
             # Calculate pipeline latency
@@ -376,6 +438,10 @@ class LatencyBot:
                 logger.warning(
                     f"⚠️  UNMAPPED EVENT: No Kalshi market found for {home_team} vs {away_team} "
                     f"(event_id: {event_id})"
+                )
+                await self._capture_rejection(
+                    "market_unmapped", event_id=event_id,
+                    home_team=home_team, away_team=away_team,
                 )
                 return
             
@@ -413,6 +479,10 @@ class LatencyBot:
             # Validate we have both sides
             if not home_ticker or not away_ticker:
                 logger.error(f"Missing ticker assignments for event {event_id}")
+                await self._capture_rejection(
+                    "missing_ticker_assignment", event_id=event_id,
+                    home_ticker=home_ticker, away_ticker=away_ticker,
+                )
                 return
             
             # Log match with confidence-based level
@@ -427,6 +497,10 @@ class LatencyBot:
                         f"Skipping trade for medium-confidence match: {home_team} vs {away_team} "
                         f"(tier={tier}, score={match_score}). "
                         "Set ALLOW_MEDIUM_CONFIDENCE_TRADES=true to evaluate Tier 2 fuzzy matches."
+                    )
+                    await self._capture_rejection(
+                        "medium_confidence_disabled", event_id=event_id,
+                        tier=tier, match_score=match_score,
                     )
                     return
                 logger.warning(
@@ -449,6 +523,10 @@ class LatencyBot:
                     f"Missing market metadata for {home_ticker} or {away_ticker}, skipping trade "
                     f"(home_metadata: {bool(home_metadata)}, away_metadata: {bool(away_metadata)})"
                 )
+                await self._capture_rejection(
+                    "missing_market_metadata", event_id=event_id,
+                    home_ticker=home_ticker, away_ticker=away_ticker,
+                )
                 return
 
             try:
@@ -465,6 +543,10 @@ class LatencyBot:
                 logger.warning(
                     f"Stale close time data for {home_ticker} or {away_ticker}, skipping trade: {e}"
                 )
+                await self._capture_rejection(
+                    "stale_close_time", event_id=event_id, error=str(e),
+                    home_ticker=home_ticker, away_ticker=away_ticker,
+                )
                 return
             
             if home_closing or away_closing:
@@ -474,6 +556,10 @@ class LatencyBot:
                     f"(within {Config.MARKET_STALENESS_BUFFER_SECONDS}s), skipping trade. "
                     f"Home close: {home_metadata['close_time_utc']}, "
                     f"Away close: {away_metadata['close_time_utc']}"
+                )
+                await self._capture_rejection(
+                    "market_closing_soon", event_id=event_id,
+                    home_ticker=home_ticker, away_ticker=away_ticker,
                 )
                 return
             
@@ -500,6 +586,10 @@ class LatencyBot:
                 market_metadata=home_metadata,
                 require_depth=False,
             ):
+                await self._capture_rejection(
+                    "home_orderbook_validation", event_id=event_id,
+                    ticker=home_ticker,
+                )
                 return
 
             if not self._validate_entry_orderbook(
@@ -517,6 +607,10 @@ class LatencyBot:
                 market_metadata=away_metadata,
                 require_depth=False,
             ):
+                await self._capture_rejection(
+                    "away_orderbook_validation", event_id=event_id,
+                    ticker=away_ticker,
+                )
                 return
             
             # Get orderbook data (guaranteed to exist after readiness check)
@@ -529,6 +623,10 @@ class LatencyBot:
                     f"CRITICAL: Orderbook ready but data is None for {home_ticker}. "
                     f"yes_ask={yes_ask}, no_ask={no_ask}. "
                     f"This indicates a bug in KalshiOrderbookManager."
+                )
+                await self._capture_rejection(
+                    "home_orderbook_missing_prices", event_id=event_id,
+                    ticker=home_ticker, yes_ask=yes_ask, no_ask=no_ask,
                 )
                 return
             
@@ -555,6 +653,10 @@ class LatencyBot:
                     f"CRITICAL: Orderbook ready but data is None for {away_ticker}. "
                     f"yes_ask={yes_ask}, no_ask={no_ask}. "
                     f"This indicates a bug in KalshiOrderbookManager."
+                )
+                await self._capture_rejection(
+                    "away_orderbook_missing_prices", event_id=event_id,
+                    ticker=away_ticker, yes_ask=yes_ask, no_ask=no_ask,
                 )
                 return
             
@@ -653,6 +755,7 @@ class LatencyBot:
         market_metadata = self.mapping_pipeline.market_index.get_market_metadata(ticker)
         if not market_metadata:
             logger.debug(f"Market {ticker} not found in index, skipping")
+            await self._capture_rejection("market_not_in_index", ticker=ticker)
             return
         
         # Construct minimal market dict with only fields needed for liquidity check
@@ -665,6 +768,7 @@ class LatencyBot:
         orderbook = self.orderbook_manager.get_orderbook_snapshot(ticker)
         if not orderbook:
             logger.debug(f"No orderbook snapshot for {ticker}, skipping")
+            await self._capture_rejection("orderbook_snapshot_missing", ticker=ticker)
             return
         
         # Calculate raw per-contract edge before fees.
@@ -688,6 +792,27 @@ class LatencyBot:
             size=1,
             side="no"
         )
+        calculation = {
+            "ticker": ticker, "team_name": team_name,
+            "fair_probability_yes": fair_prob,
+            "fair_probability_no": no_fair_prob,
+            "kalshi_yes_ask_cents": kalshi_yes_ask,
+            "kalshi_no_ask_cents": kalshi_no_ask,
+            "kalshi_yes_probability": kalshi_yes_prob,
+            "kalshi_no_probability": kalshi_no_prob,
+            "yes_raw_edge": yes_edge_raw, "no_raw_edge": no_edge_raw,
+            "yes_fee_adjusted_edge": yes_edge,
+            "no_fee_adjusted_edge": no_edge,
+            "yes_fee_per_contract": max(0.0, yes_edge_raw - yes_edge),
+            "no_fee_per_contract": max(0.0, no_edge_raw - no_edge),
+            "minimum_edge": Config.MIN_EDGE_THRESHOLD,
+            "allow_no_side": allow_no_side,
+        }
+        await self._capture_strategy_evaluation(
+            calculation,
+            decision="candidate" if max(yes_edge, no_edge) >= Config.MIN_EDGE_THRESHOLD else "rejected",
+            reason=None if max(yes_edge, no_edge) >= Config.MIN_EDGE_THRESHOLD else "edge_below_threshold",
+        )
         
         # Check YES side
         if yes_edge >= Config.MIN_EDGE_THRESHOLD:
@@ -708,6 +833,10 @@ class LatencyBot:
                     market_metadata=market_metadata,
                 ):
                     self._orderbook_staleness_rejection_count += 1
+                    await self._capture_strategy_evaluation(
+                        {**calculation, "side": "yes", "size": size},
+                        "rejected", "orderbook_validation_failed",
+                    )
                     logger.info(f"{ticker} YES: Skipped - Orderbook validation failed")
                 else:
                     # Check liquidity and profitability
@@ -749,6 +878,7 @@ class LatencyBot:
 
                             # Only execute if opportunity meets scoring threshold
                             if opportunity and self.opportunity_scorer.should_execute(opportunity):
+                                await self._capture_scored_opportunity(opportunity, "queued", None)
                                 self._queue_selective_opportunity(
                                     opportunity,
                                     pinnacle_price=fair_prob,
@@ -758,11 +888,18 @@ class LatencyBot:
                                     sizing_edge=yes_edge_raw,
                                 )
                             elif opportunity:
+                                await self._capture_scored_opportunity(
+                                    opportunity, "rejected", "score_below_threshold"
+                                )
                                 logger.info(
                                     f"{ticker} YES: Skipped - Score too low "
                                     f"(score: {opportunity.total_score:.2f}, threshold: {self.opportunity_scorer.min_total_score:.2f})"
                                 )
                             else:
+                                await self._capture_strategy_evaluation(
+                                    {**calculation, "side": "yes", "size": size},
+                                    "rejected", "opportunity_scoring_failed",
+                                )
                                 logger.info(f"{ticker} YES: Skipped - Failed opportunity scoring")
                         else:
                             # OpportunityScorer disabled - execute directly
@@ -779,12 +916,24 @@ class LatencyBot:
                                 exit_monitor=self.exit_monitor
                             )
                     else:
+                        await self._capture_strategy_evaluation(
+                            {**calculation, "side": "yes", "size": size},
+                            "rejected", str(reason),
+                        )
                         logger.info(f"{ticker} YES: Skipped - {reason}")
+            else:
+                await self._capture_strategy_evaluation(
+                    {**calculation, "side": "yes", "size": size},
+                    "rejected", "position_sizing_zero",
+                )
         
         # Check NO side. In two-outcome events this mirrors the opposing YES
         # ticker, so it is suppressed to avoid duplicate directional exposure.
         if not allow_no_side:
             if no_edge >= Config.MIN_EDGE_THRESHOLD:
+                await self._capture_strategy_evaluation(
+                    {**calculation, "side": "no"}, "rejected", "mirrored_opposing_yes"
+                )
                 logger.info(
                     f"{ticker} NO: Skipped - mirrored by opposing YES side "
                     "in two-outcome event"
@@ -809,6 +958,10 @@ class LatencyBot:
                     market_metadata=market_metadata,
                 ):
                     self._orderbook_staleness_rejection_count += 1
+                    await self._capture_strategy_evaluation(
+                        {**calculation, "side": "no", "size": size},
+                        "rejected", "orderbook_validation_failed",
+                    )
                     return
 
                 from src.utils.liquidity_filter import check_market_liquidity_and_fees
@@ -849,6 +1002,7 @@ class LatencyBot:
                         
                         # Only execute if opportunity meets scoring threshold
                         if opportunity and self.opportunity_scorer.should_execute(opportunity):
+                            await self._capture_scored_opportunity(opportunity, "queued", None)
                             self._queue_selective_opportunity(
                                 opportunity,
                                 pinnacle_price=no_fair_prob,
@@ -858,11 +1012,18 @@ class LatencyBot:
                                 sizing_edge=no_edge_raw,
                             )
                         elif opportunity:
+                            await self._capture_scored_opportunity(
+                                opportunity, "rejected", "score_below_threshold"
+                            )
                             logger.info(
                                 f"{ticker} NO: Skipped - Score too low "
                                 f"(score: {opportunity.total_score:.2f}, threshold: {self.opportunity_scorer.min_total_score:.2f})"
                             )
                         else:
+                            await self._capture_strategy_evaluation(
+                                {**calculation, "side": "no", "size": size},
+                                "rejected", "opportunity_scoring_failed",
+                            )
                             logger.info(f"{ticker} NO: Skipped - Failed opportunity scoring")
                     else:
                         # OpportunityScorer disabled - execute directly
@@ -879,7 +1040,47 @@ class LatencyBot:
                             exit_monitor=self.exit_monitor
                         )
                 else:
+                    await self._capture_strategy_evaluation(
+                        {**calculation, "side": "no", "size": size},
+                        "rejected", str(reason),
+                    )
                     logger.info(f"{ticker} NO: Skipped - {reason}")
+            else:
+                await self._capture_strategy_evaluation(
+                    {**calculation, "side": "no", "size": size},
+                    "rejected", "position_sizing_zero",
+                )
+
+    async def _capture_strategy_evaluation(
+        self, calculations: Dict[str, Any], decision: str, reason: str | None,
+    ) -> None:
+        recorder = getattr(self, "event_recorder", None)
+        if recorder is None:
+            return
+        await recorder.capture(
+            "strategy_evaluation", source="strategy",
+            payload={"decision": decision, "reason": reason, **calculations},
+            normalized={"decision": decision, "reason": reason, **calculations},
+        )
+
+    async def _capture_rejection(self, reason: str, **details: Any) -> None:
+        await self._capture_strategy_evaluation(details, "rejected", reason)
+
+    async def _capture_scored_opportunity(
+        self, opportunity, decision: str, reason: str | None,
+    ) -> None:
+        await self._capture_strategy_evaluation({
+            "ticker": opportunity.ticker, "side": opportunity.side,
+            "action": opportunity.action, "price": opportunity.price,
+            "size": opportunity.size, "edge": opportunity.edge,
+            "expected_value": opportunity.expected_value,
+            "liquidity_score": opportunity.liquidity_score,
+            "edge_score": opportunity.edge_score,
+            "size_score": opportunity.size_score,
+            "urgency_score": opportunity.urgency_score,
+            "total_score": opportunity.total_score,
+            "minimum_score": self.opportunity_scorer.min_total_score,
+        }, decision, reason)
 
     @staticmethod
     def _pinnacle_event_id_from_odds(odds_data: Dict[str, Any] | None) -> str | None:
@@ -1411,6 +1612,16 @@ class LatencyBot:
         if not books_synchronized: reasons.append("books_unsynchronized")
         if reconciliation.get("status") not in {"completed", "recoverable_drift"}: reasons.append("reconciliation_unhealthy")
         if self.executor.trading_mode() != "active": reasons.append(f"trading_{self.executor.trading_mode()}")
+        lease_valid = True
+        lease_token = None
+        lease_expires_at = None
+        if self.writer_lease:
+            lease_valid = bool(self.writer_lease.state and not self.writer_lease.lost)
+            if self.writer_lease.state:
+                lease_token = self.writer_lease.state.fencing_token
+                lease_expires_at = self.writer_lease.state.expires_at.isoformat()
+            if not lease_valid:
+                reasons.append("writer_lease_unhealthy")
         ready = not reasons
         metric_values = {
             "latency_scalp_ready": int(ready),
@@ -1431,6 +1642,14 @@ class LatencyBot:
         }
         return {
             "strategy_run_id": self.strategy_run_id,
+            "operating_mode": Config.OPERATING_MODE,
+            "instance_role": Config.INSTANCE_ROLE,
+            "writer_lease": {
+                "required": self.writer_lease is not None,
+                "valid": lease_valid,
+                "fencing_token": lease_token,
+                "expires_at": lease_expires_at,
+            },
             "ready": ready,
             "not_ready_reasons": reasons,
             "trading_mode": self.executor.trading_mode(),
@@ -1452,6 +1671,16 @@ class LatencyBot:
         logger.info("Starting Kalshi Latency Bot with async SDK...")
         
         try:
+            await self.ledger.initialize()
+            if self.writer_lease:
+                lease_state = await self.writer_lease.start()
+                logger.info(
+                    "Acquired writer lease %s with fencing token %s",
+                    lease_state.lease_key, lease_state.fencing_token,
+                )
+            await self.event_recorder.record_session(
+                self._capture_config_snapshot, Config.OPERATING_MODE
+            )
             if self.control_plane and not self._control_plane_started:
                 await self.control_plane.start()
                 self._control_plane_started = True
@@ -1471,7 +1700,8 @@ class LatencyBot:
 
             # Re-register positions restored from Kalshi so restart exposure is
             # actively managed before the monitor loop begins.
-            await self._restore_exit_monitor_state()
+            if Config.INSTANCE_ROLE != "standby":
+                await self._restore_exit_monitor_state()
             
             # Start cache cleanup task
             self.cache_cleanup_task = asyncio.create_task(self._cache_cleanup_loop())
@@ -1493,8 +1723,9 @@ class LatencyBot:
                 logger.info("Started selective execution ranking task")
             
             # Start exit monitor for latency arbitrage
-            await self.exit_monitor.start()
-            logger.info("Started exit monitor for position management")
+            if Config.INSTANCE_ROLE != "standby":
+                await self.exit_monitor.start()
+                logger.info("Started exit monitor for position management")
             
             # Register Pinnacle odds update handler
             self.pinnodds_feed.on_odds_update(self.handle_odds_update)
@@ -1512,6 +1743,8 @@ class LatencyBot:
         
         except KeyboardInterrupt:
             logger.info("Received shutdown signal")
+        except LeaseUnavailable as e:
+            logger.critical("Startup refused: %s", e)
         except Exception as e:
             logger.error(f"Bot error: {e}", exc_info=True)
         finally:
@@ -1570,8 +1803,11 @@ class LatencyBot:
                 pass
         
         await self.pinnodds_feed.close()
-        await self._resolve_shutdown_exposure()
-        await self.exit_monitor.stop()
+        if Config.INSTANCE_ROLE != "standby":
+            await self._resolve_shutdown_exposure()
+            await self.exit_monitor.stop()
+        else:
+            await self.executor.stop()
         
         # Shutdown market mapping pipeline (only if started)
         if self.mapping_pipeline._started:
@@ -1609,6 +1845,13 @@ class LatencyBot:
         if control_plane and getattr(self, "_control_plane_started", False):
             await control_plane.stop()
             self._control_plane_started = False
+
+        event_recorder = getattr(self, "event_recorder", None)
+        if event_recorder:
+            await event_recorder.drain()
+        writer_lease = getattr(self, "writer_lease", None)
+        if writer_lease:
+            await writer_lease.stop()
         
         # Print final statistics
         stats = await self.position_manager.get_statistics()
@@ -1723,6 +1966,20 @@ class LatencyBot:
 
 def main():
     """Main entry point."""
+    if Config.OPERATING_MODE == "replay":
+        errors = Config.validate()
+        if errors:
+            for error in errors:
+                logger.error("Configuration error: %s", error)
+            sys.exit(1)
+        from scripts.replay_events import replay
+        result = asyncio.run(replay(
+            Config.LEDGER_DATABASE_URL,
+            Config.REPLAY_CAPTURE_SESSION_ID,
+            Config.REPLAY_STRATEGY_FACTORY,
+        ))
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return
     bot = LatencyBot()
     
     # Setup signal handlers

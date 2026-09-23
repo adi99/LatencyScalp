@@ -48,6 +48,10 @@ class TradeExecutor:
         metrics_file: str = "logs/metrics.json",
         max_queue_size: int = 1000,
         max_concurrent_orders: Optional[int] = None,
+        read_only: bool = False,
+        simulate_fills: Optional[bool] = None,
+        submission_guard=None,
+        event_recorder=None,
     ):
         """
         Initialize trade executor.
@@ -66,6 +70,13 @@ class TradeExecutor:
         self.position_manager = position_manager
         self.dry_run = dry_run
         self.use_batch = use_batch
+        self.read_only = read_only
+        self.simulate_fills = dry_run if simulate_fills is None else simulate_fills
+        self.submission_guard = submission_guard
+        self.event_recorder = event_recorder
+        self._replay_context: Optional[Tuple[str, int]] = None
+        self._replay_order_counter = 0
+        self.deterministic_orders: List[Dict[str, Any]] = []
         self.max_concurrent_orders = (
             max_concurrent_orders
             if max_concurrent_orders is not None
@@ -202,6 +213,32 @@ class TradeExecutor:
             raise RuntimeError("Cannot restart an executor after emergency shutdown; reconcile a new instance")
         if self.running:
             logger.warning("Trade executor already running")
+            return
+
+        if getattr(self, "read_only", False):
+            self._entries_blocked = True
+            self._entry_block_reason = "read_only_standby"
+            if hasattr(self.kalshi_client, "block_new_entries"):
+                self.kalshi_client.block_new_entries()
+            positions_response = await self.kalshi_client.get_positions()
+            orders_response = await self.kalshi_client.get_orders(status="open")
+            normalized_positions = self._normalize_exchange_positions(positions_response)
+            position_sides = {row["ticker"]: row["side"] for row in normalized_positions}
+            normalized_orders = [
+                parsed for raw in orders_response.get("orders", [])
+                if (parsed := self._extract_open_exchange_order(raw, position_sides))
+            ]
+            await self.position_manager.replace_positions(normalized_positions)
+            await self.position_manager.replace_pending_orders(normalized_orders)
+            self.last_reconciliation = {
+                "timestamp": datetime.now(timezone.utc), "status": "standby_read_only",
+                "positions": len(normalized_positions), "open_orders": len(normalized_orders),
+            }
+            self.running = True
+            self.reconciliation_task = asyncio.create_task(
+                self._standby_monitor_loop()
+            )
+            logger.info("Read-only standby initialized; order submission is disabled")
             return
 
         await self.ledger.initialize()
@@ -1183,6 +1220,39 @@ class TradeExecutor:
                     logger.exception("Could not persist reconciliation cycle failure")
                 if self._reconciliation_failures >= self.reconciliation_max_failures:
                     self._alert_unsafe_reconciliation(summary)
+
+    async def _standby_monitor_loop(self) -> None:
+        """Refresh exchange state without writing or repairing the durable ledger."""
+        while self.running and self.read_only:
+            try:
+                await asyncio.sleep(max(self.reconciliation_interval_seconds, 0.05))
+                positions_response, orders_response, balance = await asyncio.gather(
+                    self.kalshi_client.get_positions(),
+                    self.kalshi_client.get_orders(status="open"),
+                    self.kalshi_client.get_balance(),
+                )
+                positions = self._normalize_exchange_positions(positions_response)
+                position_sides = {row["ticker"]: row["side"] for row in positions}
+                orders = [
+                    parsed for raw in orders_response.get("orders", [])
+                    if (parsed := self._extract_open_exchange_order(raw, position_sides))
+                ]
+                await self.position_manager.replace_positions(positions)
+                await self.position_manager.replace_pending_orders(orders)
+                self.account_balance = balance
+                self.last_reconciliation = {
+                    "timestamp": datetime.now(timezone.utc),
+                    "status": "standby_read_only", "positions": len(positions),
+                    "open_orders": len(orders), "dry_run": True,
+                }
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self.last_reconciliation = {
+                    "timestamp": datetime.now(timezone.utc),
+                    "status": "standby_error", "error": str(exc), "dry_run": True,
+                }
+                logger.exception("Read-only standby refresh failed")
     
     async def execute_trade(
         self,
@@ -1233,7 +1303,19 @@ class TradeExecutor:
         # Generate UUID4 client_order_id if not provided. It also serves as the
         # stable strategy-decision ID for accepted and rejected attempts.
         if client_order_id is None:
-            client_order_id = str(uuid.uuid4())
+            client_order_id = self._new_client_order_id()
+
+        if getattr(self, "read_only", False):
+            logger.info("Read-only standby observed order candidate %s; submission denied", client_order_id)
+            return None
+
+        if action == "buy" and getattr(self, "submission_guard", None) is not None:
+            try:
+                await self.submission_guard()
+            except Exception as exc:
+                self.block_new_entries("writer_lease_lost")
+                logger.critical("Writer lease check failed; entries suspended: %s", exc)
+                return None
 
         if getattr(self, '_stopped', False) or (
             action == 'buy' and (getattr(self, '_entries_blocked', False) or getattr(self, '_operator_paused', False))
@@ -1441,6 +1523,20 @@ class TradeExecutor:
             raise RuntimeError("Trade metadata capacity reached; refusing to evict unreconciled order intent")
 
         self.trade_metadata[client_order_id] = metadata
+
+    def set_replay_event(self, capture_session_id: str, sequence: int) -> None:
+        self._replay_context = (capture_session_id, sequence)
+        self._replay_order_counter = 0
+
+    def _new_client_order_id(self) -> str:
+        if getattr(self, "_replay_context", None):
+            self._replay_order_counter += 1
+            session_id, sequence = self._replay_context
+            return str(uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"latencyscalp:{session_id}:{sequence}:{self._replay_order_counter}",
+            ))
+        return str(uuid.uuid4())
 
     def _remove_order_metadata(self, client_order_id: str):
         """Remove order intent metadata and its order_id lookup."""
@@ -2530,6 +2626,9 @@ class TradeExecutor:
         ) and order_request.get('action') != 'sell':
             await self._discard_unsent_order(order_request['client_order_id'])
             return
+        if getattr(self, "read_only", False):
+            await self._discard_unsent_order(order_request['client_order_id'])
+            return
         ticker = order_request['ticker']
         side = order_request['side']
         action = order_request['action']
@@ -2546,6 +2645,23 @@ class TradeExecutor:
             f"(client_order_id: {client_order_id})"
         )
         
+        if self.dry_run and not getattr(self, "simulate_fills", self.dry_run):
+            shadow_order = {
+                key: value for key, value in order_request.items()
+                if key != "exit_monitor"
+            }
+            if hasattr(self, "deterministic_orders"):
+                self.deterministic_orders.append(shadow_order)
+            if getattr(self, "event_recorder", None):
+                await self.event_recorder.capture(
+                    "deterministic_order", source="strategy",
+                    payload=shadow_order, normalized=shadow_order,
+                    event_id=f"order:{client_order_id}",
+                )
+            await self._discard_unsent_order(client_order_id)
+            logger.info("Shadow/replay order recorded without submission: %s", client_order_id)
+            return
+
         if self.dry_run:
             # Simulate a fill so dry-run exercises the same position path as live.
             dry_order_id = f"dry_run_{client_order_id}"
@@ -2588,6 +2704,14 @@ class TradeExecutor:
             }
             
             try:
+                if getattr(self, "submission_guard", None) is not None:
+                    try:
+                        await self.submission_guard()
+                    except Exception as exc:
+                        self.block_new_entries("writer_lease_lost")
+                        logger.critical("Batch order fenced because writer lease is invalid: %s", exc)
+                        await self._discard_unsent_order(client_order_id)
+                        return
                 result = await self.kalshi_client.queue_order(order_params)
                 if isinstance(result, dict) and result.get('not_submitted'):
                     await self._discard_unsent_order(client_order_id)
@@ -2606,6 +2730,14 @@ class TradeExecutor:
             return
         
         # Otherwise, execute immediately (HTTP call here)
+        if getattr(self, "submission_guard", None) is not None:
+            try:
+                await self.submission_guard()
+            except Exception as exc:
+                self.block_new_entries("writer_lease_lost")
+                await self._discard_unsent_order(client_order_id)
+                logger.critical("Submission fenced because writer lease is invalid: %s", exc)
+                return
         try:
             metadata = self.trade_metadata.get(client_order_id)
             if metadata:
@@ -2684,6 +2816,13 @@ class TradeExecutor:
                     break
                 
                 # Flush pending orders
+                if getattr(self, "submission_guard", None) is not None:
+                    try:
+                        await self.submission_guard()
+                    except Exception as exc:
+                        self.block_new_entries("writer_lease_lost")
+                        logger.critical("Batch flush fenced because writer lease is invalid: %s", exc)
+                        break
                 self._active_batch_flush = asyncio.create_task(self.kalshi_client.flush_order_queue())
                 results = await asyncio.shield(self._active_batch_flush)
                 
@@ -2853,6 +2992,8 @@ class TradeExecutor:
 
     def resume_entries(self) -> Dict[str, Any]:
         """Resume a reversible pause, refusing to override a hard halt."""
+        if getattr(self, "read_only", False):
+            raise RuntimeError("Read-only standby cannot be resumed for trading")
         if self._entries_blocked or self._order_group_triggered:
             raise RuntimeError(
                 f"Cannot resume while exit-only: {self._entry_block_reason or 'hard_halt'}"
@@ -2861,6 +3002,8 @@ class TradeExecutor:
         return {"mode": self.trading_mode()}
 
     def trading_mode(self) -> str:
+        if getattr(self, "read_only", False):
+            return "standby_read_only"
         if self._entries_blocked or self._order_group_triggered:
             return "exit_only"
         if getattr(self, '_operator_paused', False):
@@ -2872,7 +3015,7 @@ class TradeExecutor:
         self.block_new_entries("operator_kill")
         await self._discard_queued_entries()
         errors = []
-        if not self.dry_run:
+        if not self.dry_run and not getattr(self, "read_only", False):
             try:
                 await self.kalshi_client.trigger_order_group()
                 self._order_group_triggered = True
@@ -3083,6 +3226,16 @@ class TradeExecutor:
     
     async def stop(self):
         """Stop safely; a false safe_to_disconnect result requires continued tracking."""
+        if getattr(self, "read_only", False):
+            self.running = False
+            if self.reconciliation_task:
+                self.reconciliation_task.cancel()
+                try:
+                    await self.reconciliation_task
+                except asyncio.CancelledError:
+                    pass
+            self._stopped = True
+            return {"safe_to_disconnect": True, "positions": [], "pending_order_ids": [], "busy": False}
         return await self.emergency_stop()
     
     def get_queue_stats(self) -> Dict[str, Any]:

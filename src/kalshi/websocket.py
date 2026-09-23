@@ -581,6 +581,7 @@ class KalshiOrderbookManager:
         self.pending_resync: Dict[str, bool] = {}
         self.sequence_gap_count = 0
         self._resync_callback: Optional[Callable[[str], Any]] = None
+        self.clock = time
 
     def set_resync_callback(self, callback: Callable[[str], Any]):
         """Register a callback used to request fresh snapshots after seq gaps."""
@@ -728,7 +729,7 @@ class KalshiOrderbookManager:
         self.orderbooks[ticker]['no'] = self._parse_snapshot_levels(payload, 'no')
         
         self.snapshot_received[ticker] = True
-        self.last_update[ticker] = time.time()
+        self.last_update[ticker] = self.clock.time()
         seq = self._get_seq(data)
         if seq is not None:
             self.last_seq[ticker] = seq
@@ -796,7 +797,7 @@ class KalshiOrderbookManager:
         else:
             self.orderbooks[ticker][side][price] = new_size
 
-        self.last_update[ticker] = time.time()
+        self.last_update[ticker] = self.clock.time()
     
     def update_orderbook(self, data: Dict[str, Any]):
         """
@@ -968,7 +969,7 @@ class KalshiOrderbookManager:
         if ticker not in self.last_update:
             return True
         
-        age = time.time() - self.last_update[ticker]
+        age = self.clock.time() - self.last_update[ticker]
         return age > max_age_seconds
     
     def get_age_seconds(self, ticker: str) -> Optional[float]:
@@ -984,7 +985,7 @@ class KalshiOrderbookManager:
         if ticker not in self.last_update:
             return None
         
-        return time.time() - self.last_update[ticker]
+        return self.clock.time() - self.last_update[ticker]
     
     def get_orderbook_snapshot(self, ticker: str) -> Optional[Dict[str, Any]]:
         """

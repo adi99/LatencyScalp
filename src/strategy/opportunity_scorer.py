@@ -95,12 +95,13 @@ class OpportunityScorer:
         self.min_total_score = min_total_score
         self.max_opportunities = max_opportunities
         self.opportunity_ttl = opportunity_ttl
+        self.clock = time
         
         # Track opportunities
         self.opportunities: List[Opportunity] = []
         
         # Cleanup optimization: only cleanup periodically
-        self._last_cleanup_time = time.time()
+        self._last_cleanup_time = self.clock.time()
         self._cleanup_interval = 1.0  # Cleanup every 1 second max
         
         logger.info(
@@ -206,6 +207,7 @@ class OpportunityScorer:
             urgency_score=urgency_score,
             expected_value=expected_value
         )
+        opp.timestamp = self.clock.time()
         
         # Check minimum total score
         if opp.total_score < self.min_total_score:
@@ -397,7 +399,7 @@ class OpportunityScorer:
                     close_time_timestamp = float(close_time)
                 
                 # Calculate hours until close
-                hours_until_close = (close_time_timestamp - time.time()) / 3600
+                hours_until_close = (close_time_timestamp - self.clock.time()) / 3600
                 
                 if hours_until_close <= 1:
                     time_urgency = 1.0
@@ -482,7 +484,7 @@ class OpportunityScorer:
             opportunity: Opportunity to add
         """
         # Lazy cleanup: only cleanup if enough time has passed
-        current_time = time.time()
+        current_time = self.clock.time()
         if current_time - self._last_cleanup_time >= self._cleanup_interval:
             self._cleanup_stale_opportunities()
             self._last_cleanup_time = current_time
@@ -510,7 +512,7 @@ class OpportunityScorer:
             List of best opportunities
         """
         # Lazy cleanup: only cleanup if enough time has passed
-        current_time = time.time()
+        current_time = self.clock.time()
         if current_time - self._last_cleanup_time >= self._cleanup_interval:
             self._cleanup_stale_opportunities()
             self._last_cleanup_time = current_time
@@ -544,7 +546,7 @@ class OpportunityScorer:
         before_count = len(self.opportunities)
         
         # In-place filtering (more efficient than creating new list)
-        current_time = time.time()
+        current_time = self.clock.time()
         self.opportunities = [
             opp for opp in self.opportunities
             if (current_time - opp.timestamp) <= self.opportunity_ttl

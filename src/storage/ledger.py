@@ -10,11 +10,12 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from sqlalchemy import (
-    JSON, Column, Date, DateTime, Integer, MetaData, Numeric, String,
-    Table, UniqueConstraint, delete, insert, select, update,
+    JSON, BigInteger, Column, Date, DateTime, Integer, MetaData, Numeric, String,
+    Table, UniqueConstraint, delete, func, insert, inspect as sa_inspect, select, text, update,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -127,8 +128,33 @@ strategy_decisions = Table(
     Column("decision_id", String(255), nullable=False, unique=True),
     Column("decision", String(32), nullable=False),
     Column("reason", String(255)),
+    Column("fencing_token", BigInteger),
     Column("details", JSON, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
+)
+writer_leases = Table(
+    "writer_leases", metadata,
+    Column("lease_key", String(512), primary_key=True),
+    Column("owner_id", String(255), nullable=False),
+    Column("fencing_token", BigInteger, nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+captured_events = Table(
+    "captured_events", metadata,
+    Column("sequence", BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True),
+    Column("capture_session_id", String(255), nullable=False),
+    Column("event_id", String(255), nullable=False),
+    Column("event_type", String(64), nullable=False),
+    Column("source", String(64), nullable=False),
+    Column("payload", JSON, nullable=False),
+    Column("normalized", JSON, nullable=False),
+    Column("config_version", String(64), nullable=False),
+    Column("code_commit_sha", String(64), nullable=False),
+    Column("wall_time", DateTime(timezone=True), nullable=False),
+    Column("monotonic_ns", BigInteger, nullable=False),
+    Column("fencing_token", BigInteger),
+    UniqueConstraint("capture_session_id", "event_id", name="uq_capture_session_event"),
 )
 outbox = Table(
     "side_effect_outbox", metadata,
@@ -185,10 +211,68 @@ class TransactionalLedger:
             if str(database_path) != ":memory:":
                 database_path.parent.mkdir(parents=True, exist_ok=True)
         self.engine: AsyncEngine = create_async_engine(database_url, echo=echo)
+        self.fencing_token: Optional[int] = None
+        self.fencing_lease_key: Optional[str] = None
+        self.fencing_owner_id: Optional[str] = None
+        self.capture_session_id: Optional[str] = None
+        self.capture_config_version: Optional[str] = None
+        self.capture_code_sha: Optional[str] = None
 
     async def initialize(self) -> None:
         async with self.engine.begin() as connection:
             await connection.run_sync(metadata.create_all)
+            # Existing deployments predate fencing_token. create_all does not
+            # alter tables, so apply this one additive migration in place.
+            columns = await connection.run_sync(
+                lambda sync_connection: {
+                    column["name"] for column in sa_inspect(sync_connection).get_columns(
+                        "strategy_decisions"
+                    )
+                }
+            )
+            if "fencing_token" not in columns:
+                await connection.execute(text(
+                    "ALTER TABLE strategy_decisions ADD COLUMN fencing_token BIGINT"
+                ))
+
+    def configure_fencing(self, lease_key: str, owner_id: str, fencing_token: int) -> None:
+        self.fencing_lease_key = lease_key
+        self.fencing_owner_id = owner_id
+        self.fencing_token = int(fencing_token)
+
+    def clear_fencing(self) -> None:
+        self.fencing_lease_key = None
+        self.fencing_owner_id = None
+        self.fencing_token = None
+
+    def configure_capture(
+        self, capture_session_id: str, config_version: str, code_commit_sha: str
+    ) -> None:
+        self.capture_session_id = capture_session_id
+        self.capture_config_version = config_version
+        self.capture_code_sha = code_commit_sha
+
+    async def _assert_fence(self, connection) -> None:
+        """Verify this writer still owns a non-expired lease in this transaction."""
+        if self.fencing_token is None:
+            return
+        row = (await connection.execute(select(writer_leases).where(
+            writer_leases.c.lease_key == self.fencing_lease_key
+        ))).mappings().first()
+        if not row:
+            raise RuntimeError("Writer fencing lease no longer exists")
+        expires_at = row["expires_at"]
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        database_now = await connection.scalar(select(func.current_timestamp()))
+        if database_now.tzinfo is None:
+            database_now = database_now.replace(tzinfo=timezone.utc)
+        if (
+            row["owner_id"] != self.fencing_owner_id
+            or int(row["fencing_token"]) != self.fencing_token
+            or expires_at <= database_now
+        ):
+            raise RuntimeError("Stale writer fencing token")
 
     async def close(self) -> None:
         await self.engine.dispose()
@@ -252,6 +336,7 @@ class TransactionalLedger:
         now = _utcnow()
         values = self._order_values(order, now)
         async with self.engine.begin() as connection:
+            await self._assert_fence(connection)
             await connection.execute(delete(orders).where(
                 orders.c.client_order_id == values["client_order_id"]
             ))
@@ -263,6 +348,7 @@ class TransactionalLedger:
         """Atomically persist non-fill state such as new reservations/orders."""
         now = _utcnow()
         async with self.engine.begin() as connection:
+            await self._assert_fence(connection)
             for order in order_rows:
                 values = self._order_values(order, now)
                 await connection.execute(delete(orders).where(
@@ -302,18 +388,71 @@ class TransactionalLedger:
         self, decision_id: str, decision: str, reason: Optional[str], details: Dict[str, Any]
     ) -> None:
         async with self.engine.begin() as connection:
+            await self._assert_fence(connection)
             existing = await connection.scalar(select(strategy_decisions.c.id).where(
                 strategy_decisions.c.decision_id == decision_id
             ))
             if existing is None:
+                safe_details = json_safe({**details, "fencing_token": self.fencing_token})
                 await connection.execute(insert(strategy_decisions).values(
                     decision_id=decision_id, decision=decision, reason=reason,
-                    details=json_safe(details), created_at=_utcnow(),
+                    fencing_token=self.fencing_token,
+                    details=safe_details,
+                    created_at=_utcnow(),
                 ))
+                if self.capture_session_id:
+                    await connection.execute(insert(captured_events).values(
+                        capture_session_id=self.capture_session_id,
+                        event_id=f"decision:{decision_id}", event_type="strategy_decision",
+                        source="strategy", payload=safe_details,
+                        normalized={
+                            "decision_id": decision_id, "decision": decision,
+                            "reason": reason, "details": safe_details,
+                        },
+                        config_version=self.capture_config_version,
+                        code_commit_sha=self.capture_code_sha,
+                        wall_time=_utcnow(), monotonic_ns=time.monotonic_ns(),
+                        fencing_token=self.fencing_token,
+                    ))
+
+    async def append_captured_event(self, event: Dict[str, Any]) -> bool:
+        """Append one normalized event to the deterministic replay log."""
+        async with self.engine.begin() as connection:
+            await self._assert_fence(connection)
+            existing = await connection.scalar(select(captured_events.c.sequence).where(
+                captured_events.c.capture_session_id == event["capture_session_id"],
+                captured_events.c.event_id == event["event_id"],
+            ))
+            if existing is not None:
+                return False
+            await connection.execute(insert(captured_events).values(
+                capture_session_id=event["capture_session_id"],
+                event_id=event["event_id"], event_type=event["event_type"],
+                source=event["source"], payload=json_safe(event.get("payload", {})),
+                normalized=json_safe(event.get("normalized", {})),
+                config_version=event["config_version"],
+                code_commit_sha=event["code_commit_sha"],
+                wall_time=event["wall_time"], monotonic_ns=int(event["monotonic_ns"]),
+                fencing_token=self.fencing_token,
+            ))
+        return True
+
+    async def list_captured_events(
+        self, capture_session_id: str, *, after_sequence: int = 0
+    ) -> List[Dict[str, Any]]:
+        async with self.engine.connect() as connection:
+            rows = (await connection.execute(
+                select(captured_events).where(
+                    captured_events.c.capture_session_id == capture_session_id,
+                    captured_events.c.sequence > after_sequence,
+                ).order_by(captured_events.c.sequence)
+            )).mappings().all()
+        return [dict(row) for row in rows]
 
     async def record_raw_message(self, event_id: str, event_type: str, payload: Dict[str, Any]) -> bool:
         """Persist an inbound message; return False when it already exists."""
         async with self.engine.begin() as connection:
+            await self._assert_fence(connection)
             existing = await connection.scalar(select(inbox.c.event_id).where(inbox.c.event_id == event_id))
             if existing is not None:
                 return False
@@ -338,6 +477,7 @@ class TransactionalLedger:
         event_id = str(fill.get("event_id") or f"fill:{fill_id}")
         now = _utcnow()
         async with self.engine.begin() as connection:
+            await self._assert_fence(connection)
             if await connection.scalar(select(fills.c.exchange_fill_id).where(
                 fills.c.exchange_fill_id == fill_id
             )) is not None:
@@ -424,6 +564,7 @@ class TransactionalLedger:
     ) -> int:
         now = _utcnow()
         async with self.engine.begin() as connection:
+            await self._assert_fence(connection)
             result = await connection.execute(insert(reconciliation_runs).values(
                 started_at=now, completed_at=now,
                 status=str(summary.get("status", "completed")), summary=json_safe(summary),
@@ -445,6 +586,7 @@ class TransactionalLedger:
 
     async def mark_outbox_delivered(self, outbox_id: int) -> None:
         async with self.engine.begin() as connection:
+            await self._assert_fence(connection)
             await connection.execute(update(outbox).where(outbox.c.id == outbox_id).values(
                 status="delivered", attempts=outbox.c.attempts + 1, delivered_at=_utcnow(),
             ))

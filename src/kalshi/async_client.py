@@ -6,6 +6,7 @@ Trade API WebSocket for streaming orderbook/order/fill updates.
 """
 
 import asyncio
+import json
 import time
 import uuid
 from decimal import Decimal, InvalidOperation
@@ -13,6 +14,7 @@ from typing import Dict, List, Optional, Any, Callable, Awaitable
 
 try:
     from kalshi_python_async import Configuration, KalshiClient
+    from kalshi_python_async.api.exchange_api import ExchangeApi
     from kalshi_python_async.models import *
 except ModuleNotFoundError as exc:
     if exc.name and exc.name.startswith("kalshi_python_async"):
@@ -96,6 +98,7 @@ class KalshiAsyncClient:
         
         # Initialize client (maintains persistent connection)
         self.client = KalshiClient(self.config)
+        self.exchange_api = ExchangeApi(self.client)
 
         # Streaming WebSocket for orderbook/order/fill data. REST/SDK methods are
         # used for account reads and order actions.
@@ -107,6 +110,7 @@ class KalshiAsyncClient:
         self.stream_ws_task: Optional[asyncio.Task] = None
         self._orders_subscribed = False
         self._fills_subscribed = False
+        self._market_lifecycle_subscribed = False
         
         # Connection state
         self.connected = False
@@ -119,6 +123,7 @@ class KalshiAsyncClient:
         self.order_callbacks = []
         self.fill_callbacks = []
         self.trade_callbacks = []
+        self.market_callbacks = []
         self.api_error_callbacks = []
         self.auth_error_count = 0
         
@@ -136,6 +141,7 @@ class KalshiAsyncClient:
         self.stream_ws.on_order_update(self._handle_order_update)
         self.stream_ws.on_fill(self._handle_fill_update)
         self.stream_ws.on_trade(self._handle_trade_update)
+        self.stream_ws.on_market_update(self._handle_market_update)
         self.stream_ws.on_balance_update(self._handle_balance_update)
         logger.info("Registered orderbook manager to receive WebSocket updates")
 
@@ -299,6 +305,8 @@ class KalshiAsyncClient:
                     await self.stream_ws.subscribe_orders()
                 if self._fills_subscribed:
                     await self.stream_ws.subscribe_fills()
+                if getattr(self, "_market_lifecycle_subscribed", False):
+                    await self.stream_ws.subscribe_market_lifecycle()
             except asyncio.CancelledError:
                 logger.info("Kalshi streaming WebSocket loop cancelled")
                 break
@@ -319,6 +327,8 @@ class KalshiAsyncClient:
                         await self.stream_ws.subscribe_orders()
                     if self._fills_subscribed:
                         await self.stream_ws.subscribe_fills()
+                    if getattr(self, "_market_lifecycle_subscribed", False):
+                        await self.stream_ws.subscribe_market_lifecycle()
                     logger.info("Kalshi streaming WebSocket reconnected")
                 except Exception as reconnect_error:
                     logger.error(f"Kalshi streaming WebSocket reconnect failed: {reconnect_error}")
@@ -389,6 +399,8 @@ class KalshiAsyncClient:
                         await self.stream_ws.subscribe_orders()
                     if self._fills_subscribed:
                         await self.stream_ws.subscribe_fills()
+                    if getattr(self, "_market_lifecycle_subscribed", False):
+                        await self.stream_ws.subscribe_market_lifecycle()
 
                     self.connected = True
                     self.stream_ws_task = asyncio.create_task(self._stream_ws_loop())
@@ -1263,6 +1275,10 @@ class KalshiAsyncClient:
     def on_trade(self, callback: Callable[[Dict[str, Any]], None]):
         """Register callback for trade updates."""
         self.trade_callbacks.append(callback)
+
+    def on_market_update(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register callback for market lifecycle updates."""
+        self.market_callbacks.append(callback)
     
     async def subscribe_orderbook(self, tickers: List[str]):
         """
@@ -1394,6 +1410,16 @@ class KalshiAsyncClient:
             except Exception as e:
                 logger.error(f"Error in trade callback: {e}")
 
+    def _handle_market_update(self, update: Dict[str, Any]):
+        """Dispatch market lifecycle updates without mixing in ticker messages."""
+        if update.get("type") != "market_lifecycle_v2":
+            return
+        for callback in self.market_callbacks:
+            try:
+                callback(update)
+            except Exception as e:
+                logger.error(f"Error in market callback: {e}")
+
     def _handle_balance_update(self, update: Dict[str, Any]):
         """Track latest streamed balance snapshot."""
         payload = self._ws_payload(update)
@@ -1414,6 +1440,50 @@ class KalshiAsyncClient:
             raise RuntimeError("Kalshi streaming WebSocket is not connected")
         await self.stream_ws.subscribe_fills()
         self._fills_subscribed = True
+
+    async def subscribe_market_lifecycle(self):
+        """Subscribe to exchange market lifecycle events."""
+        if not self.stream_ws.websocket:
+            raise RuntimeError("Kalshi streaming WebSocket is not connected")
+        await self.stream_ws.subscribe_market_lifecycle()
+        self._market_lifecycle_subscribed = True
+
+    async def get_exchange_status(self) -> Dict[str, Any]:
+        """Return whether exchange state changes and trading are currently allowed."""
+        response = await self._execute_with_rate_limit(
+            self.exchange_api.get_exchange_status,
+            bucket="read", endpoint="get_exchange_status", method="GET",
+            path="/exchange/status",
+        )
+        return self._as_dict(response)
+
+    async def get_exchange_schedule(self) -> Dict[str, Any]:
+        """Return standard exchange hours and scheduled maintenance windows."""
+        response = await self._execute_with_rate_limit(
+            self.exchange_api.get_exchange_schedule,
+            bucket="read", endpoint="get_exchange_schedule", method="GET",
+            path="/exchange/schedule",
+        )
+        return self._as_dict(response)
+
+    async def get_exchange_announcements(self) -> Dict[str, Any]:
+        """Fetch exchange announcements until the generated SDK exposes this endpoint."""
+        async def request():
+            response = await self.client.call_api(
+                "GET", "/exchange/announcements", header_params={"Accept": "application/json"}
+            )
+            payload = await response.read()
+            if getattr(response, "status", 200) >= 400:
+                raise RuntimeError(
+                    f"Exchange announcements request failed with HTTP {response.status}"
+                )
+            return json.loads(payload.decode("utf-8"))
+
+        return await self._execute_with_rate_limit(
+            request,
+            bucket="read", endpoint="get_exchange_announcements", method="GET",
+            path="/exchange/announcements",
+        )
     
     # Rate Limiting and Statistics
     

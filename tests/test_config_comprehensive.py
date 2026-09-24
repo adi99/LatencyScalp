@@ -105,6 +105,7 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         RECONCILIATION_LAG_POLL_SECONDS=0,
         RECONCILIATION_MAX_FAILURES=0,
         RECONCILIATION_FILL_LIMIT=0,
+        EXCHANGE_LIFECYCLE_POLL_SECONDS=0,
         MAX_CONCURRENT_ORDERS=0,
         PINNODDS_STALENESS_SECONDS=0,
         KALSHI_READ_RATE_LIMIT=0,

@@ -21,6 +21,7 @@ def _replace_components(monkeypatch):
         "KillSwitchManager",
         "OpportunityScorer",
         "ControlPlaneServer",
+        "ExchangeLifecycleSupervisor",
     )
     instances = {}
     for name in names:
@@ -52,6 +53,7 @@ def test_latency_bot_initializes_all_production_components(monkeypatch):
     assert bot.writer_lease is instances["DatabaseLeaderLease"]
     assert bot.opportunity_scorer is instances["OpportunityScorer"]
     assert bot.control_plane is instances["ControlPlaneServer"]
+    assert bot.exchange_lifecycle is instances["ExchangeLifecycleSupervisor"]
     assert bot.running is False
     instances["KalshiAsyncClient"].on_api_error.assert_called_once()
     instances["TradeExecutor"].on_fill_mismatch.assert_called_once()

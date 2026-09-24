@@ -53,6 +53,7 @@ The strategy is long-only. Entries buy YES or NO contracts at the ask; exits sel
 - Atomic position sizing with per-market, total, and correlated exposure limits.
 - Non-blocking order queue with UUID client order IDs and duplicate protection.
 - Fill, terminal-order, open-order, and exchange-position reconciliation.
+- Explicit exchange lifecycle gating for status, maintenance, pauses, announcements, closes, settlement, feed loss, and authentication failures.
 - Exact cost-basis accounting across partial fills and exits.
 - Automatic convergence, stop-loss, break-even, and timeout exits.
 - Circuit breakers, operational kill switches, metrics, and structured logging.
@@ -70,7 +71,7 @@ The main process is orchestrated by `LatencyBot` in `main.py`.
 | Kalshi integration | `src/kalshi/async_client.py`, `src/kalshi/websocket.py`, `src/kalshi/auth.py` | REST requests, authentication, subscriptions, local order books, order updates, and fills |
 | Pinnodds feed | `src/pinnacle/sse.py`, `src/pinnacle/sports.py` | SSE connection, payload adaptation, event state, and callback dispatch |
 | Market matching | `src/matching/` | Kalshi index, normalization, event matching, side assignment, aliases, and caching |
-| Trading strategy | `src/strategy/` | Edge calculation, opportunity ranking, execution, positions, and exits |
+| Trading strategy | `src/strategy/` | Exchange lifecycle, edge calculation, opportunity ranking, execution, positions, and exits |
 | Safety and operations | `src/utils/` | Order-book guards, liquidity checks, kill switches, circuit breakers, retries, logging, and metrics |
 | Verification | `tests/`, `scripts/` | Automated unit tests and focused connectivity/integration checks |
 
@@ -177,6 +178,7 @@ Important settings:
 | `MAX_OPEN_ORDER_COUNT` | `10` | Maximum concurrent entry orders |
 | `MAX_CONTRACTS_PER_MINUTE` | `250` | Rolling local matched-contract admission limit |
 | `MAX_TURNOVER_DOLLARS` | `5000` | Rolling turnover admission limit |
+| `EXCHANGE_LIFECYCLE_POLL_SECONDS` | `15` | Exchange-status, schedule, and announcement refresh interval |
 | `LEDGER_DATABASE_URL` | local SQLite file | Durable transactional ledger; use `postgresql+asyncpg://...` in production |
 | `WRITER_LEASE_TTL_SECONDS` | `15` | Database writer-lease lifetime |
 | `WRITER_LEASE_RENEW_INTERVAL_SECONDS` | `5` | Lease renewal cadence; renewal failure suspends entries |

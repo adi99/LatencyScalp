@@ -111,6 +111,11 @@ def _bot():
     bot.opportunity_scorer = None
     bot.writer_lease = None
     bot.control_plane = None
+    bot.exchange_lifecycle = SimpleNamespace(
+        prepare=AsyncMock(), activate=AsyncMock(), stop=AsyncMock(),
+        force_exit_only=Mock(),
+        snapshot=Mock(return_value={"state": "TRADING"}),
+    )
     bot.ledger = SimpleNamespace(initialize=AsyncMock(), close=AsyncMock())
     return bot
 
@@ -118,6 +123,11 @@ def _bot():
 @pytest.mark.asyncio
 async def test_small_orchestration_helpers_cover_success_and_failure_paths():
     bot = _bot()
+    await bot._on_writer_lease_lost(RuntimeError("lost"))
+    bot.exchange_lifecycle.force_exit_only.assert_called_with(
+        "writer_lease_lost", error="lost"
+    )
+    del bot.exchange_lifecycle
     await bot._on_writer_lease_lost(RuntimeError("lost"))
     bot.executor.block_new_entries.assert_called_with("writer_lease_lost")
     del bot.executor

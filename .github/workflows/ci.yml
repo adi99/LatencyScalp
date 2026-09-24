@@ -42,15 +42,19 @@ jobs:
         continue-on-error: true
         run: >-
           python -m pytest
-          --cov=src
-          --cov=main
-          --cov=config
+          --cov=.
           --cov-config=.coveragerc
           --cov-report=term-missing:skip-covered
           --cov-report=xml:coverage.xml
           --cov-report=html:htmlcov
-          --cov-fail-under=59
+          --cov-fail-under=66
           --junitxml=junit.xml
+
+      - name: Verify component coverage and badge
+        if: always() && hashFiles('coverage.xml') != ''
+        run: |
+          python scripts/coverage_quality.py coverage.xml --config-min 100 --main-min 100 --badge coverage.svg
+          git diff --exit-code -- coverage.svg
 
       - name: Publish pass-rate summary
         if: always()

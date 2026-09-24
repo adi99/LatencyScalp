@@ -1,0 +1,82 @@
+from unittest.mock import MagicMock
+
+import pytest
+
+import main
+
+
+def _replace_components(monkeypatch):
+    names = (
+        "TransactionalLedger",
+        "DeterministicEventRecorder",
+        "DatabaseLeaderLease",
+        "KalshiOrderbookManager",
+        "KalshiAsyncClient",
+        "PinnoddsSSEClient",
+        "MarketMappingPipeline",
+        "CircuitBreaker",
+        "PositionManager",
+        "TradeExecutor",
+        "PositionExitMonitor",
+        "KillSwitchManager",
+        "OpportunityScorer",
+        "ControlPlaneServer",
+    )
+    instances = {}
+    for name in names:
+        instance = MagicMock(name=f"{name}Instance")
+        if name == "DatabaseLeaderLease":
+            instance.assert_held = MagicMock()
+        constructor = MagicMock(name=name, return_value=instance)
+        monkeypatch.setattr(main, name, constructor)
+        instances[name] = instance
+    monkeypatch.setattr(main, "configuration_fingerprint", lambda _: ("version", {"safe": True}))
+    monkeypatch.setattr(main, "git_commit_sha", lambda _: "commit")
+    monkeypatch.setattr(main, "set_log_context", MagicMock())
+    return instances
+
+
+def test_latency_bot_initializes_all_production_components(monkeypatch):
+    instances = _replace_components(monkeypatch)
+    monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
+    monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
+    monkeypatch.setattr(main.Config, "SELECTIVE_EXECUTION", True)
+    monkeypatch.setattr(main.Config, "CONTROL_PLANE_ENABLED", True)
+    monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "writer")
+    monkeypatch.setattr(main.Config, "OPERATING_MODE", "live")
+    monkeypatch.setattr(main.Config, "SUBMISSIONS_ENABLED", True)
+    monkeypatch.setattr(main.Config, "WRITER_LEASE_KEY", "scope")
+
+    bot = main.LatencyBot()
+
+    assert bot.writer_lease is instances["DatabaseLeaderLease"]
+    assert bot.opportunity_scorer is instances["OpportunityScorer"]
+    assert bot.control_plane is instances["ControlPlaneServer"]
+    assert bot.running is False
+    instances["KalshiAsyncClient"].on_api_error.assert_called_once()
+    instances["TradeExecutor"].on_fill_mismatch.assert_called_once()
+
+
+def test_latency_bot_initializes_standby_without_optional_components(monkeypatch):
+    _replace_components(monkeypatch)
+    monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
+    monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
+    monkeypatch.setattr(main.Config, "SELECTIVE_EXECUTION", False)
+    monkeypatch.setattr(main.Config, "CONTROL_PLANE_ENABLED", False)
+    monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
+    monkeypatch.setattr(main.Config, "OPERATING_MODE", "shadow")
+
+    bot = main.LatencyBot()
+
+    assert bot.writer_lease is None
+    assert bot.opportunity_scorer is None
+    assert bot.control_plane is None
+
+
+def test_latency_bot_exits_on_invalid_configuration(monkeypatch):
+    monkeypatch.setattr(
+        main.Config, "validate", classmethod(lambda cls: ["first error", "second error"])
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        main.LatencyBot()
+    assert exc_info.value.code == 1

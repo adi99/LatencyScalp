@@ -1,9 +1,8 @@
 # LatencyScalp
 
 [![CI](https://github.com/adi99/LatencyScalp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/adi99/LatencyScalp/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/adi99/LatencyScalp/branch/main/graph/badge.svg)](https://codecov.io/gh/adi99/LatencyScalp)
+[![coverage](coverage.svg)](https://app.codecov.io/gh/adi99/LatencyScalp)
 [![Python](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
-[![Coverage Status](https://img.shields.io/codecov/c/github/adi99/LatencyScalp/main?label=coverage&logo=codecov)](https://codecov.io/gh/adi99/LatencyScalp)
 
 LatencyScalp is an asynchronous Python bot for sports-market latency arbitrage on Kalshi. It consumes Pinnacle-derived moneyline updates from the Pinnodds SSE feed, maps each event to the corresponding Kalshi markets, estimates fair outcome probabilities, and buys contracts when the expected edge remains attractive after fees and execution constraints.
 
@@ -318,19 +317,18 @@ Startup initializes the Kalshi connection and market index before opening the Pi
 
 ### Verifiability
 
-Every push and pull request to `main` runs the complete test suite on Python 3.13 with line coverage. CI enforces a 59% repository coverage floor, publishes the exact pass rate and coverage in the GitHub Actions run summary, and retains JUnit XML, Cobertura XML, and browsable HTML coverage reports for 30 days. Codecov reports project and changed-line coverage on GitHub; its badge above tracks the latest `main` result.
+Every push and pull request to `main` runs the complete test suite on Python 3.13 with line coverage. CI enforces 100% coverage for `config.py` and `main.py` and a 66% repository floor. It publishes the exact pass rate and coverage in the GitHub Actions run summary, and retains JUnit XML, Cobertura XML, and browsable HTML coverage reports for 30 days. Codecov reports project and changed-line coverage on GitHub; the repository-native badge above shows the verified `main` result even though this repository is private.
 
 The verification workflow requires no trading credentials and makes no exchange submissions.
 
 ### Test Coverage
 
-[![codecov](https://codecov.io/gh/adi99/LatencyScalp/branch/main/graph/badge.svg)](https://codecov.io/gh/adi99/LatencyScalp)
-
-Current coverage is automatically measured and reported by [Codecov](https://codecov.io/gh/adi99/LatencyScalp) on every commit. The badge above shows the latest coverage percentage on the `main` branch.
+Current coverage is automatically measured and reported by [Codecov](https://app.codecov.io/gh/adi99/LatencyScalp) on every commit. CI regenerates and verifies the badge checked into the repository, avoiding the unauthenticated `unknown` response returned by Codecov's badge endpoint for a private repository.
 
 **Coverage Details:**
-- **Minimum threshold**: 59% enforced by CI
-- **Target range**: 50-90% (configured in `codecov.yml`)
+- **Repository threshold**: 66% enforced by CI
+- **Enforced component thresholds**: `config.py` 100%, `main.py` 100%
+- **Next component target**: raise `src/` from 62.6% to above 90%
 - **Patch coverage target**: 70% for new changes
 - **Excluded from metrics**: `tests/` and `scripts/` directories
 
@@ -341,7 +339,7 @@ Current coverage is automatically measured and reported by [Codecov](https://cod
 To generate coverage locally:
 
 ```bash
-python -m pytest --cov=src --cov=main --cov=config --cov-report=html
+python -m pytest --cov=. --cov-report=html
 # Open htmlcov/index.html in your browser
 ```
 

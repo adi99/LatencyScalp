@@ -1,0 +1,238 @@
+from collections import namedtuple
+from pathlib import Path
+
+import config
+
+
+def _variant(**values):
+    cls = type("TestConfig", (config.Config,), {})
+    for name, value in values.items():
+        setattr(cls, name, value)
+    return cls
+
+
+def test_configuration_helpers_cover_every_path(tmp_path: Path):
+    assert "demo" in config._derive_kalshi_ws_url("https://demo.example")
+    assert "demo" not in config._derive_kalshi_ws_url("https://prod.example")
+    assert config._resolve_project_path(None) is None
+    assert config._resolve_project_path(str(tmp_path)) == tmp_path
+    assert config._resolve_project_path("relative.pem") == config.PROJECT_ROOT / "relative.pem"
+    assert config._looks_like_placeholder("  YOUR-key")
+    assert not config._looks_like_placeholder("real-key")
+    assert config._resolve_ledger_url("postgresql+asyncpg://db") == "postgresql+asyncpg://db"
+    assert config._resolve_ledger_url("sqlite+aiosqlite:///state.db").startswith(
+        "sqlite+aiosqlite:///"
+    )
+
+
+def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path: Path):
+    Version = namedtuple("Version", "major minor micro")
+    monkeypatch.setattr(config.sys, "version_info", Version(3, 12, 9))
+    key_dir = tmp_path / "key-dir"
+    key_dir.mkdir()
+    invalid = _variant(
+        OPERATING_MODE="invalid",
+        INSTANCE_ROLE="invalid",
+        SUBMISSIONS_ENABLED=True,
+        KALSHI_API_KEY_ID=None,
+        KALSHI_PRIVATE_KEY_PATH_RAW="present",
+        KALSHI_PRIVATE_KEY_PATH=str(key_dir),
+        PINNODDS_API_KEY=None,
+        PINNODDS_SSE_URL="not-a-url",
+        PINNODDS_DROP_BOOK_COHERENCE_SECONDS=0,
+        MIN_EDGE_THRESHOLD=2,
+        MIN_OPPORTUNITY_SCORE=-1,
+        MAX_POSITION_SIZE=0,
+        MAX_TOTAL_EXPOSURE=0,
+        MAX_TRACKED_OPPORTUNITIES=0,
+        MIN_DAILY_VOLUME=-1,
+        MIN_ORDERBOOK_DEPTH=0,
+        MIN_SPREAD_LEVELS=0,
+        MAX_BID_ASK_SPREAD=-1,
+        EXIT_MONITOR_INTERVAL=0,
+        MIN_HOLD_TIME_SECONDS=-1,
+        MAX_HOLD_TIME_SECONDS=0,
+        OPPORTUNITY_TTL_SECONDS=0,
+        SELECTIVE_EXECUTION_FLUSH_INTERVAL_SECONDS=0,
+        SELECTIVE_EXECUTION_MAX_PER_FLUSH=0,
+        CONVERGENCE_THRESHOLD_CENTS=101,
+        MAX_LOSS_CENTS=-1,
+        MIN_NET_PROFIT_DOLLARS=-1,
+        KALSHI_FEE_COEFFICIENT=2,
+        KALSHI_MAKER_FEE_COEFFICIENT=-1,
+        KALSHI_MAX_FEE=-1,
+        KALSHI_MIN_FEE=-1,
+        KALSHI_FEE_FREE_MIN_PRICE=101,
+        KALSHI_FEE_FREE_MAX_PRICE=-1,
+        MIN_PROFIT_AFTER_FEES=-1,
+        MAX_DAILY_LOSS=0,
+        MAX_CORRELATED_EXPOSURE=0,
+        KALSHI_SUBACCOUNT=0,
+        KALSHI_ORDER_GROUP_ID=None,
+        KALSHI_ORDER_GROUP_CONTRACT_LIMIT=0,
+        MAX_OPEN_ORDER_NOTIONAL=0,
+        MAX_OPEN_ORDER_COUNT=0,
+        MAX_CONTRACTS_PER_MINUTE=0,
+        MAX_TURNOVER_DOLLARS=0,
+        TURNOVER_WINDOW_SECONDS=0,
+        CONTROL_PLANE_ENABLED=False,
+        LEDGER_DATABASE_URL="invalid://ledger",
+        WRITER_LEASE_TTL_SECONDS=0,
+        WRITER_LEASE_RENEW_INTERVAL_SECONDS=0,
+        CONTROL_PLANE_PORT=0,
+        KILL_SWITCH_CHECK_INTERVAL_SECONDS=0,
+        KILL_SWITCH_WINDOW_SECONDS=0,
+        MAX_UNMAPPED_EVENTS=0,
+        MAX_API_ERRORS=0,
+        MAX_ORDERBOOK_STALE_RATE=2,
+        MIN_ORDERBOOK_STALE_SAMPLES=0,
+        MAX_PIPELINE_LATENCY_MS=0,
+        MIN_LATENCY_SAMPLES=0,
+        DISCONNECT_GRACE_SECONDS=-1,
+        EXECUTION_QUALITY_WINDOW_SIZE=0,
+        EXECUTION_QUALITY_MIN_FILLS=0,
+        EXECUTION_QUALITY_MAX_ACK_P95_MS=0,
+        EXECUTION_QUALITY_MAX_CANCEL_P95_MS=0,
+        EXECUTION_QUALITY_MAX_MEAN_SLIPPAGE_CENTS=-1,
+        EXECUTION_QUALITY_MAX_ADVERSE_SELECTION_RATE=2,
+        EXECUTION_QUALITY_MAX_MEAN_FEE_ERROR_DOLLARS=-1,
+        EXECUTION_QUALITY_MIN_QUEUE_SAMPLES=0,
+        EXECUTION_QUALITY_MIN_FILL_PROBABILITY=2,
+        EXECUTION_QUALITY_QUEUE_POLL_INTERVAL_SECONDS=0,
+        POSITION_EXIT_MANAGEMENT_GRACE_SECONDS=-1,
+        RECONCILIATION_INTERVAL_SECONDS=0,
+        RECONCILIATION_LAG_TIMEOUT_SECONDS=-1,
+        RECONCILIATION_LAG_POLL_SECONDS=0,
+        RECONCILIATION_MAX_FAILURES=0,
+        RECONCILIATION_FILL_LIMIT=0,
+        MAX_CONCURRENT_ORDERS=0,
+        PINNODDS_STALENESS_SECONDS=0,
+        KALSHI_READ_RATE_LIMIT=0,
+        KALSHI_WRITE_RATE_LIMIT=0,
+        KALSHI_READ_TOKEN_CAPACITY=0,
+        KALSHI_WRITE_TOKEN_CAPACITY=0,
+        CIRCUIT_BREAKER_FAILURE_THRESHOLD=0,
+        CIRCUIT_BREAKER_SUCCESS_THRESHOLD=0,
+        CIRCUIT_BREAKER_TIMEOUT_SECONDS=0,
+        CIRCUIT_BREAKER_WINDOW_SECONDS=0,
+        MARKET_STALENESS_BUFFER_SECONDS=-1,
+        ORDERBOOK_STALENESS_SECONDS=0,
+        DEVIG_METHOD="invalid",
+        SPORTS_TO_MONITOR=[],
+    )
+
+    errors = invalid.validate()
+
+    assert len(errors) > 60
+    assert any("Python 3.13" in error for error in errors)
+    assert any("must point to a file" in error for error in errors)
+    assert any("SPORTS_TO_MONITOR" in error for error in errors)
+
+
+def test_validate_conditional_credentials_and_modes(monkeypatch, tmp_path: Path):
+    missing_key = _variant(
+        OPERATING_MODE="shadow",
+        KALSHI_API_KEY_ID="replace-me",
+        KALSHI_PRIVATE_KEY_PATH_RAW="",
+        PINNODDS_API_KEY="example-token",
+    )
+    errors = missing_key.validate()
+    assert any("example placeholder" in error for error in errors)
+    assert "KALSHI_PRIVATE_KEY_PATH is required" in errors
+
+    absent_key = _variant(
+        OPERATING_MODE="shadow",
+        KALSHI_API_KEY_ID="real",
+        KALSHI_PRIVATE_KEY_PATH_RAW="missing",
+        KALSHI_PRIVATE_KEY_PATH=str(tmp_path / "missing.pem"),
+        PINNODDS_API_KEY="real",
+    )
+    assert any("not found" in error for error in absent_key.validate())
+
+    key_file = tmp_path / "key.pem"
+    key_file.write_bytes(b"key")
+    original_open = Path.open
+
+    def denied(path, *args, **kwargs):
+        if path == key_file:
+            raise OSError("denied")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", denied)
+    unreadable = _variant(
+        OPERATING_MODE="shadow",
+        KALSHI_API_KEY_ID="real",
+        KALSHI_PRIVATE_KEY_PATH_RAW="key.pem",
+        KALSHI_PRIVATE_KEY_PATH=str(key_file),
+        PINNODDS_API_KEY="real",
+    )
+    assert any("not readable" in error for error in unreadable.validate())
+
+
+def test_validate_live_demo_replay_and_alternate_ranges(tmp_path: Path):
+    live = _variant(
+        OPERATING_MODE="live",
+        SUBMISSIONS_ENABLED=True,
+        KALSHI_API_KEY_ID="real",
+        KALSHI_PRIVATE_KEY_PATH_RAW="key",
+        KALSHI_PRIVATE_KEY_PATH=str(tmp_path),
+        PINNODDS_API_KEY="real",
+        KALSHI_SUBACCOUNT=64,
+        KALSHI_ORDER_GROUP_ID="your-group",
+        CONTROL_PLANE_ENABLED=True,
+        CONTROL_PLANE_TOKEN="your-token",
+        LEDGER_DATABASE_URL="sqlite+aiosqlite:///state.db",
+        KALSHI_BASE_URL="https://demo.example",
+        KALSHI_FEE_FREE_MIN_PRICE=50,
+        KALSHI_FEE_FREE_MAX_PRICE=50,
+        ORDERBOOK_STALENESS_SECONDS=3,
+    )
+    errors = live.validate()
+    assert "KALSHI_SUBACCOUNT must be between 0 and 63" in errors
+    assert any("ORDER_GROUP_ID" in error and "placeholder" in error for error in errors)
+    assert any("CONTROL_PLANE_TOKEN" in error and "placeholder" in error for error in errors)
+    assert any("demo REST" in error for error in errors)
+    assert any("too high" in error for error in errors)
+
+    no_subaccount = _variant(
+        OPERATING_MODE="live",
+        SUBMISSIONS_ENABLED=True,
+        KALSHI_SUBACCOUNT=0,
+        KALSHI_ORDER_GROUP_ID=None,
+        CONTROL_PLANE_ENABLED=False,
+    )
+    no_subaccount_errors = no_subaccount.validate()
+    assert any("dedicated KALSHI_SUBACCOUNT" in error for error in no_subaccount_errors)
+    assert "Live trading requires KALSHI_ORDER_GROUP_ID" in no_subaccount_errors
+    assert "Live trading requires CONTROL_PLANE_ENABLED=true" in no_subaccount_errors
+
+    demo = _variant(OPERATING_MODE="demo", KALSHI_BASE_URL="https://prod.example")
+    assert "Demo mode requires the Kalshi demo REST environment" in demo.validate()
+
+    replay = _variant(
+        OPERATING_MODE="replay",
+        REPLAY_CAPTURE_SESSION_ID=None,
+        REPLAY_STRATEGY_FACTORY=None,
+    )
+    replay_errors = replay.validate()
+    assert "Replay mode requires REPLAY_CAPTURE_SESSION_ID" in replay_errors
+    assert any("REPLAY_STRATEGY_FACTORY" in error for error in replay_errors)
+
+    coupled = _variant(
+        MIN_HOLD_TIME_SECONDS=10,
+        MAX_HOLD_TIME_SECONDS=5,
+        CONTROL_PLANE_ENABLED=True,
+        CONTROL_PLANE_TOKEN=None,
+    )
+    coupled_errors = coupled.validate()
+    assert any("must be less than" in error for error in coupled_errors)
+    assert "CONTROL_PLANE_TOKEN is required when CONTROL_PLANE_ENABLED=true" in coupled_errors
+
+
+def test_print_config_redacts_secrets(capsys):
+    printable = _variant(KALSHI_API_KEY_ID="abcdefgh-secret", PINNODDS_API_KEY="12345678-secret")
+    printable.print_config()
+    output = capsys.readouterr().out
+    assert "abcdefgh..." in output
+    assert "12345678..." in output
+    assert "secret" not in output

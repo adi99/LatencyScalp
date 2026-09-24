@@ -11,6 +11,31 @@ coverage:
       default:
         target: 70%
 
+component_management:
+  default_rules:
+    statuses:
+      - type: project
+        target: auto
+  individual_components:
+    - component_id: config
+      name: config.py
+      paths:
+        - config.py
+      statuses:
+        - type: project
+          target: 100%
+    - component_id: main
+      name: main.py
+      paths:
+        - main.py
+      statuses:
+        - type: project
+          target: 100%
+    - component_id: src
+      name: src
+      paths:
+        - src/**
+
 comment:
   layout: "reach,diff,flags,files"
   behavior: default

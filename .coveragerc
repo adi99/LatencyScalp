@@ -1,8 +1,12 @@
 [run]
 relative_files = True
+source = .
+omit =
+    tests/*
+    scripts/*
 
 [report]
-fail_under = 59
+fail_under = 66
 precision = 1
 show_missing = True
 skip_covered = True

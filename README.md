@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/adi99/LatencyScalp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/adi99/LatencyScalp/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/adi99/LatencyScalp/branch/main/graph/badge.svg)](https://codecov.io/gh/adi99/LatencyScalp)
+[![Python](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
+[![Coverage Status](https://img.shields.io/codecov/c/github/adi99/LatencyScalp/main?label=coverage&logo=codecov)](https://codecov.io/gh/adi99/LatencyScalp)
 
 LatencyScalp is an asynchronous Python bot for sports-market latency arbitrage on Kalshi. It consumes Pinnacle-derived moneyline updates from the Pinnodds SSE feed, maps each event to the corresponding Kalshi markets, estimates fair outcome probabilities, and buys contracts when the expected edge remains attractive after fees and execution constraints.
 
@@ -319,6 +321,29 @@ Startup initializes the Kalshi connection and market index before opening the Pi
 Every push and pull request to `main` runs the complete test suite on Python 3.13 with line coverage. CI enforces a 59% repository coverage floor, publishes the exact pass rate and coverage in the GitHub Actions run summary, and retains JUnit XML, Cobertura XML, and browsable HTML coverage reports for 30 days. Codecov reports project and changed-line coverage on GitHub; its badge above tracks the latest `main` result.
 
 The verification workflow requires no trading credentials and makes no exchange submissions.
+
+### Test Coverage
+
+[![codecov](https://codecov.io/gh/adi99/LatencyScalp/branch/main/graph/badge.svg)](https://codecov.io/gh/adi99/LatencyScalp)
+
+Current coverage is automatically measured and reported by [Codecov](https://codecov.io/gh/adi99/LatencyScalp) on every commit. The badge above shows the latest coverage percentage on the `main` branch.
+
+**Coverage Details:**
+- **Minimum threshold**: 59% enforced by CI
+- **Target range**: 50-90% (configured in `codecov.yml`)
+- **Patch coverage target**: 70% for new changes
+- **Excluded from metrics**: `tests/` and `scripts/` directories
+
+**View detailed coverage:**
+- [Codecov Dashboard](https://codecov.io/gh/adi99/LatencyScalp) - Interactive coverage visualization
+- [CI Artifacts](https://github.com/adi99/LatencyScalp/actions/workflows/ci.yml) - Download HTML coverage reports from recent runs (30-day retention)
+
+To generate coverage locally:
+
+```bash
+python -m pytest --cov=src --cov=main --cov=config --cov-report=html
+# Open htmlcov/index.html in your browser
+```
 
 Run the automated test suite:
 

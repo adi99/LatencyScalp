@@ -313,6 +313,18 @@ class KalshiWebSocket:
         
         await self.websocket.send(json.dumps(subscribe_msg))
         logger.info("Subscribed to ticker updates for all markets")
+
+    async def subscribe_market_lifecycle(self):
+        """Subscribe to activation, pause, close, determination, and settlement events."""
+        if not self.websocket:
+            raise RuntimeError("WebSocket not connected")
+        subscribe_msg = {
+            "id": self._get_request_id(),
+            "cmd": "subscribe",
+            "params": {"channels": ["market_lifecycle_v2"]},
+        }
+        await self.websocket.send(json.dumps(subscribe_msg))
+        logger.info("Subscribed to market_lifecycle_v2 updates")
     
     async def subscribe_market_positions(self):
         """

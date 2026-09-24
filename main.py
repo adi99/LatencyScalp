@@ -22,6 +22,7 @@ from src.strategy.position_manager import PositionManager
 from src.strategy.executor import TradeExecutor
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.opportunity_scorer import OpportunityScorer
+from src.strategy.lifecycle import ExchangeLifecycleSupervisor
 from src.storage import DatabaseLeaderLease, LeaseUnavailable, TransactionalLedger
 from src.replay import DeterministicEventRecorder, configuration_fingerprint, git_commit_sha
 from src.utils.logger import get_logger, set_log_context
@@ -220,6 +221,13 @@ class LatencyBot:
         )
         self.kalshi_client.on_api_error(lambda event: self.kill_switch.record_api_error())
         self.executor.on_fill_mismatch(lambda event: self.kill_switch.record_fill_mismatch())
+        self.exchange_lifecycle = ExchangeLifecycleSupervisor(
+            self.kalshi_client,
+            self.executor,
+            poll_interval_seconds=Config.EXCHANGE_LIFECYCLE_POLL_SECONDS,
+            auth_failure_threshold=Config.MAX_API_ERRORS,
+            trading_enabled=(Config.INSTANCE_ROLE == "writer"),
+        )
         
         # Initialize opportunity scorer for trade prioritization
         if Config.SELECTIVE_EXECUTION:
@@ -262,9 +270,9 @@ class LatencyBot:
         self.control_plane = (
             ControlPlaneServer(
                 status_provider=self._control_plane_status,
-                pause_handler=self.executor.pause_entries,
-                resume_handler=self.executor.resume_entries,
-                kill_handler=self.executor.operator_kill,
+                pause_handler=self.exchange_lifecycle.operator_pause,
+                resume_handler=self.exchange_lifecycle.operator_resume,
+                kill_handler=self.exchange_lifecycle.operator_kill,
                 auth_token=Config.CONTROL_PLANE_TOKEN,
                 host=Config.CONTROL_PLANE_HOST,
                 port=Config.CONTROL_PLANE_PORT,
@@ -276,7 +284,11 @@ class LatencyBot:
         logger.critical("Writer lease lost; entries suspended immediately: %s", error)
         executor = getattr(self, "executor", None)
         if executor is not None:
-            executor.block_new_entries("writer_lease_lost")
+            lifecycle = getattr(self, "exchange_lifecycle", None)
+            if lifecycle is not None:
+                lifecycle.force_exit_only("writer_lease_lost", error=str(error))
+            else:
+                executor.block_new_entries("writer_lease_lost")
 
     @staticmethod
     def _unmapped_event_key(odds_data: Dict[str, Any]) -> str:
@@ -1701,6 +1713,7 @@ class LatencyBot:
             "ready": ready,
             "not_ready_reasons": reasons,
             "trading_mode": self.executor.trading_mode(),
+            "exchange_lifecycle": self.exchange_lifecycle.snapshot(),
             "positions": positions,
             "orders": pending,
             "risk": risk,
@@ -1735,6 +1748,7 @@ class LatencyBot:
                 self._control_plane_started = True
             # Connect to Kalshi async client
             await self.kalshi_client.connect()
+            await self.exchange_lifecycle.prepare()
             
             # Load Kalshi markets and subscribe to orderbooks
             await self.load_kalshi_markets()
@@ -1746,6 +1760,7 @@ class LatencyBot:
             # Start executor background tasks after asyncio.run() has created
             # the active event loop.
             await self.executor.start()
+            await self.exchange_lifecycle.activate(self.executor.last_reconciliation)
 
             # Re-register positions restored from Kalshi so restart exposure is
             # actively managed before the monitor loop begins.
@@ -1840,6 +1855,9 @@ class LatencyBot:
         """Stop entries, resolve exposure with tracking alive, then disconnect."""
         logger.info("Shutting down bot...")
         self.running = False
+        lifecycle = getattr(self, "exchange_lifecycle", None)
+        if lifecycle:
+            await lifecycle.stop()
         # The barrier must precede every await: already-running opportunity
         # callbacks may still try to enqueue trades after their feed is closed.
         self.executor.block_new_entries()

@@ -227,6 +227,9 @@ class Config:
     RECONCILIATION_LAG_POLL_SECONDS = float(os.getenv("RECONCILIATION_LAG_POLL_SECONDS", "0.25"))
     RECONCILIATION_MAX_FAILURES = int(os.getenv("RECONCILIATION_MAX_FAILURES", "3"))
     RECONCILIATION_FILL_LIMIT = int(os.getenv("RECONCILIATION_FILL_LIMIT", "1000"))
+    EXCHANGE_LIFECYCLE_POLL_SECONDS = float(
+        os.getenv("EXCHANGE_LIFECYCLE_POLL_SECONDS", "15")
+    )
     
     # Logging
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
@@ -564,6 +567,8 @@ class Config:
             errors.append("RECONCILIATION_MAX_FAILURES must be positive")
         if not 1 <= cls.RECONCILIATION_FILL_LIMIT <= 1000:
             errors.append("RECONCILIATION_FILL_LIMIT must be between 1 and 1000")
+        if cls.EXCHANGE_LIFECYCLE_POLL_SECONDS <= 0:
+            errors.append("EXCHANGE_LIFECYCLE_POLL_SECONDS must be positive")
         
         if cls.MAX_CONCURRENT_ORDERS <= 0:
             errors.append(f"MAX_CONCURRENT_ORDERS must be positive, got {cls.MAX_CONCURRENT_ORDERS}")

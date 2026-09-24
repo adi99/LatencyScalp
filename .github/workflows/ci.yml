@@ -23,19 +23,34 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.2.0
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: requirements.lock
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install --require-hashes -r requirements.lock
+
+      - name: Verify immutable supply chain
+        run: python scripts/verify_supply_chain.py
+
+      - name: Run migration and startup smoke tests
+        env:
+          OPERATING_MODE: replay
+          DEPLOYMENT_STAGE: replay
+          INSTANCE_ROLE: standby
+          CONTROL_PLANE_ENABLED: "false"
+          REPLAY_CAPTURE_SESSION_ID: ci-smoke
+          REPLAY_STRATEGY_FACTORY: tests.ledger_stub:StubReplayStrategy
+          LEDGER_DATABASE_URL: sqlite+aiosqlite:///./migration-smoke.db
+        run: |
+          python scripts/migrate.py
+          python scripts/startup_smoke.py
 
       - name: Run tests with coverage
         id: pytest
@@ -62,7 +77,7 @@ jobs:
 
       - name: Upload verification artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
         with:
           name: verification-python-3.13
           path: |
@@ -74,7 +89,7 @@ jobs:
 
       - name: Upload coverage to Codecov
         if: always() && hashFiles('coverage.xml') != ''
-        uses: codecov/codecov-action@v6
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.0
         with:
           files: coverage.xml
           flags: unit-tests

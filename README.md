@@ -149,8 +149,9 @@ Copy-Item .env.example .env
 At minimum, configure:
 
 ```env
-KALSHI_API_KEY_ID=your-key-id
-KALSHI_PRIVATE_KEY_PATH=./kalshi-private-key.pem
+SECRET_PROVIDER=environment
+KALSHI_DEMO_API_KEY_ID=your-demo-key-id
+KALSHI_DEMO_PRIVATE_KEY=./kalshi-demo-private-key.pem
 PINNODDS_API_KEY=your-pinnodds-key
 OPERATING_MODE=shadow
 INSTANCE_ROLE=writer
@@ -432,7 +433,7 @@ Before starting it, create `.env` and place the private key at the path expected
 
 ### Configuration validation fails
 
-Run `python config.py` and address every reported error. Check that `.env` is in the project root, the API keys are present, and `KALSHI_PRIVATE_KEY_PATH` points to a readable file.
+Run `python config.py` and address every reported error. Demo and production credentials use separate `KALSHI_DEMO_*` and `KALSHI_PROD_*` names. Production must use a container secret mount or the OS credential store; see [DEPLOYMENT.md](DEPLOYMENT.md) for rotation, immutable builds, staged promotion, and automatic rollback.
 
 ### No events are matched
 

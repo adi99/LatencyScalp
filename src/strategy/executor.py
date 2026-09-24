@@ -141,10 +141,10 @@ class TradeExecutor:
         self.order_ack_latencies_ms = deque(maxlen=1000)
         self.order_rejection_times = deque(maxlen=1000)
         self.hard_risk = HardRiskController(HardRiskLimits(
-            max_open_order_notional=Decimal(str(self._config_value("MAX_OPEN_ORDER_NOTIONAL", 500))),
-            max_open_order_count=int(self._config_value("MAX_OPEN_ORDER_COUNT", 10)),
-            max_contracts_per_minute=int(self._config_value("MAX_CONTRACTS_PER_MINUTE", 250)),
-            max_turnover=Decimal(str(self._config_value("MAX_TURNOVER_DOLLARS", 5000))),
+            max_open_order_notional=Decimal(str(self._config_value("EFFECTIVE_MAX_OPEN_ORDER_NOTIONAL", 500))),
+            max_open_order_count=int(self._config_value("EFFECTIVE_MAX_OPEN_ORDER_COUNT", 10)),
+            max_contracts_per_minute=int(self._config_value("EFFECTIVE_MAX_CONTRACTS_PER_MINUTE", 250)),
+            max_turnover=Decimal(str(self._config_value("EFFECTIVE_MAX_TURNOVER_DOLLARS", 5000))),
             turnover_window_seconds=float(self._config_value("TURNOVER_WINDOW_SECONDS", 86400)),
         ))
         self.reconciliation_interval_seconds = float(self._config_value(
@@ -335,10 +335,10 @@ class TradeExecutor:
         restored = await self.ledger.load_runtime_state()
         if not hasattr(self, "hard_risk"):
             self.hard_risk = HardRiskController(HardRiskLimits(
-                max_open_order_notional=Decimal(str(self._config_value("MAX_OPEN_ORDER_NOTIONAL", 500))),
-                max_open_order_count=int(self._config_value("MAX_OPEN_ORDER_COUNT", 10)),
-                max_contracts_per_minute=int(self._config_value("MAX_CONTRACTS_PER_MINUTE", 250)),
-                max_turnover=Decimal(str(self._config_value("MAX_TURNOVER_DOLLARS", 5000))),
+                max_open_order_notional=Decimal(str(self._config_value("EFFECTIVE_MAX_OPEN_ORDER_NOTIONAL", 500))),
+                max_open_order_count=int(self._config_value("EFFECTIVE_MAX_OPEN_ORDER_COUNT", 10)),
+                max_contracts_per_minute=int(self._config_value("EFFECTIVE_MAX_CONTRACTS_PER_MINUTE", 250)),
+                max_turnover=Decimal(str(self._config_value("EFFECTIVE_MAX_TURNOVER_DOLLARS", 5000))),
                 turnover_window_seconds=float(self._config_value("TURNOVER_WINDOW_SECONDS", 86400)),
             ))
         activity_since = datetime.now(timezone.utc) - timedelta(

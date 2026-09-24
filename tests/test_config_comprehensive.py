@@ -25,6 +25,16 @@ def test_configuration_helpers_cover_every_path(tmp_path: Path):
     )
 
 
+def test_secret_helpers_fail_closed(monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise config.SecretResolutionError("secret backend failed")
+
+    monkeypatch.setattr(config._secret_resolver, "value", fail)
+    monkeypatch.setattr(config._secret_resolver, "file_reference", fail)
+    assert config._secret_value("TOKEN", "safe-default") == "safe-default"
+    assert config._secret_file("PRIVATE_KEY") is None
+
+
 def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path: Path):
     Version = namedtuple("Version", "major minor micro")
     monkeypatch.setattr(config.sys, "version_info", Version(3, 12, 9))
@@ -33,6 +43,10 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
     invalid = _variant(
         OPERATING_MODE="invalid",
         INSTANCE_ROLE="invalid",
+        SECRET_PROVIDER="invalid",
+        KALSHI_KEY_ACCESS="invalid",
+        DEPLOYMENT_STAGE="invalid",
+        PRODUCTION_ALLOCATION_FRACTION=0,
         SUBMISSIONS_ENABLED=True,
         KALSHI_API_KEY_ID=None,
         KALSHI_PRIVATE_KEY_PATH_RAW="present",
@@ -229,10 +243,46 @@ def test_validate_live_demo_replay_and_alternate_ranges(tmp_path: Path):
     assert "CONTROL_PLANE_TOKEN is required when CONTROL_PLANE_ENABLED=true" in coupled_errors
 
 
+def test_validate_secret_access_and_deployment_stage_guards():
+    live_environment = _variant(
+        OPERATING_MODE="live", SECRET_PROVIDER="environment", DEPLOYMENT_STAGE="production"
+    )
+    assert "Live mode requires SECRET_PROVIDER=file or keyring" in live_environment.validate()
+
+    standby_writer_key = _variant(INSTANCE_ROLE="standby", KALSHI_KEY_ACCESS="trading")
+    assert "Standby monitoring requires a read-only Kalshi key" in standby_writer_key.validate()
+
+    submitting_read_only = _variant(SUBMISSIONS_ENABLED=True, KALSHI_KEY_ACCESS="read_only")
+    assert "Order submission requires a trading-enabled Kalshi key" in submitting_read_only.validate()
+
+    mismatched = _variant(OPERATING_MODE="shadow", DEPLOYMENT_STAGE="demo")
+    assert "DEPLOYMENT_STAGE does not match OPERATING_MODE" in mismatched.validate()
+
+    oversized_canary = _variant(
+        OPERATING_MODE="live",
+        SECRET_PROVIDER="file",
+        DEPLOYMENT_STAGE="tiny_production",
+        PRODUCTION_ALLOCATION_FRACTION=0.02,
+    )
+    assert any("tiny_production allocation" in error for error in oversized_canary.validate())
+
+
+def test_tiny_production_effective_limits_are_bounded():
+    assert config.Config.DEPLOYMENT_ALLOCATION_MULTIPLIER in {0.01, 1.0}
+    assert config.Config.EFFECTIVE_MAX_POSITION_SIZE >= 1
+    assert config.Config.EFFECTIVE_MAX_TOTAL_EXPOSURE >= 1
+
+
 def test_print_config_redacts_secrets(capsys):
-    printable = _variant(KALSHI_API_KEY_ID="abcdefgh-secret", PINNODDS_API_KEY="12345678-secret")
+    printable = _variant(
+        KALSHI_API_KEY_ID="abcdefgh-secret",
+        KALSHI_PRIVATE_KEY_PATH="C:/sensitive/private.pem",
+        PINNODDS_API_KEY="12345678-secret",
+    )
     printable.print_config()
     output = capsys.readouterr().out
-    assert "abcdefgh..." in output
-    assert "12345678..." in output
-    assert "secret" not in output
+    assert "Kalshi Credentials Loaded: True" in output
+    assert "Pinnodds Credentials Loaded: True" in output
+    assert "abcdefgh" not in output
+    assert "12345678" not in output
+    assert "private.pem" not in output

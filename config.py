@@ -6,12 +6,30 @@ from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlparse
 from dotenv import load_dotenv
+from src.utils.secrets import SecretResolutionError, SecretResolver
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 # Load the project's environment file explicitly so relative runtime config works
 # even when commands are launched from another working directory.
 load_dotenv(PROJECT_ROOT / ".env")
+
+SECRET_PROVIDER = os.getenv("SECRET_PROVIDER", "environment").strip().lower()
+_secret_resolver = SecretResolver(SECRET_PROVIDER)
+
+
+def _secret_value(name: str, default: Optional[str] = None) -> Optional[str]:
+    try:
+        return _secret_resolver.value(name, default)
+    except SecretResolutionError:
+        return default
+
+
+def _secret_file(name: str) -> Optional[str]:
+    try:
+        return _secret_resolver.file_reference(name)
+    except SecretResolutionError:
+        return None
 
 
 def _derive_kalshi_ws_url(rest_url: str) -> str:
@@ -60,10 +78,19 @@ class Config:
     OPERATING_MODE = os.getenv("OPERATING_MODE", "shadow").strip().lower()
     INSTANCE_ROLE = os.getenv("INSTANCE_ROLE", "writer").strip().lower()
     SUBMISSIONS_ENABLED = INSTANCE_ROLE == "writer" and OPERATING_MODE in {"live", "demo"}
+    SECRET_PROVIDER = SECRET_PROVIDER
+    CREDENTIAL_ENVIRONMENT = "demo" if OPERATING_MODE == "demo" else "production"
+    KALSHI_KEY_ACCESS = (
+        os.getenv("KALSHI_KEY_ACCESS", "read_only" if INSTANCE_ROLE == "standby" else "trading")
+        .strip().lower()
+    )
+    _KALSHI_PROFILE = "KALSHI_DEMO" if CREDENTIAL_ENVIRONMENT == "demo" else "KALSHI_PROD"
+    if INSTANCE_ROLE == "standby":
+        _KALSHI_PROFILE += "_READ_ONLY"
     
     # Kalshi API
-    KALSHI_API_KEY_ID = os.getenv("KALSHI_API_KEY_ID")
-    KALSHI_PRIVATE_KEY_PATH_RAW = os.getenv("KALSHI_PRIVATE_KEY_PATH", "./kalshi-private-key.pem")
+    KALSHI_API_KEY_ID = _secret_value(f"{_KALSHI_PROFILE}_API_KEY_ID")
+    KALSHI_PRIVATE_KEY_PATH_RAW = _secret_file(f"{_KALSHI_PROFILE}_PRIVATE_KEY")
     KALSHI_PRIVATE_KEY_PATH_RESOLVED = _resolve_project_path(KALSHI_PRIVATE_KEY_PATH_RAW)
     KALSHI_PRIVATE_KEY_PATH = (
         str(KALSHI_PRIVATE_KEY_PATH_RESOLVED)
@@ -86,7 +113,7 @@ class Config:
     KALSHI_ORDER_GROUP_CONTRACT_LIMIT = int(os.getenv("KALSHI_ORDER_GROUP_CONTRACT_LIMIT", "100"))
     
     # Pinnodds API
-    PINNODDS_API_KEY = os.getenv("PINNODDS_API_KEY")
+    PINNODDS_API_KEY = _secret_value("PINNODDS_API_KEY")
     PINNODDS_SSE_URL = os.getenv(
         "PINNODDS_SSE_URL",
         "https://pinnodds.com/odds-drop-prematch",
@@ -233,14 +260,49 @@ class Config:
     LOG_FILE = os.getenv("LOG_FILE", "./logs/bot.log")
     # PostgreSQL is recommended for live deployment. The SQLite default keeps
     # local dry runs self-contained while using the identical ledger API.
-    LEDGER_DATABASE_URL = _resolve_ledger_url(os.getenv(
-        "LEDGER_DATABASE_URL",
-        "sqlite+aiosqlite:///./data/ledger.db",
-    ))
+    LEDGER_DATABASE_URL = _resolve_ledger_url(
+        _secret_value("LEDGER_DATABASE_URL", "sqlite+aiosqlite:///./data/ledger.db")
+    )
     CONTROL_PLANE_ENABLED = os.getenv("CONTROL_PLANE_ENABLED", "false").lower() == "true"
     CONTROL_PLANE_HOST = os.getenv("CONTROL_PLANE_HOST", "127.0.0.1")
     CONTROL_PLANE_PORT = int(os.getenv("CONTROL_PLANE_PORT", "9090"))
-    CONTROL_PLANE_TOKEN = os.getenv("CONTROL_PLANE_TOKEN", "")
+    CONTROL_PLANE_TOKEN = _secret_value("CONTROL_PLANE_TOKEN", "")
+    DEPLOYMENT_STAGE = os.getenv(
+        "DEPLOYMENT_STAGE",
+        {"replay": "replay", "shadow": "shadow", "demo": "demo", "live": "tiny_production"}.get(
+            OPERATING_MODE, "shadow"
+        ),
+    ).strip().lower()
+    PRODUCTION_ALLOCATION_FRACTION = float(
+        os.getenv("PRODUCTION_ALLOCATION_FRACTION", "0.01")
+    )
+    DEPLOYMENT_ALLOCATION_MULTIPLIER = (
+        PRODUCTION_ALLOCATION_FRACTION if DEPLOYMENT_STAGE == "tiny_production" else 1.0
+    )
+    EFFECTIVE_MAX_POSITION_SIZE = max(
+        1, int(MAX_POSITION_SIZE * DEPLOYMENT_ALLOCATION_MULTIPLIER)
+    )
+    EFFECTIVE_MAX_TOTAL_EXPOSURE = max(
+        1.0, MAX_TOTAL_EXPOSURE * DEPLOYMENT_ALLOCATION_MULTIPLIER
+    )
+    EFFECTIVE_MAX_CORRELATED_EXPOSURE = max(
+        1.0, MAX_CORRELATED_EXPOSURE * DEPLOYMENT_ALLOCATION_MULTIPLIER
+    )
+    EFFECTIVE_MAX_DAILY_LOSS = max(
+        1.0, MAX_DAILY_LOSS * DEPLOYMENT_ALLOCATION_MULTIPLIER
+    )
+    EFFECTIVE_MAX_OPEN_ORDER_NOTIONAL = max(
+        1.0, MAX_OPEN_ORDER_NOTIONAL * DEPLOYMENT_ALLOCATION_MULTIPLIER
+    )
+    EFFECTIVE_MAX_OPEN_ORDER_COUNT = max(
+        1, int(MAX_OPEN_ORDER_COUNT * DEPLOYMENT_ALLOCATION_MULTIPLIER)
+    )
+    EFFECTIVE_MAX_CONTRACTS_PER_MINUTE = max(
+        1, int(MAX_CONTRACTS_PER_MINUTE * DEPLOYMENT_ALLOCATION_MULTIPLIER)
+    )
+    EFFECTIVE_MAX_TURNOVER_DOLLARS = max(
+        1.0, MAX_TURNOVER_DOLLARS * DEPLOYMENT_ALLOCATION_MULTIPLIER
+    )
     MIN_DISK_FREE_BYTES = int(os.getenv("MIN_DISK_FREE_BYTES", str(1024 ** 3)))
     WRITER_LEASE_KEY = os.getenv("WRITER_LEASE_KEY", "").strip() or None
     WRITER_LEASE_TTL_SECONDS = float(os.getenv("WRITER_LEASE_TTL_SECONDS", "15"))
@@ -294,6 +356,17 @@ class Config:
                 "Python 3.13 or later is required by kalshi-python-async; "
                 f"running {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
             )
+
+        if cls.SECRET_PROVIDER not in SecretResolver.VALID_PROVIDERS:
+            errors.append("SECRET_PROVIDER must be environment, file, or keyring")
+        if cls.OPERATING_MODE == "live" and cls.SECRET_PROVIDER == "environment":
+            errors.append("Live mode requires SECRET_PROVIDER=file or keyring")
+        if cls.KALSHI_KEY_ACCESS not in {"trading", "read_only"}:
+            errors.append("KALSHI_KEY_ACCESS must be trading or read_only")
+        if cls.INSTANCE_ROLE == "standby" and cls.KALSHI_KEY_ACCESS != "read_only":
+            errors.append("Standby monitoring requires a read-only Kalshi key")
+        if cls.SUBMISSIONS_ENABLED and cls.KALSHI_KEY_ACCESS != "trading":
+            errors.append("Order submission requires a trading-enabled Kalshi key")
         
         # Required credentials (replay is deliberately offline).
         if cls.OPERATING_MODE != "replay" and not cls.KALSHI_API_KEY_ID:
@@ -306,19 +379,17 @@ class Config:
         elif cls.OPERATING_MODE != "replay":
             private_key_path = Path(cls.KALSHI_PRIVATE_KEY_PATH)
             if not private_key_path.exists():
-                errors.append(
-                    "Kalshi private key not found at "
-                    f"{private_key_path}. KALSHI_PRIVATE_KEY_PATH is resolved relative to "
-                    f"{PROJECT_ROOT} when it is not absolute."
-                )
+                errors.append("Configured Kalshi private key file was not found")
             elif not private_key_path.is_file():
-                errors.append(f"KALSHI_PRIVATE_KEY_PATH must point to a file, got {private_key_path}")
+                errors.append("Configured Kalshi private key reference must point to a file")
             else:
                 try:
                     with private_key_path.open("rb"):
                         pass
                 except OSError as exc:
-                    errors.append(f"KALSHI_PRIVATE_KEY_PATH is not readable at {private_key_path}: {exc}")
+                    errors.append(
+                        f"Configured Kalshi private key file is not readable: {type(exc).__name__}"
+                    )
         
         if cls.OPERATING_MODE != "replay" and not cls.PINNODDS_API_KEY:
             errors.append("PINNODDS_API_KEY is required")
@@ -476,6 +547,23 @@ class Config:
             errors.append("Demo mode requires the Kalshi demo REST environment")
         if cls.OPERATING_MODE == "live" and "demo" in cls.KALSHI_BASE_URL.lower():
             errors.append("Live mode cannot use the Kalshi demo REST environment")
+        stage_modes = {
+            "replay": "replay", "shadow": "shadow", "demo": "demo",
+            "tiny_production": "live", "production": "live",
+        }
+        if cls.DEPLOYMENT_STAGE not in stage_modes:
+            errors.append(
+                "DEPLOYMENT_STAGE must be replay, shadow, demo, tiny_production, or production"
+            )
+        elif stage_modes[cls.DEPLOYMENT_STAGE] != cls.OPERATING_MODE:
+            errors.append("DEPLOYMENT_STAGE does not match OPERATING_MODE")
+        if not 0 < cls.PRODUCTION_ALLOCATION_FRACTION <= 1:
+            errors.append("PRODUCTION_ALLOCATION_FRACTION must be greater than 0 and at most 1")
+        if (
+            cls.DEPLOYMENT_STAGE == "tiny_production"
+            and cls.PRODUCTION_ALLOCATION_FRACTION > 0.01
+        ):
+            errors.append("tiny_production allocation must not exceed 1%")
         if cls.OPERATING_MODE == "replay" and not cls.REPLAY_CAPTURE_SESSION_ID:
             errors.append("Replay mode requires REPLAY_CAPTURE_SESSION_ID")
         if cls.OPERATING_MODE == "replay" and not cls.REPLAY_STRATEGY_FACTORY:
@@ -630,22 +718,25 @@ class Config:
     
     @classmethod
     def print_config(cls):
-        """Print current configuration (hiding sensitive data)."""
+        """Print non-sensitive configuration without credential fragments or paths."""
         print("=" * 60)
         print("KALSHI LATENCY BOT CONFIGURATION")
         print("=" * 60)
-        print(f"Kalshi API Key ID: {cls.KALSHI_API_KEY_ID[:8]}..." if cls.KALSHI_API_KEY_ID else "Not set")
-        print(f"Kalshi Private Key Path: {cls.KALSHI_PRIVATE_KEY_PATH}")
+        print(f"Credential Environment: {cls.CREDENTIAL_ENVIRONMENT}")
+        print(f"Credential Provider: {cls.SECRET_PROVIDER}")
+        print(f"Kalshi Key Access: {cls.KALSHI_KEY_ACCESS}")
+        print(f"Kalshi Credentials Loaded: {bool(cls.KALSHI_API_KEY_ID and cls.KALSHI_PRIVATE_KEY_PATH)}")
         print(f"Kalshi Base URL: {cls.KALSHI_BASE_URL}")
         print(f"Kalshi WebSocket URL: {cls.KALSHI_WS_URL}")
-        print(f"Pinnodds API Key: {cls.PINNODDS_API_KEY[:8]}..." if cls.PINNODDS_API_KEY else "Not set")
+        print(f"Pinnodds Credentials Loaded: {bool(cls.PINNODDS_API_KEY)}")
         print("Pinnodds Transport: SSE")
         print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")
         print(f"Min Edge Threshold: {cls.MIN_EDGE_THRESHOLD * 100}%")
-        print(f"Max Position Size: {cls.MAX_POSITION_SIZE} contracts")
-        print(f"Max Total Exposure: ${cls.MAX_TOTAL_EXPOSURE}")
+        print(f"Max Position Size: {cls.EFFECTIVE_MAX_POSITION_SIZE} contracts")
+        print(f"Max Total Exposure: ${cls.EFFECTIVE_MAX_TOTAL_EXPOSURE}")
         print(f"Sports Monitored: {', '.join(cls.SPORTS_TO_MONITOR)}")
         print(f"Operating Mode: {cls.OPERATING_MODE.upper()} ({cls.INSTANCE_ROLE})")
+        print(f"Deployment Stage: {cls.DEPLOYMENT_STAGE}")
         print(f"Ledger Backend: {cls.LEDGER_DATABASE_URL.split(':', 1)[0]}")
         print("=" * 60)
 

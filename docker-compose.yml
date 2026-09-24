@@ -1,14 +1,13 @@
-version: '3.8'
-
 services:
   postgres:
-    image: postgres:17-alpine
-    container_name: kalshi-ledger-postgres
+    image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
     restart: unless-stopped
     environment:
       POSTGRES_DB: latencyscalp
       POSTGRES_USER: latencyscalp
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-local-only}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
     volumes:
       - ledger-data:/var/lib/postgresql/data
     healthcheck:
@@ -21,17 +20,31 @@ services:
 
   kalshi-bot:
     build: .
-    container_name: kalshi-latency-bot
     restart: unless-stopped
-    env_file:
-      - .env
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ./logs:/app/logs
-      - ./kalshi-private-key.pem:/app/kalshi-private-key.pem:ro
+      - ./data:/app/data
     environment:
-      - PYTHONUNBUFFERED=1
-      - LEDGER_DATABASE_URL=postgresql+asyncpg://latencyscalp:${POSTGRES_PASSWORD:-change-me-local-only}@postgres:5432/latencyscalp
-      - CONTROL_PLANE_HOST=0.0.0.0
+      PYTHONUNBUFFERED: "1"
+      SECRET_PROVIDER: file
+      KALSHI_PROD_API_KEY_ID_FILE: /run/secrets/kalshi_prod_api_key_id
+      KALSHI_PROD_PRIVATE_KEY_FILE: /run/secrets/kalshi_prod_private_key
+      PINNODDS_API_KEY_FILE: /run/secrets/pinnodds_api_key
+      CONTROL_PLANE_TOKEN_FILE: /run/secrets/control_plane_token
+      LEDGER_DATABASE_URL_FILE: /run/secrets/ledger_database_url
+      CONTROL_PLANE_HOST: 0.0.0.0
+    secrets:
+      - kalshi_prod_api_key_id
+      - kalshi_prod_private_key
+      - pinnodds_api_key
+      - control_plane_token
+      - ledger_database_url
     ports:
       - "127.0.0.1:9090:9090"
     depends_on:
@@ -46,3 +59,17 @@ networks:
 
 volumes:
   ledger-data:
+
+secrets:
+  postgres_password:
+    file: ${POSTGRES_PASSWORD_FILE:-./secrets/postgres_password}
+  kalshi_prod_api_key_id:
+    file: ${KALSHI_PROD_API_KEY_ID_FILE:-./secrets/kalshi_prod_api_key_id}
+  kalshi_prod_private_key:
+    file: ${KALSHI_PROD_PRIVATE_KEY_FILE:-./secrets/kalshi_prod_private_key.pem}
+  pinnodds_api_key:
+    file: ${PINNODDS_API_KEY_FILE:-./secrets/pinnodds_api_key}
+  control_plane_token:
+    file: ${CONTROL_PLANE_TOKEN_FILE:-./secrets/control_plane_token}
+  ledger_database_url:
+    file: ${LEDGER_DATABASE_URL_FILE:-./secrets/ledger_database_url}

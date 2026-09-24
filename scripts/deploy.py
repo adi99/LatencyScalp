@@ -1,0 +1,86 @@
+"""Promote an immutable image through a health-gated deployment stage."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.deployment import DeploymentStage, RolloutManager
+
+
+def _run_compose(compose_file: Path, environment: dict, *arguments: str) -> None:
+    subprocess.run(
+        ["docker", "compose", "-f", str(compose_file), *arguments],
+        cwd=PROJECT_ROOT,
+        env=environment,
+        check=True,
+    )
+
+
+def _probe(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=5) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("stage", choices=[stage.value for stage in DeploymentStage])
+    parser.add_argument("image", help="Immutable repository@sha256:digest reference")
+    parser.add_argument("--compose-file", type=Path, default=PROJECT_ROOT / "compose.production.yml")
+    parser.add_argument("--state-file", type=Path, default=PROJECT_ROOT / ".deploy" / "state.json")
+    parser.add_argument("--status-url", default="http://127.0.0.1:9090/status")
+    parser.add_argument("--healthy-checks", type=int, default=3)
+    parser.add_argument("--health-interval", type=float, default=5.0)
+    args = parser.parse_args()
+    manager = RolloutManager(args.state_file, required_healthy_checks=args.healthy_checks)
+    environment = dict(os.environ)
+
+    def env_for(image: str, stage: DeploymentStage) -> dict:
+        values = dict(environment)
+        values["BOT_IMAGE"] = image
+        values["DEPLOYMENT_STAGE"] = stage.value
+        values["OPERATING_MODE"] = {
+            "replay": "replay", "shadow": "shadow", "demo": "demo",
+            "tiny_production": "live", "production": "live",
+        }[stage.value]
+        return values
+
+    target = DeploymentStage(args.stage)
+    active_environment = env_for(args.image, target)
+
+    def migrate() -> None:
+        _run_compose(
+            args.compose_file, active_environment, "run", "--rm", "kalshi-bot",
+            "python", "scripts/migrate.py",
+        )
+
+    def deploy(image: str, stage: DeploymentStage) -> None:
+        _run_compose(args.compose_file, env_for(image, stage), "up", "-d", "--wait")
+
+    def probe() -> dict:
+        snapshot = _probe(args.status_url)
+        time.sleep(max(args.health_interval, 0))
+        return snapshot
+
+    def rollback(image: str, stage: DeploymentStage) -> None:
+        _run_compose(args.compose_file, env_for(image, stage), "up", "-d", "--wait")
+
+    state = manager.promote(
+        target, args.image, migrate=migrate, deploy=deploy, probe=probe,
+        rollback=rollback,
+    )
+    print(json.dumps({"stage": state.stage, "image": state.image}, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

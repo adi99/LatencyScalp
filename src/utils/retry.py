@@ -173,6 +173,8 @@ class RateLimiter:
         # Cheaper read endpoint called out by Kalshi.
         "get_order": 2,
         "GET /portfolio/orders/{order_id}": 2,
+        "get_order_queue_positions": 10,
+        "GET /portfolio/orders/queue_positions": 10,
     }
     
     def __init__(

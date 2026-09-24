@@ -195,6 +195,31 @@ class Config:
     PINNODDS_STALENESS_SECONDS = float(os.getenv("PINNODDS_STALENESS_SECONDS", str(DISCONNECT_GRACE_SECONDS)))
     POSITION_EXIT_MANAGEMENT_GRACE_SECONDS = float(os.getenv("POSITION_EXIT_MANAGEMENT_GRACE_SECONDS", "2"))
     FILL_MISMATCH_KILL_SWITCH = os.getenv("FILL_MISMATCH_KILL_SWITCH", "true").lower() == "true"
+
+    # Execution quality monitoring and automatic entry suspension
+    EXECUTION_QUALITY_ENABLED = os.getenv("EXECUTION_QUALITY_ENABLED", "true").lower() == "true"
+    EXECUTION_QUALITY_WINDOW_SIZE = int(os.getenv("EXECUTION_QUALITY_WINDOW_SIZE", "500"))
+    EXECUTION_QUALITY_MIN_FILLS = int(os.getenv("EXECUTION_QUALITY_MIN_FILLS", "20"))
+    EXECUTION_QUALITY_MAX_ACK_P95_MS = float(os.getenv("EXECUTION_QUALITY_MAX_ACK_P95_MS", "1000"))
+    EXECUTION_QUALITY_MAX_CANCEL_P95_MS = float(os.getenv("EXECUTION_QUALITY_MAX_CANCEL_P95_MS", "1500"))
+    EXECUTION_QUALITY_MAX_MEAN_SLIPPAGE_CENTS = float(
+        os.getenv("EXECUTION_QUALITY_MAX_MEAN_SLIPPAGE_CENTS", "1.0")
+    )
+    EXECUTION_QUALITY_MAX_ADVERSE_SELECTION_RATE = float(
+        os.getenv("EXECUTION_QUALITY_MAX_ADVERSE_SELECTION_RATE", "0.60")
+    )
+    EXECUTION_QUALITY_MAX_MEAN_FEE_ERROR_DOLLARS = float(
+        os.getenv("EXECUTION_QUALITY_MAX_MEAN_FEE_ERROR_DOLLARS", "0.01")
+    )
+    EXECUTION_QUALITY_MIN_QUEUE_SAMPLES = int(
+        os.getenv("EXECUTION_QUALITY_MIN_QUEUE_SAMPLES", "20")
+    )
+    EXECUTION_QUALITY_MIN_FILL_PROBABILITY = float(
+        os.getenv("EXECUTION_QUALITY_MIN_FILL_PROBABILITY", "0.20")
+    )
+    EXECUTION_QUALITY_QUEUE_POLL_INTERVAL_SECONDS = float(
+        os.getenv("EXECUTION_QUALITY_QUEUE_POLL_INTERVAL_SECONDS", "1.0")
+    )
     
     # Execution Settings
     RECONCILIATION_INTERVAL_SECONDS = float(os.getenv("RECONCILIATION_INTERVAL_SECONDS", "5"))
@@ -496,6 +521,31 @@ class Config:
 
         if cls.DISCONNECT_GRACE_SECONDS < 0:
             errors.append(f"DISCONNECT_GRACE_SECONDS must be non-negative, got {cls.DISCONNECT_GRACE_SECONDS}")
+
+        if cls.EXECUTION_QUALITY_WINDOW_SIZE <= 0:
+            errors.append("EXECUTION_QUALITY_WINDOW_SIZE must be positive")
+        if not 1 <= cls.EXECUTION_QUALITY_MIN_FILLS <= cls.EXECUTION_QUALITY_WINDOW_SIZE:
+            errors.append(
+                "EXECUTION_QUALITY_MIN_FILLS must be between 1 and EXECUTION_QUALITY_WINDOW_SIZE"
+            )
+        if cls.EXECUTION_QUALITY_MAX_ACK_P95_MS <= 0:
+            errors.append("EXECUTION_QUALITY_MAX_ACK_P95_MS must be positive")
+        if cls.EXECUTION_QUALITY_MAX_CANCEL_P95_MS <= 0:
+            errors.append("EXECUTION_QUALITY_MAX_CANCEL_P95_MS must be positive")
+        if cls.EXECUTION_QUALITY_MAX_MEAN_SLIPPAGE_CENTS < 0:
+            errors.append("EXECUTION_QUALITY_MAX_MEAN_SLIPPAGE_CENTS must be non-negative")
+        if not 0 <= cls.EXECUTION_QUALITY_MAX_ADVERSE_SELECTION_RATE <= 1:
+            errors.append("EXECUTION_QUALITY_MAX_ADVERSE_SELECTION_RATE must be between 0 and 1")
+        if cls.EXECUTION_QUALITY_MAX_MEAN_FEE_ERROR_DOLLARS < 0:
+            errors.append("EXECUTION_QUALITY_MAX_MEAN_FEE_ERROR_DOLLARS must be non-negative")
+        if not 1 <= cls.EXECUTION_QUALITY_MIN_QUEUE_SAMPLES <= cls.EXECUTION_QUALITY_WINDOW_SIZE:
+            errors.append(
+                "EXECUTION_QUALITY_MIN_QUEUE_SAMPLES must be between 1 and EXECUTION_QUALITY_WINDOW_SIZE"
+            )
+        if not 0 <= cls.EXECUTION_QUALITY_MIN_FILL_PROBABILITY <= 1:
+            errors.append("EXECUTION_QUALITY_MIN_FILL_PROBABILITY must be between 0 and 1")
+        if cls.EXECUTION_QUALITY_QUEUE_POLL_INTERVAL_SECONDS <= 0:
+            errors.append("EXECUTION_QUALITY_QUEUE_POLL_INTERVAL_SECONDS must be positive")
 
         if cls.POSITION_EXIT_MANAGEMENT_GRACE_SECONDS < 0:
             errors.append(

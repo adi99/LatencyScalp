@@ -12,6 +12,7 @@ from .position_manager import PositionManager
 from ..utils.logger import get_logger
 from ..utils.metrics_tracker import MetricsTracker
 from .hard_risk import HardRiskController, HardRiskLimits
+from .execution_quality import ExecutionQualityConfig, ExecutionQualityEngine
 
 logger = get_logger(__name__)
 
@@ -52,6 +53,7 @@ class TradeExecutor:
         simulate_fills: Optional[bool] = None,
         submission_guard=None,
         event_recorder=None,
+        execution_quality: Optional[ExecutionQualityEngine] = None,
     ):
         """
         Initialize trade executor.
@@ -65,6 +67,7 @@ class TradeExecutor:
             metrics_file: Path to metrics tracking file
             max_queue_size: Maximum order queue size (prevents memory overflow)
             max_concurrent_orders: Maximum outstanding buy orders before fills
+            execution_quality: Optional execution-quality engine override
         """
         self.kalshi_client = kalshi_client
         self.position_manager = position_manager
@@ -92,6 +95,7 @@ class TradeExecutor:
         self.order_worker_task = None
         self.cleanup_task = None
         self.reconciliation_task = None
+        self.quality_monitor_task = None
         
         # Batch processing
         self.batch_flush_interval = 1.0  # Flush every second
@@ -162,6 +166,23 @@ class TradeExecutor:
             "ORDER_FILL_TIMEOUT_SECONDS",
             self.ORDER_FILL_TIMEOUT_SECONDS
         )
+        self.execution_quality = execution_quality or ExecutionQualityEngine(
+            ExecutionQualityConfig(
+                enabled=bool(self._config_value("EXECUTION_QUALITY_ENABLED", True)),
+                window_size=int(self._config_value("EXECUTION_QUALITY_WINDOW_SIZE", 500)),
+                minimum_fills=int(self._config_value("EXECUTION_QUALITY_MIN_FILLS", 20)),
+                max_ack_p95_ms=float(self._config_value("EXECUTION_QUALITY_MAX_ACK_P95_MS", 1000.0)),
+                max_cancel_p95_ms=float(self._config_value("EXECUTION_QUALITY_MAX_CANCEL_P95_MS", 1500.0)),
+                max_mean_slippage_cents=float(self._config_value("EXECUTION_QUALITY_MAX_MEAN_SLIPPAGE_CENTS", 1.0)),
+                max_adverse_selection_rate=float(self._config_value("EXECUTION_QUALITY_MAX_ADVERSE_SELECTION_RATE", 0.60)),
+                max_mean_fee_error_dollars=float(self._config_value("EXECUTION_QUALITY_MAX_MEAN_FEE_ERROR_DOLLARS", 0.01)),
+                minimum_queue_samples=int(self._config_value("EXECUTION_QUALITY_MIN_QUEUE_SAMPLES", 20)),
+                min_fill_probability=float(self._config_value("EXECUTION_QUALITY_MIN_FILL_PROBABILITY", 0.20)),
+                queue_poll_interval_seconds=float(self._config_value("EXECUTION_QUALITY_QUEUE_POLL_INTERVAL_SECONDS", 1.0)),
+            ),
+            mark_provider=self._execution_mark_price,
+            suspend_callback=self._suspend_for_execution_quality,
+        )
 
         # Fill and order WebSocket updates are the source of truth for position
         # changes. The callbacks schedule async work so the WebSocket reader stays
@@ -206,6 +227,75 @@ class TradeExecutor:
             return getattr(Config, name, default)
         except Exception:
             return default
+
+    def _execution_mark_price(self, ticker: str, side: str) -> Optional[float]:
+        """Return a local midpoint mark without adding a REST round trip."""
+        manager = getattr(self.kalshi_client, "orderbook_manager", None)
+        if manager is None or not hasattr(manager, "get_best_bid_ask"):
+            return None
+        bid, ask = manager.get_best_bid_ask(ticker, side)
+        if bid is not None and ask is not None:
+            return (float(bid) + float(ask)) / 2.0
+        if bid is not None:
+            return float(bid)
+        if ask is not None:
+            return float(ask)
+        return None
+
+    def _quality_engine(self) -> ExecutionQualityEngine:
+        """Provide a disabled engine for narrowly constructed test/recovery objects."""
+        engine = getattr(self, "execution_quality", None)
+        if engine is None:
+            engine = ExecutionQualityEngine(ExecutionQualityConfig(enabled=False))
+            self.execution_quality = engine
+        return engine
+
+    async def _suspend_for_execution_quality(self, reason: str) -> None:
+        """Pause entries on degraded execution while preserving all exit paths."""
+        self._operator_paused = True
+        self._execution_quality_suspension_reason = reason
+        await self._discard_queued_entries()
+
+    async def _execution_quality_monitor_loop(self) -> None:
+        """Sample Kalshi price-time queue positions for all tracked resting orders."""
+        interval = self._quality_engine().config.queue_poll_interval_seconds
+        while self.running:
+            try:
+                active = [
+                    metadata for metadata in self.trade_metadata.values()
+                    if metadata.get("order_id") and not metadata.get("terminal_status")
+                ]
+                if active:
+                    tickers = sorted({str(row["ticker"]) for row in active})
+                    response = await self.kalshi_client.get_queue_positions(
+                        market_tickers=tickers
+                    )
+                    manager = getattr(self.kalshi_client, "orderbook_manager", None)
+                    for row in response.get("queue_positions", []):
+                        order_id = row.get("order_id") or row.get("id")
+                        if not order_id:
+                            continue
+                        metadata = self.order_metadata_by_order_id.get(str(order_id))
+                        if metadata is None:
+                            continue
+                        try:
+                            position = float(row.get("queue_position_fp"))
+                        except (TypeError, ValueError):
+                            continue
+                        depth = None
+                        if manager is not None and hasattr(manager, "get_depth"):
+                            depth = manager.get_depth(
+                                metadata["ticker"], metadata["side"], metadata["price"]
+                            )
+                        self._quality_engine().record_queue_position(
+                            str(order_id), position, depth
+                        )
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("Execution-quality queue-position sampling failed")
+                await asyncio.sleep(interval)
         
     async def start(self):
         """Start executor background tasks from inside a running event loop."""
@@ -303,6 +393,10 @@ class TradeExecutor:
             self.reconciliation_task = asyncio.create_task(
                 self._continuous_reconciliation_loop()
             )
+            if hasattr(self.kalshi_client, "get_queue_positions"):
+                self.quality_monitor_task = asyncio.create_task(
+                    self._execution_quality_monitor_loop()
+                )
 
         if self.use_batch:
             self.batch_task = asyncio.create_task(self._batch_flush_loop())
@@ -1268,6 +1362,7 @@ class TradeExecutor:
         exit_monitor = None,
         close_reason: Optional[str] = None,
         sizing_edge: Optional[float] = None,
+        execution_context: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         """
         Execute a trade with UUID4 client_order_id to prevent duplicate fills.
@@ -1296,6 +1391,7 @@ class TradeExecutor:
             close_reason: Optional reason for exit orders
             sizing_edge: Raw fair-probability minus market-probability edge used
                 exclusively for Kelly sizing. Required for buy orders.
+            execution_context: Optional sport and event start-time metadata
             
         Returns:
             client_order_id if queued successfully, None if duplicate or queue full
@@ -1453,6 +1549,7 @@ class TradeExecutor:
                     'kalshi_price': kalshi_price,
                     'exit_monitor': exit_monitor,
                     'close_reason': close_reason,
+                    'execution_context': dict(execution_context or {}),
                     'filled_size': 0,
                     'fees_paid': 0.0
                 }
@@ -1486,7 +1583,8 @@ class TradeExecutor:
             'kalshi_price': kalshi_price,
             'client_order_id': client_order_id,
             'exit_monitor': exit_monitor,
-            'close_reason': close_reason
+            'close_reason': close_reason,
+            'execution_context': dict(execution_context or {}),
         }
         
         # Put order in queue (non-blocking for WebSocket handler)
@@ -1966,6 +2064,7 @@ class TradeExecutor:
             return
 
         fills = self._link_order_id(str(client_order_id), str(order_id))
+        self._quality_engine().record_ack(str(client_order_id), str(order_id))
         status = str(payload.get('status') or payload.get('state') or "").lower()
         if status == "rejected":
             self._record_order_rejection()
@@ -1973,6 +2072,13 @@ class TradeExecutor:
             metadata = self.trade_metadata.get(str(client_order_id))
             if metadata:
                 self._note_terminal_order(metadata, payload, status)
+                self._quality_engine().record_terminal(
+                    str(order_id),
+                    filled=bool(
+                        metadata.get('filled_size', 0)
+                        or metadata.get('terminal_fill_count', 0)
+                    ),
+                )
             try:
                 task = asyncio.create_task(self._handle_terminal_order(str(client_order_id), fills))
                 self._track_background_task(task)
@@ -2132,8 +2238,10 @@ class TradeExecutor:
             return
 
         metadata['cancel_requested'] = True
+        self._quality_engine().record_cancel_requested(str(order_id))
         try:
             response = await self.kalshi_client.cancel_order(order_id)
+            self._quality_engine().record_cancel_ack(str(order_id))
             logger.warning(
                 f"Canceled timed-out unfilled order: order_id={order_id}, "
                 f"client_order_id={client_order_id}, "
@@ -2253,6 +2361,19 @@ class TradeExecutor:
                         fill_key, applied_size, Decimal(str(fill_price)),
                         self._event_timestamp_seconds(payload) or time.time(),
                     )
+                predicted_fee = self._calculate_estimated_fill_fee(
+                    fill_price, applied_size, self._fill_is_maker(payload)
+                )
+                self._quality_engine().record_fill(
+                    fill_id=fill_key,
+                    client_order_id=str(metadata.get('client_order_id')),
+                    order_id=payload.get('order_id'),
+                    realized_price_cents=fill_price,
+                    quantity=applied_size,
+                    predicted_fee_dollars=predicted_fee,
+                    actual_fee_dollars=reported_fee,
+                    filled_at=self._event_timestamp_seconds(payload) or time.time(),
+                )
                 self.unmatched_fill_ids.discard(fill_key)
                 self._fill_effect_states.pop(fill_key, None)
                 await self._drain_ledger_outbox()
@@ -2746,6 +2867,22 @@ class TradeExecutor:
             if metadata:
                 metadata['submission_started'] = True
                 metadata['submission_started_at'] = time.perf_counter()
+                context = metadata.get('execution_context') or {}
+                manager = getattr(self.kalshi_client, "orderbook_manager", None)
+                book_depth = None
+                if manager is not None and hasattr(manager, "get_depth"):
+                    book_depth = manager.get_depth(ticker, side, price)
+                self._quality_engine().record_submission(
+                    client_order_id,
+                    ticker=ticker,
+                    side=side,
+                    action=action,
+                    expected_price_cents=price,
+                    quantity=size,
+                    sport=context.get("sport"),
+                    start_time=context.get("start_time"),
+                    book_depth=book_depth,
+                )
             # Place order on Kalshi via async SDK with UUID4 client_order_id
             # Uses V2 API with bid/ask sides
             order_response = await self.kalshi_client.create_order(
@@ -2767,8 +2904,12 @@ class TradeExecutor:
                 if metadata and metadata.get('submission_started_at'):
                     latencies = getattr(self, 'order_ack_latencies_ms', None)
                     if latencies is not None:
-                        latencies.append(
-                            (time.perf_counter() - metadata['submission_started_at']) * 1000
+                        ack_latency_ms = (
+                            time.perf_counter() - metadata['submission_started_at']
+                        ) * 1000
+                        latencies.append(ack_latency_ms)
+                        self._quality_engine().record_ack(
+                            client_order_id, str(order_id), latency_ms=ack_latency_ms
                         )
                 self._latest_user_event_ts = max(
                     getattr(self, '_latest_user_event_ts', 0.0),
@@ -3002,6 +3143,8 @@ class TradeExecutor:
                 f"Cannot resume while exit-only: {self._entry_block_reason or 'hard_halt'}"
             )
         self._operator_paused = False
+        self._execution_quality_suspension_reason = None
+        self._quality_engine().clear_suspension()
         return {"mode": self.trading_mode()}
 
     def trading_mode(self) -> str:
@@ -3040,6 +3183,9 @@ class TradeExecutor:
             "mode": self.trading_mode(),
             "block_reason": self._entry_block_reason,
             "order_group_triggered": self._order_group_triggered,
+            "execution_quality_suspension_reason": getattr(
+                self, "_execution_quality_suspension_reason", None
+            ),
         })
         return snapshot
 
@@ -3161,7 +3307,10 @@ class TradeExecutor:
 
         self._stopped = True
         self.running = False
-        for name in ('order_worker_task', 'cleanup_task', 'batch_task', 'reconciliation_task'):
+        for name in (
+            'order_worker_task', 'cleanup_task', 'batch_task',
+            'reconciliation_task', 'quality_monitor_task',
+        ):
             task = getattr(self, name, None)
             if task and task is not asyncio.current_task():
                 task.cancel()
@@ -3169,6 +3318,7 @@ class TradeExecutor:
                     await task
                 except asyncio.CancelledError:
                     pass
+        await self._quality_engine().close()
         logger.info("Trade executor stopped with no unresolved exposure")
         return report
 
@@ -3218,6 +3368,10 @@ class TradeExecutor:
     def get_metrics_summary(self, hours: Optional[int] = None) -> Dict:
         """Get performance metrics summary."""
         return self.metrics_tracker.get_overall_stats(hours=hours)
+
+    def get_execution_quality_summary(self) -> Dict[str, Any]:
+        """Return the rolling execution-quality diagnostic snapshot."""
+        return self._quality_engine().snapshot()
     
     def print_metrics(self, hours: Optional[int] = None):
         """Print formatted metrics summary."""

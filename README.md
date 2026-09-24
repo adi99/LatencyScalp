@@ -379,6 +379,22 @@ Runtime logs include:
 
 Final statistics are printed after a safe shutdown. Prometheus metrics support is included in the dependency set, while trade metrics are also recorded through the local metrics tracker.
 
+### Execution quality
+
+The executor separately measures whether qualifying opportunities remain worth
+executing. `/status` exposes acknowledgement, fill, and cancellation latency
+distributions; expected and realized prices; slippage grouped by market, sport,
+and time to event start; 100 ms, 1 s, 5 s, and 30 s post-fill markouts; fee
+prediction error; and empirical fill probability grouped by queue position and
+book depth.
+
+While orders rest, the bot samples Kalshi's [queue-position endpoint](https://docs.kalshi.com/api-reference/orders/get-queue-positions-for-orders).
+The rolling thresholds in `.env.example` automatically pause new entries when
+execution quality degrades. Position exits, fill reconciliation, and market-data
+tracking remain active. An authenticated operator resume clears the suspension;
+the engine will pause entries again if the rolling window still breaches a
+threshold.
+
 ## Docker
 
 The included Compose configuration mounts the log directory and private key into the container:

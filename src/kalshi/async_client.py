@@ -979,6 +979,42 @@ class KalshiAsyncClient:
         except Exception as e:
             logger.error(f"Error getting order {order_id}: {e}")
             raise
+
+    async def get_queue_positions(
+        self,
+        market_tickers: Optional[List[str]] = None,
+        event_ticker: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Get price-time queue positions for the account's resting orders."""
+        self._update_activity()
+        ticker_filter = ",".join(dict.fromkeys(market_tickers or [])) or None
+
+        async def _get_queue_positions():
+            return await self.client.get_order_queue_positions(
+                market_tickers=ticker_filter,
+                event_ticker=event_ticker,
+                subaccount=getattr(self, "subaccount", 0),
+            )
+
+        try:
+            response = await self._execute_with_rate_limit(
+                _get_queue_positions,
+                bucket="read",
+                endpoint="get_order_queue_positions",
+                method="GET",
+                path="/portfolio/orders/queue_positions",
+                max_retries=3,
+                initial_delay=0.5,
+                max_delay=5.0,
+            )
+            return {
+                "queue_positions": self._extract_list_payload(
+                    response, "queue_positions", "queue_position"
+                )
+            }
+        except Exception as e:
+            logger.error(f"Error getting resting-order queue positions: {e}")
+            raise
     
     # Portfolio Methods
 

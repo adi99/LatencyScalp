@@ -66,6 +66,13 @@ class ControlPlaneServer:
                 "latency_scalp_state_persistence_failures_total": "Ledger persistence failures",
                 "latency_scalp_disk_free_bytes": "Free bytes on the ledger volume",
                 "latency_scalp_active_alerts": "Number of active production alerts",
+                "latency_scalp_execution_quality_suspended": "Whether execution quality paused entries",
+                "latency_scalp_fill_latency_p95_ms": "Order-to-fill latency p95",
+                "latency_scalp_cancel_latency_p95_ms": "Cancellation acknowledgement latency p95",
+                "latency_scalp_mean_slippage_cents": "Mean unfavorable execution slippage",
+                "latency_scalp_adverse_selection_rate_1s": "Share of adverse one-second markouts",
+                "latency_scalp_fee_prediction_mae_dollars": "Mean absolute fee prediction error",
+                "latency_scalp_queue_fill_probability": "Observed fill probability for queue-position samples",
             }.items()
         }
         self.app = web.Application()

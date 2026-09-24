@@ -879,6 +879,11 @@ class LatencyBot:
                                     pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
                                     team_code=team_code,
                                     sizing_edge=yes_edge_raw,
+                                    sport=(
+                                        market_metadata.get("series_ticker")
+                                        or (odds_data or {}).get("sport_id")
+                                    ),
+                                    start_time=(odds_data or {}).get("starts"),
                                 )
                             elif opportunity:
                                 await self._capture_scored_opportunity(
@@ -906,7 +911,14 @@ class LatencyBot:
                                 sizing_edge=yes_edge_raw,
                                 pinnacle_price=fair_prob,
                                 kalshi_price=kalshi_yes_prob,
-                                exit_monitor=self.exit_monitor
+                                exit_monitor=self.exit_monitor,
+                                execution_context={
+                                    "sport": (
+                                        market_metadata.get("series_ticker")
+                                        or (odds_data or {}).get("sport_id")
+                                    ),
+                                    "start_time": (odds_data or {}).get("starts"),
+                                },
                             )
                     else:
                         await self._capture_strategy_evaluation(
@@ -1003,6 +1015,11 @@ class LatencyBot:
                                 pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
                                 team_code=team_code,
                                 sizing_edge=no_edge_raw,
+                                sport=(
+                                    market_metadata.get("series_ticker")
+                                    or (odds_data or {}).get("sport_id")
+                                ),
+                                start_time=(odds_data or {}).get("starts"),
                             )
                         elif opportunity:
                             await self._capture_scored_opportunity(
@@ -1030,7 +1047,14 @@ class LatencyBot:
                             sizing_edge=no_edge_raw,
                             pinnacle_price=no_fair_prob,
                             kalshi_price=kalshi_no_prob,
-                            exit_monitor=self.exit_monitor
+                            exit_monitor=self.exit_monitor,
+                            execution_context={
+                                "sport": (
+                                    market_metadata.get("series_ticker")
+                                    or (odds_data or {}).get("sport_id")
+                                ),
+                                "start_time": (odds_data or {}).get("starts"),
+                            },
                         )
                 else:
                     await self._capture_strategy_evaluation(
@@ -1091,6 +1115,8 @@ class LatencyBot:
         pinnacle_event_id: str | None = None,
         team_code: str | None = None,
         sizing_edge: float | None = None,
+        sport: str | int | None = None,
+        start_time: Any = None,
     ) -> None:
         """Track a scored opportunity for ranked selective execution."""
         opportunity.execution = {
@@ -1099,6 +1125,8 @@ class LatencyBot:
             'pinnacle_event_id': pinnacle_event_id,
             'team_code': team_code,
             'sizing_edge': sizing_edge,
+            'sport': str(sport) if sport is not None else None,
+            'start_time': start_time,
             'exit_monitor': self.exit_monitor,
         }
         self.opportunity_scorer.add_opportunity(opportunity)
@@ -1258,6 +1286,10 @@ class LatencyBot:
                 pinnacle_price=validated['pinnacle_price'],
                 kalshi_price=validated['kalshi_price'],
                 exit_monitor=execution.get('exit_monitor', self.exit_monitor),
+                execution_context={
+                    "sport": execution.get("sport"),
+                    "start_time": execution.get("start_time"),
+                },
             )
             if order_id:
                 logger.info(
@@ -1539,6 +1571,7 @@ class LatencyBot:
         positions = await self.position_manager.get_all_positions()
         pending = await self.position_manager.get_pending_orders()
         risk = await self.executor.risk_snapshot()
+        execution_quality = self.executor.get_execution_quality_summary()
         reconciliation = self.executor.last_reconciliation or {}
         feed_last = getattr(self.pinnodds_feed, "last_odds_message_at", None)
         feed_age = now - feed_last if feed_last else float("inf")
@@ -1588,6 +1621,11 @@ class LatencyBot:
         alert(pipeline_p95 >= Config.MAX_PIPELINE_LATENCY_MS, "pipeline_latency", {"p95_ms": pipeline_p95, "p99_ms": pipeline_p99})
         alert(ack_p95 >= Config.MAX_PIPELINE_LATENCY_MS, "order_ack_latency", {"p95_ms": ack_p95, "p99_ms": ack_p99})
         alert(self.executor.persistence_failure_count > 0, "state_persistence_failure", self.executor.persistence_failure_count)
+        alert(
+            bool(execution_quality.get("suspended")),
+            "execution_quality_suspended",
+            execution_quality.get("suspension_reason"),
+        )
         alert(disk_free < Config.MIN_DISK_FREE_BYTES, "disk_space_exhaustion", disk_free)
         alert(self.executor.trading_mode() == "exit_only" and bool(positions or pending), "unresolved_shutdown_exposure", {"positions": len(positions), "orders": len(pending)})
         alert_codes = {item["code"] for item in alerts}
@@ -1632,6 +1670,23 @@ class LatencyBot:
             "latency_scalp_state_persistence_failures_total": self.executor.persistence_failure_count,
             "latency_scalp_disk_free_bytes": disk_free,
             "latency_scalp_active_alerts": len(alerts),
+            "latency_scalp_execution_quality_suspended": int(
+                bool(execution_quality.get("suspended"))
+            ),
+            "latency_scalp_fill_latency_p95_ms": execution_quality["fill_latency_ms"]["p95"],
+            "latency_scalp_cancel_latency_p95_ms": execution_quality["cancellation_latency_ms"]["p95"],
+            "latency_scalp_mean_slippage_cents": execution_quality[
+                "expected_vs_realized"
+            ]["slippage_cents"]["mean"],
+            "latency_scalp_adverse_selection_rate_1s": execution_quality[
+                "markouts_cents"
+            ]["1000"]["adverse_selection_rate"],
+            "latency_scalp_fee_prediction_mae_dollars": execution_quality[
+                "fees"
+            ]["mean_absolute_error_dollars"],
+            "latency_scalp_queue_fill_probability": execution_quality[
+                "queue_fill_probability"
+            ]["probability"],
         }
         return {
             "strategy_run_id": self.strategy_run_id,
@@ -1649,6 +1704,7 @@ class LatencyBot:
             "positions": positions,
             "orders": pending,
             "risk": risk,
+            "execution_quality": execution_quality,
             "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "books_synchronized": books_synchronized},
             "reconciliation": reconciliation,
             "alerts": alerts,

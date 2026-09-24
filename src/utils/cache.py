@@ -321,16 +321,3 @@ class OrderbookCache:
         best_ask = min((level.get('price', 99) for level in levels if level.get('type') == 'ask'), default=None)
         
         return best_bid, best_ask
-
-
-async def start_cache_cleanup_task(cache: TTLCache, interval: float = 60):
-    """
-    Start background task to periodically clean up expired cache entries.
-    
-    Args:
-        cache: Cache instance to clean up
-        interval: Cleanup interval in seconds
-    """
-    while True:
-        await asyncio.sleep(interval)
-        await cache.cleanup_expired()

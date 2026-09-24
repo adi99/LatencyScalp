@@ -103,14 +103,6 @@ def test_allow_medium_confidence_trades_defaults_false(monkeypatch):
     assert module.Config.ALLOW_MEDIUM_CONFIDENCE_TRADES is False
 
 
-def test_allow_tier1_ambiguous_ordering_match_defaults_false(monkeypatch):
-    monkeypatch.delenv("ALLOW_TIER1_AMBIGUOUS_ORDERING_MATCH", raising=False)
-
-    module = importlib.reload(config_module)
-
-    assert module.Config.ALLOW_TIER1_AMBIGUOUS_ORDERING_MATCH is False
-
-
 def test_kalshi_private_key_path_is_project_root_relative(monkeypatch):
     monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "tests/fixtures/kalshi-test-private-key.pem")
 

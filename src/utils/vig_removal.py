@@ -10,7 +10,7 @@ Methods implemented:
 - Additive method
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 import math
 from ..utils.logger import get_logger
 
@@ -290,77 +290,3 @@ class VigRemover:
         fair_odds_a, _ = self.remove_vig_two_way(odds, opposing_odds, method)
         fair_prob = self.decimal_to_probability(fair_odds_a)
         return fair_prob
-
-
-def compare_devig_methods(odds: List[float]) -> Dict[str, List[float]]:
-    """
-    Compare all devig methods for given odds.
-    
-    Useful for understanding differences between methods.
-    
-    Args:
-        odds: List of decimal odds
-        
-    Returns:
-        Dictionary mapping method name to fair odds
-    """
-    remover = VigRemover()
-    
-    results = {}
-    for method in ["multiplicative", "power", "additive"]:
-        fair_odds = remover.remove_vig(odds, method=method)
-        results[method] = fair_odds
-    
-    return results
-
-
-def calculate_pinnacle_vig(home_odds: float, away_odds: float) -> float:
-    """
-    Calculate Pinnacle's vig percentage for a two-way market.
-    
-    Args:
-        home_odds: Decimal odds for home team
-        away_odds: Decimal odds for away team
-        
-    Returns:
-        Vig percentage (e.g., 0.02 = 2% vig)
-    """
-    home_prob = 1.0 / home_odds
-    away_prob = 1.0 / away_odds
-    total_prob = home_prob + away_prob
-    vig = total_prob - 1.0
-    return vig
-
-
-# Example usage and testing
-if __name__ == "__main__":
-    # Example: Pinnacle odds for NFL game
-    home_odds = 1.91  # -110 in American odds
-    away_odds = 1.91  # -110 in American odds
-    
-    print("=" * 60)
-    print("VIG REMOVAL EXAMPLE")
-    print("=" * 60)
-    
-    # Calculate vig
-    vig = calculate_pinnacle_vig(home_odds, away_odds)
-    print(f"\nPinnacle odds: Home {home_odds}, Away {away_odds}")
-    print(f"Vig: {vig:.2%}")
-    
-    # Compare methods
-    print("\nFair odds by method:")
-    results = compare_devig_methods([home_odds, away_odds])
-    for method, fair_odds in results.items():
-        print(f"  {method:15s}: {fair_odds[0]:.3f} / {fair_odds[1]:.3f}")
-    
-    # Show probabilities
-    print("\nFair probabilities (multiplicative method):")
-    remover = VigRemover(method="multiplicative")
-    fair_home, fair_away = remover.remove_vig_two_way(home_odds, away_odds)
-    fair_home_prob = remover.decimal_to_probability(fair_home)
-    fair_away_prob = remover.decimal_to_probability(fair_away)
-    print(f"  Home: {fair_home_prob:.2%}")
-    print(f"  Away: {fair_away_prob:.2%}")
-    print(f"  Total: {fair_home_prob + fair_away_prob:.2%}")
-    
-    print("\n" + "=" * 60)

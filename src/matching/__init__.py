@@ -5,7 +5,7 @@ Market matching module for mapping Pinnacle events to Kalshi markets.
 from .market_index import KalshiMarketIndex
 from .normalizer import PinnacleNormalizer, normalize_pinnacle_event
 from .matcher import MarketMatcher, MatchResult
-from .side_assigner import SideAssigner, SideAssignment, assign_sides, validate_side_assignment
+from .side_assigner import SideAssigner, SideAssignment, validate_side_assignment
 from .team_aliases import TEAM_ALIASES, get_team_code, add_team_alias
 from .cache_manager import CacheManager, CacheEntry
 from .pipeline import MarketMappingPipeline, PipelineConfig, create_pipeline
@@ -25,7 +25,6 @@ __all__ = [
     'MatchResult',
     'SideAssigner',
     'SideAssignment',
-    'assign_sides',
     'validate_side_assignment',
     'TEAM_ALIASES',
     'get_team_code',

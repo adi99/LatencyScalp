@@ -240,52 +240,6 @@ class TestMarketMatcher:
         assert result.confidence == "high"
         assert result.tickers == AmbiguousDoubleheaderIndex.game1_tickers
 
-    def test_tier1_guess_ambiguous_ordering_when_enabled(self):
-        class AmbiguousDoubleheaderIndex:
-            game1_tickers = [
-                "KXMLB-26JUL041300NYYBOS-NYY",
-                "KXMLB-26JUL041300NYYBOS-BOS",
-            ]
-            game2_tickers = [
-                "KXMLB-26JUL041900NYYBOS-NYY",
-                "KXMLB-26JUL041900NYYBOS-BOS",
-            ]
-
-            def lookup_by_composite_key(self, sport, away_code, home_code, game_date_et, game_number=1):
-                if game_number != 1:
-                    return []
-                if (away_code, home_code) == ("NYY", "BOS"):
-                    return self.game1_tickers
-                if (away_code, home_code) == ("BOS", "NYY"):
-                    return self.game2_tickers
-                return []
-
-            def get_market_metadata(self, ticker):
-                if "1300" in ticker:
-                    return {"event_ticker": "KXMLB-26JUL041300NYYBOS"}
-                if "1900" in ticker:
-                    return {"event_ticker": "KXMLB-26JUL041900NYYBOS"}
-                return None
-
-            def is_market_closing_soon(self, ticker, buffer_seconds):
-                return False
-
-        matcher = MarketMatcher(
-            AmbiguousDoubleheaderIndex(),
-            allow_tier1_ambiguous_ordering_match=True,
-        )
-        result = matcher._tier1_direct_lookup(
-            sport="KXMLB",
-            home_cleaned="boston red sox",
-            away_cleaned="new york yankees",
-            game_date_et="2026-07-04",
-            game_number=1,
-        )
-
-        assert result is not None
-        assert result.confidence == "medium"
-        assert result.tickers == AmbiguousDoubleheaderIndex.game1_tickers
-
     def test_parse_game_date_from_event_ticker(self):
         assert parse_game_date_from_event_ticker("KXNBA-26MAY11GSWLAL") == "2026-05-11"
         assert parse_game_date_from_event_ticker("KXMLB-26JUL041840NYYBOS") == "2026-07-04"
@@ -549,10 +503,10 @@ class TestMarketMatcher:
         assert result.tier == 2
         assert result.event_ticker == "KXATPMATCH-26MAY20SINALC"
         assert result.metadata["match_type"] == "participant_title"
-        assert result.metadata["player_assignments"]["home"]["ticker"] == (
+        assert result.metadata["participant_assignments"]["home"]["ticker"] == (
             "KXATPMATCH-26MAY20SINALC-SIN"
         )
-        assert result.metadata["player_assignments"]["away"]["ticker"] == (
+        assert result.metadata["participant_assignments"]["away"]["ticker"] == (
             "KXATPMATCH-26MAY20SINALC-ALC"
         )
 
@@ -1506,76 +1460,6 @@ class TestParticipantCacheCode:
         assert code_a is not None
         assert code_b is not None
         assert code_a != code_b
-
-    def test_legacy_participant_code_is_available_for_lookup(self):
-        from src.matching.individual_sports import (
-            legacy_player_cache_code,
-            participant_cache_code,
-            participant_code_aliases,
-        )
-
-        name = "carlos alcaraz"
-        assert legacy_player_cache_code(name) == "PLYR_CARLOSALCARAZ"
-        assert participant_cache_code(name).startswith("PLYR_CARLOSALCARAZ_")
-        assert participant_code_aliases(name) == (
-            participant_cache_code(name),
-            "PLYR_CARLOSALCARAZ",
-        )
-
-
-class TestParticipantCacheLegacyLookup:
-    def test_cache_lookup_keys_include_legacy_participant_format(self):
-        from src.matching.cache_manager import CacheManager
-
-        manager = object.__new__(CacheManager)
-        normalized = {
-            "sport": "KXTENNIS",
-            "home_name_cleaned": "jannik sinner",
-            "away_name_cleaned": "carlos alcaraz",
-            "game_date_et": "2026-05-20",
-            "game_number": 1,
-        }
-
-        keys = manager._cache_lookup_keys(normalized)
-
-        assert keys == [
-            manager._build_cache_key(normalized),
-            manager._build_cache_key(normalized, legacy_participant_codes=True),
-        ]
-        assert keys[0] != keys[1]
-
-    def test_build_assignment_from_cache_accepts_legacy_team_map_keys(self):
-        from datetime import datetime, timezone
-
-        from src.matching.cache_manager import CacheEntry, CacheManager
-
-        manager = object.__new__(CacheManager)
-        entry = CacheEntry(
-            mapping={
-                "team_map": {
-                    "PLYR_JANNIKSINNER": "KXTENNIS-EVENT-JAN",
-                    "PLYR_CARLOSALCARAZ": "KXTENNIS-EVENT-CAR",
-                }
-            },
-            timestamp=datetime.now(timezone.utc),
-            cache_key="legacy-key",
-            event_ticker="KXTENNIS-EVENT",
-            close_time_utc=datetime.now(timezone.utc),
-        )
-        normalized = {
-            "sport": "KXTENNIS",
-            "home_name_cleaned": "jannik sinner",
-            "away_name_cleaned": "carlos alcaraz",
-            "fair_home_prob": 0.55,
-            "fair_away_prob": 0.45,
-            "is_three_way_market": False,
-        }
-
-        assignment = manager._build_assignment_from_cache(entry, normalized)
-
-        assert assignment is not None
-        assert assignment["team_assignments"]["PLYR_JANNIKSINNER"]["ticker"] == "KXTENNIS-EVENT-JAN"
-
 
 class TestMarketIndexPaginationDedup:
     @pytest.mark.asyncio

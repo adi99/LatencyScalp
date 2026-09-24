@@ -312,9 +312,8 @@ class PinnoddsSSEClient:
 
     def _drop_to_pipeline_message(self, drop: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Accumulate documented drop alerts until a coherent moneyline book exists."""
-        # Legacy drop payloads omit period; only omission defaults to full game.
-        # Explicit null, booleans, fractional values and unknown tokens are not
-        # full-game prices. Gate before NVP synthesis or any per-event mutation.
+        # Drop payloads may omit period; explicit nonzero or malformed values
+        # are never treated as full-game prices.
         if not self._is_full_game_drop(drop):
             self.unsupported_period_count += 1
             return None

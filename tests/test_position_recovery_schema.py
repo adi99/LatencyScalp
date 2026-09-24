@@ -33,7 +33,7 @@ def _executor(response):
         get_balance=AsyncMock(return_value={'balance': 10000}),
     )
     executor.position_manager = PositionManager(100, 1000, 300)
-    executor.dry_run = False
+    executor.submissions_enabled = True
     executor.running = False
     executor.pending_lock = asyncio.Lock()
     executor.pending_client_order_ids = {}

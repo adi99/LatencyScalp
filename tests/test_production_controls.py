@@ -110,7 +110,7 @@ async def test_operator_kill_triggers_group_cancels_orders_and_is_exit_only():
     executor._entry_block_reason = None
     executor._operator_paused = False
     executor._order_group_triggered = False
-    executor.dry_run = False
+    executor.submissions_enabled = True
     executor.order_queue = asyncio.Queue()
     executor.kalshi_client = SimpleNamespace(
         block_new_entries=Mock(),

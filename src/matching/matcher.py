@@ -127,7 +127,6 @@ class MarketMatcher:
         fuzzy_medium_threshold: int = 70,
         market_freshness_buffer_seconds: int = 60,
         max_unmapped_events: int = 100,
-        allow_tier1_ambiguous_ordering_match: bool = False,
     ):
         """
         Initialize the matcher.
@@ -144,7 +143,6 @@ class MarketMatcher:
         self.fuzzy_medium_threshold = fuzzy_medium_threshold
         self.market_freshness_buffer_seconds = market_freshness_buffer_seconds
         self.max_unmapped_events = max_unmapped_events
-        self.allow_tier1_ambiguous_ordering_match = allow_tier1_ambiguous_ordering_match
         
         # Circuit breaker for Tier 2 fuzzy matching
         self._tier2_timeout_seconds = 5.0  # Max time for fuzzy match
@@ -470,8 +468,7 @@ class MarketMatcher:
                     f"REJECTED: Ambiguous Tier 1 match - both orderings returned different games. "
                     f"Ordering 1 ({pinnacle_away_code} at {pinnacle_home_code}): {event_ticker_1}. "
                     f"Ordering 2 ({pinnacle_home_code} at {pinnacle_away_code}): {event_ticker_2}. "
-                    f"Require explicit game_number, start-time alignment, Tier 2 match, or "
-                    f"ALLOW_TIER1_AMBIGUOUS_ORDERING_MATCH=true."
+                    f"Require explicit game_number, start-time alignment, or a Tier 2 match."
                 )
                 return None
         
@@ -600,7 +597,7 @@ class MarketMatcher:
         pinnacle_home_code: str,
         pinnacle_starts_utc: Optional[datetime],
     ) -> Optional[MatchResult]:
-        """Resolve same-day doubleheaders before falling back to rejection or guessing."""
+        """Resolve same-day doubleheaders by start time or reject the ambiguity."""
         start_time_match = self._pick_tier1_ordering_by_start_time(
             pinnacle_starts_utc=pinnacle_starts_utc,
             candidates=(
@@ -625,17 +622,7 @@ class MarketMatcher:
                 event_ticker=event_ticker,
             )
 
-        if not self.allow_tier1_ambiguous_ordering_match:
-            return None
-
-        return self._guess_ambiguous_tier1_ordering(
-            tickers_order1=tickers_order1,
-            tickers_order2=tickers_order2,
-            event_ticker_1=event_ticker_1,
-            event_ticker_2=event_ticker_2,
-            pinnacle_away_code=pinnacle_away_code,
-            pinnacle_home_code=pinnacle_home_code,
-        )
+        return None
 
     def _pick_tier1_ordering_by_start_time(
         self,
@@ -687,55 +674,6 @@ class MarketMatcher:
             return None
 
         return best_tickers, best_event, method
-
-    def _guess_ambiguous_tier1_ordering(
-        self,
-        *,
-        tickers_order1: List[str],
-        tickers_order2: List[str],
-        event_ticker_1: str,
-        event_ticker_2: str,
-        pinnacle_away_code: str,
-        pinnacle_home_code: str,
-    ) -> MatchResult:
-        """Legacy fallback: prefer the ordering with more markets."""
-        num_markets_1 = len(tickers_order1)
-        num_markets_2 = len(tickers_order2)
-
-        if num_markets_2 > num_markets_1:
-            preferred_tickers = tickers_order2
-            preferred_event = event_ticker_2
-            preference = "ordering 2 (more markets)"
-        else:
-            preferred_tickers = tickers_order1
-            preferred_event = event_ticker_1
-            preference = (
-                "ordering 1 (more markets)"
-                if num_markets_1 > num_markets_2
-                else "ordering 1 (Kalshi convention)"
-            )
-
-        logger.warning(
-            "Ambiguous Tier 1 match: both orderings returned different games. "
-            "Ordering 1 (%s at %s): %s (%s markets). "
-            "Ordering 2 (%s at %s): %s (%s markets). "
-            "Preferring %s with medium confidence.",
-            pinnacle_away_code,
-            pinnacle_home_code,
-            event_ticker_1,
-            num_markets_1,
-            pinnacle_home_code,
-            pinnacle_away_code,
-            event_ticker_2,
-            num_markets_2,
-            preference,
-        )
-        return MatchResult(
-            tickers=preferred_tickers,
-            confidence="medium",
-            tier=1,
-            event_ticker=preferred_event,
-        )
 
     def _metadata_matches_game_context(
         self,
@@ -1142,7 +1080,6 @@ class MarketMatcher:
                 "match_type": "participant_title",
                 "sport_family": sport,
                 "participant_assignments": participant_assignments,
-                "player_assignments": participant_assignments,
             }
         )
 

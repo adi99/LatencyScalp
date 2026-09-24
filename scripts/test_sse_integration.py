@@ -1,4 +1,4 @@
-"""Test Pinnodds stream integration with edge calculator."""
+"""Test Pinnodds stream integration with production fee calculations."""
 
 import asyncio
 import sys
@@ -8,20 +8,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.pinnacle.sse import PinnoddsSSEClient
-from src.strategy.edge_calculator import EdgeCalculator
+from src.utils.liquidity_filter import FeeCalculator
+from src.utils.vig_removal import VigRemover
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 
 class SSEIntegrationTest:
-    """Test Pinnodds stream integration with edge calculator."""
+    """Test Pinnodds stream integration with production fee calculations."""
     
     def __init__(self):
         """Initialize test components."""
-        self.edge_calculator = EdgeCalculator(
-            devig_method="multiplicative"
-        )
+        self.vig_remover = VigRemover(method="multiplicative")
+        self.fee_calculator = FeeCalculator()
         
         self.odds_received = 0
         self.edges_calculated = 0
@@ -79,24 +79,19 @@ class SSEIntegrationTest:
             kalshi_home_price = 52  # 52 cents
             kalshi_away_price = 48  # 48 cents
             
-            # Calculate edge for home team
-            home_edge = self.edge_calculator.calculate_edge(
-                pinnacle_odds=home_odds,
-                kalshi_price=kalshi_home_price,
+            home_fair = self.vig_remover.get_fair_probability(home_odds, away_odds)
+            away_fair = self.vig_remover.get_fair_probability(away_odds, home_odds)
+            home_edge = self.fee_calculator.adjust_edge_for_fees(
+                home_fair - kalshi_home_price / 100.0,
+                kalshi_home_price,
+                size=1,
                 side="yes",
-                opposing_pinnacle_odds=away_odds,
-                include_fees=True,
-                remove_vig=True
             )
-            
-            # Calculate edge for away team
-            away_edge = self.edge_calculator.calculate_edge(
-                pinnacle_odds=away_odds,
-                kalshi_price=kalshi_away_price,
+            away_edge = self.fee_calculator.adjust_edge_for_fees(
+                away_fair - kalshi_away_price / 100.0,
+                kalshi_away_price,
+                size=1,
                 side="yes",
-                opposing_pinnacle_odds=home_odds,
-                include_fees=True,
-                remove_vig=True
             )
             
             self.edges_calculated += 2

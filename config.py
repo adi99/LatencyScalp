@@ -57,12 +57,8 @@ def _resolve_ledger_url(url: str) -> str:
 class Config:
     """Application configuration."""
 
-    _LEGACY_DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
-    OPERATING_MODE = os.getenv(
-        "OPERATING_MODE", "shadow" if _LEGACY_DRY_RUN else "live"
-    ).strip().lower()
+    OPERATING_MODE = os.getenv("OPERATING_MODE", "shadow").strip().lower()
     INSTANCE_ROLE = os.getenv("INSTANCE_ROLE", "writer").strip().lower()
-    DRY_RUN = OPERATING_MODE in {"shadow", "replay"}
     SUBMISSIONS_ENABLED = INSTANCE_ROLE == "writer" and OPERATING_MODE in {"live", "demo"}
     
     # Kalshi API
@@ -120,14 +116,9 @@ class Config:
     ALLOW_MEDIUM_CONFIDENCE_TRADES = (
         os.getenv("ALLOW_MEDIUM_CONFIDENCE_TRADES", "false").lower() == "true"
     )
-    ALLOW_TIER1_AMBIGUOUS_ORDERING_MATCH = (
-        os.getenv("ALLOW_TIER1_AMBIGUOUS_ORDERING_MATCH", "false").lower() == "true"
-    )
     
-    # Vig Removal (CRITICAL: Pinnacle odds include ~2% vig)
-    REMOVE_VIG = os.getenv("REMOVE_VIG", "true").lower() == "true"  # Always remove vig
+    # Vig Removal (CRITICAL: Pinnacle odds include vig)
     DEVIG_METHOD = os.getenv("DEVIG_METHOD", "multiplicative")  # multiplicative, power, additive
-    PINNACLE_TYPICAL_VIG = float(os.getenv("PINNACLE_TYPICAL_VIG", "0.02"))  # 2% typical vig
     
     # Opportunity Scoring (selective execution due to rate limits)
     MIN_OPPORTUNITY_SCORE = float(os.getenv("MIN_OPPORTUNITY_SCORE", "0.6"))  # Minimum score to execute (0-1)
@@ -160,9 +151,6 @@ class Config:
     # Minimum profit after fees to consider exit
     MIN_NET_PROFIT_DOLLARS = float(os.getenv("MIN_NET_PROFIT_DOLLARS", "0.25"))  # Minimum $0.25 profit after fees
     
-    # Slippage tolerance for exit orders
-    EXIT_SLIPPAGE_CENTS = int(os.getenv("EXIT_SLIPPAGE_CENTS", "1"))  # Allow 1 cent slippage on exits
-    
     # Fee Structure (Kalshi parabolic fee: 0.07 × P × (1-P) per side)
     # Formula: Fee = 0.07 × Price × (1 - Price) per side
     # CRITICAL: This bot ALWAYS uses round-trip fees (buy + sell)!
@@ -187,7 +175,6 @@ class Config:
     # Risk Management
     MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "500"))
     MAX_CORRELATED_EXPOSURE = float(os.getenv("MAX_CORRELATED_EXPOSURE", "300"))
-    STOP_LOSS_THRESHOLD = float(os.getenv("STOP_LOSS_THRESHOLD", "-100"))
     MAX_OPEN_ORDER_NOTIONAL = float(os.getenv("MAX_OPEN_ORDER_NOTIONAL", "500"))
     MAX_OPEN_ORDER_COUNT = int(os.getenv("MAX_OPEN_ORDER_COUNT", "10"))
     MAX_CONTRACTS_PER_MINUTE = int(os.getenv("MAX_CONTRACTS_PER_MINUTE", "250"))
@@ -210,9 +197,6 @@ class Config:
     FILL_MISMATCH_KILL_SWITCH = os.getenv("FILL_MISMATCH_KILL_SWITCH", "true").lower() == "true"
     
     # Execution Settings
-    ORDER_TIMEOUT_SECONDS = int(os.getenv("ORDER_TIMEOUT_SECONDS", "5"))
-    MAX_SLIPPAGE_PERCENT = float(os.getenv("MAX_SLIPPAGE_PERCENT", "0.01"))
-    RECHECK_INTERVAL_MS = int(os.getenv("RECHECK_INTERVAL_MS", "100"))
     RECONCILIATION_INTERVAL_SECONDS = float(os.getenv("RECONCILIATION_INTERVAL_SECONDS", "5"))
     RECONCILIATION_LAG_TIMEOUT_SECONDS = float(os.getenv("RECONCILIATION_LAG_TIMEOUT_SECONDS", "5"))
     RECONCILIATION_LAG_POLL_SECONDS = float(os.getenv("RECONCILIATION_LAG_POLL_SECONDS", "0.25"))
@@ -241,23 +225,14 @@ class Config:
     REPLAY_STRATEGY_FACTORY = os.getenv("REPLAY_STRATEGY_FACTORY", "").strip() or None
     
     # Advanced Settings
-    ENABLE_LIVE_BETTING = os.getenv("ENABLE_LIVE_BETTING", "false").lower() == "true"
-    MIN_TIME_TO_EVENT_MINUTES = int(os.getenv("MIN_TIME_TO_EVENT_MINUTES", "30"))
     MAX_CONCURRENT_ORDERS = int(os.getenv("MAX_CONCURRENT_ORDERS", "10"))
-    WEBSOCKET_RECONNECT_DELAY = int(os.getenv("WEBSOCKET_RECONNECT_DELAY", "5"))
     
     # Rate Limiting (Kalshi token buckets; account limits are refreshed on connect)
     # Most REST endpoints cost 10 tokens. WebSocket market data does not use this budget.
-    KALSHI_READ_RATE_LIMIT = int(os.getenv("KALSHI_READ_TOKEN_LIMIT", os.getenv("KALSHI_READ_RATE_LIMIT", "200")))
-    KALSHI_WRITE_RATE_LIMIT = int(os.getenv("KALSHI_WRITE_TOKEN_LIMIT", os.getenv("KALSHI_WRITE_RATE_LIMIT", "100")))
+    KALSHI_READ_RATE_LIMIT = int(os.getenv("KALSHI_READ_TOKEN_LIMIT", "200"))
+    KALSHI_WRITE_RATE_LIMIT = int(os.getenv("KALSHI_WRITE_TOKEN_LIMIT", "100"))
     KALSHI_READ_TOKEN_CAPACITY = int(os.getenv("KALSHI_READ_TOKEN_CAPACITY", str(KALSHI_READ_RATE_LIMIT)))
     KALSHI_WRITE_TOKEN_CAPACITY = int(os.getenv("KALSHI_WRITE_TOKEN_CAPACITY", str(KALSHI_WRITE_RATE_LIMIT)))
-    
-    # Exponential Backoff
-    BACKOFF_INITIAL_DELAY = float(os.getenv("BACKOFF_INITIAL_DELAY", "1.0"))  # Initial delay in seconds
-    BACKOFF_MAX_DELAY = float(os.getenv("BACKOFF_MAX_DELAY", "60.0"))  # Maximum delay in seconds
-    BACKOFF_MULTIPLIER = float(os.getenv("BACKOFF_MULTIPLIER", "2.0"))  # Backoff multiplier
-    BACKOFF_MAX_RETRIES = int(os.getenv("BACKOFF_MAX_RETRIES", "5"))  # Maximum retry attempts
     
     # Circuit Breaker (for market mapping pipeline)
     CIRCUIT_BREAKER_FAILURE_THRESHOLD = int(os.getenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "10"))  # Failures before opening
@@ -339,14 +314,8 @@ class Config:
         if not 0 <= cls.MIN_EDGE_THRESHOLD <= 1:
             errors.append(f"MIN_EDGE_THRESHOLD must be between 0 and 1, got {cls.MIN_EDGE_THRESHOLD}")
         
-        if not 0 <= cls.PINNACLE_TYPICAL_VIG <= 0.5:
-            errors.append(f"PINNACLE_TYPICAL_VIG must be between 0 and 0.5, got {cls.PINNACLE_TYPICAL_VIG}")
-        
         if not 0 <= cls.MIN_OPPORTUNITY_SCORE <= 1:
             errors.append(f"MIN_OPPORTUNITY_SCORE must be between 0 and 1, got {cls.MIN_OPPORTUNITY_SCORE}")
-        
-        if not 0 <= cls.MAX_SLIPPAGE_PERCENT <= 1:
-            errors.append(f"MAX_SLIPPAGE_PERCENT must be between 0 and 1, got {cls.MAX_SLIPPAGE_PERCENT}")
         
         # Position sizes (must be positive)
         if cls.MAX_POSITION_SIZE <= 0:
@@ -408,9 +377,6 @@ class Config:
         if not 0 <= cls.MAX_LOSS_CENTS <= 100:
             errors.append(f"MAX_LOSS_CENTS must be between 0 and 100, got {cls.MAX_LOSS_CENTS}")
         
-        if not 0 <= cls.EXIT_SLIPPAGE_CENTS <= 100:
-            errors.append(f"EXIT_SLIPPAGE_CENTS must be between 0 and 100, got {cls.EXIT_SLIPPAGE_CENTS}")
-        
         if cls.MIN_NET_PROFIT_DOLLARS < 0:
             errors.append(f"MIN_NET_PROFIT_DOLLARS must be non-negative, got {cls.MIN_NET_PROFIT_DOLLARS}")
         
@@ -449,9 +415,6 @@ class Config:
         if cls.MAX_CORRELATED_EXPOSURE <= 0:
             errors.append(f"MAX_CORRELATED_EXPOSURE must be positive, got {cls.MAX_CORRELATED_EXPOSURE}")
         
-        if cls.STOP_LOSS_THRESHOLD >= 0:
-            errors.append(f"STOP_LOSS_THRESHOLD must be negative (loss), got {cls.STOP_LOSS_THRESHOLD}")
-
         if cls.OPERATING_MODE not in {"live", "shadow", "demo", "replay"}:
             errors.append("OPERATING_MODE must be live, shadow, demo, or replay")
         if cls.INSTANCE_ROLE not in {"writer", "standby"}:
@@ -540,13 +503,7 @@ class Config:
                 f"got {cls.POSITION_EXIT_MANAGEMENT_GRACE_SECONDS}"
             )
         
-        # Execution settings (must be positive)
-        if cls.ORDER_TIMEOUT_SECONDS <= 0:
-            errors.append(f"ORDER_TIMEOUT_SECONDS must be positive, got {cls.ORDER_TIMEOUT_SECONDS}")
-        
-        if cls.RECHECK_INTERVAL_MS <= 0:
-            errors.append(f"RECHECK_INTERVAL_MS must be positive, got {cls.RECHECK_INTERVAL_MS}")
-
+        # Execution settings
         if cls.RECONCILIATION_INTERVAL_SECONDS <= 0:
             errors.append("RECONCILIATION_INTERVAL_SECONDS must be positive")
         if cls.RECONCILIATION_LAG_TIMEOUT_SECONDS < 0:
@@ -558,14 +515,8 @@ class Config:
         if not 1 <= cls.RECONCILIATION_FILL_LIMIT <= 1000:
             errors.append("RECONCILIATION_FILL_LIMIT must be between 1 and 1000")
         
-        if cls.MIN_TIME_TO_EVENT_MINUTES < 0:
-            errors.append(f"MIN_TIME_TO_EVENT_MINUTES must be non-negative, got {cls.MIN_TIME_TO_EVENT_MINUTES}")
-        
         if cls.MAX_CONCURRENT_ORDERS <= 0:
             errors.append(f"MAX_CONCURRENT_ORDERS must be positive, got {cls.MAX_CONCURRENT_ORDERS}")
-        
-        if cls.WEBSOCKET_RECONNECT_DELAY <= 0:
-            errors.append(f"WEBSOCKET_RECONNECT_DELAY must be positive, got {cls.WEBSOCKET_RECONNECT_DELAY}")
 
         if cls.PINNODDS_STALENESS_SECONDS <= 0:
             errors.append(f"PINNODDS_STALENESS_SECONDS must be positive, got {cls.PINNODDS_STALENESS_SECONDS}")
@@ -582,25 +533,6 @@ class Config:
 
         if cls.KALSHI_WRITE_TOKEN_CAPACITY <= 0:
             errors.append(f"KALSHI_WRITE_TOKEN_CAPACITY must be positive, got {cls.KALSHI_WRITE_TOKEN_CAPACITY}")
-        
-        # Backoff parameters (must be positive and logical)
-        if cls.BACKOFF_INITIAL_DELAY <= 0:
-            errors.append(f"BACKOFF_INITIAL_DELAY must be positive, got {cls.BACKOFF_INITIAL_DELAY}")
-        
-        if cls.BACKOFF_MAX_DELAY <= 0:
-            errors.append(f"BACKOFF_MAX_DELAY must be positive, got {cls.BACKOFF_MAX_DELAY}")
-        
-        if cls.BACKOFF_INITIAL_DELAY > cls.BACKOFF_MAX_DELAY:
-            errors.append(
-                f"BACKOFF_INITIAL_DELAY ({cls.BACKOFF_INITIAL_DELAY}) must be less than or equal to "
-                f"BACKOFF_MAX_DELAY ({cls.BACKOFF_MAX_DELAY})"
-            )
-        
-        if cls.BACKOFF_MULTIPLIER <= 1:
-            errors.append(f"BACKOFF_MULTIPLIER must be greater than 1, got {cls.BACKOFF_MULTIPLIER}")
-        
-        if cls.BACKOFF_MAX_RETRIES < 0:
-            errors.append(f"BACKOFF_MAX_RETRIES must be non-negative, got {cls.BACKOFF_MAX_RETRIES}")
         
         # Circuit breaker (must be positive and logical)
         if cls.CIRCUIT_BREAKER_FAILURE_THRESHOLD <= 0:

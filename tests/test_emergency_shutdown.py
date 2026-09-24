@@ -16,14 +16,15 @@ from tests.test_client_shutdown_safety import client
 
 def _worker_state(e):
     e.running = True
-    e.dry_run = e.use_batch = False
+    e.submissions_enabled = True
+    e.use_batch = False
     e.order_queue = asyncio.Queue()
     e.order_worker_task = e.cleanup_task = e.batch_task = None
     e.max_concurrent_orders = 10
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('method', ['stop', 'shutdown', 'emergency_stop'])
+@pytest.mark.parametrize('method', ['stop', 'emergency_stop'])
 async def test_stop_discards_queued_buys_without_worker(method):
     e, monitor, metadata = await _executor()
     _worker_state(e)
@@ -65,7 +66,10 @@ async def test_admission_barrier_also_rechecks_after_risk_reservation():
         return approved
 
     e.position_manager.reserve_pending_order = raced_reservation
-    result = await e.execute_trade('OTHER', 'yes', 'buy', 50, 10, .2, client_order_id='raced')
+    result = await e.execute_trade(
+        'OTHER', 'yes', 'buy', 50, 10, .2,
+        client_order_id='raced', sizing_edge=.2,
+    )
     assert result is None
     assert e.order_queue.empty()
     assert 'raced' not in e.pending_client_order_ids
@@ -96,7 +100,9 @@ async def test_stop_preserves_inflight_submission_and_delayed_fill():
         assert not e.order_worker_task.done()
         assert metadata['submission_started']
         assert await e.position_manager.get_total_exposure() == 5
-        assert await e.execute_trade('OTHER', 'yes', 'buy', 50, 10, .2) is None
+        assert await e.execute_trade(
+            'OTHER', 'yes', 'buy', 50, 10, .2, sizing_edge=.2,
+        ) is None
 
         release.set()
         await e.order_queue.join()

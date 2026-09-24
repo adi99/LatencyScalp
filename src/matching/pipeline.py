@@ -65,7 +65,6 @@ class PipelineConfig:
     # Matching settings
     fuzzy_high_threshold: int = 85
     fuzzy_medium_threshold: int = 70
-    allow_tier1_ambiguous_ordering_match: bool = False
     
     # Normalization settings
     devig_method: str = "multiplicative"
@@ -213,9 +212,6 @@ class MarketMappingPipeline:
                 fuzzy_high_threshold=self.config.fuzzy_high_threshold,
                 fuzzy_medium_threshold=self.config.fuzzy_medium_threshold,
                 max_unmapped_events=self.config.max_unmapped_events,
-                allow_tier1_ambiguous_ordering_match=(
-                    self.config.allow_tier1_ambiguous_ordering_match
-                ),
             )
             initialized_components.append("matcher")
             logger.info("Matcher initialized")

@@ -57,7 +57,7 @@ async def test_reconciled_exit_order_cleanup_on_cancel(mock_kalshi_client, mock_
         kalshi_client=mock_kalshi_client,
         position_manager=position_manager,
         ledger=LedgerStub(),
-        dry_run=False
+        submissions_enabled=True
     )
     
     # Setup exit monitor
@@ -155,7 +155,7 @@ async def test_stale_pending_exit_cleanup(mock_kalshi_client, mock_config):
         kalshi_client=mock_kalshi_client,
         position_manager=position_manager,
         ledger=LedgerStub(),
-        dry_run=False
+        submissions_enabled=True
     )
     
     orderbook_manager = MagicMock()
@@ -240,7 +240,7 @@ async def test_reconciled_exit_with_client_order_id_in_update(mock_kalshi_client
         kalshi_client=mock_kalshi_client,
         position_manager=position_manager,
         ledger=LedgerStub(),
-        dry_run=False
+        submissions_enabled=True
     )
     
     orderbook_manager = MagicMock()

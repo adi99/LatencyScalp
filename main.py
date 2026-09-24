@@ -18,7 +18,6 @@ from src.kalshi.websocket import KalshiOrderbookManager
 from src.pinnacle.sse import PinnoddsSSEClient
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
 from src.matching.market_index import StaleCloseTimeError
-from src.strategy.edge_calculator import EdgeCalculator
 from src.strategy.position_manager import PositionManager
 from src.strategy.executor import TradeExecutor
 from src.strategy.exit_monitor import PositionExitMonitor
@@ -122,7 +121,6 @@ class LatencyBot:
         mapping_config = PipelineConfig(
             cache_ttl_hours=24,
             devig_method="multiplicative",
-            allow_tier1_ambiguous_ordering_match=Config.ALLOW_TIER1_AMBIGUOUS_ORDERING_MATCH,
         )
         self.mapping_pipeline = MarketMappingPipeline(
             kalshi_client=self.kalshi_client,
@@ -144,11 +142,6 @@ class LatencyBot:
             on_open=self._on_circuit_open,
             on_close=self._on_circuit_close,
             on_half_open=self._on_circuit_half_open
-        )
-        
-        # Initialize edge calculator (uses parabolic fee formula)
-        self.edge_calculator = EdgeCalculator(
-            devig_method="multiplicative"
         )
         
         self.position_manager = PositionManager(
@@ -184,7 +177,7 @@ class LatencyBot:
         self.executor = TradeExecutor(
             kalshi_client=self.kalshi_client,
             position_manager=self.position_manager,
-            dry_run=Config.DRY_RUN,
+            submissions_enabled=Config.SUBMISSIONS_ENABLED,
             use_batch=False,  # Set to True to enable batch order execution
             ledger=self.ledger,
             max_concurrent_orders=Config.MAX_OPEN_ORDER_COUNT,

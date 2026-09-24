@@ -274,7 +274,7 @@ curl -X POST http://127.0.0.1:9090/kill \
 
 Prometheus gauges and `/status` alerts cover reconciliation drift, unmanaged positions, fill conflicts, sequence gaps, feed age, repeated API errors, rejection spikes, daily-loss utilization, pipeline/order-ack P95 and P99 latency, unresolved exit-only exposure, persistence failures, and disk space. Newly active alerts are also logged at critical level. Logs include the process `strategy_run_id` and add order/fill/event correlation fields on the corresponding execution paths.
 
-`OPERATING_MODE` is the execution switch. `DRY_RUN` remains a deprecated input used only to choose the default mode when `OPERATING_MODE` is absent.
+`OPERATING_MODE` is the only execution switch.
 
 ## Running
 
@@ -348,7 +348,7 @@ If positions or uncertain orders remain, the bot stays in exit-only mode until t
 
 Do not force-kill the process merely because shutdown is taking longer than expected. Force-killing stops fill tracking and exit management and can leave exchange exposure unmanaged. Confirm positions and open orders directly on Kalshi if manual intervention is necessary.
 
-`TradeExecutor.stop()`, `shutdown()`, and `emergency_stop()` return a risk report. Callers embedding the executor must keep the event loop, exchange stream, and exit monitor alive whenever `safe_to_disconnect` is false; `LatencyBot` implements this lifecycle.
+`TradeExecutor.stop()` and `emergency_stop()` return a risk report. Callers embedding the executor must keep the event loop, exchange stream, and exit monitor alive whenever `safe_to_disconnect` is false; `LatencyBot` implements this lifecycle.
 
 ## Kill switches and circuit breakers
 

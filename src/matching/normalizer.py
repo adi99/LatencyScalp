@@ -27,7 +27,7 @@ import unicodedata
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional, List, Any, Tuple
+from typing import Dict, Optional, Any, Tuple
 from zoneinfo import ZoneInfo
 
 from src.utils.logger import get_logger
@@ -1572,48 +1572,3 @@ def decimal_odds_to_probability(decimal_odds: float) -> Optional[float]:
         return 1 / decimal_odds
     except (ValueError, ZeroDivisionError):
         return None
-
-
-def get_supported_sports(
-    config_path: Optional[Path] = None
-) -> List[str]:
-    """
-    Get list of supported Kalshi series tickers.
-    
-    Args:
-        config_path: Path to sport_mappings.json (uses default if None)
-    
-    Returns:
-        List of series tickers (e.g., ["KXNBA", "KXNFL", ...])
-        
-    Examples:
-        >>> sports = get_supported_sports()
-        >>> "KXNBA" in sports
-        True
-        >>> len(sports)
-        10  # 10 verified sports (or more if config updated)
-    """
-    mappings = load_sport_mappings(config_path)
-    return list(mappings.values())
-
-
-def get_sport_id_mapping(
-    config_path: Optional[Path] = None
-) -> Dict[int, str]:
-    """
-    Get the complete sport ID to series mapping.
-    
-    Args:
-        config_path: Path to sport_mappings.json (uses default if None)
-    
-    Returns:
-        Dict mapping Pinnacle sport IDs to Kalshi series tickers
-        
-    Examples:
-        >>> mapping = get_sport_id_mapping()
-        >>> mapping[4]
-        'KXNBA'
-        >>> mapping[3]
-        'KXNFL'
-    """
-    return load_sport_mappings(config_path)

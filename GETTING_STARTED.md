@@ -85,8 +85,7 @@ python main.py
 
 Edit `.env`:
 ```env
-ENABLE_TRADING=true
-DRY_RUN=false
+OPERATING_MODE=live
 MAX_POSITION_SIZE=10      # Start small!
 MAX_TOTAL_EXPOSURE=100    # Limit risk
 ```

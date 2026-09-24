@@ -64,8 +64,8 @@ async def test_v2_order_creation():
         logger.info("Test 1: Buy YES (bid)")
         logger.info("=" * 60)
         
-        if Config.DRY_RUN:
-            logger.info("DRY RUN MODE: Simulating order creation")
+        if not Config.SUBMISSIONS_ENABLED:
+            logger.info("SUBMISSIONS DISABLED: Simulating order creation")
             logger.info(f"Would create order:")
             logger.info(f"  Ticker: {ticker}")
             logger.info(f"  Side: yes → bid")
@@ -106,8 +106,8 @@ async def test_v2_order_creation():
         logger.info("Test 2: Buy NO (ask)")
         logger.info("=" * 60)
         
-        if Config.DRY_RUN:
-            logger.info("DRY RUN MODE: Simulating order creation")
+        if not Config.SUBMISSIONS_ENABLED:
+            logger.info("SUBMISSIONS DISABLED: Simulating order creation")
             logger.info(f"Would create order:")
             logger.info(f"  Ticker: {ticker}")
             logger.info(f"  Side: no → ask")
@@ -142,8 +142,8 @@ async def test_v2_order_creation():
         logger.info("Test 3: Sell YES (ask)")
         logger.info("=" * 60)
         
-        if Config.DRY_RUN:
-            logger.info("DRY RUN MODE: Simulating order creation")
+        if not Config.SUBMISSIONS_ENABLED:
+            logger.info("SUBMISSIONS DISABLED: Simulating order creation")
             logger.info(f"Would create order:")
             logger.info(f"  Ticker: {ticker}")
             logger.info(f"  Side: yes → ask")
@@ -208,7 +208,7 @@ async def test_v2_order_creation():
         logger.info("=" * 60)
         logger.info("✓ Connection established")
         logger.info("✓ Market data fetched")
-        logger.info(f"✓ V2 API orders {'simulated' if Config.DRY_RUN else 'tested'}")
+        logger.info(f"✓ V2 API orders {'tested' if Config.SUBMISSIONS_ENABLED else 'simulated'}")
         logger.info("✓ WebSocket subscriptions working")
         logger.info("\nAll tests completed successfully!")
         
@@ -256,7 +256,7 @@ async def main():
     logger.info(f"Base URL: {Config.KALSHI_BASE_URL}")
     logger.info(f"WebSocket URL: {Config.KALSHI_WS_URL}")
     logger.info(f"API Version: V2 (bid/ask sides)")
-    logger.info(f"Dry Run: {Config.DRY_RUN}")
+    logger.info(f"Submissions Enabled: {Config.SUBMISSIONS_ENABLED}")
     logger.info("=" * 60)
     
     # Test side conversion logic

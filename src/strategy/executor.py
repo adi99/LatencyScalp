@@ -43,7 +43,7 @@ class TradeExecutor:
         kalshi_client: KalshiAsyncClient,
         position_manager: PositionManager,
         ledger,
-        dry_run: bool = True,
+        submissions_enabled: bool = False,
         use_batch: bool = False,
         metrics_file: str = "logs/metrics.json",
         max_queue_size: int = 1000,
@@ -60,7 +60,7 @@ class TradeExecutor:
             kalshi_client: Kalshi async client
             position_manager: Position manager
             ledger: Required transactional ledger
-            dry_run: If True, log trades without executing
+            submissions_enabled: Whether orders may be sent to Kalshi
             use_batch: If True, queue orders for batch execution
             metrics_file: Path to metrics tracking file
             max_queue_size: Maximum order queue size (prevents memory overflow)
@@ -68,10 +68,10 @@ class TradeExecutor:
         """
         self.kalshi_client = kalshi_client
         self.position_manager = position_manager
-        self.dry_run = dry_run
+        self.submissions_enabled = submissions_enabled
         self.use_batch = use_batch
         self.read_only = read_only
-        self.simulate_fills = dry_run if simulate_fills is None else simulate_fills
+        self.simulate_fills = not submissions_enabled if simulate_fills is None else simulate_fills
         self.submission_guard = submission_guard
         self.event_recorder = event_recorder
         self._replay_context: Optional[Tuple[str, int]] = None
@@ -278,7 +278,7 @@ class TradeExecutor:
                 self.pending_client_order_ids[client_order_id] = (now, 0)
 
         await self.reconcile_state()
-        if not self.dry_run and hasattr(self.kalshi_client, "get_order_group"):
+        if self.submissions_enabled and hasattr(self.kalshi_client, "get_order_group"):
             group_state = await self.kalshi_client.get_order_group()
             configured_limit = Decimal(str(self._config_value(
                 "KALSHI_ORDER_GROUP_CONTRACT_LIMIT", 100
@@ -299,7 +299,7 @@ class TradeExecutor:
         self.order_worker_task = asyncio.create_task(self._order_worker_loop())
         self.cleanup_task = asyncio.create_task(self._cleanup_expired_orders_loop())
 
-        if not self.dry_run:
+        if self.submissions_enabled:
             self.reconciliation_task = asyncio.create_task(
                 self._continuous_reconciliation_loop()
             )
@@ -623,14 +623,14 @@ class TradeExecutor:
         Uncommitted recent fills are replayed into SQL first. Kalshi positions
         must then match the ledger exactly; discrepancies stop startup.
         """
-        if self.dry_run:
+        if not self.submissions_enabled:
             self.last_reconciliation = {
                 'timestamp': datetime.now(),
                 'positions': 0,
                 'open_orders': 0,
                 'recent_fills': 0,
                 'balance': None,
-                'dry_run': True,
+                'submissions_enabled': False,
             }
             return self.last_reconciliation
 
@@ -727,7 +727,7 @@ class TradeExecutor:
             summary = {
                 'timestamp': datetime.now(), 'status': 'discrepancy',
                 'positions': len(normalized_positions), 'open_orders': len(reconciled_orders),
-                'recent_fills': len(raw_fills), 'dry_run': False,
+                'recent_fills': len(raw_fills), 'submissions_enabled': True,
             }
             await self.ledger.record_reconciliation(summary, discrepancies)
             raise RuntimeError(
@@ -786,7 +786,7 @@ class TradeExecutor:
             'open_orders': len(reconciled_orders),
             'recent_fills': seeded_fills,
             'balance': self.account_balance,
-            'dry_run': False,
+            'submissions_enabled': True,
         }
         await self.ledger.sync_runtime_state(
             await self.position_manager.export_durable_state(),
@@ -962,7 +962,7 @@ class TradeExecutor:
         discrepancies: List[Dict[str, Any]] = []
         repaired_fill_ids = []
 
-        if not self.dry_run and hasattr(self.kalshi_client, "get_order_group"):
+        if self.submissions_enabled and hasattr(self.kalshi_client, "get_order_group"):
             group_state = await self.kalshi_client.get_order_group()
             if not group_state.get("is_auto_cancel_enabled"):
                 self._order_group_triggered = True
@@ -1173,7 +1173,7 @@ class TradeExecutor:
             "equity": equity,
             "discrepancy_count": len(discrepancies),
             "discrepancies": discrepancies,
-            "dry_run": False,
+            "submissions_enabled": True,
         }
         self.account_balance = snapshot["balance"]
         self.last_reconciliation = summary
@@ -1204,7 +1204,7 @@ class TradeExecutor:
                     "status": "reconciliation_error",
                     "consecutive_failures": self._reconciliation_failures,
                     "error": str(exc),
-                    "dry_run": False,
+                    "submissions_enabled": True,
                 }
                 self.last_reconciliation = summary
                 try:
@@ -1243,14 +1243,14 @@ class TradeExecutor:
                 self.last_reconciliation = {
                     "timestamp": datetime.now(timezone.utc),
                     "status": "standby_read_only", "positions": len(positions),
-                    "open_orders": len(orders), "dry_run": True,
+                    "open_orders": len(orders), "submissions_enabled": False,
                 }
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 self.last_reconciliation = {
                     "timestamp": datetime.now(timezone.utc),
-                    "status": "standby_error", "error": str(exc), "dry_run": True,
+                    "status": "standby_error", "error": str(exc), "submissions_enabled": False,
                 }
                 logger.exception("Read-only standby refresh failed")
     
@@ -1295,7 +1295,7 @@ class TradeExecutor:
             exit_monitor: Optional PositionExitMonitor for registering exits
             close_reason: Optional reason for exit orders
             sizing_edge: Raw fair-probability minus market-probability edge used
-                exclusively for Kelly sizing. Defaults to edge for legacy callers.
+                exclusively for Kelly sizing. Required for buy orders.
             
         Returns:
             client_order_id if queued successfully, None if duplicate or queue full
@@ -1304,6 +1304,9 @@ class TradeExecutor:
         # stable strategy-decision ID for accepted and rejected attempts.
         if client_order_id is None:
             client_order_id = self._new_client_order_id()
+
+        if action == "buy" and sizing_edge is None:
+            raise ValueError("sizing_edge is required for buy orders")
 
         if getattr(self, "read_only", False):
             logger.info("Read-only standby observed order candidate %s; submission denied", client_order_id)
@@ -1391,7 +1394,7 @@ class TradeExecutor:
             action=action,
             size=size,
             price=price,
-            edge=(sizing_edge if sizing_edge is not None else edge),
+            edge=sizing_edge if action == "buy" else edge,
             max_pending_orders=self.max_concurrent_orders,
             max_pending_notional=float(self.hard_risk.limits.max_open_order_notional)
             if hasattr(self, "hard_risk") else None,
@@ -1428,7 +1431,7 @@ class TradeExecutor:
             size = approved_size
         
         logger.info(
-            f"{'[DRY RUN] ' if self.dry_run else ''}Queueing trade: "
+            f"{'[SIMULATED] ' if not self.submissions_enabled else ''}Queueing trade: "
             f"{action.upper()} {size} {ticker} {side.upper()} @ {price} "
             f"(edge: {edge:.2%}, client_order_id: {client_order_id})"
         )
@@ -1445,7 +1448,7 @@ class TradeExecutor:
                     'price': price,
                     'quantity': size,
                     'edge': edge,
-                    'sizing_edge': sizing_edge if sizing_edge is not None else edge,
+                    'sizing_edge': sizing_edge,
                     'pinnacle_price': pinnacle_price,
                     'kalshi_price': kalshi_price,
                     'exit_monitor': exit_monitor,
@@ -1478,7 +1481,7 @@ class TradeExecutor:
             'price': price,
             'size': size,
             'edge': edge,
-            'sizing_edge': sizing_edge if sizing_edge is not None else edge,
+            'sizing_edge': sizing_edge,
             'pinnacle_price': pinnacle_price,
             'kalshi_price': kalshi_price,
             'client_order_id': client_order_id,
@@ -2640,12 +2643,12 @@ class TradeExecutor:
         exit_monitor = order_request.get('exit_monitor')
         
         logger.info(
-            f"{'[DRY RUN] ' if self.dry_run else ''}Processing order: "
+            f"{'[SIMULATED] ' if not self.submissions_enabled else ''}Processing order: "
             f"{action.upper()} {size} {ticker} {side.upper()} @ {price} "
             f"(client_order_id: {client_order_id})"
         )
         
-        if self.dry_run and not getattr(self, "simulate_fills", self.dry_run):
+        if not self.submissions_enabled and not getattr(self, "simulate_fills", True):
             shadow_order = {
                 key: value for key, value in order_request.items()
                 if key != "exit_monitor"
@@ -2662,16 +2665,16 @@ class TradeExecutor:
             logger.info("Shadow/replay order recorded without submission: %s", client_order_id)
             return
 
-        if self.dry_run:
+        if not self.submissions_enabled:
             # Simulate a fill so dry-run exercises the same position path as live.
-            dry_order_id = f"dry_run_{client_order_id}"
-            self._link_order_id(client_order_id, dry_order_id)
+            simulated_order_id = f"simulated_{client_order_id}"
+            self._link_order_id(client_order_id, simulated_order_id)
             metadata = self.trade_metadata.get(client_order_id)
             simulated_fill = {
                 'type': 'fill',
                 'msg': {
-                    'trade_id': f"dry_run_fill_{client_order_id}",
-                    'order_id': dry_order_id,
+                    'trade_id': f"simulated_fill_{client_order_id}",
+                    'order_id': simulated_order_id,
                     'market_ticker': ticker,
                     'outcome_side': self._expected_canonical_direction(side, action)[0],
                     'book_side': self._expected_canonical_direction(side, action)[1],
@@ -3015,7 +3018,7 @@ class TradeExecutor:
         self.block_new_entries("operator_kill")
         await self._discard_queued_entries()
         errors = []
-        if not self.dry_run and not getattr(self, "read_only", False):
+        if self.submissions_enabled and not getattr(self, "read_only", False):
             try:
                 await self.kalshi_client.trigger_order_group()
                 self._order_group_triggered = True
@@ -3184,10 +3187,6 @@ class TradeExecutor:
                 # Exit-only _process_order bypasses client batching.
                 await self._process_order({**metadata, 'size': params['count']})
 
-    async def shutdown(self):
-        """Compatibility alias for the fail-closed emergency-stop lifecycle."""
-        return await self.emergency_stop()
-    
     async def close_trade(
         self,
         trade_id: str,

@@ -114,7 +114,7 @@ async def test_read_only_standby_never_submits_an_order():
     executor._replay_context = None
     executor.kalshi_client = SimpleNamespace(create_order=AsyncMock())
     result = await executor.execute_trade(
-        "KXTEST", "yes", "buy", 50, 1, 0.1
+        "KXTEST", "yes", "buy", 50, 1, 0.1, sizing_edge=0.1
     )
     assert result is None
     executor.kalshi_client.create_order.assert_not_awaited()

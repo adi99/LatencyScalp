@@ -266,7 +266,8 @@ async def test_failed_fill_replay_resumes_and_then_finalizes_terminal_order():
 @pytest.mark.asyncio
 async def test_ioc_http_terminal_response_retains_delayed_fill_metadata():
     e, monitor, metadata = await _executor()
-    e.dry_run = e.use_batch = False
+    e.submissions_enabled = True
+    e.use_batch = False
     e.kalshi_client.create_order = AsyncMock(return_value={'order': {
         'order_id': 'exchange-1', 'status': 'canceled', 'fill_count_fp': '5.00',
     }})
@@ -286,7 +287,8 @@ async def test_expired_terminal_client_id_cannot_be_reused():
     e.pending_client_order_ids['client-1'] = (time.time() - 120, 0)
     assert await e.execute_trade(
         ticker='TEST', side='yes', action='buy', price=50, size=10,
-        edge=.2, pinnacle_price=.65, kalshi_price=.5, client_order_id='client-1',
+            edge=.2, sizing_edge=.2, pinnacle_price=.65, kalshi_price=.5,
+            client_order_id='client-1',
     ) is None
     assert e.trade_metadata['client-1'] is metadata
     assert await e.position_manager.get_total_exposure() == 5.0
@@ -298,10 +300,11 @@ async def test_capacity_rejection_rolls_back_only_new_reservation():
     await _terminal(e)
     e._trade_metadata_max_size = 1
     e.max_concurrent_orders = 10
-    e.dry_run = False
+    e.submissions_enabled = True
     assert await e.execute_trade(
         ticker='OTHER', side='yes', action='buy', price=50, size=10,
-        edge=.2, pinnacle_price=.65, kalshi_price=.5, client_order_id='new',
+            edge=.2, sizing_edge=.2, pinnacle_price=.65, kalshi_price=.5,
+            client_order_id='new',
     ) is None
     assert set(e.pending_client_order_ids) == {'client-1'}
     assert e.trade_metadata == {'client-1': metadata}

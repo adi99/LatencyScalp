@@ -43,7 +43,7 @@ async def _executor(*, positions=None, orders=None, fills=None, balance=None):
     await ledger.initialize()
     manager = PositionManager(100, 1000, 300)
     executor = TradeExecutor(
-        client, manager, ledger, dry_run=False,
+        client, manager, ledger, submissions_enabled=True,
         metrics_file=".ledger-test-data/reconciliation-metrics.json",
     )
     executor.reconciliation_lag_timeout_seconds = 0

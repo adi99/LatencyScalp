@@ -68,7 +68,7 @@ async def test_shutdown_drains_queued_exit_before_stopping_worker():
     executor.order_worker_task = asyncio.create_task(executor._order_worker_loop())
     await executor.order_queue.put({"client_order_id": "order-1", "action": "sell"})
 
-    await asyncio.wait_for(executor.shutdown(), timeout=1.0)
+    await asyncio.wait_for(executor.emergency_stop(), timeout=1.0)
 
     assert processed == ["order-1"]
     assert executor.order_queue.empty()
@@ -88,7 +88,7 @@ async def test_shutdown_does_not_hang_after_worker_processing_error():
     executor.order_worker_task = asyncio.create_task(executor._order_worker_loop())
     await executor.order_queue.put({"client_order_id": "order-1", "action": "sell"})
 
-    await asyncio.wait_for(executor.shutdown(), timeout=1.0)
+    await asyncio.wait_for(executor.emergency_stop(), timeout=1.0)
 
     assert processed == ["order-1"]
     assert executor.order_queue.empty()

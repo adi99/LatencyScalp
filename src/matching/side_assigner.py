@@ -499,11 +499,7 @@ class SideAssigner:
         if metadata.get("match_type") != "participant_title":
             return None
 
-        participant_assignments = (
-            metadata.get("participant_assignments")
-            or metadata.get("player_assignments")
-            or {}
-        )
+        participant_assignments = metadata.get("participant_assignments") or {}
         home_assignment = participant_assignments.get("home") or {}
         away_assignment = participant_assignments.get("away") or {}
 
@@ -818,26 +814,6 @@ class SideAssigner:
         """Reset statistics counters."""
         for key in self.stats:
             self.stats[key] = 0
-
-
-# Utility functions
-
-def assign_sides(
-    match_result,
-    normalized_event: Dict
-) -> Optional[SideAssignment]:
-    """
-    Standalone function to assign sides.
-    
-    Args:
-        match_result: MatchResult from Stage 3
-        normalized_event: Normalized event from Stage 2
-        
-    Returns:
-        SideAssignment or None
-    """
-    assigner = SideAssigner()
-    return assigner.assign(match_result, normalized_event)
 
 
 def validate_side_assignment(assignment: SideAssignment) -> bool:

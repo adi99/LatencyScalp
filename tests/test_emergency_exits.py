@@ -299,7 +299,10 @@ async def test_unavailable_snapshot_with_stale_in_exception_is_not_stale_fallbac
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ["yes", "no"])
-@pytest.mark.parametrize("pending", [("terminal-unreconciled", 0.0), "legacy-pending"])
+@pytest.mark.parametrize(
+    "pending",
+    [("terminal-unreconciled", 0.0), "unexpected-pending-shape"],
+)
 async def test_monitor_never_expires_pending_exit_by_age(monkeypatch, side, pending):
     monitor, position, _, _ = setup(side)
     key = f"TEST:{side}"

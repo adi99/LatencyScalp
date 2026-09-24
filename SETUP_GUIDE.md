@@ -163,7 +163,7 @@ KALSHI_BASE_URL=https://external-api.kalshi.com/trade-api/v2
 # ============================================
 PINNODDS_API_KEY=your-pinnodds-key-here
 PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
-DRY_RUN=true
+OPERATING_MODE=shadow
 
 # ============================================
 # TRADING PARAMETERS
@@ -183,32 +183,14 @@ SPORTS_TO_MONITOR=NFL,NBA,MLB,NHL,NCAAF,NCAAB
 # ============================================
 # RISK MANAGEMENT
 # ============================================
-# Enable trading (false = monitor only)
-ENABLE_TRADING=false
-
-# Dry run mode (true = log trades without executing)
-DRY_RUN=true
+# Execution mode: shadow, demo, live, or replay
+OPERATING_MODE=shadow
 
 # Maximum daily loss before stopping ($)
 MAX_DAILY_LOSS=500
 
 # Maximum exposure to correlated events ($)
 MAX_CORRELATED_EXPOSURE=300
-
-# Stop loss threshold ($)
-STOP_LOSS_THRESHOLD=-100
-
-# ============================================
-# EXECUTION SETTINGS
-# ============================================
-# Order timeout in seconds
-ORDER_TIMEOUT_SECONDS=5
-
-# Maximum acceptable slippage (1% = 0.01)
-MAX_SLIPPAGE_PERCENT=0.01
-
-# Recheck interval in milliseconds
-RECHECK_INTERVAL_MS=100
 
 # ============================================
 # LOGGING
@@ -223,17 +205,8 @@ CONTROL_PLANE_TOKEN=replace-with-a-random-token
 # ============================================
 # ADVANCED SETTINGS
 # ============================================
-# Enable live (in-play) betting
-ENABLE_LIVE_BETTING=false
-
-# Minimum time to event start (minutes)
-MIN_TIME_TO_EVENT_MINUTES=30
-
 # Maximum concurrent orders
 MAX_CONCURRENT_ORDERS=10
-
-# WebSocket reconnect delay (seconds)
-WEBSOCKET_RECONNECT_DELAY=5
 ```
 
 Relative paths such as `./kalshi-private-key.pem` are resolved from the project root, not from the shell's current directory.
@@ -330,7 +303,6 @@ pytest
 pytest --cov=src tests/
 
 # Run specific test
-pytest tests/test_edge_calculator.py -v
 ```
 
 ---
@@ -343,8 +315,7 @@ Start with monitoring to understand the bot's behavior:
 
 ```bash
 # Ensure these are set in .env:
-# ENABLE_TRADING=false
-# DRY_RUN=true
+# OPERATING_MODE=shadow
 
 python main.py
 ```
@@ -373,23 +344,22 @@ python main.py
 - Frequency of opportunities
 - Any errors or warnings
 
-### Phase 2: Paper Trading (Dry Run)
+### Phase 2: Demo Trading
 
-Enable trading but keep dry run mode:
+Use Kalshi's demo environment to exercise order and fill handling:
 
 ```bash
 # In .env:
-# ENABLE_TRADING=true
-# DRY_RUN=true
+# OPERATING_MODE=demo
 
 python main.py
 ```
 
 **What changes:**
-- Bot simulates full trade execution
+- Bot submits orders to the Kalshi demo environment
 - Updates position tracking
 - Calculates P&L
-- No real orders placed
+- No production-money orders placed
 
 **Run for 24-48 hours** to validate strategy.
 
@@ -399,8 +369,7 @@ Start with minimal position sizes:
 
 ```bash
 # In .env:
-ENABLE_TRADING=true
-DRY_RUN=false
+OPERATING_MODE=live
 PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
 MAX_POSITION_SIZE=10
 MAX_TOTAL_EXPOSURE=100
@@ -523,8 +492,7 @@ for m in markets['markets']:
 **Solution:**
 1. Check Kalshi balance
 2. Review orderbook depth
-3. Adjust `MAX_SLIPPAGE_PERCENT`
-4. Lower `MAX_POSITION_SIZE`
+3. Lower `MAX_POSITION_SIZE`
 
 ### Issue: High CPU/Memory usage
 
@@ -532,9 +500,6 @@ for m in markets['markets']:
 ```bash
 # Reduce monitored sports
 SPORTS_TO_MONITOR=NFL,NBA
-
-# Increase recheck interval
-RECHECK_INTERVAL_MS=500
 
 # Limit concurrent orders
 MAX_CONCURRENT_ORDERS=5

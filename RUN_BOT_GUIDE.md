@@ -17,7 +17,7 @@ PINNODDS_API_KEY=your_api_key
 PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
 
 # Bot Configuration
-DRY_RUN=true  # Set to false for live trading
+OPERATING_MODE=shadow  # Records decisions without submitting orders
 MIN_EDGE_THRESHOLD=0.03  # 3% minimum edge
 ```
 
@@ -55,13 +55,13 @@ This will:
 3. Initialize 5-stage market mapping pipeline
 4. Start listening for odds updates
 5. Calculate edges and log trade signals
-6. **NOT execute real trades** (DRY_RUN=true)
+6. **NOT execute real trades** (`OPERATING_MODE=shadow`)
 
 ### Live Trading Mode
 
 ⚠️ **WARNING:** Only use after thorough testing in dry-run mode!
 
-1. Set `DRY_RUN=false` in `.env`
+1. Set `OPERATING_MODE=live` in `.env`
 2. Confirm `PINNODDS_SSE_URL` is set for your Pinnodds plan
 3. Start with small position sizes
 4. Monitor closely
@@ -301,7 +301,7 @@ Wait 60 seconds for circuit breaker to reset.
    - Monitor for duplicate fills
 
 4. **Go Live (Carefully!)**
-   - Set `DRY_RUN=false`
+   - Set `OPERATING_MODE=live`
    - Start with small position sizes
    - Monitor closely for first few hours
    - Scale up gradually

@@ -155,7 +155,7 @@ class TestReconciledPositionHoldTimer:
             kalshi_client=mock_client,
             position_manager=position_manager,
             ledger=LedgerStub(),
-            dry_run=False
+            submissions_enabled=True
         )
         
         # Seed the authoritative ledger cache before exchange reconciliation.
@@ -212,7 +212,7 @@ class TestReconciledPositionHoldTimer:
             kalshi_client=mock_client,
             position_manager=position_manager,
             ledger=LedgerStub(),
-            dry_run=False
+            submissions_enabled=True
         )
         
         await position_manager.replace_positions(
@@ -248,7 +248,7 @@ class TestReconciledPositionHoldTimer:
         mock_client.get_fills = AsyncMock(return_value={'fills': []})
         mock_client.get_balance = AsyncMock(return_value={'balance': 10000})
         position_manager = PositionManager(100, 1000, 500)
-        executor = TradeExecutor(mock_client, position_manager, LedgerStub(), dry_run=False)
+        executor = TradeExecutor(mock_client, position_manager, LedgerStub(), submissions_enabled=True)
 
         await position_manager.replace_positions(
             executor._normalize_exchange_positions(await mock_client.get_positions())

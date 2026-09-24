@@ -34,7 +34,7 @@ async def test_partial_exit_metrics_recorded_separately(mock_kalshi_client, tmp_
         kalshi_client=mock_kalshi_client,
         position_manager=position_manager,
         ledger=LedgerStub(),
-        dry_run=False,
+        submissions_enabled=True,
         metrics_file=str(metrics_file)
     )
     
@@ -231,7 +231,7 @@ async def test_full_exit_still_works(mock_kalshi_client, tmp_path):
         kalshi_client=mock_kalshi_client,
         position_manager=position_manager,
         ledger=LedgerStub(),
-        dry_run=False,
+        submissions_enabled=True,
         metrics_file=str(metrics_file)
     )
     

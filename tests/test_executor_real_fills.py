@@ -77,7 +77,7 @@ def _executor_with_order_metadata():
     executor._fill_effect_states = {}
     executor.kalshi_client = _KalshiClient()
     executor.position_manager = _PositionManager()
-    executor.dry_run = False
+    executor.submissions_enabled = True
     executor.use_batch = False
     executor.pending_lock = __import__("asyncio").Lock()
     executor.pending_client_order_ids = {"entry-1": (time.time(), 0)}
@@ -434,7 +434,7 @@ async def test_startup_reconciliation_rejects_exchange_state_missing_from_ledger
     executor._fill_effect_states = {}
     executor.kalshi_client = ReconcileClient()
     executor.position_manager = manager
-    executor.dry_run = False
+    executor.submissions_enabled = True
     executor.pending_lock = __import__("asyncio").Lock()
     executor.pending_client_order_ids = {"stale-local-order": (0.0, 0)}
     executor.trade_metadata = {"stale-local-order": {"order_id": "stale-exchange-order"}}

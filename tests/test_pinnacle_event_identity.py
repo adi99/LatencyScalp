@@ -36,6 +36,7 @@ def drop(side="home", **overrides):
         "id": 1001, "sport_id": 2,
         "home": "New York Yankees", "away": "Boston Red Sox",
         "starts": "2026-09-03T17:00:00Z",
+        "period": 0,
         "sect": "Moneyline", "outcome": side, "to_price": 2.5,
         **overrides,
     }
@@ -116,7 +117,7 @@ def test_bad_period_cannot_fill_or_poison_partial_raw_book(client, period):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["raw", "nvp"])
 @pytest.mark.parametrize("metadata", [{}, {"period": 0}, {"period": "0"}, {"period": " 0 "}])
-async def test_absent_legacy_period_and_explicit_zero_are_full_game(client, kind, metadata):
+async def test_absent_or_zero_period_is_full_game(client, kind, metadata):
     await feed(client, kind, **metadata)
     assert latest(client)["period"] == 0
     assert type(latest(client)["period"]) is int

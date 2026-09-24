@@ -25,7 +25,7 @@ from src.strategy.opportunity_scorer import OpportunityScorer
 from src.strategy.lifecycle import ExchangeLifecycleSupervisor
 from src.storage import DatabaseLeaderLease, LeaseUnavailable, TransactionalLedger
 from src.replay import DeterministicEventRecorder, configuration_fingerprint, git_commit_sha
-from src.utils.logger import get_logger, set_log_context
+from src.utils.logger import get_logger, register_secrets, set_log_context
 from src.utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpenError
 from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager
 from src.utils.orderbook_guard import OrderbookGuard
@@ -39,10 +39,17 @@ class LatencyBot:
     
     def __init__(self):
         """Initialize bot components."""
+        register_secrets(
+            Config.KALSHI_API_KEY_ID,
+            Config.KALSHI_PRIVATE_KEY_PATH,
+            Config.PINNODDS_API_KEY,
+            Config.CONTROL_PLANE_TOKEN,
+            Config.LEDGER_DATABASE_URL,
+        )
         logger.info("Initializing Kalshi Latency Bot...")
         self.strategy_run_id = str(uuid.uuid4())
         set_log_context(strategy_run_id=self.strategy_run_id)
-        
+
         # Validate configuration
         errors = Config.validate()
         if errors:
@@ -50,7 +57,7 @@ class LatencyBot:
             for error in errors:
                 logger.error(f"  - {error}")
             sys.exit(1)
-        
+
         Config.print_config()
 
         self.ledger = TransactionalLedger(Config.LEDGER_DATABASE_URL)
@@ -146,9 +153,9 @@ class LatencyBot:
         )
         
         self.position_manager = PositionManager(
-            max_position_size=Config.MAX_POSITION_SIZE,
-            max_total_exposure=Config.MAX_TOTAL_EXPOSURE,
-            max_correlated_exposure=Config.MAX_CORRELATED_EXPOSURE,
+            max_position_size=Config.EFFECTIVE_MAX_POSITION_SIZE,
+            max_total_exposure=Config.EFFECTIVE_MAX_TOTAL_EXPOSURE,
+            max_correlated_exposure=Config.EFFECTIVE_MAX_CORRELATED_EXPOSURE,
         )
         
         # Initialize liquidity filter and fee calculator
@@ -181,7 +188,7 @@ class LatencyBot:
             submissions_enabled=Config.SUBMISSIONS_ENABLED,
             use_batch=False,  # Set to True to enable batch order execution
             ledger=self.ledger,
-            max_concurrent_orders=Config.MAX_OPEN_ORDER_COUNT,
+            max_concurrent_orders=Config.EFFECTIVE_MAX_OPEN_ORDER_COUNT,
             read_only=Config.INSTANCE_ROLE == "standby",
             simulate_fills=False if Config.OPERATING_MODE in {"shadow", "replay"} else None,
             submission_guard=(
@@ -205,7 +212,7 @@ class LatencyBot:
         self.kill_switch = KillSwitchManager(
             KillSwitchConfig(
                 enabled=Config.KILL_SWITCH_ENABLED,
-                max_daily_loss=Config.MAX_DAILY_LOSS,
+                max_daily_loss=Config.EFFECTIVE_MAX_DAILY_LOSS,
                 window_seconds=Config.KILL_SWITCH_WINDOW_SECONDS,
                 max_unmapped_events=Config.MAX_UNMAPPED_EVENTS,
                 max_api_errors=Config.MAX_API_ERRORS,
@@ -1604,7 +1611,7 @@ class LatencyBot:
             and row.get("ticker") not in managed
         ]
         daily_pnl = float(getattr(self.position_manager, "daily_pnl", 0.0) or 0.0)
-        daily_loss_utilization = max(0.0, -daily_pnl / abs(Config.MAX_DAILY_LOSS))
+        daily_loss_utilization = max(0.0, -daily_pnl / abs(Config.EFFECTIVE_MAX_DAILY_LOSS))
         pipeline_p95 = self._nearest_percentile(self._pipeline_latencies, 0.95)
         pipeline_p99 = self._nearest_percentile(self._pipeline_latencies, 0.99)
         ack_p95 = self._nearest_percentile(self.executor.order_ack_latencies_ms, 0.95)

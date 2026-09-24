@@ -2,6 +2,7 @@
 
 import logging
 import json
+import re
 import sys
 from contextvars import ContextVar
 from pathlib import Path
@@ -12,6 +13,35 @@ _log_context: ContextVar[dict] = ContextVar("log_context", default={})
 CORRELATION_FIELDS = (
     "strategy_run_id", "client_order_id", "order_id", "fill_id", "event_id", "market_ticker"
 )
+_SECRET_VALUES: set[str] = set()
+_REDACTION_PATTERNS = (
+    re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+"),
+    re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+"),
+    re.compile(r"(?i)(postgresql(?:\+asyncpg)?://[^:/\s]+:)[^@\s]+(@)"),
+    re.compile(r"-----BEGIN [^-]+ PRIVATE KEY-----.*?-----END [^-]+ PRIVATE KEY-----", re.S),
+)
+
+
+def register_secrets(*values: Optional[str]) -> None:
+    """Register runtime credentials and sensitive file paths for exact redaction."""
+    _SECRET_VALUES.update(str(value) for value in values if value)
+
+
+def redact_secrets(value: str) -> str:
+    """Remove registered values and common credential forms from log output."""
+    rendered = str(value)
+    for secret in sorted(_SECRET_VALUES, key=len, reverse=True):
+        rendered = rendered.replace(secret, "[REDACTED]")
+    for pattern in _REDACTION_PATTERNS:
+        rendered = pattern.sub(
+            lambda match: (
+                f"{match.group(1)}[REDACTED]{match.group(2)}"
+                if pattern.groups == 2 else f"{match.group(1)}[REDACTED]"
+                if pattern.groups == 1 else "[REDACTED PRIVATE KEY]"
+            ),
+            rendered,
+        )
+    return rendered
 
 
 def set_log_context(**fields) -> None:
@@ -29,7 +59,8 @@ class _CorrelationFormatter(logging.Formatter):
             key: getattr(record, key) for key in CORRELATION_FIELDS
             if getattr(record, key, None) is not None
         })
-        return f"{message} | {json.dumps(fields, default=str, sort_keys=True)}" if fields else message
+        rendered = f"{message} | {json.dumps(fields, default=str, sort_keys=True)}" if fields else message
+        return redact_secrets(rendered)
 
 
 class _ConsoleSafeFormatter(_CorrelationFormatter):

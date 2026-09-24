@@ -35,6 +35,9 @@ ENV/
 
 # Environment variables
 .env
+secrets/
+.deploy/
+migration-smoke.db
 
 # Logs
 logs/
@@ -55,6 +58,7 @@ Thumbs.db
 
 # Testing
 .pytest_cache/
+.pytest-tmp/
 .ledger-test-data/
 .coverage
 coverage.xml

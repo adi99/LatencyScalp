@@ -40,8 +40,12 @@ def isolate_project_dotenv(monkeypatch):
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: None)
     for key in (
         "KALSHI_BASE_URL",
-        "KALSHI_PRIVATE_KEY_PATH",
-        "KALSHI_API_KEY_ID",
+        "KALSHI_PROD_PRIVATE_KEY",
+        "KALSHI_PROD_API_KEY_ID",
+        "KALSHI_PROD_READ_ONLY_PRIVATE_KEY",
+        "KALSHI_PROD_READ_ONLY_API_KEY_ID",
+        "INSTANCE_ROLE",
+        "KALSHI_KEY_ACCESS",
         "PINNODDS_API_KEY",
         "PINNODDS_SSE_URL",
     ):
@@ -62,8 +66,8 @@ def test_demo_rest_host_derives_demo_websocket_host():
 
 
 def test_pinnodds_sse_url_defaults_when_unset(monkeypatch):
-    monkeypatch.setenv("KALSHI_API_KEY_ID", "test-key")
-    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "tests/test_kalshi_urls.py")
+    monkeypatch.setenv("KALSHI_PROD_API_KEY_ID", "test-key")
+    monkeypatch.setenv("KALSHI_PROD_PRIVATE_KEY", "tests/test_kalshi_urls.py")
     monkeypatch.setenv("PINNODDS_API_KEY", "test-pinnodds")
     monkeypatch.delenv("PINNODDS_SSE_URL", raising=False)
 
@@ -74,8 +78,8 @@ def test_pinnodds_sse_url_defaults_when_unset(monkeypatch):
 
 
 def test_pinnodds_api_key_is_required(monkeypatch):
-    monkeypatch.setenv("KALSHI_API_KEY_ID", "test-key")
-    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "tests/test_kalshi_urls.py")
+    monkeypatch.setenv("KALSHI_PROD_API_KEY_ID", "test-key")
+    monkeypatch.setenv("KALSHI_PROD_PRIVATE_KEY", "tests/test_kalshi_urls.py")
     monkeypatch.delenv("PINNODDS_API_KEY", raising=False)
 
     module = importlib.reload(config_module)
@@ -84,8 +88,8 @@ def test_pinnodds_api_key_is_required(monkeypatch):
 
 
 def test_example_credentials_are_rejected_before_network_calls(monkeypatch):
-    monkeypatch.setenv("KALSHI_API_KEY_ID", "your-key-id-here")
-    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "tests/test_kalshi_urls.py")
+    monkeypatch.setenv("KALSHI_PROD_API_KEY_ID", "your-key-id-here")
+    monkeypatch.setenv("KALSHI_PROD_PRIVATE_KEY", "tests/test_kalshi_urls.py")
     monkeypatch.setenv("PINNODDS_API_KEY", "your-pinnodds-key-here")
 
     module = importlib.reload(config_module)
@@ -104,23 +108,32 @@ def test_allow_medium_confidence_trades_defaults_false(monkeypatch):
 
 
 def test_kalshi_private_key_path_is_project_root_relative(monkeypatch):
-    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "tests/fixtures/kalshi-test-private-key.pem")
+    monkeypatch.setenv("KALSHI_PROD_PRIVATE_KEY", "tests/test_kalshi_urls.py")
 
     module = importlib.reload(config_module)
 
     assert module.Config.KALSHI_PRIVATE_KEY_PATH == str(
-        module.PROJECT_ROOT / "tests/fixtures/kalshi-test-private-key.pem"
+        module.PROJECT_ROOT / "tests/test_kalshi_urls.py"
     )
 
 
 def test_kalshi_private_key_path_rejects_directories(monkeypatch):
-    monkeypatch.setenv("KALSHI_API_KEY_ID", "test-key")
+    monkeypatch.setenv("KALSHI_PROD_API_KEY_ID", "test-key")
     monkeypatch.setenv("PINNODDS_API_KEY", "test-pinnodds")
-    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "tests")
+    monkeypatch.setenv("KALSHI_PROD_PRIVATE_KEY", "tests")
 
     module = importlib.reload(config_module)
 
     assert any(
-        "KALSHI_PRIVATE_KEY_PATH must point to a file" in error
+        "private key reference must point to a file" in error
         for error in module.Config.validate()
     )
+
+
+def test_standby_selects_read_only_production_credentials(monkeypatch):
+    monkeypatch.setenv("INSTANCE_ROLE", "standby")
+    monkeypatch.setenv("KALSHI_PROD_READ_ONLY_API_KEY_ID", "monitor-key")
+    monkeypatch.setenv("KALSHI_PROD_READ_ONLY_PRIVATE_KEY", "tests/test_kalshi_urls.py")
+    module = importlib.reload(config_module)
+    assert module.Config.KALSHI_API_KEY_ID == "monitor-key"
+    assert module.Config.KALSHI_KEY_ACCESS == "read_only"

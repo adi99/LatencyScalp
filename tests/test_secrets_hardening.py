@@ -34,7 +34,13 @@ def test_file_provider_reads_values_but_returns_private_key_reference(tmp_path: 
 
 def test_keyring_provider_success_empty_and_failure(tmp_path: Path):
     values = {"TOKEN": "stored", "KEY": str(tmp_path / "key")}
-    Path(values["KEY"]).write_text("private", encoding="utf-8")
+    key_path = Path(values["KEY"])
+    key_path.write_text("private", encoding="utf-8")
+    # SecretResolver intentionally rejects group/world-readable private-key
+    # files on POSIX.  Windows does not expose equivalent mode semantics, so
+    # only tighten the fixture where the production validation applies.
+    if os.name != "nt":
+        key_path.chmod(0o600)
     resolver = SecretResolver("keyring", keyring_getter=lambda service, name: values.get(name))
     assert resolver.value("TOKEN") == "stored"
     assert resolver.value("MISSING", "default") == "default"

@@ -23,6 +23,7 @@ from src.strategy.executor import TradeExecutor
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.opportunity_scorer import OpportunityScorer
 from src.strategy.lifecycle import ExchangeLifecycleSupervisor
+from src.strategy.portfolio_risk import PortfolioRiskEngine, PortfolioRiskLimits
 from src.storage import DatabaseLeaderLease, LeaseUnavailable, TransactionalLedger
 from src.replay import DeterministicEventRecorder, configuration_fingerprint, git_commit_sha
 from src.utils.logger import get_logger, register_secrets, set_log_context
@@ -152,10 +153,38 @@ class LatencyBot:
             on_half_open=self._on_circuit_half_open
         )
         
+        allocation = Config.DEPLOYMENT_ALLOCATION_MULTIPLIER
+        self.portfolio_risk = PortfolioRiskEngine(
+            PortfolioRiskLimits(
+                max_event_exposure=Config.MAX_EVENT_EXPOSURE * allocation,
+                max_sport_exposure=Config.MAX_SPORT_EXPOSURE * allocation,
+                max_league_exposure=Config.MAX_LEAGUE_EXPOSURE * allocation,
+                max_start_bucket_exposure=Config.MAX_START_BUCKET_EXPOSURE * allocation,
+                max_correlated_exposure=Config.EFFECTIVE_MAX_CORRELATED_EXPOSURE,
+                max_liquidity_adjusted_loss=Config.MAX_LIQUIDITY_ADJUSTED_LOSS * allocation,
+                max_settlement_exposure=Config.MAX_SETTLEMENT_EXPOSURE * allocation,
+                max_unresolved_exposure=Config.MAX_UNRESOLVED_EXPOSURE * allocation,
+                max_turnover=Config.EFFECTIVE_MAX_TURNOVER_DOLLARS,
+                max_fee_budget=Config.MAX_FEE_BUDGET_DOLLARS * allocation,
+                turnover_window_seconds=Config.TURNOVER_WINDOW_SECONDS,
+                volatility_target=Config.VOLATILITY_TARGET,
+                minimum_size_multiplier=Config.MIN_POSITION_SIZE_MULTIPLIER,
+                max_drawdown=Config.MAX_PORTFOLIO_DRAWDOWN * allocation,
+                drawdown_floor_multiplier=Config.DRAWDOWN_FLOOR_MULTIPLIER,
+                consecutive_loss_limit=Config.CONSECUTIVE_LOSS_LIMIT,
+                cooldown_seconds=Config.CONSECUTIVE_LOSS_COOLDOWN_SECONDS,
+                default_strategy_budget=Config.DEFAULT_STRATEGY_CAPITAL_BUDGET * allocation,
+            ),
+            strategy_budgets={
+                name: budget * allocation
+                for name, budget in Config.STRATEGY_CAPITAL_BUDGETS.items()
+            },
+        )
         self.position_manager = PositionManager(
             max_position_size=Config.EFFECTIVE_MAX_POSITION_SIZE,
             max_total_exposure=Config.EFFECTIVE_MAX_TOTAL_EXPOSURE,
             max_correlated_exposure=Config.EFFECTIVE_MAX_CORRELATED_EXPOSURE,
+            portfolio_risk=self.portfolio_risk,
         )
         
         # Initialize liquidity filter and fee calculator
@@ -234,6 +263,7 @@ class LatencyBot:
             poll_interval_seconds=Config.EXCHANGE_LIFECYCLE_POLL_SECONDS,
             auth_failure_threshold=Config.MAX_API_ERRORS,
             trading_enabled=(Config.INSTANCE_ROLE == "writer"),
+            position_manager=self.position_manager,
         )
         
         # Initialize opportunity scorer for trade prioritization
@@ -1590,6 +1620,7 @@ class LatencyBot:
         positions = await self.position_manager.get_all_positions()
         pending = await self.position_manager.get_pending_orders()
         risk = await self.executor.risk_snapshot()
+        portfolio_risk = await self.position_manager.get_portfolio_risk_snapshot()
         execution_quality = self.executor.get_execution_quality_summary()
         reconciliation = self.executor.last_reconciliation or {}
         feed_last = getattr(self.pinnodds_feed, "last_odds_message_at", None)
@@ -1644,6 +1675,23 @@ class LatencyBot:
             bool(execution_quality.get("suspended")),
             "execution_quality_suspended",
             execution_quality.get("suspension_reason"),
+        )
+        alert(
+            portfolio_risk.get("cooldown_remaining_seconds", 0) > 0,
+            "portfolio_loss_cooldown",
+            portfolio_risk.get("cooldown_remaining_seconds"),
+        )
+        alert(
+            portfolio_risk.get("unresolved_exposure", 0)
+            >= Config.MAX_UNRESOLVED_EXPOSURE * Config.DEPLOYMENT_ALLOCATION_MULTIPLIER * 0.8,
+            "unresolved_exposure_utilization",
+            portfolio_risk.get("unresolved_exposure"),
+        )
+        alert(
+            portfolio_risk.get("settlement_exposure", 0)
+            >= Config.MAX_SETTLEMENT_EXPOSURE * Config.DEPLOYMENT_ALLOCATION_MULTIPLIER * 0.8,
+            "settlement_exposure_utilization",
+            portfolio_risk.get("settlement_exposure"),
         )
         alert(disk_free < Config.MIN_DISK_FREE_BYTES, "disk_space_exhaustion", disk_free)
         alert(self.executor.trading_mode() == "exit_only" and bool(positions or pending), "unresolved_shutdown_exposure", {"positions": len(positions), "orders": len(pending)})
@@ -1706,6 +1754,16 @@ class LatencyBot:
             "latency_scalp_queue_fill_probability": execution_quality[
                 "queue_fill_probability"
             ]["probability"],
+            "latency_scalp_portfolio_gross_exposure": portfolio_risk.get("gross", 0),
+            "latency_scalp_portfolio_netted_loss": portfolio_risk.get("netted_loss", 0),
+            "latency_scalp_liquidity_adjusted_loss": portfolio_risk.get(
+                "liquidity_adjusted_loss", 0
+            ),
+            "latency_scalp_unresolved_exposure": portfolio_risk.get("unresolved_exposure", 0),
+            "latency_scalp_settlement_exposure": portfolio_risk.get("settlement_exposure", 0),
+            "latency_scalp_portfolio_drawdown": portfolio_risk.get("drawdown", 0),
+            "latency_scalp_portfolio_turnover": portfolio_risk.get("turnover", 0),
+            "latency_scalp_portfolio_fee_spend": portfolio_risk.get("fee_spend", 0),
         }
         return {
             "strategy_run_id": self.strategy_run_id,
@@ -1724,6 +1782,7 @@ class LatencyBot:
             "positions": positions,
             "orders": pending,
             "risk": risk,
+            "portfolio_risk": portfolio_risk,
             "execution_quality": execution_quality,
             "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "books_synchronized": books_synchronized},
             "reconciliation": reconciliation,

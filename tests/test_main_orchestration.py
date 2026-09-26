@@ -68,6 +68,12 @@ def _bot():
         calculate_position_size=AsyncMock(return_value=2),
         get_all_positions=AsyncMock(return_value=[]),
         get_pending_orders=AsyncMock(return_value=[]),
+        get_portfolio_risk_snapshot=AsyncMock(return_value={
+            "gross": 0, "netted_loss": 0, "liquidity_adjusted_loss": 0,
+            "unresolved_exposure": 0, "settlement_exposure": 0,
+            "drawdown": 0, "turnover": 0, "fee_spend": 0,
+            "cooldown_remaining_seconds": 0,
+        }),
         get_statistics=AsyncMock(return_value={}), daily_pnl=0,
     )
     bot.executor = SimpleNamespace(

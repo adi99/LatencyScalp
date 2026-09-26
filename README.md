@@ -437,6 +437,11 @@ Before starting it, create `.env` and place the private key at the path expected
 
 Run `python config.py` and address every reported error. Demo and production credentials use separate `KALSHI_DEMO_*` and `KALSHI_PROD_*` names. Production must use a container secret mount or the OS credential store; see [DEPLOYMENT.md](DEPLOYMENT.md) for rotation, immutable builds, staged promotion, and automatic rollback.
 
+Portfolio admissions enforce cross-event concentration, strategy budgets, volatility
+and drawdown sizing, loss cooldowns, fee/turnover budgets, and settlement risk. See
+[PORTFOLIO_RISK.md](PORTFOLIO_RISK.md) for the sizing order, netting rules, metadata
+contract, durable state, and operational metrics.
+
 ### No events are matched
 
 Not every Pinnodds event has a corresponding Kalshi market. If the unmapped rate is unexpectedly high, inspect the logs, confirm the configured sports, and review aliases in `src/matching/team_aliases.py`.

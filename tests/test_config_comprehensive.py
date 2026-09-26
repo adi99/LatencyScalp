@@ -23,6 +23,9 @@ def test_configuration_helpers_cover_every_path(tmp_path: Path):
     assert config._resolve_ledger_url("sqlite+aiosqlite:///state.db").startswith(
         "sqlite+aiosqlite:///"
     )
+    assert config._parse_strategy_budgets('{"alpha": 12.5}') == {"alpha": 12.5}
+    assert config._parse_strategy_budgets("[]") == {}
+    assert config._parse_strategy_budgets("not-json") == {}
 
 
 def test_secret_helpers_fail_closed(monkeypatch):
@@ -89,6 +92,22 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         MAX_CONTRACTS_PER_MINUTE=0,
         MAX_TURNOVER_DOLLARS=0,
         TURNOVER_WINDOW_SECONDS=0,
+        MAX_EVENT_EXPOSURE=0,
+        MAX_SPORT_EXPOSURE=0,
+        MAX_LEAGUE_EXPOSURE=0,
+        MAX_START_BUCKET_EXPOSURE=0,
+        MAX_LIQUIDITY_ADJUSTED_LOSS=0,
+        MAX_SETTLEMENT_EXPOSURE=0,
+        MAX_UNRESOLVED_EXPOSURE=0,
+        MAX_FEE_BUDGET_DOLLARS=0,
+        VOLATILITY_TARGET=0,
+        MIN_POSITION_SIZE_MULTIPLIER=2,
+        MAX_PORTFOLIO_DRAWDOWN=0,
+        DRAWDOWN_FLOOR_MULTIPLIER=2,
+        CONSECUTIVE_LOSS_LIMIT=0,
+        CONSECUTIVE_LOSS_COOLDOWN_SECONDS=0,
+        DEFAULT_STRATEGY_CAPITAL_BUDGET=0,
+        STRATEGY_CAPITAL_BUDGETS={},
         CONTROL_PLANE_ENABLED=False,
         LEDGER_DATABASE_URL="invalid://ledger",
         WRITER_LEASE_TTL_SECONDS=0,
@@ -142,6 +161,11 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
     assert any("Python 3.13" in error for error in errors)
     assert any("must point to a file" in error for error in errors)
     assert any("SPORTS_TO_MONITOR" in error for error in errors)
+
+
+def test_validate_rejects_nonpositive_per_strategy_budget():
+    invalid = _variant(STRATEGY_CAPITAL_BUDGETS={"broken": 0})
+    assert any("STRATEGY_CAPITAL_BUDGETS_JSON" in error for error in invalid.validate())
 
 
 def test_validate_conditional_credentials_and_modes(monkeypatch, tmp_path: Path):

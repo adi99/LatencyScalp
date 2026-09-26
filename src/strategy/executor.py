@@ -1404,6 +1404,16 @@ class TradeExecutor:
         if action == "buy" and sizing_edge is None:
             raise ValueError("sizing_edge is required for buy orders")
 
+        # Portfolio admission uses the same immutable context that is persisted
+        # with the order and later copied onto fills/positions. Estimated entry
+        # fees are included before reservation so the fee budget fails closed.
+        risk_context = dict(execution_context or {})
+        if action == "buy":
+            risk_context.setdefault(
+                "estimated_fee_dollars",
+                self._calculate_estimated_fill_fee(price, size, False),
+            )
+
         if getattr(self, "read_only", False):
             logger.info("Read-only standby observed order candidate %s; submission denied", client_order_id)
             return None
@@ -1494,6 +1504,7 @@ class TradeExecutor:
             max_pending_orders=self.max_concurrent_orders,
             max_pending_notional=float(self.hard_risk.limits.max_open_order_notional)
             if hasattr(self, "hard_risk") else None,
+            risk_context=risk_context,
         )
         # Admission may have been suspended while waiting on the risk lock.
         if getattr(self, '_stopped', False) or (
@@ -1549,7 +1560,7 @@ class TradeExecutor:
                     'kalshi_price': kalshi_price,
                     'exit_monitor': exit_monitor,
                     'close_reason': close_reason,
-                    'execution_context': dict(execution_context or {}),
+                    'execution_context': risk_context,
                     'filled_size': 0,
                     'fees_paid': 0.0
                 }
@@ -1584,7 +1595,7 @@ class TradeExecutor:
             'client_order_id': client_order_id,
             'exit_monitor': exit_monitor,
             'close_reason': close_reason,
-            'execution_context': dict(execution_context or {}),
+            'execution_context': risk_context,
         }
         
         # Put order in queue (non-blocking for WebSocket handler)
@@ -2541,7 +2552,8 @@ class TradeExecutor:
                         if metadata.get('pinnacle_price', 0.0) > 0
                         else None
                     ),
-                    client_order_id=metadata.get('client_order_id')
+                    client_order_id=metadata.get('client_order_id'),
+                    risk_context=metadata.get('execution_context'),
                 )
                 state['position_applied'] = True
             if not state.get('reservation_released'):

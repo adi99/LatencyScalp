@@ -1,5 +1,6 @@
 """Configuration management for Kalshi latency bot."""
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -60,6 +61,17 @@ def _looks_like_placeholder(value: Optional[str]) -> bool:
         "example-",
         "example_",
     ))
+
+
+def _parse_strategy_budgets(value: str) -> dict[str, float]:
+    """Parse per-strategy dollar budgets without making import-time config fatal."""
+    try:
+        parsed = json.loads(value or "{}")
+        if not isinstance(parsed, dict):
+            return {}
+        return {str(name): float(budget) for name, budget in parsed.items()}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
 
 
 def _resolve_ledger_url(url: str) -> str:
@@ -207,6 +219,31 @@ class Config:
     MAX_CONTRACTS_PER_MINUTE = int(os.getenv("MAX_CONTRACTS_PER_MINUTE", "250"))
     MAX_TURNOVER_DOLLARS = float(os.getenv("MAX_TURNOVER_DOLLARS", "5000"))
     TURNOVER_WINDOW_SECONDS = float(os.getenv("TURNOVER_WINDOW_SECONDS", "86400"))
+
+    # Portfolio-wide limits complement the per-market and exchange-native gates.
+    MAX_EVENT_EXPOSURE = float(os.getenv("MAX_EVENT_EXPOSURE", "300"))
+    MAX_SPORT_EXPOSURE = float(os.getenv("MAX_SPORT_EXPOSURE", "800"))
+    MAX_LEAGUE_EXPOSURE = float(os.getenv("MAX_LEAGUE_EXPOSURE", "600"))
+    MAX_START_BUCKET_EXPOSURE = float(os.getenv("MAX_START_BUCKET_EXPOSURE", "750"))
+    MAX_LIQUIDITY_ADJUSTED_LOSS = float(os.getenv("MAX_LIQUIDITY_ADJUSTED_LOSS", "1500"))
+    MAX_SETTLEMENT_EXPOSURE = float(os.getenv("MAX_SETTLEMENT_EXPOSURE", "300"))
+    MAX_UNRESOLVED_EXPOSURE = float(os.getenv("MAX_UNRESOLVED_EXPOSURE", "200"))
+    MAX_FEE_BUDGET_DOLLARS = float(os.getenv("MAX_FEE_BUDGET_DOLLARS", "100"))
+    VOLATILITY_TARGET = float(os.getenv("VOLATILITY_TARGET", "0.20"))
+    MIN_POSITION_SIZE_MULTIPLIER = float(os.getenv("MIN_POSITION_SIZE_MULTIPLIER", "0.10"))
+    MAX_PORTFOLIO_DRAWDOWN = float(os.getenv("MAX_PORTFOLIO_DRAWDOWN", "500"))
+    DRAWDOWN_FLOOR_MULTIPLIER = float(os.getenv("DRAWDOWN_FLOOR_MULTIPLIER", "0.25"))
+    CONSECUTIVE_LOSS_LIMIT = int(os.getenv("CONSECUTIVE_LOSS_LIMIT", "3"))
+    CONSECUTIVE_LOSS_COOLDOWN_SECONDS = float(
+        os.getenv("CONSECUTIVE_LOSS_COOLDOWN_SECONDS", "300")
+    )
+    DEFAULT_STRATEGY_CAPITAL_BUDGET = float(
+        os.getenv("DEFAULT_STRATEGY_CAPITAL_BUDGET", "500")
+    )
+    STRATEGY_CAPITAL_BUDGETS_JSON = os.getenv(
+        "STRATEGY_CAPITAL_BUDGETS_JSON", '{"latency_scalp": 500}'
+    )
+    STRATEGY_CAPITAL_BUDGETS = _parse_strategy_budgets(STRATEGY_CAPITAL_BUDGETS_JSON)
 
     # Kill Switches
     KILL_SWITCH_ENABLED = os.getenv("KILL_SWITCH_ENABLED", "true").lower() == "true"
@@ -536,6 +573,26 @@ class Config:
             errors.append("MAX_CONTRACTS_PER_MINUTE must be positive")
         if cls.MAX_TURNOVER_DOLLARS <= 0 or cls.TURNOVER_WINDOW_SECONDS <= 0:
             errors.append("Turnover limit and window must be positive")
+        portfolio_positive = (
+            "MAX_EVENT_EXPOSURE", "MAX_SPORT_EXPOSURE", "MAX_LEAGUE_EXPOSURE",
+            "MAX_START_BUCKET_EXPOSURE", "MAX_LIQUIDITY_ADJUSTED_LOSS",
+            "MAX_SETTLEMENT_EXPOSURE", "MAX_UNRESOLVED_EXPOSURE",
+            "MAX_FEE_BUDGET_DOLLARS", "VOLATILITY_TARGET",
+            "MAX_PORTFOLIO_DRAWDOWN", "CONSECUTIVE_LOSS_COOLDOWN_SECONDS",
+            "DEFAULT_STRATEGY_CAPITAL_BUDGET",
+        )
+        if any(getattr(cls, name) <= 0 for name in portfolio_positive):
+            errors.append("Portfolio exposure, loss, fee, volatility, and budget limits must be positive")
+        if not 0 < cls.MIN_POSITION_SIZE_MULTIPLIER <= 1:
+            errors.append("MIN_POSITION_SIZE_MULTIPLIER must be greater than 0 and at most 1")
+        if not 0 < cls.DRAWDOWN_FLOOR_MULTIPLIER <= 1:
+            errors.append("DRAWDOWN_FLOOR_MULTIPLIER must be greater than 0 and at most 1")
+        if cls.CONSECUTIVE_LOSS_LIMIT <= 0:
+            errors.append("CONSECUTIVE_LOSS_LIMIT must be positive")
+        if not cls.STRATEGY_CAPITAL_BUDGETS or any(
+            budget <= 0 for budget in cls.STRATEGY_CAPITAL_BUDGETS.values()
+        ):
+            errors.append("STRATEGY_CAPITAL_BUDGETS_JSON must be a non-empty object of positive budgets")
         if cls.CONTROL_PLANE_ENABLED and not cls.CONTROL_PLANE_TOKEN:
             errors.append("CONTROL_PLANE_TOKEN is required when CONTROL_PLANE_ENABLED=true")
         elif cls.CONTROL_PLANE_ENABLED and cls.CONTROL_PLANE_TOKEN and _looks_like_placeholder(cls.CONTROL_PLANE_TOKEN):

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -198,3 +199,28 @@ async def test_ready_standby_does_not_enable_entries():
     assert supervisor.machine.state == ExchangeLifecycleState.READY
     executor.resume_entries.assert_not_called()
     await supervisor.stop()
+
+
+@pytest.mark.asyncio
+async def test_market_lifecycle_updates_portfolio_settlement_flags():
+    supervisor, client, executor = _supervisor()
+    position_manager = SimpleNamespace(mark_market_risk_state=AsyncMock())
+    supervisor = ExchangeLifecycleSupervisor(
+        client, executor, position_manager=position_manager
+    )
+    supervisor.on_market_update({
+        "type": "market_lifecycle_v2",
+        "msg": {"ticker": "GAME", "event_type": "closed"},
+    })
+    await asyncio.sleep(0)
+    position_manager.mark_market_risk_state.assert_awaited_with(
+        "GAME", settlement_pending=True, unresolved=False
+    )
+
+    supervisor.on_market_update({
+        "msg": {"ticker": "GAME", "event_type": "inactive"},
+    })
+    await asyncio.sleep(0)
+    position_manager.mark_market_risk_state.assert_awaited_with(
+        "GAME", unresolved=True
+    )

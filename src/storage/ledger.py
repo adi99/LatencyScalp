@@ -97,6 +97,7 @@ daily_accounting = Table(
     Column("net_realized_pnl", Numeric(28, 12), nullable=False),
     Column("fees", Numeric(28, 12), nullable=False),
     Column("trade_count", Integer, nullable=False),
+    Column("portfolio_state", JSON),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
 trade_records = Table(
@@ -234,6 +235,17 @@ class TransactionalLedger:
                 await connection.execute(text(
                     "ALTER TABLE strategy_decisions ADD COLUMN fencing_token BIGINT"
                 ))
+            accounting_columns = await connection.run_sync(
+                lambda sync_connection: {
+                    column["name"] for column in sa_inspect(sync_connection).get_columns(
+                        "daily_accounting"
+                    )
+                }
+            )
+            if "portfolio_state" not in accounting_columns:
+                await connection.execute(text(
+                    "ALTER TABLE daily_accounting ADD COLUMN portfolio_state JSON"
+                ))
 
     def configure_fencing(self, lease_key: str, owner_id: str, fencing_token: int) -> None:
         self.fencing_lease_key = lease_key
@@ -328,7 +340,11 @@ class TransactionalLedger:
                 "daily_pnl": str(accounting_row["net_realized_pnl"]),
                 "fees": str(accounting_row["fees"]),
                 "daily_trades": accounting_row["trade_count"],
+                "portfolio_state": accounting_row["portfolio_state"],
             } if accounting_row else None),
+            "portfolio_risk": (
+                accounting_row["portfolio_state"] if accounting_row else None
+            ),
             "processed_fill_ids": set(fill_rows.scalars()),
         }
 
@@ -381,7 +397,9 @@ class TransactionalLedger:
             await connection.execute(insert(daily_accounting).values(
                 accounting_day=day, net_realized_pnl=Decimal(str(daily["daily_pnl"])),
                 fees=Decimal(str(daily.get("fees", 0))),
-                trade_count=int(daily["daily_trades"]), updated_at=now,
+                trade_count=int(daily["daily_trades"]),
+                portfolio_state=json_safe(runtime_state.get("portfolio_risk")),
+                updated_at=now,
             ))
 
     async def record_decision(
@@ -540,7 +558,9 @@ class TransactionalLedger:
                 accounting_day=day,
                 net_realized_pnl=Decimal(str(runtime_state["daily"]["daily_pnl"])),
                 fees=Decimal(str(runtime_state["daily"].get("fees", 0))),
-                trade_count=int(runtime_state["daily"]["daily_trades"]), updated_at=now,
+                trade_count=int(runtime_state["daily"]["daily_trades"]),
+                portfolio_state=json_safe(runtime_state.get("portfolio_risk")),
+                updated_at=now,
             ))
             self._trip("accounting", failure_injector)
             await connection.execute(insert(trade_records).values(

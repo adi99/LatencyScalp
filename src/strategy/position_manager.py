@@ -26,6 +26,7 @@ class PositionManager:
         max_position_size: int,
         max_total_exposure: float,
         max_correlated_exposure: float,
+        portfolio_risk=None,
     ):
         """
         Initialize position manager.
@@ -38,6 +39,8 @@ class PositionManager:
         self.max_position_size = max_position_size
         self.max_total_exposure = max_total_exposure
         self.max_correlated_exposure = max_correlated_exposure
+        self.portfolio_risk = portfolio_risk
+        self.last_portfolio_rejection_reason: Optional[str] = None
         self._daily_pnl_day = self._utc_day()
         
         # Track positions
@@ -267,7 +270,8 @@ class PositionManager:
         edge: float,
         max_pending_orders: Optional[int] = None,
         max_pending_notional: Optional[float] = None,
-        kelly_fraction: float = 0.25
+        kelly_fraction: float = 0.25,
+        risk_context: Optional[Dict[str, Any]] = None,
     ) -> int:
         """
         Reserve risk for an order before it leaves the queue.
@@ -298,12 +302,33 @@ class PositionManager:
                     )
                     return 0
 
+                portfolio_size = size
+                self.last_portfolio_rejection_reason = None
+                if self.portfolio_risk is not None:
+                    decision = self.portfolio_risk.assess_entry(
+                        positions=self.positions.values(),
+                        pending_orders=self.pending_orders.values(),
+                        proposal={
+                            'ticker': ticker, 'side': side, 'action': action,
+                            'size': size, 'price': price,
+                            'risk_context': dict(risk_context or {}),
+                        },
+                    )
+                    portfolio_size = decision.approved_size
+                    self.last_portfolio_rejection_reason = decision.reason
+                    if portfolio_size <= 0:
+                        logger.warning(
+                            "Portfolio risk rejected %s: %s",
+                            ticker, decision.reason,
+                        )
+                        return 0
+
                 approved_size = self._calculate_position_size_unlocked(
                     ticker=ticker,
                     edge=edge,
                     price=price,
                     kelly_fraction=kelly_fraction,
-                    requested_size=size
+                    requested_size=portfolio_size,
                 )
                 exposure = self._exposure(approved_size, price)
                 pending_notional = sum(
@@ -355,6 +380,7 @@ class PositionManager:
                 'edge': edge,
                 'exposure': exposure,
                 'correlation_key': self._correlation_key(ticker),
+                'risk_context': dict(risk_context or {}),
                 'created_at': datetime.now()
             }
 
@@ -400,7 +426,8 @@ class PositionManager:
         price: float,
         edge: float,
         pinnacle_target_price: Optional[int] = None,
-        client_order_id: Optional[str] = None
+        client_order_id: Optional[str] = None,
+        risk_context: Optional[Dict[str, Any]] = None,
     ):
         """
         Add or update a position (ATOMIC operation).
@@ -428,7 +455,8 @@ class PositionManager:
                     'entry_time': datetime.now(),
                     'realized_pnl': 0.0,
                     'pinnacle_target_price': pinnacle_target_price,
-                    'client_order_id': client_order_id
+                    'client_order_id': client_order_id,
+                    'risk_context': dict(risk_context or {}),
                 }
             else:
                 # Update existing position (ATOMIC)
@@ -445,6 +473,8 @@ class PositionManager:
                 # Update target price if provided
                 if pinnacle_target_price is not None:
                     pos['pinnacle_target_price'] = pinnacle_target_price
+                if risk_context:
+                    pos['risk_context'] = dict(risk_context)
             
             logger.info(f"Position updated: {ticker} {side} {size}@{price}")
     
@@ -510,6 +540,8 @@ class PositionManager:
             
             self._rollover_daily_pnl_if_needed()
             self._daily_pnl += pnl
+            if self.portfolio_risk is not None:
+                self.portfolio_risk.record_realized_pnl(float(pnl))
 
             # Update position (ATOMIC)
             pos['size'] -= close_size
@@ -545,6 +577,8 @@ class PositionManager:
             self._rollover_daily_pnl_if_needed()
             self._daily_pnl -= Decimal(str(fees))
             self._daily_fees += Decimal(str(fees))
+            if self.portfolio_risk is not None and fees > 0:
+                self.portfolio_risk.record_fill(0.0, fees)
             logger.debug(f"Deducted ${fees:.2f} fees from daily P&L, new daily P&L: ${self.daily_pnl:.2f}")
     
     async def get_total_exposure(self, include_pending: bool = True) -> float:
@@ -631,6 +665,10 @@ class PositionManager:
                     'daily_trades': self.daily_trades,
                 },
                 'trades': encode(list(self.trades)),
+                'portfolio_risk': (
+                    encode(self.portfolio_risk.export_state())
+                    if self.portfolio_risk is not None else None
+                ),
             }
 
     async def restore_durable_state(self, state: Dict[str, Any]) -> None:
@@ -644,6 +682,8 @@ class PositionManager:
                 self._daily_pnl = Decimal(str(daily.get('daily_pnl', 0)))
                 self._daily_fees = Decimal(str(daily.get('fees', 0)))
                 self.daily_trades = int(daily.get('daily_trades', 0))
+            if self.portfolio_risk is not None:
+                self.portfolio_risk.restore_state(state.get('portfolio_risk'))
             self.trades = list(state.get('trades', self.trades))
 
     async def replace_positions(self, positions: List[Dict[str, Any]]) -> None:
@@ -691,7 +731,8 @@ class PositionManager:
                     'entry_time': entry_time or datetime.now(),
                     'realized_pnl': float(realized_pnl),
                     'pinnacle_target_price': position.get('pinnacle_target_price'),
-                    'client_order_id': position.get('client_order_id')
+                    'client_order_id': position.get('client_order_id'),
+                    'risk_context': dict(position.get('risk_context') or {}),
                 }
 
             self.positions = replacements
@@ -743,6 +784,9 @@ class PositionManager:
                         else 0.0
                     ),
                     'correlation_key': self._correlation_key(ticker),
+                    'risk_context': dict(
+                        order.get('risk_context') or order.get('execution_context') or {}
+                    ),
                     'created_at': created_at or datetime.now(),
                     'reconciled_from_exchange': True,
                 }
@@ -773,6 +817,43 @@ class PositionManager:
             
             self.trades.append(trade)
             self.daily_trades += 1
+            if self.portfolio_risk is not None:
+                self.portfolio_risk.record_fill(self._exposure(size, price))
+
+    async def get_portfolio_risk_snapshot(self) -> Dict[str, Any]:
+        """Return an atomic multidimensional portfolio-risk snapshot."""
+        async with self._global_lock:
+            if self.portfolio_risk is None:
+                return {}
+            return self.portfolio_risk.snapshot(
+                self.positions.values(), self.pending_orders.values()
+            )
+
+    async def mark_market_risk_state(
+        self,
+        ticker: str,
+        *,
+        settlement_pending: Optional[bool] = None,
+        unresolved: Optional[bool] = None,
+    ) -> None:
+        """Update lifecycle risk flags on every held or reserved side of a market.
+
+        Exchange lifecycle/reconciliation code can call this when a market closes,
+        enters settlement, or remains unresolved. The next durable-state sync writes
+        the flags with positions and reservations.
+        """
+        updates = {
+            name: value
+            for name, value in {
+                "settlement_pending": settlement_pending,
+                "unresolved": unresolved,
+            }.items()
+            if value is not None
+        }
+        async with self._global_lock:
+            for item in (*self.positions.values(), *self.pending_orders.values()):
+                if item.get("ticker") == ticker:
+                    item.setdefault("risk_context", {}).update(updates)
     
     async def get_statistics(self) -> Dict:
         """Get trading statistics (thread-safe)."""

@@ -306,6 +306,7 @@ class ExchangeLifecycleSupervisor:
         poll_interval_seconds: float = 15.0,
         auth_failure_threshold: int = 3,
         trading_enabled: bool = True,
+        position_manager: Any = None,
     ) -> None:
         self.client = client
         self.executor = executor
@@ -313,6 +314,7 @@ class ExchangeLifecycleSupervisor:
         self.poll_interval_seconds = poll_interval_seconds
         self.auth_failure_threshold = auth_failure_threshold
         self.trading_enabled = trading_enabled
+        self.position_manager = position_manager
         self.task: Optional[asyncio.Task] = None
         self._startup_reconciled = False
         if hasattr(client, "on_api_error"):
@@ -410,6 +412,27 @@ class ExchangeLifecycleSupervisor:
             self.executor.block_new_entries(self.machine.reason)
 
     def on_market_update(self, event: Dict[str, Any]) -> None:
+        envelope = self.machine._dict(event)
+        message = self.machine._dict(envelope.get("msg")) or envelope
+        ticker = str(message.get("market_ticker") or message.get("ticker") or "")
+        event_type = str(message.get("event_type") or message.get("type") or "").lower()
+        if self.position_manager is not None and ticker:
+            flags = None
+            if event_type in {"closed", "determined"}:
+                flags = {"settlement_pending": True, "unresolved": False}
+            elif event_type in {"settled", "finalized", "activated", "active"}:
+                flags = {"settlement_pending": False, "unresolved": False}
+            elif event_type in {"deactivated", "inactive"}:
+                flags = {"unresolved": True}
+            if flags is not None:
+                try:
+                    task = asyncio.create_task(
+                        self.position_manager.mark_market_risk_state(ticker, **flags)
+                    )
+                except RuntimeError:
+                    task = None
+                if task is not None and hasattr(self.executor, "_log_background_task_result"):
+                    task.add_done_callback(self.executor._log_background_task_result)
         if self.machine.record_market_event(event):
             if self.machine.state == ExchangeLifecycleState.EXIT_ONLY:
                 self.executor.block_new_entries(self.machine.reason)

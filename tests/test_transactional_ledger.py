@@ -1,10 +1,12 @@
 import subprocess
 import sys
+import sqlite3
 import uuid
 from pathlib import Path
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy import inspect as sa_inspect
 
 from src.storage.ledger import (
     TransactionalLedger, capital_reservations, daily_accounting,
@@ -89,4 +91,32 @@ async def test_raw_inbox_and_strategy_decisions_are_idempotent(ledger_database_p
     assert not await ledger.record_raw_message("order:o1:open", "order", {"status": "open"})
     await ledger.record_decision("decision-1", "rejected", "stale_book", {"age": 3.2})
     await ledger.record_decision("decision-1", "rejected", "stale_book", {"age": 3.2})
+    await ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_initialize_migrates_existing_daily_accounting_for_portfolio_state(
+    ledger_database_path,
+):
+    connection = sqlite3.connect(ledger_database_path)
+    connection.execute(
+        "CREATE TABLE daily_accounting ("
+        "accounting_day DATE PRIMARY KEY, net_realized_pnl NUMERIC NOT NULL, "
+        "fees NUMERIC NOT NULL, trade_count INTEGER NOT NULL, updated_at DATETIME NOT NULL)"
+    )
+    connection.commit()
+    connection.close()
+
+    ledger = TransactionalLedger(
+        f"sqlite+aiosqlite:///{ledger_database_path.as_posix()}"
+    )
+    await ledger.initialize()
+    async with ledger.engine.connect() as async_connection:
+        columns = await async_connection.run_sync(
+            lambda sync_connection: {
+                column["name"]
+                for column in sa_inspect(sync_connection).get_columns("daily_accounting")
+            }
+        )
+    assert "portfolio_state" in columns
     await ledger.close()

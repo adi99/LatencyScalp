@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from scripts.coverage_quality import badge_svg, component_coverage
+from scripts.coverage_quality import _badge_percent, badge_svg, component_coverage
 
 
 def test_component_coverage_groups_normalized_paths(tmp_path: Path):
@@ -28,3 +28,4 @@ def test_badge_svg_escapes_text_and_exposes_accessible_label():
     badge = badge_svg("coverage & tests", "90.1%", "#4c1")
     assert "coverage &amp; tests: 90.1%" in badge
     assert 'fill="#4c1"' in badge
+    assert _badge_percent(68.59) == 68.5

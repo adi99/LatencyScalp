@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,6 +81,16 @@ def _color(percent: float) -> str:
     return "#e05d44"
 
 
+def _badge_percent(percent: float) -> float:
+    """Truncate to a conservative tenth for cross-platform badge stability.
+
+    Windows and Linux legitimately execute different secret-file permission
+    branches. Truncation prevents a two-line platform delta from oscillating the
+    checked-in badge while never overstating measured coverage.
+    """
+    return math.floor(percent * 10 + 1e-9) / 10
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("report", type=Path, nargs="?", default=Path("coverage.xml"))
@@ -98,7 +109,8 @@ def main() -> int:
     if args.badge:
         total = coverage["total"].percent
         args.badge.write_text(
-            badge_svg("coverage", f"{total:.1f}%", _color(total)), encoding="utf-8"
+            badge_svg("coverage", f"{_badge_percent(total):.1f}%", _color(total)),
+            encoding="utf-8",
         )
 
     required = {}

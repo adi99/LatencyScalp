@@ -262,6 +262,9 @@ async def test_capture_queue_and_fresh_price_helpers():
     bot._opportunity_flush_event = asyncio.Event()
     await bot._capture_scored_opportunity(opportunity, "queued", None)
     bot._queue_selective_opportunity(opportunity, pinnacle_price=.7, kalshi_price=.2, sport=1)
+    # Queueing defers the wake-up until the odds update finishes evaluating.
+    assert not bot._opportunity_flush_event.is_set()
+    bot._signal_selective_flush()
     assert bot._opportunity_flush_event.is_set()
     assert bot._pinnacle_event_id_from_odds(None) is None
     assert bot._pinnacle_event_id_from_odds({"event_id": 4}) == "4"
@@ -291,7 +294,10 @@ async def test_evaluate_opportunity_executes_profitable_yes_and_no(monkeypatch):
     )
     monkeypatch.setattr(main.Config, "MIN_EDGE_THRESHOLD", .05)
 
-    await bot._evaluate_opportunity("HOME", .5, 10, 10, "Home", True, {"id": "e"}, "H")
+    await bot._evaluate_opportunity(
+        "HOME", .5, 10, 10, "Home", True, {"id": "e"}, "H",
+        kalshi_yes_bid=9, kalshi_no_bid=9,
+    )
 
     assert bot.executor.execute_trade.await_count == 2
     assert {call.kwargs["side"] for call in bot.executor.execute_trade.await_args_list} == {"yes", "no"}
@@ -328,7 +334,10 @@ async def test_evaluate_opportunity_rejections(monkeypatch, mode):
         liquidity.return_value = (False, "thin")
     elif mode == "mirrored":
         allow_no = False
-    await bot._evaluate_opportunity("HOME", fair, yes_ask, no_ask, "Home", True, allow_no_side=allow_no)
+    await bot._evaluate_opportunity(
+        "HOME", fair, yes_ask, no_ask, "Home", True, allow_no_side=allow_no,
+        kalshi_yes_bid=yes_ask - 1, kalshi_no_bid=no_ask - 1,
+    )
     assert bot._capture_strategy_evaluation.awaited or bot._capture_rejection.awaited
 
 
@@ -353,7 +362,9 @@ async def test_evaluate_opportunity_scoring_paths(monkeypatch, score_mode):
     )
     bot.opportunity_scorer = scorer
     # Only YES is profitable, keeping each expected scorer outcome unambiguous.
-    await bot._evaluate_opportunity("HOME", .8, 20, 90, "Home", True)
+    await bot._evaluate_opportunity(
+        "HOME", .8, 20, 90, "Home", True, kalshi_yes_bid=19, kalshi_no_bid=89,
+    )
     if score_mode == "execute":
         bot._queue_selective_opportunity.assert_called_once()
     elif score_mode == "low":
@@ -382,7 +393,9 @@ async def test_evaluate_no_side_scoring_paths(monkeypatch, score_mode):
         should_execute=Mock(return_value=score_mode == "execute"),
     )
     # Only NO is profitable.
-    await bot._evaluate_opportunity("HOME", .2, 90, 20, "Home", True)
+    await bot._evaluate_opportunity(
+        "HOME", .2, 90, 20, "Home", True, kalshi_yes_bid=89, kalshi_no_bid=19,
+    )
     if score_mode == "execute":
         bot._queue_selective_opportunity.assert_called_once()
     elif score_mode == "low":

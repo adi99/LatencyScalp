@@ -77,6 +77,8 @@ async def test_two_outcome_events_skip_mirrored_no_opportunities():
         team_name="Home",
         is_home=True,
         allow_no_side=False,
+        kalshi_yes_bid=89,
+        kalshi_no_bid=49,
     )
 
     assert bot.executor.orders == []

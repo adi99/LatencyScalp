@@ -1,6 +1,7 @@
 """Position and risk management."""
 
 import asyncio
+import copy
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Dict, List, Optional, Any
@@ -444,6 +445,7 @@ class PositionManager:
         async with self._global_lock:
             position_key = self._position_key(ticker, side)
             fill_cost = Decimal(str(price)) * size
+            now = datetime.now()
             if position_key not in self.positions:
                 self._position_accounting[position_key] = _PositionAccounting(fill_cost)
                 self.positions[position_key] = {
@@ -452,7 +454,8 @@ class PositionManager:
                     'size': size,
                     'entry_price': float(price),
                     'entry_edge': edge,
-                    'entry_time': datetime.now(),
+                    'entry_time': now,
+                    'lots': [{'size': size, 'entry_time': now}],
                     'realized_pnl': 0.0,
                     'pinnacle_target_price': pinnacle_target_price,
                     'client_order_id': client_order_id,
@@ -469,6 +472,9 @@ class PositionManager:
                 
                 pos['size'] = total_size
                 pos['entry_price'] = float(basis.cost_cents / total_size)
+                # Each add keeps its own entry time so the hold-time limit
+                # applies per lot rather than from the first entry.
+                pos.setdefault('lots', []).append({'size': size, 'entry_time': now})
                 
                 # Update target price if provided
                 if pinnacle_target_price is not None:
@@ -550,6 +556,7 @@ class PositionManager:
             pos['realized_pnl'] = float(basis.realized_pnl)
             if pos['size'] > 0:
                 pos['entry_price'] = float(basis.cost_cents / pos['size'])
+                self._consume_lots_unlocked(pos, close_size)
             
             # Remove if fully closed
             if pos['size'] <= 0:
@@ -599,8 +606,59 @@ class PositionManager:
         async with self._global_lock:
             return self._total_exposure_unlocked(include_pending=include_pending)
     
+    @staticmethod
+    def _parse_entry_time(value: Any) -> Optional[datetime]:
+        """Parse a stored entry time as a naive local datetime."""
+        if isinstance(value, str):
+            try:
+                value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            except ValueError:
+                return None
+        if not isinstance(value, datetime):
+            return None
+        if value.tzinfo is not None:
+            value = value.astimezone().replace(tzinfo=None)
+        return value
+
+    @classmethod
+    def _restore_lots(
+        cls, lots: Any, size: int, entry_time: datetime,
+    ) -> List[Dict[str, Any]]:
+        """Rebuild entry lots, falling back to one lot when they are unusable."""
+        restored = []
+        for lot in lots if isinstance(lots, list) else []:
+            lot_time = cls._parse_entry_time(lot.get('entry_time')) if isinstance(lot, dict) else None
+            try:
+                lot_size = int(lot.get('size', 0))
+            except (AttributeError, TypeError, ValueError):
+                lot_size = 0
+            if lot_time is None or lot_size <= 0:
+                return [{'size': size, 'entry_time': entry_time}]
+            restored.append({'size': lot_size, 'entry_time': lot_time})
+        if sum(lot['size'] for lot in restored) != size:
+            return [{'size': size, 'entry_time': entry_time}]
+        return restored
+
+    @staticmethod
+    def _consume_lots_unlocked(pos: Dict[str, Any], close_size: int) -> None:
+        """Remove closed contracts from the oldest lots first."""
+        lots = pos.get('lots')
+        if not lots:
+            return
+        remaining = close_size
+        while remaining > 0 and lots:
+            taken = min(remaining, lots[0]['size'])
+            lots[0]['size'] -= taken
+            remaining -= taken
+            if lots[0]['size'] <= 0:
+                lots.pop(0)
+        if lots:
+            pos['entry_time'] = lots[0]['entry_time']
+
     def _position_snapshot_unlocked(self, key: str, include_cost_basis: bool) -> Dict:
         snapshot = self.positions[key].copy()
+        if 'lots' in snapshot:
+            snapshot['lots'] = [lot.copy() for lot in snapshot['lots']]
         if include_cost_basis:
             basis = self._position_accounting[key]
             # Opt-in decimal strings allow lossless database round trips
@@ -686,6 +744,68 @@ class PositionManager:
                 self.portfolio_risk.restore_state(state.get('portfolio_risk'))
             self.trades = list(state.get('trades', self.trades))
 
+    async def checkpoint_fill_effects(
+        self,
+        *,
+        position_keys: List[str],
+        client_order_ids: List[str],
+    ) -> Dict[str, Any]:
+        """Capture only the state a single fill can change, for rollback.
+
+        A fill changes its own position, its own order's reservation, daily
+        accounting, the trade log, and portfolio budgets. Other reservations
+        are created and released concurrently by order admission and cleanup
+        while the fill awaits its database commit, so they are deliberately
+        not captured and a rollback leaves them as they are.
+        """
+        async with self._global_lock:
+            return {
+                'positions': {
+                    key: (
+                        copy.deepcopy(self.positions[key]),
+                        copy.deepcopy(self._position_accounting[key]),
+                    ) if key in self.positions else None
+                    for key in position_keys
+                },
+                'reservations': {
+                    client_order_id: copy.deepcopy(self.pending_orders.get(client_order_id))
+                    for client_order_id in client_order_ids
+                },
+                'daily': (
+                    self._daily_pnl_day, self._daily_pnl,
+                    self._daily_fees, self.daily_trades,
+                ),
+                'trades': list(self.trades),
+                'portfolio_risk': (
+                    copy.deepcopy(self.portfolio_risk.export_state())
+                    if self.portfolio_risk is not None else None
+                ),
+            }
+
+    async def rollback_fill_effects(self, checkpoint: Dict[str, Any]) -> None:
+        """Atomically undo a fill's effects captured by checkpoint_fill_effects."""
+        async with self._global_lock:
+            for key, saved in checkpoint['positions'].items():
+                if saved is None:
+                    self.positions.pop(key, None)
+                    self._position_accounting.pop(key, None)
+                else:
+                    position, accounting = saved
+                    self.positions[key] = copy.deepcopy(position)
+                    self._position_accounting[key] = copy.deepcopy(accounting)
+            for client_order_id, order in checkpoint['reservations'].items():
+                if order is None:
+                    self.pending_orders.pop(client_order_id, None)
+                else:
+                    self.pending_orders[client_order_id] = copy.deepcopy(order)
+            (
+                self._daily_pnl_day, self._daily_pnl,
+                self._daily_fees, self.daily_trades,
+            ) = checkpoint['daily']
+            self.trades = list(checkpoint['trades'])
+            if self.portfolio_risk is not None:
+                self.portfolio_risk.restore_state(checkpoint['portfolio_risk'])
+
     async def replace_positions(self, positions: List[Dict[str, Any]]) -> None:
         """
         Replace local open positions with an exchange-derived snapshot.
@@ -715,12 +835,7 @@ class PositionManager:
                 if not cost_cents.is_finite() or cost_cents < 0 or not realized_pnl.is_finite():
                     raise ValueError(f"Invalid position cost/P&L for {ticker} {side}")
                 accounting[position_key] = _PositionAccounting(cost_cents, realized_pnl)
-                entry_time = position.get('entry_time')
-                if isinstance(entry_time, str):
-                    try:
-                        entry_time = datetime.fromisoformat(entry_time.replace('Z', '+00:00'))
-                    except ValueError:
-                        entry_time = None
+                entry_time = self._parse_entry_time(position.get('entry_time')) or datetime.now()
                 replacements[position_key] = {
                     'ticker': ticker,
                     'side': side,
@@ -728,7 +843,8 @@ class PositionManager:
                     # Recovered dollar exposure can imply fractional-cent cost.
                     'entry_price': float(cost_cents / size),
                     'entry_edge': float(position.get('entry_edge') or 0.0),
-                    'entry_time': entry_time or datetime.now(),
+                    'entry_time': entry_time,
+                    'lots': self._restore_lots(position.get('lots'), size, entry_time),
                     'realized_pnl': float(realized_pnl),
                     'pinnacle_target_price': position.get('pinnacle_target_price'),
                     'client_order_id': position.get('client_order_id'),

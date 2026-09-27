@@ -38,7 +38,7 @@ Queue a limit buy and reconcile exchange fills
 Exit on convergence, stop loss, break-even, or timeout
 ```
 
-For example, if Pinnacle's vig-adjusted probability is 60% and the corresponding Kalshi YES ask is 52 cents, the raw edge is approximately 8%. The bot estimates fees, checks the current order book and risk limits, and only considers the entry if the remaining edge passes the configured threshold.
+For example, if Pinnacle's vig-adjusted probability is 60% and the corresponding Kalshi YES ask is 52 cents, the edge to settlement is approximately 8%. Positions are sold at the bid within `MAX_HOLD_TIME_SECONDS` rather than held to settlement, so the bot also subtracts the current bid/ask spread: with a 51-cent bid the realizable edge is about 7%, and with a 47-cent bid it is only about 3%. The bot estimates fees on that exit-adjusted edge, checks the current order book and risk limits, and only considers the entry if the remaining edge passes the configured threshold.
 
 The strategy is long-only. Entries buy YES or NO contracts at the ask; exits sell the same contracts at the bid. For ordinary two-outcome events, mirrored economic exposure is suppressed so the bot does not treat one team's YES and the opposing team's NO as independent opportunities.
 
@@ -96,7 +96,7 @@ Before an entry is queued, the bot requires:
 - A valid high-confidence match, unless medium-confidence trading is explicitly enabled.
 - Trusted close-time metadata and enough time before market close.
 - A ready, structured, and sufficiently fresh WebSocket order book.
-- An edge above `MIN_EDGE_THRESHOLD` after estimated fees.
+- An exit-adjusted edge (fair value minus ask minus the current spread) above `MIN_EDGE_THRESHOLD` after estimated fees.
 - Acceptable volume, depth, and bid/ask spread.
 - Positive expected profit after fees.
 - Available per-position, total, and correlated exposure capacity.
@@ -108,8 +108,8 @@ Queued orders reserve risk capacity before they fill. This prevents concurrent s
 
 Open positions are checked on `EXIT_MONITOR_INTERVAL`. Exit triggers are evaluated in this order:
 
-1. Stop loss: the executable bid moved against the position by `MAX_LOSS_CENTS`.
-2. Timeout: the position reached `MAX_HOLD_TIME_SECONDS`.
+1. Stop loss: the executable bid fell `MAX_LOSS_CENTS` below the bid recorded at entry (or below the entry price, if lower). The spread paid on entry is not counted as a loss. Positions restored from the exchange have no recorded entry bid and are measured from the entry price.
+2. Timeout: contracts held for `MAX_HOLD_TIME_SECONDS`. Each add to a position is tracked as its own lot, so only lots that reached the limit are sold; contracts added later keep their full hold window.
 3. Convergence: Kalshi moved close to the stored Pinnacle target and the exit is profitable after fees.
 4. Break-even/profit-taking: a small qualifying profit exists after the minimum hold period.
 

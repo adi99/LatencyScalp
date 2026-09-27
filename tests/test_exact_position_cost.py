@@ -161,6 +161,8 @@ async def test_lossless_opt_in_snapshots_are_json_safe():
     # Dates require serialization; exact financial fields already do not.
     for snapshot in snapshots:
         snapshot['entry_time'] = snapshot['entry_time'].isoformat()
+        for lot in snapshot['lots']:
+            lot['entry_time'] = lot['entry_time'].isoformat()
     restored = manager()
     await restored.replace_positions(json.loads(json.dumps(snapshots)))
     before = await pm.get_position(TICKER, 'yes', include_cost_basis=True)

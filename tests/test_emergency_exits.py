@@ -47,8 +47,9 @@ class Index:
 
 
 def setup(side="yes", reason="stop_loss", size=8, depth=2):
-    book = Book(side, bid=44 if reason == "stop_loss" else 49, depth=depth)
-    book.ask = book.bid + 2
+    # The entry at 50 is registered against the entry-time book (bid 48);
+    # the market then moves to the scenario's bid.
+    book = Book(side, bid=48, ask=50, depth=depth)
     index = Index()
     config = SimpleNamespace(
         EXIT_MONITOR_INTERVAL=0,
@@ -78,6 +79,8 @@ def setup(side="yes", reason="stop_loss", size=8, depth=2):
     )
     monitor = PositionExitMonitor(manager, book, executor, config, guard, index)
     monitor.register_position("TEST", side, 50, 65, "entry-1")
+    book.bid = 43 if reason == "stop_loss" else 49
+    book.ask = book.bid + 2
     return monitor, position, book, index
 
 

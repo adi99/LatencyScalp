@@ -489,7 +489,14 @@ class OpportunityScorer:
             self._cleanup_stale_opportunities()
             self._last_cleanup_time = current_time
         
-        # Add new opportunity
+        # Keep one opportunity per market/side/action. Repeated odds updates
+        # for the same game would otherwise queue one buy per update; the
+        # newest reflects the latest prices and is revalidated before use.
+        key = (opportunity.ticker, opportunity.side, opportunity.action)
+        self.opportunities = [
+            existing for existing in self.opportunities
+            if (existing.ticker, existing.side, existing.action) != key
+        ]
         self.opportunities.append(opportunity)
         
         # Sort by total score (highest first)

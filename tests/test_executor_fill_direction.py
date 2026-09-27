@@ -76,8 +76,10 @@ class _PositionManager:
             }),
         }
 
-    async def restore_durable_state(self, state):
-        restored = state["test_state"]
+    async def checkpoint_fill_effects(self, *, position_keys, client_order_ids):
+        return (await self.export_durable_state())["test_state"]
+
+    async def rollback_fill_effects(self, restored):
         self.recorded = restored["recorded"]
         self.added = restored["added"]
         self.closed = restored["closed"]

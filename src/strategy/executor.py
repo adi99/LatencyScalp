@@ -17,6 +17,39 @@ from .execution_quality import ExecutionQualityConfig, ExecutionQualityEngine
 logger = get_logger(__name__)
 
 
+class _TaskReentrantLock:
+    """asyncio lock that the owning task may re-acquire without deadlocking.
+
+    Runtime-state writes must serialize with fill application, but some writes
+    (terminal-order cleanup) already run inside the fill transaction.
+    """
+
+    def __init__(self):
+        self._lock = asyncio.Lock()
+        self._owner: Optional[asyncio.Task] = None
+        self._depth = 0
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    async def __aenter__(self):
+        task = asyncio.current_task()
+        if self._owner is task and task is not None:
+            self._depth += 1
+            return self
+        await self._lock.acquire()
+        self._owner = task
+        self._depth = 1
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = None
+            self._lock.release()
+        return False
+
+
 class TradeExecutor:
     """
     Execute trades on Kalshi using official async SDK with batch operations.
@@ -356,7 +389,7 @@ class TradeExecutor:
         self._fill_effect_states.clear()
         for order in restored.get('orders', []):
             client_order_id = order.get('client_order_id')
-            if not client_order_id:
+            if not client_order_id or order.get('discarded'):
                 continue
             self._store_order_metadata(client_order_id, order)
             if order.get('order_id'):
@@ -882,8 +915,7 @@ class TradeExecutor:
             'balance': self.account_balance,
             'submissions_enabled': True,
         }
-        await self.ledger.sync_runtime_state(
-            await self.position_manager.export_durable_state(),
+        await self._persist_runtime_state(
             [self.trade_metadata[order['client_order_id']] for order in reconciled_orders],
         )
         await self.ledger.record_reconciliation(self.last_reconciliation)
@@ -1537,6 +1569,20 @@ class TradeExecutor:
             )
             size = approved_size
         
+        # Reject before anything is persisted when the order cannot be queued.
+        order_queue = getattr(self, 'order_queue', None)
+        if order_queue is not None and order_queue.full():
+            self._record_order_rejection()
+            logger.error(
+                f"Order queue full ({order_queue.maxsize} orders)! "
+                f"Cannot queue order {client_order_id}."
+            )
+            await self._abandon_admitted_order(
+                client_order_id, "queue-rejected", "order_queue_full",
+                {"ticker": ticker, "side": side, "action": action, "price": price, "size": size},
+            )
+            return None
+
         logger.info(
             f"{'[SIMULATED] ' if not self.submissions_enabled else ''}Queueing trade: "
             f"{action.upper()} {size} {ticker} {side.upper()} @ {price} "
@@ -1565,19 +1611,16 @@ class TradeExecutor:
                     'fees_paid': 0.0
                 }
             )
-            await self.ledger.sync_runtime_state(
-                await self.position_manager.export_durable_state(),
-                [self.trade_metadata[client_order_id]],
-            )
+            await self._persist_runtime_state([self.trade_metadata[client_order_id]])
             await self.ledger.record_decision(
                 f"{client_order_id}:accepted", "accepted", None, self.trade_metadata[client_order_id]
             )
-        except RuntimeError as exc:
-            await self._clear_pending_client_order_id(client_order_id)
-            await self.position_manager.release_pending_order(client_order_id)
+        except Exception as exc:
+            # Capacity, fencing, and database errors all leave an order that
+            # will never be submitted; undo its reservation and any saved row.
             logger.error(f"Cannot track new order safely: {exc}")
-            await self.ledger.record_decision(
-                f"{client_order_id}:metadata-rejected", "rejected", "metadata_capacity", {"error": str(exc)}
+            await self._abandon_admitted_order(
+                client_order_id, "metadata-rejected", "order_tracking_failed", {"error": str(exc)},
             )
             return None
         
@@ -1606,28 +1649,45 @@ class TradeExecutor:
                 logger.debug(f"Order queued: {client_order_id} (queue size: {self.order_queue.qsize()})")
             return client_order_id
         except asyncio.QueueFull:
+            # Another task filled the queue while this order was being saved.
             self._record_order_rejection()
             logger.error(
                 f"Order queue full ({self.order_queue.maxsize} orders)! "
                 f"Cannot queue order {client_order_id}. "
                 f"This indicates the bot is overwhelmed with opportunities."
             )
-            # Remove from pending on queue full
-            async with self.pending_lock:
-                self.pending_client_order_ids.pop(client_order_id, None)
-            await self.position_manager.release_pending_order(client_order_id)
-            self._remove_order_metadata(client_order_id)
-            
-            # Return None instead of raising exception to prevent WebSocket crash
-            # The caller should check for None return value
-            logger.warning(
-                f"Order {client_order_id} dropped due to queue full. "
-                f"Consider increasing max_queue_size or reducing opportunity threshold."
-            )
-            await self.ledger.record_decision(
-                f"{client_order_id}:queue-rejected", "rejected", "order_queue_full", order_request
+            await self._abandon_admitted_order(
+                client_order_id, "queue-rejected", "order_queue_full", order_request,
             )
             return None
+
+    async def _abandon_admitted_order(
+        self,
+        client_order_id: str,
+        decision_suffix: str,
+        reason: str,
+        details: Dict[str, Any],
+    ) -> None:
+        """Undo an admitted order that will never be submitted.
+
+        Releases the risk reservation and duplicate tracking, removes the
+        order metadata, and marks any already-saved order row as discarded so
+        a restart does not restore it. In-memory state is released before the
+        database write, so a database failure here cannot leak reservations.
+        """
+        try:
+            await self._drop_order_state(client_order_id)
+        except Exception:
+            logger.exception(
+                "Could not persist discard of unsent order %s; in-memory state was released",
+                client_order_id,
+            )
+        try:
+            await self.ledger.record_decision(
+                f"{client_order_id}:{decision_suffix}", "rejected", reason, details,
+            )
+        except Exception:
+            logger.exception("Could not record rejection of order %s", client_order_id)
 
     def _store_order_metadata(self, client_order_id: str, metadata: Dict[str, Any]):
         """Store order intent until real fill events arrive."""
@@ -1678,11 +1738,11 @@ class TradeExecutor:
                     )
 
         if not metadata or metadata.get('filled_size', 0) <= 0:
+            if metadata:
+                # The durable row is kept for audit but never restored.
+                metadata['discarded'] = True
             self._remove_order_metadata(client_order_id)
-        await self.ledger.sync_runtime_state(
-            await self.position_manager.export_durable_state(),
-            [metadata] if metadata else [],
-        )
+        await self._persist_runtime_state([metadata] if metadata else [])
 
     async def _clear_pending_client_order_id(self, client_order_id: str):
         """Clear duplicate/pending tracking when available."""
@@ -2143,11 +2203,24 @@ class TradeExecutor:
         task.add_done_callback(self._background_tasks.discard)
         task.add_done_callback(self._log_background_task_result)
 
-    def _fill_state_lock(self) -> asyncio.Lock:
-        """Serialize fill side effects with terminal reservation cleanup."""
+    def _fill_state_lock(self) -> _TaskReentrantLock:
+        """Serialize fill side effects, reservation cleanup, and state writes."""
         if not hasattr(self, '_fill_transaction_lock'):
-            self._fill_transaction_lock = asyncio.Lock()
+            self._fill_transaction_lock = _TaskReentrantLock()
         return self._fill_transaction_lock
+
+    async def _persist_runtime_state(self, order_rows: List[Dict[str, Any]]) -> None:
+        """Snapshot and persist runtime state without racing a fill commit.
+
+        The snapshot is taken only after acquiring the fill lock, so it can
+        neither predate a concurrently committed fill (overwriting it) nor
+        capture a half-applied fill whose own commit may still fail.
+        """
+        async with self._fill_state_lock():
+            await self.ledger.sync_runtime_state(
+                await self.position_manager.export_durable_state(),
+                order_rows,
+            )
 
     def _note_terminal_order(self, metadata: Dict[str, Any], payload: Dict[str, Any], status: str):
         metadata['terminal_status'] = status
@@ -2323,15 +2396,12 @@ class TradeExecutor:
             fill_key = self._extract_fill_key(payload)
             if fill_key in self.processed_fill_ids:
                 return
-            before_position_state = await self.position_manager.export_durable_state()
-            before_executor_state = self._snapshot_executor_fill_state()
+            checkpoint = await self._checkpoint_fill_effects(fill_key, payload, metadata)
             try:
                 applied_size = await self._apply_fill_update_unlocked(update, metadata)
                 if metadata is None or applied_size is None:
                     return
                 metadata['applied_fill_size'] += applied_size
-                if metadata.get('terminal_status'):
-                    await self._finalize_terminal_order(metadata)
 
                 state = self._fill_effect_states.get(fill_key, {})
                 side, action = self._extract_fill_direction(payload, metadata)
@@ -2362,11 +2432,14 @@ class TradeExecutor:
                     }],
                 )
                 if not committed:
-                    await self.position_manager.restore_durable_state(before_position_state)
-                    self._restore_executor_fill_state(before_executor_state)
+                    await self._rollback_fill_effects(checkpoint)
                     self.processed_fill_ids.add(fill_key)
                     return
                 self.processed_fill_ids.add(fill_key)
+                # Terminal cleanup persists runtime state and releases the
+                # reservation, so it must only run once the fill is durable.
+                if metadata.get('terminal_status'):
+                    await self._finalize_terminal_order(metadata)
                 if hasattr(self, "hard_risk"):
                     self.hard_risk.record_fill(
                         fill_key, applied_size, Decimal(str(fill_price)),
@@ -2390,46 +2463,110 @@ class TradeExecutor:
                 await self._drain_ledger_outbox()
             except Exception:
                 self.persistence_failure_count = getattr(self, 'persistence_failure_count', 0) + 1
-                await self.position_manager.restore_durable_state(before_position_state)
-                self._restore_executor_fill_state(before_executor_state)
+                await self._rollback_fill_effects(checkpoint)
                 raise
 
-    def _snapshot_executor_fill_state(self) -> Dict[str, Any]:
-        """Snapshot mutable cache state while preserving runtime object references."""
-        def clone(value):
-            if isinstance(value, dict):
-                return {key: clone(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [clone(item) for item in value]
-            if isinstance(value, set):
-                return set(value)
-            if isinstance(value, tuple):
-                return tuple(clone(item) for item in value)
-            return value
+    @staticmethod
+    def _clone_fill_state(value):
+        """Copy containers while preserving runtime object references."""
+        if isinstance(value, dict):
+            return {key: TradeExecutor._clone_fill_state(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [TradeExecutor._clone_fill_state(item) for item in value]
+        if isinstance(value, set):
+            return set(value)
+        if isinstance(value, tuple):
+            return tuple(TradeExecutor._clone_fill_state(item) for item in value)
+        return value
 
+    async def _checkpoint_fill_effects(
+        self,
+        fill_key: str,
+        payload: Dict[str, Any],
+        metadata: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Capture exactly the state one fill may change, for rollback.
+
+        Only the fill's own order, the entry order an exit closes, and the
+        fill's position are captured. Orders admitted, released, or cleaned up
+        by other tasks while this fill awaits its commit are left untouched by
+        a rollback instead of being reverted to their pre-fill state.
+        """
+        client_order_ids: List[str] = []
+        position_keys: List[str] = []
+        if metadata:
+            client_order_ids.append(str(metadata.get('client_order_id')))
+            ticker = payload.get('market_ticker') or payload.get('ticker') or metadata.get('ticker')
+            side, _action = self._extract_fill_direction(payload, metadata)
+            if ticker and side in ("yes", "no"):
+                position_keys.append(f"{ticker}:{side}")
+                position = await self.position_manager.get_position(ticker, side=side)
+                entry_client_order_id = position.get('client_order_id') if position else None
+                if entry_client_order_id and entry_client_order_id not in client_order_ids:
+                    client_order_ids.append(entry_client_order_id)
+
+        orders = {}
+        for client_order_id in client_order_ids:
+            order = self.trade_metadata.get(client_order_id)
+            orders[client_order_id] = {
+                'object': order,
+                'contents': self._clone_fill_state(order) if order is not None else None,
+                'pending': self.pending_client_order_ids.get(client_order_id),
+                'order_ids': [
+                    order_id for order_id, linked in self.order_metadata_by_order_id.items()
+                    if order is not None and linked is order
+                ],
+            }
         return {
-            'trade_metadata': clone(self.trade_metadata),
-            'order_id_links': {
-                order_id: metadata.get('client_order_id')
-                for order_id, metadata in self.order_metadata_by_order_id.items()
-            },
-            'pending_client_order_ids': clone(self.pending_client_order_ids),
-            'fill_effect_states': clone(self._fill_effect_states),
-            'processed_fill_ids': set(self.processed_fill_ids),
-            'unmatched_fill_ids': set(self.unmatched_fill_ids),
+            'fill_key': fill_key,
+            'orders': orders,
+            'effect_state': self._clone_fill_state(self._fill_effect_states.get(fill_key)),
+            'processed': fill_key in self.processed_fill_ids,
+            'unmatched': fill_key in self.unmatched_fill_ids,
+            'position_manager': await self.position_manager.checkpoint_fill_effects(
+                position_keys=position_keys,
+                client_order_ids=client_order_ids,
+            ),
         }
 
-    def _restore_executor_fill_state(self, state: Dict[str, Any]) -> None:
-        self.trade_metadata = state['trade_metadata']
-        self.order_metadata_by_order_id = {
-            order_id: self.trade_metadata[client_order_id]
-            for order_id, client_order_id in state['order_id_links'].items()
-            if client_order_id in self.trade_metadata
-        }
-        self.pending_client_order_ids = state['pending_client_order_ids']
-        self._fill_effect_states = state['fill_effect_states']
-        self.processed_fill_ids = state['processed_fill_ids']
-        self.unmatched_fill_ids = state['unmatched_fill_ids']
+    async def _rollback_fill_effects(self, checkpoint: Dict[str, Any]) -> None:
+        """Undo one uncommitted fill without reverting concurrent order state."""
+        await self.position_manager.rollback_fill_effects(checkpoint['position_manager'])
+
+        for client_order_id, saved in checkpoint['orders'].items():
+            order = saved['object']
+            current = self.trade_metadata.get(client_order_id)
+            for order_id, linked in list(self.order_metadata_by_order_id.items()):
+                if linked is not None and (linked is current or linked is order):
+                    self.order_metadata_by_order_id.pop(order_id, None)
+            if order is None:
+                self.trade_metadata.pop(client_order_id, None)
+            else:
+                # Restore in place: queued requests, the order worker, and the
+                # exit monitor hold references to this same dict.
+                order.clear()
+                order.update(saved['contents'])
+                self.trade_metadata[client_order_id] = order
+                for order_id in saved['order_ids']:
+                    self.order_metadata_by_order_id[order_id] = order
+            if saved['pending'] is None:
+                self.pending_client_order_ids.pop(client_order_id, None)
+            else:
+                self.pending_client_order_ids[client_order_id] = saved['pending']
+
+        fill_key = checkpoint['fill_key']
+        if checkpoint['effect_state'] is None:
+            self._fill_effect_states.pop(fill_key, None)
+        else:
+            self._fill_effect_states[fill_key] = checkpoint['effect_state']
+        for collection, was_present in (
+            (self.processed_fill_ids, checkpoint['processed']),
+            (self.unmatched_fill_ids, checkpoint['unmatched']),
+        ):
+            if was_present:
+                collection.add(fill_key)
+            else:
+                collection.discard(fill_key)
 
     async def _drain_ledger_outbox(self) -> None:
         """Deliver committed side effects; retries remain pending after failure."""

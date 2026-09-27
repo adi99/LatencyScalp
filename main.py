@@ -295,6 +295,7 @@ class LatencyBot:
         self._pinnodds_started = False
         self.opportunity_execution_task = None
         self._opportunity_flush_event = None
+        self._selective_flush_pending = False
         
         # Latency and unmapped event tracking
         from collections import deque
@@ -682,7 +683,9 @@ class LatencyBot:
                 is_home=True,
                 odds_data=odds_data,
                 team_code=home_team_code,
-                allow_no_side=not is_two_outcome_event
+                allow_no_side=not is_two_outcome_event,
+                kalshi_yes_bid=yes_bid,
+                kalshi_no_bid=no_bid,
             )
             
             # Get away ticker orderbook (guaranteed to exist after readiness check)
@@ -712,11 +715,28 @@ class LatencyBot:
                 is_home=False,
                 odds_data=odds_data,
                 team_code=away_team_code,
-                allow_no_side=not is_two_outcome_event
+                allow_no_side=not is_two_outcome_event,
+                kalshi_yes_bid=yes_bid,
+                kalshi_no_bid=no_bid,
             )
         
         except Exception as e:
             logger.error(f"Error handling odds update: {e}", exc_info=True)
+        finally:
+            self._signal_selective_flush()
+
+    def _signal_selective_flush(self) -> None:
+        """Wake the ranking loop once an odds update has queued everything.
+
+        Signalling per opportunity would let the loop execute the first
+        candidate (e.g. the home side) before the rest of the same update
+        (the away side) was queued, so ranking would never compare them.
+        """
+        if not getattr(self, '_selective_flush_pending', False):
+            return
+        self._selective_flush_pending = False
+        if self._opportunity_flush_event:
+            self._opportunity_flush_event.set()
 
     def _record_orderbook_validation(self, ticker: str, result) -> None:
         """Feed orderbook freshness/readiness failures into kill-switch tracking."""
@@ -757,6 +777,28 @@ class LatencyBot:
         return result.ok
 
     @staticmethod
+    def _exit_adjusted_edge(
+        fair_prob: float,
+        ask_cents: int | None,
+        bid_cents: int | None,
+    ) -> Optional[float]:
+        """Per-contract edge for a buy at the ask that is sold at the bid.
+
+        The strategy exits within MAX_HOLD_TIME_SECONDS rather than holding to
+        settlement, so ``fair_prob - ask`` overstates what a trade can earn.
+        In the best case Kalshi reprices until its ask reaches fair value; if
+        the spread is unchanged, the exit bid is then ``fair - spread``. The
+        realizable edge is that exit price minus the entry ask. Returns None
+        when there is no valid bid to exit into.
+        """
+        if ask_cents is None or bid_cents is None or isinstance(bid_cents, bool):
+            return None
+        if not 0 < bid_cents < ask_cents < 100:
+            return None
+        spread = ask_cents - bid_cents
+        return fair_prob - ask_cents / 100.0 - spread / 100.0
+
+    @staticmethod
     def _is_two_outcome_assignment(team_assignments: Dict[str, Any]) -> bool:
         """Return True when NO on one side mirrors YES on the other side."""
         if len(team_assignments) != 2:
@@ -778,7 +820,9 @@ class LatencyBot:
         is_home: bool,
         odds_data: Dict[str, Any] | None = None,
         team_code: str | None = None,
-        allow_no_side: bool = True
+        allow_no_side: bool = True,
+        kalshi_yes_bid: int | None = None,
+        kalshi_no_bid: int | None = None,
     ):
         """
         Evaluate trading opportunity for a single ticker.
@@ -792,6 +836,8 @@ class LatencyBot:
             kalshi_no_ask: Kalshi NO ask price (cents)
             team_name: Team name for logging
             is_home: Whether this is the home team
+            kalshi_yes_bid: Kalshi YES bid (cents); read from the book when omitted
+            kalshi_no_bid: Kalshi NO bid (cents); read from the book when omitted
         """
         # Get market metadata from index (already loaded at startup, zero latency)
         market_metadata = self.mapping_pipeline.market_index.get_market_metadata(ticker)
@@ -813,51 +859,69 @@ class LatencyBot:
             await self._capture_rejection("orderbook_snapshot_missing", ticker=ticker)
             return
         
-        # Calculate raw per-contract edge before fees.
+        if kalshi_yes_bid is None:
+            kalshi_yes_bid = self.orderbook_manager.get_best_bid_ask(ticker, 'yes')[0]
+        if kalshi_no_bid is None:
+            kalshi_no_bid = self.orderbook_manager.get_best_bid_ask(ticker, 'no')[0]
+
+        # Positions are sold at the bid within MAX_HOLD_TIME_SECONDS, not held
+        # to settlement, so the tradable edge is the exit-adjusted edge.
         # Fee/profit checks subtract round-trip fees exactly once downstream.
         kalshi_yes_prob = kalshi_yes_ask / 100.0
-        yes_edge_raw = fair_prob - kalshi_yes_prob
+        yes_settlement_edge = fair_prob - kalshi_yes_prob
+        yes_edge_raw = self._exit_adjusted_edge(fair_prob, kalshi_yes_ask, kalshi_yes_bid)
         yes_edge = self.fee_calculator.adjust_edge_for_fees(
             edge=yes_edge_raw,
             price=kalshi_yes_ask,
             size=1,
             side="yes"
-        )
-        
+        ) if yes_edge_raw is not None else None
+        yes_passes = yes_edge is not None and yes_edge >= Config.MIN_EDGE_THRESHOLD
+
         # Calculate edge for NO side
         kalshi_no_prob = kalshi_no_ask / 100.0
         no_fair_prob = 1.0 - fair_prob
-        no_edge_raw = no_fair_prob - kalshi_no_prob
+        no_settlement_edge = no_fair_prob - kalshi_no_prob
+        no_edge_raw = self._exit_adjusted_edge(no_fair_prob, kalshi_no_ask, kalshi_no_bid)
         no_edge = self.fee_calculator.adjust_edge_for_fees(
             edge=no_edge_raw,
             price=kalshi_no_ask,
             size=1,
             side="no"
-        )
+        ) if no_edge_raw is not None else None
+        no_passes = no_edge is not None and no_edge >= Config.MIN_EDGE_THRESHOLD
         calculation = {
             "ticker": ticker, "team_name": team_name,
             "fair_probability_yes": fair_prob,
             "fair_probability_no": no_fair_prob,
             "kalshi_yes_ask_cents": kalshi_yes_ask,
             "kalshi_no_ask_cents": kalshi_no_ask,
+            "kalshi_yes_bid_cents": kalshi_yes_bid,
+            "kalshi_no_bid_cents": kalshi_no_bid,
             "kalshi_yes_probability": kalshi_yes_prob,
             "kalshi_no_probability": kalshi_no_prob,
+            "yes_settlement_edge": yes_settlement_edge,
+            "no_settlement_edge": no_settlement_edge,
             "yes_raw_edge": yes_edge_raw, "no_raw_edge": no_edge_raw,
             "yes_fee_adjusted_edge": yes_edge,
             "no_fee_adjusted_edge": no_edge,
-            "yes_fee_per_contract": max(0.0, yes_edge_raw - yes_edge),
-            "no_fee_per_contract": max(0.0, no_edge_raw - no_edge),
+            "yes_fee_per_contract": (
+                max(0.0, yes_edge_raw - yes_edge) if yes_edge is not None else None
+            ),
+            "no_fee_per_contract": (
+                max(0.0, no_edge_raw - no_edge) if no_edge is not None else None
+            ),
             "minimum_edge": Config.MIN_EDGE_THRESHOLD,
             "allow_no_side": allow_no_side,
         }
         await self._capture_strategy_evaluation(
             calculation,
-            decision="candidate" if max(yes_edge, no_edge) >= Config.MIN_EDGE_THRESHOLD else "rejected",
-            reason=None if max(yes_edge, no_edge) >= Config.MIN_EDGE_THRESHOLD else "edge_below_threshold",
+            decision="candidate" if yes_passes or no_passes else "rejected",
+            reason=None if yes_passes or no_passes else "edge_below_threshold",
         )
         
         # Check YES side
-        if yes_edge >= Config.MIN_EDGE_THRESHOLD:
+        if yes_passes:
             logger.info(f"Edge found on {ticker} YES ({team_name}): {yes_edge:.2%} (after fees)")
             
             size = await self.position_manager.calculate_position_size(
@@ -984,7 +1048,7 @@ class LatencyBot:
         # Check NO side. In two-outcome events this mirrors the opposing YES
         # ticker, so it is suppressed to avoid duplicate directional exposure.
         if not allow_no_side:
-            if no_edge >= Config.MIN_EDGE_THRESHOLD:
+            if no_passes:
                 await self._capture_strategy_evaluation(
                     {**calculation, "side": "no"}, "rejected", "mirrored_opposing_yes"
                 )
@@ -994,7 +1058,7 @@ class LatencyBot:
                 )
             return
 
-        if no_edge >= Config.MIN_EDGE_THRESHOLD:
+        if no_passes:
             logger.info(f"Edge found on {ticker} NO (vs {team_name}): {no_edge:.2%} (after fees)")
             
             size = await self.position_manager.calculate_position_size(
@@ -1179,8 +1243,9 @@ class LatencyBot:
             'exit_monitor': self.exit_monitor,
         }
         self.opportunity_scorer.add_opportunity(opportunity)
-        if self._opportunity_flush_event:
-            self._opportunity_flush_event.set()
+        # handle_odds_update signals the flush after evaluating every market
+        # in the update, so all of its candidates are ranked together.
+        self._selective_flush_pending = True
 
     async def _resolve_fresh_pinnacle_price(
         self,
@@ -1240,12 +1305,14 @@ class LatencyBot:
         if not orderbook:
             return None
 
-        _bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+        bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
         if ask is None:
             return None
 
         kalshi_prob = ask / 100.0
-        edge_raw = pinnacle_price - kalshi_prob
+        edge_raw = self._exit_adjusted_edge(pinnacle_price, ask, bid)
+        if edge_raw is None:
+            return None
         edge = self.fee_calculator.adjust_edge_for_fees(
             edge=edge_raw,
             price=ask,

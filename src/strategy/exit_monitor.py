@@ -99,32 +99,66 @@ class PositionExitMonitor:
         side: str,
         entry_price: int,
         pinnacle_fair_price: int,
-        client_order_id: str
+        client_order_id: str,
+        entry_bid: Optional[int] = None,
     ):
         """
         Register a new position for exit monitoring.
-        
+
         Args:
             ticker: Market ticker
             side: "yes" or "no"
             entry_price: Entry price in cents
             pinnacle_fair_price: Pinnacle fair value in cents (target for convergence)
             client_order_id: Client order ID for tracking
+            entry_bid: Same-contract bid at entry. Read from the live book
+                when omitted; it is the stop-loss reference (see
+                _stop_loss_reference).
         """
+        if entry_bid is None:
+            entry_bid = self._current_bid(ticker, side)
         position_key = self._position_key(ticker, side)
         self.position_targets[position_key] = {
             'ticker': ticker,
             'side': side,
             'entry_price': entry_price,
+            'entry_bid': entry_bid,
             'target_price': pinnacle_fair_price,
             'entry_time': datetime.now(),
             'client_order_id': client_order_id
         }
-        
+
         logger.info(
             f"Registered position for exit monitoring: {ticker} {side} "
-            f"entry={entry_price}¢ target={pinnacle_fair_price}¢"
+            f"entry={entry_price}¢ entry_bid={entry_bid}¢ target={pinnacle_fair_price}¢"
         )
+
+    def _current_bid(self, ticker: str, side: str) -> Optional[int]:
+        """Return a valid same-contract bid from the live book, if any."""
+        try:
+            bid, _ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+        except Exception:
+            return None
+        if isinstance(bid, bool) or not isinstance(bid, (int, float)) or not 0 < bid < 100:
+            return None
+        return bid
+
+    @staticmethod
+    def _stop_loss_reference(entry_price: float, target_info: Dict[str, Any]) -> float:
+        """Price the stop-loss measures adverse movement from.
+
+        Entries buy at the ask and exits sell at the bid, so the bid is below
+        the entry price by the spread the moment a position opens. Measuring
+        the stop from the entry price would count that spread as a loss and
+        stop out any entry whose spread reaches MAX_LOSS_CENTS immediately.
+        The stop therefore measures how far the bid has fallen since entry.
+        Without a recorded entry bid (e.g. positions restored from the
+        exchange) it conservatively falls back to the entry price.
+        """
+        entry_bid = target_info.get('entry_bid')
+        if entry_bid is None:
+            return entry_price
+        return min(entry_price, entry_bid)
     
     def register_reconciled_position(self, position: Dict[str, Any]) -> bool:
         """
@@ -378,9 +412,12 @@ class PositionExitMonitor:
         
         target_price = target_info['target_price']
         
-        # Calculate hold time
-        hold_time = (datetime.now() - entry_time).total_seconds()
-        timed_out = hold_time >= self.config.MAX_HOLD_TIME_SECONDS
+        # Calculate hold time. The limit applies per entry lot, so contracts
+        # added later get their full hold window.
+        now = datetime.now()
+        hold_time = (now - entry_time).total_seconds()
+        expired_size = self._expired_size(position, now)
+        timed_out = expired_size > 0
 
         validation = self._validate_emergency_exit_orderbook(position)
         stale_price_fallback = False
@@ -421,15 +458,20 @@ class PositionExitMonitor:
         # Risk-reducing exits are not entries: wide spreads, a nearby close,
         # and depth below the entry threshold must not suppress a stop/timeout.
         # The executable quantity is bounded by actual same-contract bid depth.
-        if price_change <= -self.config.MAX_LOSS_CENTS:
+        stop_reference = self._stop_loss_reference(entry_price, target_info)
+        adverse_move = current_price - stop_reference
+        if adverse_move <= -self.config.MAX_LOSS_CENTS:
             return self._emergency_exit_at_bid(
                 position, current_price, "stop_loss",
-                f"Stop loss triggered: loss={price_change}¢ (max={-self.config.MAX_LOSS_CENTS}¢)",
+                f"Stop loss triggered: bid moved {adverse_move}¢ from {stop_reference}¢ "
+                f"(max={-self.config.MAX_LOSS_CENTS}¢, entry={entry_price}¢)",
             )
         if timed_out:
             return self._emergency_exit_at_bid(
                 position, current_price, "timeout",
-                f"Max hold time reached: {hold_time:.1f}s",
+                f"Max hold time reached for {expired_size}/{size} contracts "
+                f"(oldest held {hold_time:.1f}s)",
+                max_size=expired_size,
             )
 
         # Profit taking retains the original entry-quality guard and full-size
@@ -527,8 +569,20 @@ class PositionExitMonitor:
             # Exception text must not accidentally activate the stale fallback.
             return OrderbookValidation(False, "Exit orderbook unavailable")
 
+    def _expired_size(self, position: Dict[str, Any], now: datetime) -> int:
+        """Contracts whose own entry lot has reached MAX_HOLD_TIME_SECONDS."""
+        lots = position.get('lots') or [
+            {'size': position['size'], 'entry_time': position['entry_time']}
+        ]
+        expired = sum(
+            lot['size'] for lot in lots
+            if (now - lot['entry_time']).total_seconds() >= self.config.MAX_HOLD_TIME_SECONDS
+        )
+        return min(expired, position['size'])
+
     def _emergency_exit_at_bid(
         self, position: Dict[str, Any], bid: int, reason: str, details: str,
+        max_size: Optional[int] = None,
     ) -> ExitCondition:
         """Liquidate only visible whole-contract liquidity; retry when unavailable."""
         try:
@@ -542,6 +596,8 @@ class PositionExitMonitor:
             )
 
         size = min(position['size'], math.floor(depth))
+        if max_size is not None:
+            size = min(size, max_size)
         if size <= 0:
             return ExitCondition(
                 False, None, "exit_liquidity_empty",

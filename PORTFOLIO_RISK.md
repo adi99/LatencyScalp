@@ -41,7 +41,16 @@ is insufficient and adds a spread penalty. Missing depth is treated conservative
 - `outcome_group`, `outcome`, and `outcome_count` for exhaustive netting;
 - `book_depth_dollars`, `spread_cents`, and `volatility`;
 - `settlement_pending` or `unresolved` when the market cannot be treated as ordinary
-  open exposure.
+  open exposure;
+- `estimated_fee_per_contract`, which sizes the order to the remaining fee budget
+  (a legacy `estimated_fee_dollars` total is spread over the requested size).
+
+`LatencyBot` fills in `event_id` and `correlation_group` (the Kalshi event ticker),
+`sport` (the Pinnodds sport id), `league` (the Kalshi series ticker), `start_time`, the
+exhaustive outcome group for YES entries, and `spread_cents` plus `book_depth_dollars`
+(dollar size at the same contract's best bid, where losses are realized) read at
+execution time. `volatility` is not estimated yet, so the volatility multiplier is
+inactive.
 
 Missing event IDs are conservatively derived from the market ticker. Missing leagues
 fall back to sport, and missing strategy IDs use `latency_scalp`. Unknown liquidity is

@@ -497,7 +497,7 @@ class TradeExecutor:
             position,
             fallback=0.0,
         )
-        entry_time = datetime.fromtimestamp(entry_timestamp)
+        entry_time = datetime.fromtimestamp(entry_timestamp, timezone.utc)
 
         return {
             'ticker': ticker,
@@ -1437,13 +1437,14 @@ class TradeExecutor:
             raise ValueError("sizing_edge is required for buy orders")
 
         # Portfolio admission uses the same immutable context that is persisted
-        # with the order and later copied onto fills/positions. Estimated entry
-        # fees are included before reservation so the fee budget fails closed.
+        # with the order and later copied onto fills/positions. The entry fee
+        # is passed per contract so the fee budget sizes the order it actually
+        # approves, not the requested size that other limits may reduce.
         risk_context = dict(execution_context or {})
-        if action == "buy":
+        if action == "buy" and size > 0:
             risk_context.setdefault(
-                "estimated_fee_dollars",
-                self._calculate_estimated_fill_fee(price, size, False),
+                "estimated_fee_per_contract",
+                self._calculate_estimated_fill_fee(price, size, False) / size,
             )
 
         if getattr(self, "read_only", False):
@@ -1568,6 +1569,10 @@ class TradeExecutor:
                 f"(client_order_id: {client_order_id})"
             )
             size = approved_size
+        if action == "buy":
+            risk_context["estimated_fee_dollars"] = self._calculate_estimated_fill_fee(
+                price, size, False
+            )
         
         # Reject before anything is persisted when the order cannot be queued.
         order_queue = getattr(self, 'order_queue', None)
@@ -1925,25 +1930,22 @@ class TradeExecutor:
         Maker is used only when the fill confirms is_taker=false; otherwise the
         conservative taker coefficient is used.
         """
-        import math
+        from ..utils.liquidity_filter import kalshi_order_fee
 
         coefficient = (
             self._fee_config_value("KALSHI_MAKER_FEE_COEFFICIENT", 0.0175)
             if is_maker
             else self._fee_config_value("KALSHI_FEE_COEFFICIENT", 0.07)
         )
-        min_price = self._fee_config_value("KALSHI_FEE_FREE_MIN_PRICE", 0)
-        max_price = self._fee_config_value("KALSHI_FEE_FREE_MAX_PRICE", 100)
-        min_fee = self._fee_config_value("KALSHI_MIN_FEE", 0.0)
-
         # Conservative default is no fee-free zone. Custom product overrides can
         # still narrow this range through config.
-        if price < min_price or price > max_price:
-            return 0.0
-
-        prob = price / 100.0
-        fee_raw = coefficient * size * prob * (1 - prob)
-        return max(min_fee, math.ceil(fee_raw * 100) / 100)
+        return kalshi_order_fee(
+            price, size, coefficient,
+            fee_free_min_price=self._fee_config_value("KALSHI_FEE_FREE_MIN_PRICE", 0),
+            fee_free_max_price=self._fee_config_value("KALSHI_FEE_FREE_MAX_PRICE", 100),
+            min_fee=self._fee_config_value("KALSHI_MIN_FEE", 0.0),
+            max_fee=self._fee_config_value("KALSHI_MAX_FEE", None),
+        )
 
     def _extract_fill_price(self, payload: Dict[str, Any], side: str) -> Optional[int]:
         """Extract side-specific fill price in cents."""
@@ -2685,7 +2687,7 @@ class TradeExecutor:
                     price=fill_price,
                     edge=metadata.get('edge', 0.0),
                     pinnacle_target_price=(
-                        int(metadata['pinnacle_price'] * 100)
+                        round(metadata['pinnacle_price'] * 100)
                         if metadata.get('pinnacle_price', 0.0) > 0
                         else None
                     ),
@@ -2718,7 +2720,8 @@ class TradeExecutor:
                     ticker=ticker,
                     side=side,
                     entry_price=entry_price,
-                    pinnacle_fair_price=int(pinnacle_price * 100),
+                    # Round, not truncate: 0.58 * 100 is 57.99999999999999.
+                    pinnacle_fair_price=round(pinnacle_price * 100),
                     client_order_id=metadata['client_order_id']
                 )
                 state['exit_registered'] = True

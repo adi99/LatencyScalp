@@ -3,7 +3,7 @@
 import pytest
 import asyncio
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 from src.strategy.opportunity_scorer import OpportunityScorer, Opportunity
 from src.strategy.executor import TradeExecutor
@@ -172,7 +172,7 @@ class TestReconciledPositionHoldTimer:
         
         # Check that entry_time is approximately 2 hours ago, not now
         entry_time = position['entry_time']
-        age_seconds = (datetime.now() - entry_time).total_seconds()
+        age_seconds = (datetime.now(timezone.utc) - entry_time).total_seconds()
         
         # Should be close to 2 hours (7200 seconds), not close to 0
         assert age_seconds > 7000, \
@@ -227,7 +227,7 @@ class TestReconciledPositionHoldTimer:
         assert position is not None, "Position should be reconciled"
         
         entry_time = position['entry_time']
-        assert entry_time == datetime.fromtimestamp(0)
+        assert entry_time == datetime.fromtimestamp(0, timezone.utc)
 
     @pytest.mark.asyncio
     async def test_reconciled_position_recognizes_last_updated_ts(self):

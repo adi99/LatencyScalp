@@ -201,7 +201,8 @@ class LatencyBot:
             max_fee=Config.KALSHI_MAX_FEE,
             fee_free_min_price=Config.KALSHI_FEE_FREE_MIN_PRICE,
             fee_free_max_price=Config.KALSHI_FEE_FREE_MAX_PRICE,
-            min_profit_after_fees=Config.MIN_PROFIT_AFTER_FEES
+            min_profit_after_fees=Config.MIN_PROFIT_AFTER_FEES,
+            maker_fee_coefficient=Config.KALSHI_MAKER_FEE_COEFFICIENT,
         )
         self.orderbook_guard = OrderbookGuard(
             max_age_seconds=Config.ORDERBOOK_STALENESS_SECONDS,
@@ -686,6 +687,7 @@ class LatencyBot:
                 allow_no_side=not is_two_outcome_event,
                 kalshi_yes_bid=yes_bid,
                 kalshi_no_bid=no_bid,
+                outcome_count=len(team_assignments),
             )
             
             # Get away ticker orderbook (guaranteed to exist after readiness check)
@@ -718,6 +720,7 @@ class LatencyBot:
                 allow_no_side=not is_two_outcome_event,
                 kalshi_yes_bid=yes_bid,
                 kalshi_no_bid=no_bid,
+                outcome_count=len(team_assignments),
             )
         
         except Exception as e:
@@ -799,6 +802,16 @@ class LatencyBot:
         return fair_prob - ask_cents / 100.0 - spread / 100.0
 
     @staticmethod
+    def _expected_exit_price(ask_cents: int, exit_edge: Optional[float]) -> Optional[int]:
+        """Price the exit is modelled to sell at: the ask plus the exit edge.
+
+        Exit fees are charged at the exit price, not the entry price.
+        """
+        if exit_edge is None:
+            return None
+        return min(99, max(1, round(ask_cents + exit_edge * 100)))
+
+    @staticmethod
     def _is_two_outcome_assignment(team_assignments: Dict[str, Any]) -> bool:
         """Return True when NO on one side mirrors YES on the other side."""
         if len(team_assignments) != 2:
@@ -823,6 +836,7 @@ class LatencyBot:
         allow_no_side: bool = True,
         kalshi_yes_bid: int | None = None,
         kalshi_no_bid: int | None = None,
+        outcome_count: int | None = None,
     ):
         """
         Evaluate trading opportunity for a single ticker.
@@ -838,6 +852,8 @@ class LatencyBot:
             is_home: Whether this is the home team
             kalshi_yes_bid: Kalshi YES bid (cents); read from the book when omitted
             kalshi_no_bid: Kalshi NO bid (cents); read from the book when omitted
+            outcome_count: Number of outcomes in the event (2 or 3), used to
+                group YES contracts for portfolio-risk netting
         """
         # Get market metadata from index (already loaded at startup, zero latency)
         market_metadata = self.mapping_pipeline.market_index.get_market_metadata(ticker)
@@ -870,11 +886,13 @@ class LatencyBot:
         kalshi_yes_prob = kalshi_yes_ask / 100.0
         yes_settlement_edge = fair_prob - kalshi_yes_prob
         yes_edge_raw = self._exit_adjusted_edge(fair_prob, kalshi_yes_ask, kalshi_yes_bid)
+        yes_exit_price = self._expected_exit_price(kalshi_yes_ask, yes_edge_raw)
         yes_edge = self.fee_calculator.adjust_edge_for_fees(
             edge=yes_edge_raw,
             price=kalshi_yes_ask,
             size=1,
-            side="yes"
+            side="yes",
+            exit_price=yes_exit_price,
         ) if yes_edge_raw is not None else None
         yes_passes = yes_edge is not None and yes_edge >= Config.MIN_EDGE_THRESHOLD
 
@@ -883,11 +901,13 @@ class LatencyBot:
         no_fair_prob = 1.0 - fair_prob
         no_settlement_edge = no_fair_prob - kalshi_no_prob
         no_edge_raw = self._exit_adjusted_edge(no_fair_prob, kalshi_no_ask, kalshi_no_bid)
+        no_exit_price = self._expected_exit_price(kalshi_no_ask, no_edge_raw)
         no_edge = self.fee_calculator.adjust_edge_for_fees(
             edge=no_edge_raw,
             price=kalshi_no_ask,
             size=1,
-            side="no"
+            side="no",
+            exit_price=no_exit_price,
         ) if no_edge_raw is not None else None
         no_passes = no_edge is not None and no_edge >= Config.MIN_EDGE_THRESHOLD
         calculation = {
@@ -926,7 +946,7 @@ class LatencyBot:
             
             size = await self.position_manager.calculate_position_size(
                 ticker=ticker,
-                edge=yes_edge_raw,
+                edge=yes_edge,
                 price=kalshi_yes_ask
             )
 
@@ -956,7 +976,8 @@ class LatencyBot:
                         size=size,
                         side="yes",
                         liquidity_filter=self.liquidity_filter,
-                        fee_calculator=self.fee_calculator
+                        fee_calculator=self.fee_calculator,
+                        exit_price=yes_exit_price,
                     )
 
                     if should_trade:
@@ -965,7 +986,8 @@ class LatencyBot:
                             edge=yes_edge_raw,
                             price=kalshi_yes_ask,
                             size=size,
-                            side="yes"
+                            side="yes",
+                            exit_price=yes_exit_price,
                         )
 
                         # Score opportunity with OpportunityScorer (if enabled)
@@ -991,12 +1013,11 @@ class LatencyBot:
                                     kalshi_price=kalshi_yes_prob,
                                     pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
                                     team_code=team_code,
-                                    sizing_edge=yes_edge_raw,
-                                    sport=(
-                                        market_metadata.get("series_ticker")
-                                        or (odds_data or {}).get("sport_id")
+                                    sizing_edge=yes_edge,
+                                    risk_context=self._static_risk_context(
+                                        ticker=ticker, side="yes", market_metadata=market_metadata,
+                                        odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
                                     ),
-                                    start_time=(odds_data or {}).get("starts"),
                                 )
                             elif opportunity:
                                 await self._capture_scored_opportunity(
@@ -1021,17 +1042,18 @@ class LatencyBot:
                                 price=kalshi_yes_ask,
                                 size=size,
                                 edge=yes_edge,
-                                sizing_edge=yes_edge_raw,
+                                sizing_edge=yes_edge,
                                 pinnacle_price=fair_prob,
                                 kalshi_price=kalshi_yes_prob,
                                 exit_monitor=self.exit_monitor,
-                                execution_context={
-                                    "sport": (
-                                        market_metadata.get("series_ticker")
-                                        or (odds_data or {}).get("sport_id")
+                                execution_context=self._entry_risk_context(
+                                    self._static_risk_context(
+                                        ticker=ticker, side="yes", market_metadata=market_metadata,
+                                        odds_data=odds_data, team_code=team_code,
+                                        outcome_count=outcome_count,
                                     ),
-                                    "start_time": (odds_data or {}).get("starts"),
-                                },
+                                    ticker=ticker, side="yes",
+                                ),
                             )
                     else:
                         await self._capture_strategy_evaluation(
@@ -1063,7 +1085,7 @@ class LatencyBot:
             
             size = await self.position_manager.calculate_position_size(
                 ticker=ticker,
-                edge=no_edge_raw,
+                edge=no_edge,
                 price=kalshi_no_ask
             )
 
@@ -1092,7 +1114,8 @@ class LatencyBot:
                     size=size,
                     side="no",
                     liquidity_filter=self.liquidity_filter,
-                    fee_calculator=self.fee_calculator
+                    fee_calculator=self.fee_calculator,
+                    exit_price=no_exit_price,
                 )
                 
                 if should_trade:
@@ -1101,7 +1124,8 @@ class LatencyBot:
                         edge=no_edge_raw,
                         price=kalshi_no_ask,
                         size=size,
-                        side="no"
+                        side="no",
+                        exit_price=no_exit_price,
                     )
                     
                     # Score opportunity with OpportunityScorer (if enabled)
@@ -1127,12 +1151,11 @@ class LatencyBot:
                                 kalshi_price=kalshi_no_prob,
                                 pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
                                 team_code=team_code,
-                                sizing_edge=no_edge_raw,
-                                sport=(
-                                    market_metadata.get("series_ticker")
-                                    or (odds_data or {}).get("sport_id")
+                                sizing_edge=no_edge,
+                                risk_context=self._static_risk_context(
+                                    ticker=ticker, side="no", market_metadata=market_metadata,
+                                    odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
                                 ),
-                                start_time=(odds_data or {}).get("starts"),
                             )
                         elif opportunity:
                             await self._capture_scored_opportunity(
@@ -1157,17 +1180,18 @@ class LatencyBot:
                             price=kalshi_no_ask,
                             size=size,
                             edge=no_edge,
-                            sizing_edge=no_edge_raw,
+                            sizing_edge=no_edge,
                             pinnacle_price=no_fair_prob,
                             kalshi_price=kalshi_no_prob,
                             exit_monitor=self.exit_monitor,
-                            execution_context={
-                                "sport": (
-                                    market_metadata.get("series_ticker")
-                                    or (odds_data or {}).get("sport_id")
+                            execution_context=self._entry_risk_context(
+                                self._static_risk_context(
+                                    ticker=ticker, side="no", market_metadata=market_metadata,
+                                    odds_data=odds_data, team_code=team_code,
+                                    outcome_count=outcome_count,
                                 ),
-                                "start_time": (odds_data or {}).get("starts"),
-                            },
+                                ticker=ticker, side="no",
+                            ),
                         )
                 else:
                     await self._capture_strategy_evaluation(
@@ -1213,6 +1237,73 @@ class LatencyBot:
         }, decision, reason)
 
     @staticmethod
+    def _static_risk_context(
+        *,
+        ticker: str,
+        side: str,
+        market_metadata: Dict[str, Any],
+        odds_data: Dict[str, Any] | None,
+        team_code: str | None,
+        outcome_count: int | None,
+    ) -> Dict[str, Any]:
+        """Portfolio-risk dimensions for an entry that do not depend on the book.
+
+        Both teams of one game are driven by the same result, so the Kalshi
+        event is the correlation group. YES contracts on every outcome of an
+        event form an exhaustive group whose combined payout is guaranteed,
+        which lets the risk engine credit fully hedged exposure.
+        """
+        odds_data = odds_data or {}
+        event_id = market_metadata.get("event_ticker") or PortfolioRiskEngine.event_id(
+            {"ticker": ticker}
+        )
+        league = market_metadata.get("series_ticker")
+        sport_id = odds_data.get("sport_id")
+        context = {
+            "event_id": event_id,
+            "correlation_group": event_id,
+            "sport": str(sport_id) if sport_id is not None else league,
+            "league": league,
+            "start_time": odds_data.get("starts"),
+        }
+        if side == "yes" and outcome_count and outcome_count >= 2:
+            context.update(
+                outcome_group=f"event:{event_id}",
+                outcome=str(team_code or ticker),
+                outcome_count=int(outcome_count),
+            )
+        return {key: value for key, value in context.items() if value is not None}
+
+    def _entry_risk_context(
+        self,
+        context: Dict[str, Any],
+        *,
+        ticker: str,
+        side: str,
+    ) -> Dict[str, Any]:
+        """Add live spread and exit-side depth to a static risk context.
+
+        Losses are realized by selling into the bid, so the depth that bounds
+        them is the dollar size resting at the same contract's best bid.
+        Unknown liquidity is left out, which the risk engine penalizes.
+        """
+        context = dict(context)
+        try:
+            bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+            if isinstance(bid, bool) or isinstance(ask, bool):
+                return context
+            if not (isinstance(bid, int) and isinstance(ask, int) and 0 < bid < ask < 100):
+                return context
+            context["spread_cents"] = ask - bid
+            depth = self.orderbook_manager.get_depth(ticker, side, bid)
+        except Exception:
+            logger.debug("Could not read book liquidity for %s %s", ticker, side, exc_info=True)
+            return context
+        if isinstance(depth, (int, float)) and not isinstance(depth, bool) and depth > 0:
+            context["book_depth_dollars"] = depth * bid / 100.0
+        return context
+
+    @staticmethod
     def _pinnacle_event_id_from_odds(odds_data: Dict[str, Any] | None) -> str | None:
         if not odds_data:
             return None
@@ -1228,8 +1319,7 @@ class LatencyBot:
         pinnacle_event_id: str | None = None,
         team_code: str | None = None,
         sizing_edge: float | None = None,
-        sport: str | int | None = None,
-        start_time: Any = None,
+        risk_context: Dict[str, Any] | None = None,
     ) -> None:
         """Track a scored opportunity for ranked selective execution."""
         opportunity.execution = {
@@ -1238,8 +1328,7 @@ class LatencyBot:
             'pinnacle_event_id': pinnacle_event_id,
             'team_code': team_code,
             'sizing_edge': sizing_edge,
-            'sport': str(sport) if sport is not None else None,
-            'start_time': start_time,
+            'risk_context': dict(risk_context or {}),
             'exit_monitor': self.exit_monitor,
         }
         self.opportunity_scorer.add_opportunity(opportunity)
@@ -1313,18 +1402,20 @@ class LatencyBot:
         edge_raw = self._exit_adjusted_edge(pinnacle_price, ask, bid)
         if edge_raw is None:
             return None
+        exit_price = self._expected_exit_price(ask, edge_raw)
         edge = self.fee_calculator.adjust_edge_for_fees(
             edge=edge_raw,
             price=ask,
             size=1,
             side=side,
+            exit_price=exit_price,
         )
         if edge < Config.MIN_EDGE_THRESHOLD:
             return None
 
         size = await self.position_manager.calculate_position_size(
             ticker=ticker,
-            edge=edge_raw,
+            edge=edge,
             price=ask,
         )
         if size <= 0:
@@ -1353,6 +1444,7 @@ class LatencyBot:
             side=side,
             liquidity_filter=self.liquidity_filter,
             fee_calculator=self.fee_calculator,
+            exit_price=exit_price,
         )
         if not should_trade:
             return None
@@ -1361,7 +1453,7 @@ class LatencyBot:
             'price': ask,
             'size': size,
             'edge': edge,
-            'sizing_edge': edge_raw,
+            'sizing_edge': edge,
             'pinnacle_price': pinnacle_price,
             'kalshi_price': kalshi_prob,
         }
@@ -1402,10 +1494,12 @@ class LatencyBot:
                 pinnacle_price=validated['pinnacle_price'],
                 kalshi_price=validated['kalshi_price'],
                 exit_monitor=execution.get('exit_monitor', self.exit_monitor),
-                execution_context={
-                    "sport": execution.get("sport"),
-                    "start_time": execution.get("start_time"),
-                },
+                # Book depth and spread are read at execution time, not when
+                # the opportunity was queued.
+                execution_context=self._entry_risk_context(
+                    execution.get('risk_context') or {},
+                    ticker=opportunity.ticker, side=opportunity.side,
+                ),
             )
             if order_id:
                 logger.info(

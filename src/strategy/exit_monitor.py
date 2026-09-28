@@ -11,7 +11,7 @@ import time
 import logging
 import math
 from typing import Dict, Any, Optional, Tuple
-from datetime import datetime
+from datetime import datetime, timezone
 
 from ..utils.logger import get_logger
 
@@ -124,7 +124,7 @@ class PositionExitMonitor:
             'entry_price': entry_price,
             'entry_bid': entry_bid,
             'target_price': pinnacle_fair_price,
-            'entry_time': datetime.now(),
+            'entry_time': datetime.now(timezone.utc),
             'client_order_id': client_order_id
         }
 
@@ -184,7 +184,7 @@ class PositionExitMonitor:
         target_price = float(position.get('pinnacle_target_price') or entry_price)
         entry_time = position.get('entry_time')
         if not isinstance(entry_time, datetime):
-            entry_time = datetime.now()
+            entry_time = datetime.now(timezone.utc)
 
         position_key = self._position_key(ticker, side)
         self.position_targets[position_key] = {
@@ -412,18 +412,21 @@ class PositionExitMonitor:
         
         target_price = target_info['target_price']
         
-        # Calculate hold time. The limit applies per entry lot, so contracts
-        # added later get their full hold window.
-        now = datetime.now()
-        hold_time = (now - entry_time).total_seconds()
+        # Calculate hold time in UTC so daylight-saving changes cannot make it
+        # jump. The limit applies per entry lot, so contracts added later get
+        # their full hold window.
+        now = datetime.now(timezone.utc)
+        hold_time = (now - self._as_utc(entry_time)).total_seconds()
         expired_size = self._expired_size(position, now)
         timed_out = expired_size > 0
 
         validation = self._validate_emergency_exit_orderbook(position)
         stale_price_fallback = False
         current_bid = None
+        current_ask = None
         if validation.ok:
             current_bid = validation.best_bid
+            current_ask = validation.best_ask
         elif self._can_use_stale_price_for_forced_exit(validation):
             current_bid = self._last_known_exit_bid(ticker, side)
             stale_price_fallback = current_bid is not None
@@ -452,8 +455,14 @@ class PositionExitMonitor:
         # NO position: bought NO contracts, profit if NO price goes up (YES price goes down)
         price_change = current_price - entry_price
         
-        # Calculate distance from target
-        distance_from_target = abs(current_price - target_price)
+        # Convergence is judged on the market's mid price. A fully repriced
+        # market keeps a spread, so its bid sits below fair value and would
+        # rarely come within the threshold of the target on its own. The test
+        # is one-sided: a market that has moved past the target has converged.
+        market_price = (
+            (current_bid + current_ask) / 2 if current_ask is not None else current_bid
+        )
+        distance_from_target = target_price - market_price
 
         # Risk-reducing exits are not entries: wide spreads, a nearby close,
         # and depth below the entry threshold must not suppress a stop/timeout.
@@ -499,8 +508,9 @@ class PositionExitMonitor:
             if net_profit >= self.config.MIN_NET_PROFIT_DOLLARS:
                 return ExitCondition(
                     True, current_price, "convergence",
-                    f"Converged to target: current={current_price}¢ target={target_price}¢ "
-                    f"(distance={distance_from_target}¢, profit=${net_profit:.2f})"
+                    f"Converged to target: bid={current_price}¢ mid={market_price}¢ "
+                    f"target={target_price}¢ (distance={distance_from_target}¢, "
+                    f"profit=${net_profit:.2f})"
                 )
             else:
                 logger.debug(
@@ -569,6 +579,11 @@ class PositionExitMonitor:
             # Exception text must not accidentally activate the stale fallback.
             return OrderbookValidation(False, "Exit orderbook unavailable")
 
+    @staticmethod
+    def _as_utc(value: datetime) -> datetime:
+        """Treat naive times as local wall-clock times, as earlier versions wrote."""
+        return value.astimezone(timezone.utc)
+
     def _expired_size(self, position: Dict[str, Any], now: datetime) -> int:
         """Contracts whose own entry lot has reached MAX_HOLD_TIME_SECONDS."""
         lots = position.get('lots') or [
@@ -576,7 +591,8 @@ class PositionExitMonitor:
         ]
         expired = sum(
             lot['size'] for lot in lots
-            if (now - lot['entry_time']).total_seconds() >= self.config.MAX_HOLD_TIME_SECONDS
+            if (now - self._as_utc(lot['entry_time'])).total_seconds()
+            >= self.config.MAX_HOLD_TIME_SECONDS
         )
         return min(expired, position['size'])
 
@@ -707,52 +723,33 @@ class PositionExitMonitor:
     
     def _calculate_kalshi_fee(self, price: int, size: int, is_maker: bool = False) -> float:
         """
-        Calculate Kalshi fee for one side of trade using official formula.
-        
-        Official Kalshi formula:
-        - Taker: ceil(0.07 × C × P × (1-P)) 
-        - Maker: ceil(0.0175 × C × P × (1-P)) [exactly 25% of taker]
-        
-        Where:
-        - C = number of contracts
-        - P = price in dollars (50 cents = 0.5)
-        - ceil = rounds UP to the next cent
-        
-        Source: https://kalshi.com/docs/kalshi-fee-schedule.pdf
-        
+        Kalshi fee for one order: ceil(coefficient × C × P × (1 − P)).
+
+        Uses the same per-order calculation as entry filtering and fill
+        accounting (see ``kalshi_order_fee``).
+
         Args:
             price: Price in cents
             size: Number of contracts
             is_maker: True if maker order (limit), False if taker (market)
-            
+
         Returns:
             Fee in dollars
         """
-        import math
-        
-        # Fee-free zones (check first)
-        if price < self.config.KALSHI_FEE_FREE_MIN_PRICE or price > self.config.KALSHI_FEE_FREE_MAX_PRICE:
-            return 0.0
-        
-        # Convert to probability (dollars)
-        prob = price / 100.0
-        
-        # Choose coefficient based on maker/taker
+        from ..utils.liquidity_filter import kalshi_order_fee
+
         coefficient = (
-            self.config.KALSHI_MAKER_FEE_COEFFICIENT if is_maker 
+            self.config.KALSHI_MAKER_FEE_COEFFICIENT if is_maker
             else self.config.KALSHI_FEE_COEFFICIENT
         )
-        
-        # Kalshi's official parabolic fee formula with ceiling
-        # Formula: ceil(coefficient × C × P × (1-P) × 100) / 100
-        # The × 100 / 100 converts to cents for ceiling, then back to dollars
-        fee_raw = coefficient * size * prob * (1 - prob)
-        
-        # Round UP to the next cent (Kalshi's ceiling function)
-        fee_total = math.ceil(fee_raw * 100) / 100
-        
-        return fee_total
-    
+        return kalshi_order_fee(
+            price, size, coefficient,
+            fee_free_min_price=self.config.KALSHI_FEE_FREE_MIN_PRICE,
+            fee_free_max_price=self.config.KALSHI_FEE_FREE_MAX_PRICE,
+            min_fee=getattr(self.config, "KALSHI_MIN_FEE", 0.0),
+            max_fee=getattr(self.config, "KALSHI_MAX_FEE", None),
+        )
+
     async def _execute_exit(self, position: Dict[str, Any], exit_condition: ExitCondition):
         """
         Execute exit order (sell position).

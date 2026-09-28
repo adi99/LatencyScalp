@@ -110,7 +110,7 @@ Open positions are checked on `EXIT_MONITOR_INTERVAL`. Exit triggers are evaluat
 
 1. Stop loss: the executable bid fell `MAX_LOSS_CENTS` below the bid recorded at entry (or below the entry price, if lower). The spread paid on entry is not counted as a loss. Positions restored from the exchange have no recorded entry bid and are measured from the entry price.
 2. Timeout: contracts held for `MAX_HOLD_TIME_SECONDS`. Each add to a position is tracked as its own lot, so only lots that reached the limit are sold; contracts added later keep their full hold window.
-3. Convergence: Kalshi moved close to the stored Pinnacle target and the exit is profitable after fees.
+3. Convergence: the Kalshi mid price reached (or passed) within `CONVERGENCE_THRESHOLD_CENTS` of the stored Pinnacle target and selling at the bid is profitable after fees.
 4. Break-even/profit-taking: a small qualifying profit exists after the minimum hold period.
 
 Stop-loss and timeout exits may sell only the quantity available at the visible bid. Missing liquidity is reported and retried; it is never counted as a completed exit.
@@ -326,7 +326,7 @@ The verification workflow requires no trading credentials and makes no exchange 
 
 ### Test Coverage
 
-Current coverage is automatically measured and reported by [Codecov](https://app.codecov.io/gh/adi99/LatencyScalp) on every commit. CI regenerates and verifies the badge checked into the repository, avoiding the unauthenticated `unknown` response returned by Codecov's badge endpoint for a private repository.
+Current coverage is automatically measured and reported by [Codecov](https://app.codecov.io/gh/adi99/LatencyScalp) on every commit. CI verifies that the badge checked into the repository is within 0.3 percentage points of the measured total, avoiding the unauthenticated `unknown` response returned by Codecov's badge endpoint for a private repository. Measured coverage varies by about 0.1 points between Linux and Windows and between runs, so an exact match is not required. Regenerate the badge with `python scripts/coverage_quality.py coverage.xml --badge coverage.svg`.
 
 **Coverage Details:**
 - **Repository threshold**: 66% enforced by CI

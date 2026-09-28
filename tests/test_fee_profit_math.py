@@ -44,7 +44,9 @@ def test_adjust_edge_for_fees_returns_per_contract_net_edge():
         side="yes",
     )
 
-    assert adjusted == pytest.approx(0.06)
+    # Kalshi rounds per order: ceil(0.07 * 10 * 0.25) = $0.18 each way,
+    # $0.36 round trip, 3.6c per contract (not 4c from per-contract rounding).
+    assert adjusted == pytest.approx(0.064)
 
 
 def test_estimate_unrealized_pnl_subtracts_exit_fee_only():

@@ -137,6 +137,15 @@ class PortfolioRiskEngine:
         depth_penalty = 2.0 if depth <= 0 else max(1.0, notional / depth)
         return min(5.0, depth_penalty + spread / 100.0)
 
+    @staticmethod
+    def _fee_per_contract(context: Mapping[str, Any], requested: int) -> float:
+        """Estimated entry fee per contract from the proposal's context."""
+        per_contract = context.get("estimated_fee_per_contract")
+        if per_contract is not None:
+            return max(0.0, float(per_contract))
+        total = max(0.0, float(context.get("estimated_fee_dollars") or 0.0))
+        return total / requested if requested > 0 else 0.0
+
     def _prune(self, now: float) -> None:
         cutoff = now - self.limits.turnover_window_seconds
         while self._turnover and self._turnover[0][0] < cutoff:
@@ -305,8 +314,16 @@ class PortfolioRiskEngine:
         available_turnover = self.limits.max_turnover - turnover
         approved = min(approved, math.floor(max(0.0, available_turnover) * 100 / price))
         fee_spend = sum(value for _timestamp, value in self._fees)
-        estimated_fee = max(0.0, float(context.get("estimated_fee_dollars") or 0.0))
-        if fee_spend + estimated_fee > self.limits.max_fee_budget:
+        fee_room = self.limits.max_fee_budget - fee_spend
+        fee_per_contract = self._fee_per_contract(context, requested)
+        if fee_per_contract > 0:
+            # Size to the remaining fee budget rather than rejecting on the
+            # fee of the requested size, which other caps may already reduce.
+            fee_capped = math.floor(max(0.0, fee_room) / fee_per_contract + 1e-9)
+            if fee_capped <= 0:
+                return PortfolioDecision(0, "fee_budget", multiplier)
+            approved = min(approved, fee_capped)
+        elif fee_room < 0:
             return PortfolioDecision(0, "fee_budget", multiplier)
         if approved <= 0:
             return PortfolioDecision(0, "portfolio_limit", multiplier)

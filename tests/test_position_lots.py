@@ -1,7 +1,7 @@
 """Hold-time limits apply per entry lot, and repeated signals do not stack buys."""
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -16,7 +16,7 @@ async def _two_lot_position(old_age=70, new_age=10, old_size=4, new_size=6):
     pm = PositionManager(100, 10_000, 10_000)
     await pm.add_position("TEST", "yes", old_size, 50, .1)
     await pm.add_position("TEST", "yes", new_size, 54, .1)
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     lots = pm.positions[KEY]["lots"]
     lots[0]["entry_time"] = now - timedelta(seconds=old_age)
     lots[1]["entry_time"] = now - timedelta(seconds=new_age)
@@ -72,22 +72,22 @@ async def test_unusable_lots_fall_back_to_one_lot(lots):
         "ticker": "TEST", "side": "yes", "size": 10, "total_cost_cents": "500",
         "entry_time": "2026-09-28T10:00:00", "lots": lots,
     }])
+    # Naive stored times were written in local time by earlier versions.
     assert pm.positions[KEY]["lots"] == [
-        {"size": 10, "entry_time": datetime(2026, 9, 28, 10, 0)}
+        {"size": 10, "entry_time": datetime(2026, 9, 28, 10, 0).astimezone(timezone.utc)}
     ]
 
 
 @pytest.mark.asyncio
-async def test_timezone_aware_entry_times_become_naive_local():
+async def test_entry_times_are_restored_as_utc():
     pm = PositionManager(100, 10_000, 10_000)
     await pm.replace_positions([{
         "ticker": "TEST", "side": "yes", "size": 2, "total_cost_cents": "100",
         "entry_time": "2026-09-28T10:00:00Z",
     }])
     entry_time = pm.positions[KEY]["entry_time"]
-    assert entry_time.tzinfo is None
-    # Naive local times are what the exit monitor subtracts from.
-    assert isinstance((datetime.now() - entry_time).total_seconds(), float)
+    assert entry_time == datetime(2026, 9, 28, 10, 0, tzinfo=timezone.utc)
+    assert entry_time.tzinfo is timezone.utc
 
 
 def _monitor_for(position):

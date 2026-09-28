@@ -28,18 +28,24 @@ class PositionManager:
         max_total_exposure: float,
         max_correlated_exposure: float,
         portfolio_risk=None,
+        kelly_bankroll: Optional[float] = None,
     ):
         """
         Initialize position manager.
-        
+
         Args:
             max_position_size: Maximum contracts per position
             max_total_exposure: Maximum total exposure in dollars
             max_correlated_exposure: Maximum exposure to correlated events
+            kelly_bankroll: Capital Kelly sizing is a fraction of; defaults to
+                max_total_exposure, the capital allotted to the strategy
         """
         self.max_position_size = max_position_size
         self.max_total_exposure = max_total_exposure
         self.max_correlated_exposure = max_correlated_exposure
+        self.kelly_bankroll = (
+            max_total_exposure if kelly_bankroll is None else kelly_bankroll
+        )
         self.portfolio_risk = portfolio_risk
         self.last_portfolio_rejection_reason: Optional[str] = None
         self._daily_pnl_day = self._utc_day()
@@ -212,11 +218,15 @@ class PositionManager:
         price_probability = price / 100.0
         # For a binary contract costing p with fair probability q, the Kelly
         # fraction of bankroll spent on premium is (q - p) / (1 - p).
-        # ``edge`` must therefore be the raw probability difference q - p,
-        # not a fee-adjusted return or odds ratio.
+        # ``edge`` is that probability difference net of round-trip fees per
+        # contract, which slightly undersizes relative to exact fee-aware
+        # Kelly and never oversizes.
         kelly = (edge / (1.0 - price_probability)) * kelly_fraction
         cost_per_contract = price / 100
-        kelly_contracts = int((kelly * available_capital) / cost_per_contract)
+        # Kelly sizes against the strategy's bankroll. Remaining capacity is
+        # only a cap: sizing against it would shrink every trade as the book
+        # fills and base unrelated games on the correlated-exposure limit.
+        kelly_contracts = int((kelly * self.kelly_bankroll) / cost_per_contract)
 
         size = min(kelly_contracts, max_new_contracts)
         if requested_size is not None:
@@ -445,7 +455,9 @@ class PositionManager:
         async with self._global_lock:
             position_key = self._position_key(ticker, side)
             fill_cost = Decimal(str(price)) * size
-            now = datetime.now()
+            # Timezone-aware UTC: local wall-clock times jump at daylight-
+            # saving changes, which would distort hold-time limits.
+            now = datetime.now(timezone.utc)
             if position_key not in self.positions:
                 self._position_accounting[position_key] = _PositionAccounting(fill_cost)
                 self.positions[position_key] = {
@@ -608,7 +620,10 @@ class PositionManager:
     
     @staticmethod
     def _parse_entry_time(value: Any) -> Optional[datetime]:
-        """Parse a stored entry time as a naive local datetime."""
+        """Parse a stored entry time as a timezone-aware UTC datetime.
+
+        Naive values were written by earlier versions in local time.
+        """
         if isinstance(value, str):
             try:
                 value = datetime.fromisoformat(value.replace('Z', '+00:00'))
@@ -616,9 +631,7 @@ class PositionManager:
                 return None
         if not isinstance(value, datetime):
             return None
-        if value.tzinfo is not None:
-            value = value.astimezone().replace(tzinfo=None)
-        return value
+        return value.astimezone(timezone.utc)
 
     @classmethod
     def _restore_lots(
@@ -835,7 +848,10 @@ class PositionManager:
                 if not cost_cents.is_finite() or cost_cents < 0 or not realized_pnl.is_finite():
                     raise ValueError(f"Invalid position cost/P&L for {ticker} {side}")
                 accounting[position_key] = _PositionAccounting(cost_cents, realized_pnl)
-                entry_time = self._parse_entry_time(position.get('entry_time')) or datetime.now()
+                entry_time = (
+                    self._parse_entry_time(position.get('entry_time'))
+                    or datetime.now(timezone.utc)
+                )
                 replacements[position_key] = {
                     'ticker': ticker,
                     'side': side,

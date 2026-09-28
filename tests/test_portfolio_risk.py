@@ -98,7 +98,8 @@ def test_turnover_fee_strategy_and_exposure_limits_fail_closed():
     engine = PortfolioRiskEngine(
         limits(max_turnover=5, max_fee_budget=1), strategy_budgets={"latency_scalp": 4}
     )
-    engine.record_fill(3, 0.90, now=100)
+    engine.record_fill(3, 0.999, now=100)
+    # 0.2c per contract: the 0.1c left in the budget cannot fund even one.
     fee_block = engine.assess_entry(
         positions=[], pending_orders=[],
         proposal=proposal(estimated_fee_dollars=0.20), now=101,

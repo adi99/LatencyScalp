@@ -261,7 +261,10 @@ async def test_capture_queue_and_fresh_price_helpers():
     bot.opportunity_scorer = SimpleNamespace(min_total_score=.5, add_opportunity=Mock())
     bot._opportunity_flush_event = asyncio.Event()
     await bot._capture_scored_opportunity(opportunity, "queued", None)
-    bot._queue_selective_opportunity(opportunity, pinnacle_price=.7, kalshi_price=.2, sport=1)
+    bot._queue_selective_opportunity(
+        opportunity, pinnacle_price=.7, kalshi_price=.2, risk_context={"sport": "1"},
+    )
+    assert opportunity.execution["risk_context"] == {"sport": "1"}
     # Queueing defers the wake-up until the odds update finishes evaluating.
     assert not bot._opportunity_flush_event.is_set()
     bot._signal_selective_flush()

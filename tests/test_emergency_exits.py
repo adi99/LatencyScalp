@@ -359,7 +359,9 @@ async def test_fractional_reconciled_target_is_not_rounded_into_convergence(side
     )
     monitor.register_reconciled_position(position)
     monitor.config.CONVERGENCE_THRESHOLD_CENTS = 0.25
-    book.bid, book.ask = 65, 67
+    # Mid 65 is 0.5c short of the 65.5 target; it would only count as
+    # converged if the target were truncated to 65.
+    book.bid, book.ask = 64, 66
     condition = await monitor._check_exit_conditions(position)
     assert condition.reason == "break_even"  # Not convergence to a truncated 65.
 

@@ -589,7 +589,12 @@ class KalshiOrderbookManager:
         self.orderbooks: Dict[str, Dict[str, Dict[int, int]]] = {}
         self.snapshot_received: Dict[str, bool] = {}
         self.last_update: Dict[str, float] = {}
+        # Kalshi sequence numbers are scoped to a WebSocket subscription id
+        # (sid), not to an individual market. A subscription can contain many
+        # interleaved markets, so per-ticker comparisons create false gaps.
         self.last_seq: Dict[str, int] = {}
+        self.ticker_sequence_key: Dict[str, str] = {}
+        self.sequence_markets: Dict[str, set[str]] = {}
         self.pending_resync: Dict[str, bool] = {}
         self.sequence_gap_count = 0
         self._resync_callback: Optional[Callable[[str], Any]] = None
@@ -611,6 +616,16 @@ class KalshiOrderbookManager:
         except (TypeError, ValueError):
             logger.warning(f"Invalid orderbook seq value: {seq!r}")
             return None
+
+    @staticmethod
+    def _sequence_key(data: Dict[str, Any], ticker: str) -> str:
+        """Return the subscription sequence scope, with a legacy fallback."""
+        sid = data.get("sid")
+        return f"sid:{sid}" if sid is not None else f"ticker:{ticker}"
+
+    def _remember_sequence_market(self, key: str, ticker: str) -> None:
+        self.ticker_sequence_key[ticker] = key
+        self.sequence_markets.setdefault(key, set()).add(ticker)
 
     def _request_resync(self, ticker: str):
         """Mark a book unsafe and request a fresh snapshot once."""
@@ -743,10 +758,12 @@ class KalshiOrderbookManager:
         self.snapshot_received[ticker] = True
         self.last_update[ticker] = self.clock.time()
         seq = self._get_seq(data)
+        sequence_key = self._sequence_key(data, ticker)
+        self._remember_sequence_market(sequence_key, ticker)
         if seq is not None:
-            self.last_seq[ticker] = seq
+            self.last_seq[sequence_key] = seq
         else:
-            self.last_seq.pop(ticker, None)
+            self.last_seq.pop(sequence_key, None)
         self.pending_resync[ticker] = False
         
         logger.info(
@@ -771,22 +788,28 @@ class KalshiOrderbookManager:
             logger.warning("Delta missing ticker")
             return
         
-        # Wait for snapshot before processing deltas
-        if not self.snapshot_received.get(ticker, False):
-            logger.warning(f"Received delta before snapshot for {ticker}, ignoring")
-            return
-
         seq = self._get_seq(data)
-        last_seq = self.last_seq.get(ticker)
+        sequence_key = self._sequence_key(data, ticker)
+        self._remember_sequence_market(sequence_key, ticker)
+        last_seq = self.last_seq.get(sequence_key)
         if seq is not None and last_seq is not None and seq != last_seq + 1:
             logger.warning(
-                f"Orderbook sequence gap for {ticker}: expected {last_seq + 1}, got {seq}. "
-                f"Discarding local book and requesting snapshot resync."
+                f"Orderbook sequence gap for subscription {sequence_key}: "
+                f"expected {last_seq + 1}, got {seq}. Requesting snapshot resync."
             )
-            self._request_resync(ticker)
+            affected_tickers = self.sequence_markets.get(sequence_key, {ticker})
+            for affected_ticker in affected_tickers:
+                self._request_resync(affected_ticker)
+            self.last_seq[sequence_key] = seq
             return
         if seq is not None:
-            self.last_seq[ticker] = seq
+            self.last_seq[sequence_key] = seq
+
+        # Maintain the subscription sequence even while this individual book
+        # is awaiting its first or replacement snapshot.
+        if not self.snapshot_received.get(ticker, False):
+            logger.debug(f"Received delta before snapshot for {ticker}, ignoring")
+            return
         
         side = payload.get('side')
         if side not in ('yes', 'no'):
@@ -1088,7 +1111,9 @@ class KalshiOrderbookManager:
             'ticker': ticker,
             'ready': self.is_ready(ticker),
             'last_update': self.last_update.get(ticker),
-            'last_seq': self.last_seq.get(ticker),
+            'last_seq': self.last_seq.get(
+                self.ticker_sequence_key.get(ticker, f"ticker:{ticker}")
+            ),
             'pending_resync': self.pending_resync.get(ticker, False),
             'sequence_gap_count': self.sequence_gap_count,
             'age_seconds': self.get_age_seconds(ticker),

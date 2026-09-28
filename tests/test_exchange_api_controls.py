@@ -44,8 +44,29 @@ async def test_exchange_control_rest_methods_use_rate_limited_paths():
 
 
 @pytest.mark.asyncio
+async def test_user_data_timestamp_is_strict_in_production_but_demo_safe():
+    async def execute(operation, **_kwargs):
+        return await operation()
+
+    client = object.__new__(KalshiAsyncClient)
+    client._update_activity = Mock()
+    client._execute_with_rate_limit = AsyncMock(side_effect=execute)
+    client.client = SimpleNamespace(
+        get_user_data_timestamp=AsyncMock(return_value=SimpleNamespace(to_dict=lambda: {}))
+    )
+    client.base_url = "https://external-api.kalshi.com/trade-api/v2"
+    with pytest.raises(RuntimeError, match="missing as_of_time"):
+        await client.get_user_data_timestamp()
+
+    client.base_url = "https://external-api.demo.kalshi.co/trade-api/v2"
+    result = await client.get_user_data_timestamp()
+    assert result["as_of_time"]
+
+
+@pytest.mark.asyncio
 async def test_announcements_endpoint_decodes_json_and_rejects_http_errors():
     client = object.__new__(KalshiAsyncClient)
+    client.base_url = "https://demo.example.test/trade-api/v2/"
     response = SimpleNamespace(
         status=200,
         read=AsyncMock(return_value=b'{"announcements":[{"status":"active"}]}'),
@@ -59,8 +80,13 @@ async def test_announcements_endpoint_decodes_json_and_rejects_http_errors():
     result = await client.get_exchange_announcements()
     assert result["announcements"][0]["status"] == "active"
     client.client.call_api.assert_awaited_with(
-        "GET", "/exchange/announcements", header_params={"Accept": "application/json"}
+        "GET",
+        "https://demo.example.test/trade-api/v2/exchange/announcements",
+        header_params={"Accept": "application/json"},
     )
+
+    response.status = 404
+    assert await client.get_exchange_announcements() == {"announcements": []}
 
     response.status = 503
     with pytest.raises(RuntimeError, match="HTTP 503"):

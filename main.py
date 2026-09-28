@@ -17,7 +17,8 @@ from src.kalshi.async_client import KalshiAsyncClient
 from src.kalshi.websocket import KalshiOrderbookManager
 from src.pinnacle.sse import PinnoddsSSEClient
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
-from src.matching.market_index import StaleCloseTimeError
+from src.matching.market_index import SUPPORTED_SERIES, StaleCloseTimeError
+from src.matching.individual_sports import series_matches_sport
 from src.strategy.position_manager import PositionManager
 from src.strategy.executor import TradeExecutor
 from src.strategy.exit_monitor import PositionExitMonitor
@@ -123,13 +124,22 @@ class LatencyBot:
             api_key=Config.PINNODDS_API_KEY,
             max_concurrent_tasks=Config.PINNODDS_MAX_CONCURRENT_TASKS,
             max_concurrent_callbacks=Config.PINNODDS_MAX_CONCURRENT_CALLBACKS,
-            drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS
+            drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS,
         )
         
         # Initialize market mapping pipeline (Stages 1-5)
+        monitored_sports = [
+            sport.strip() for sport in Config.SPORTS_TO_MONITOR if sport.strip()
+        ]
+        monitored_series = [
+            series
+            for series in SUPPORTED_SERIES
+            if any(series_matches_sport(sport, series) for sport in monitored_sports)
+        ]
         mapping_config = PipelineConfig(
             cache_ttl_hours=24,
             devig_method="multiplicative",
+            series_tickers=monitored_series,
         )
         self.mapping_pipeline = MarketMappingPipeline(
             kalshi_client=self.kalshi_client,
@@ -381,10 +391,25 @@ class LatencyBot:
                 f"{len(stats['market_index']['metrics']['markets_by_series'])} series"
             )
             
-            # PRE-SUBSCRIBE to orderbooks for all indexed markets
+            # Pre-subscribe only to markets the configured signal feed can
+            # produce. Subscribing every supported Kalshi sports series can
+            # overwhelm one WebSocket and starve safety/lease tasks.
             # This prevents race condition where we try to trade before snapshot arrives
-            logger.info("Pre-subscribing to orderbooks for all markets...")
-            all_tickers = list(self.mapping_pipeline.market_index.market_metadata.keys())
+            monitored_sports = [
+                sport.strip() for sport in Config.SPORTS_TO_MONITOR if sport.strip()
+            ]
+            all_tickers = [
+                ticker
+                for ticker, metadata in self.mapping_pipeline.market_index.market_metadata.items()
+                if any(
+                    series_matches_sport(sport, metadata.get("series_ticker"))
+                    for sport in monitored_sports
+                )
+            ]
+            logger.info(
+                "Pre-subscribing to %d orderbooks for configured sports %s...",
+                len(all_tickers), monitored_sports,
+            )
             
             if all_tickers:
                 # Subscribe in batches to avoid overwhelming WebSocket
@@ -614,7 +639,7 @@ class LatencyBot:
             
             # Get current Kalshi orderbook from WebSocket (ULTRA-LOW LATENCY).
             # Every side must pass the strict fresh-book guard before prices are
-            # read; there is no REST fallback trading path.
+            # read; entry pricing never comes from a REST order-book snapshot.
             if not self._validate_entry_orderbook(
                 ticker=home_ticker,
                 side="yes",
@@ -1825,7 +1850,15 @@ class LatencyBot:
         alert(bool(unmanaged), "position_without_exit_management", unmanaged)
         alert(self.executor.fill_mismatch_count > 0, "unknown_or_conflicting_fill", self.executor.fill_mismatch_count)
         alert(gap_count > 0, "websocket_sequence_gap", gap_count)
-        alert(feed_age > Config.PINNODDS_STALENESS_SECONDS, "feed_staleness", feed_age)
+        # An absent timestamp is expected while Kalshi markets are still being
+        # indexed and the Pinnodds listener has not started. Alert only after
+        # the feed has actually entered its run loop.
+        alert(
+            self._pinnodds_started
+            and feed_age > Config.PINNODDS_STALENESS_SECONDS,
+            "feed_staleness",
+            feed_age,
+        )
         alert(auth_error_count >= Config.MAX_API_ERRORS, "repeated_authentication_errors", auth_error_count)
         alert(recent_rejections >= 5, "order_rejection_spike", recent_rejections)
         alert(daily_loss_utilization >= 0.8, "daily_loss_utilization", daily_loss_utilization)
@@ -2024,8 +2057,8 @@ class LatencyBot:
             # Start Pinnodds odds feed
             sports_to_monitor = Config.SPORTS_TO_MONITOR
             logger.info(
-                f"Monitoring sports via Pinnodds SSE: "
-                f"{sports_to_monitor}"
+                "Monitoring sports via Pinnodds feed (SSE primary): %s",
+                sports_to_monitor,
             )
             
             # Run Pinnodds feed listener/poller
@@ -2036,10 +2069,13 @@ class LatencyBot:
             logger.info("Received shutdown signal")
         except LeaseUnavailable as e:
             logger.critical("Startup refused: %s", e)
+            return False
         except Exception as e:
             logger.error(f"Bot error: {e}", exc_info=True)
+            return False
         finally:
             await self.shutdown()
+        return True
     
 
     
@@ -2288,7 +2324,9 @@ def main():
     
     # Run bot
     try:
-        asyncio.run(bot.run())
+        succeeded = asyncio.run(bot.run())
+        if succeeded is False:
+            sys.exit(1)
     except KeyboardInterrupt:
         logger.info("Bot stopped by user")
     except Exception as e:

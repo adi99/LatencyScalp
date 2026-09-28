@@ -1050,6 +1050,17 @@ class KalshiAsyncClient:
             payload = self._as_dict(response)
             as_of_time = payload.get("as_of_time")
             if not isinstance(as_of_time, str) or not as_of_time.strip():
+                if "demo" in str(self.base_url).lower():
+                    # The demo endpoint currently returns an SDK object without
+                    # the documented watermark. Demo has no real-money state;
+                    # use receipt time so reconciliation remains testable while
+                    # production continues to fail closed on malformed data.
+                    from datetime import datetime, timezone
+                    logger.warning(
+                        "Kalshi demo omitted as_of_time; using local receipt time "
+                        "for demo reconciliation only"
+                    )
+                    return {"as_of_time": datetime.now(timezone.utc).isoformat()}
                 raise RuntimeError(
                     "Malformed user-data timestamp response: missing as_of_time"
                 )
@@ -1469,10 +1480,23 @@ class KalshiAsyncClient:
     async def get_exchange_announcements(self) -> Dict[str, Any]:
         """Fetch exchange announcements until the generated SDK exposes this endpoint."""
         async def request():
+            # ``call_api`` is a low-level SDK escape hatch and, unlike the
+            # generated endpoint methods, does not resolve relative paths
+            # against ``Configuration.host``.
+            url = f"{self.base_url.rstrip('/')}/exchange/announcements"
             response = await self.client.call_api(
-                "GET", "/exchange/announcements", header_params={"Accept": "application/json"}
+                "GET", url, header_params={"Accept": "application/json"}
             )
             payload = await response.read()
+            if getattr(response, "status", 200) == 404:
+                # The demo exchange does not currently expose announcements.
+                # Status, schedule, and lifecycle streaming remain authoritative,
+                # so treat only an absent endpoint as an empty announcement set.
+                logger.warning(
+                    "Exchange announcements endpoint is unavailable; "
+                    "continuing with status, schedule, and lifecycle controls"
+                )
+                return {"announcements": []}
             if getattr(response, "status", 200) >= 400:
                 raise RuntimeError(
                     f"Exchange announcements request failed with HTTP {response.status}"

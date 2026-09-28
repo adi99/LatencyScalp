@@ -39,7 +39,15 @@ def isolate_project_dotenv(monkeypatch):
 
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: None)
     for key in (
+        # A developer's local .env may intentionally select demo mode. These
+        # tests exercise configuration defaults and must not inherit that
+        # process-wide state after config's initial dotenv load.
+        "OPERATING_MODE",
+        "DEPLOYMENT_STAGE",
         "KALSHI_BASE_URL",
+        "KALSHI_WS_URL",
+        "KALSHI_SUBACCOUNT",
+        "KALSHI_ORDER_GROUP_ID",
         "KALSHI_PROD_PRIVATE_KEY",
         "KALSHI_PROD_API_KEY_ID",
         "KALSHI_PROD_READ_ONLY_PRIVATE_KEY",

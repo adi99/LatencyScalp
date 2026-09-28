@@ -18,6 +18,10 @@ from .sports import resolve_pinnodds_sports
 logger = get_logger(__name__)
 
 
+class PinnoddsSSEPlanUnavailable(ConnectionError):
+    """Raised when Pinnodds explicitly says the account cannot use SSE."""
+
+
 class PinnoddsSSEClient:
     """Pinnodds SSE client."""
 
@@ -55,6 +59,7 @@ class PinnoddsSSEClient:
         """
         self.sse_url = sse_url or "https://pinnodds.com/odds-drop-prematch"
         self.api_key = api_key
+        self.transport = "sse"
 
         self.session: Optional[aiohttp.ClientSession] = None
         self.response: Optional[aiohttp.ClientResponse] = None
@@ -150,6 +155,10 @@ class PinnoddsSSEClient:
                 self.response = await self.session.get(url, headers=self._headers())
                 if self.response.status != 200:
                     body = await self.response.text()
+                    if self.response.status == 403 and "plan_lacks_sse" in body:
+                        raise PinnoddsSSEPlanUnavailable(
+                            "Pinnodds account does not include SSE access"
+                        )
                     raise ConnectionError(
                         f"Pinnodds SSE returned HTTP {self.response.status}: {body[:500]}"
                     )
@@ -228,6 +237,10 @@ class PinnoddsSSEClient:
 
         if isinstance(payload, dict) and self._is_control_message(payload):
             self._handle_control_message(payload)
+            if payload.get("error") == "plan_lacks_sse":
+                raise PinnoddsSSEPlanUnavailable(
+                    "Pinnodds account does not include SSE access"
+                )
             return
 
         items = payload if isinstance(payload, list) else [payload]
@@ -312,6 +325,8 @@ class PinnoddsSSEClient:
 
     def _drop_to_pipeline_message(self, drop: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Accumulate documented drop alerts until a coherent moneyline book exists."""
+        source = "pinnodds_sse_drop"
+        metadata_drop = deepcopy(drop)
         # Drop payloads may omit period; explicit nonzero or malformed values
         # are never treated as full-game prices.
         if not self._is_full_game_drop(drop):
@@ -332,7 +347,9 @@ class PinnoddsSSEClient:
             self.unsupported_market_count += 1
             return None
 
-        side = self._normalize_side(self._first_present(drop, "side", "outcome"))
+        side = self._normalize_side(
+            self._first_present(drop, "side", "outcome", "designation")
+        )
         if side is None:
             return None
 
@@ -349,6 +366,8 @@ class PinnoddsSSEClient:
             side=side,
         )
         if nvp_message is not None:
+            nvp_message["source"] = source
+            nvp_message["pinnodds_drop"] = metadata_drop
             self._replace_event_book(nvp_message)
             return nvp_message
 
@@ -388,8 +407,8 @@ class PinnoddsSSEClient:
                 or book.get("starts"),
                 "period": 0,
                 "liveStatus": 1 if drop.get("is_live") is True else 0,
-                "source": "pinnodds_sse_drop",
-                "pinnodds_drop": deepcopy(drop),
+                "source": source,
+                "pinnodds_drop": metadata_drop,
                 "updated_at": now,
             }
         )
@@ -751,7 +770,7 @@ class PinnoddsSSEClient:
         return True
 
     async def run(self, sports: list, market_types: Optional[list] = None):
-        """Maintain the Pinnodds SSE connection with auto-reconnect."""
+        """Maintain the SSE stream and reconnect transient transport failures."""
         await self.subscribe(sports, market_types)
         self.running = True
 
@@ -759,6 +778,14 @@ class PinnoddsSSEClient:
             try:
                 await self.connect()
                 await self.listen()
+            except PinnoddsSSEPlanUnavailable as exc:
+                self.connected = False
+                logger.critical(
+                    "%s; Pinnodds SSE access is required and no alternate "
+                    "transport is configured",
+                    exc,
+                )
+                raise
             except Exception as exc:
                 logger.error("Pinnodds SSE connection lost: %s", exc)
                 self.connected = False
@@ -949,6 +976,7 @@ class PinnoddsSSEClient:
             "stale_events_skipped": self.stale_events_skipped_count,
             "sse_frames": self.sse_frames_count,
             "control_messages": self.control_messages_count,
+            "transport": self.transport,
             "filtered_sports": self.filtered_sport_count,
             "incomplete_drops": self.incomplete_drop_count,
             "unsupported_markets": self.unsupported_market_count,

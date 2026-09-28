@@ -7,11 +7,12 @@ don't crash the bot.
 
 import asyncio
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 
 from src.pinnacle.sports import resolve_pinnodds_sports
-from src.pinnacle.sse import PinnoddsSSEClient
+from src.pinnacle.sse import PinnoddsSSEClient, PinnoddsSSEPlanUnavailable
 
 
 @pytest.fixture
@@ -626,6 +627,29 @@ def test_get_latest_pipeline_event_rejects_incoherent_book():
     }
 
     assert client.get_latest_pipeline_event("1001", max_age_seconds=30.0) is None
+
+
+@pytest.mark.asyncio
+async def test_plan_lacks_sse_control_frame_fails_fast(ws_client):
+    with pytest.raises(PinnoddsSSEPlanUnavailable):
+        await ws_client._process_sse_data(
+            '{"type":"error","error":"plan_lacks_sse"}'
+        )
+
+    assert ws_client.control_messages_count == 1
+
+
+@pytest.mark.asyncio
+async def test_run_propagates_plan_denial_without_reconnecting(monkeypatch):
+    client = PinnoddsSSEClient(api_key="test")
+    monkeypatch.setattr(
+        client,
+        "connect",
+        AsyncMock(side_effect=PinnoddsSSEPlanUnavailable("no SSE")),
+    )
+
+    with pytest.raises(PinnoddsSSEPlanUnavailable):
+        await client.run(["NBA"])
 
 
 def test_documented_event_object_is_adapted_to_pipeline_shape(ws_client):

@@ -448,7 +448,26 @@ Not every Pinnodds event has a corresponding Kalshi market. If the unmapped rate
 
 ### Order book is not ready or is stale
 
-The bot intentionally has no REST fallback entry path. It waits for a valid WebSocket snapshot and rejects entries when the local book is stale, resynchronizing, malformed, too shallow, or too wide.
+Kalshi order-book data is WebSocket-only. The bot waits for a valid snapshot and rejects entries when the local book is stale, resynchronizing, malformed, too shallow, or too wide.
+
+### Pinnodds SSE access
+
+Pinnodds data is consumed exclusively through the prematch SSE stream. The bot
+fails startup when Pinnodds reports `plan_lacks_sse`; it does not poll a REST
+endpoint or silently switch to a slower transport. Use a Pinnodds plan and API
+key with SSE access before running shadow, demo, or live trading.
+
+The relevant `.env` names are:
+
+```env
+OPERATING_MODE=demo
+KALSHI_DEMO_API_KEY_ID=<demo key id>
+KALSHI_DEMO_PRIVATE_KEY=<path to demo private-key PEM>
+PINNODDS_API_KEY=<SSE-enabled key>
+```
+
+The generic legacy names `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY_PATH` are
+intentionally ignored so demo and production credentials cannot be mixed.
 
 ### Circuit breaker opens
 

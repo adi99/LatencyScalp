@@ -191,6 +191,20 @@ async def test_supervisor_callbacks_and_feed_loss_fail_closed():
     }})
 
 
+def test_supervisor_ignores_market_close_until_startup_reconciliation_finishes():
+    supervisor, _, executor = _supervisor()
+    supervisor.machine.begin_reconciliation()
+
+    supervisor.on_market_update({
+        "type": "market_lifecycle_v2",
+        "msg": {"ticker": "OLD-MARKET", "event_type": "closed"},
+    })
+
+    assert supervisor.machine.state == ExchangeLifecycleState.RECONCILING
+    assert supervisor.machine.market_states["OLD-MARKET"]["event_type"] == "closed"
+    executor.block_new_entries.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_ready_standby_does_not_enable_entries():
     supervisor, _, executor = _supervisor(trading_enabled=False)
@@ -224,3 +238,27 @@ async def test_market_lifecycle_updates_portfolio_settlement_flags():
     position_manager.mark_market_risk_state.assert_awaited_with(
         "GAME", unresolved=True
     )
+
+
+@pytest.mark.asyncio
+async def test_unrelated_market_close_does_not_stop_account_trading():
+    supervisor, client, executor = _supervisor()
+    position_manager = SimpleNamespace(
+        mark_market_risk_state=AsyncMock(),
+        get_position=AsyncMock(return_value=None),
+        get_pending_orders=AsyncMock(return_value=[]),
+    )
+    supervisor = ExchangeLifecycleSupervisor(
+        client, executor, position_manager=position_manager
+    )
+    _active(supervisor.machine)
+    supervisor._startup_reconciled = True
+
+    supervisor.on_market_update({
+        "type": "market_lifecycle_v2",
+        "msg": {"ticker": "UNRELATED", "event_type": "closed"},
+    })
+    await asyncio.sleep(0)
+
+    assert supervisor.machine.state == ExchangeLifecycleState.TRADING
+    executor.block_new_entries.assert_not_called()

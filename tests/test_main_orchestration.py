@@ -149,7 +149,9 @@ async def test_small_orchestration_helpers_cover_success_and_failure_paths():
 @pytest.mark.asyncio
 async def test_load_markets_batches_subscriptions_and_handles_empty_and_error(monkeypatch):
     bot = _bot()
-    bot.mapping_pipeline.market_index.market_metadata = {f"T{i}": {} for i in range(101)}
+    bot.mapping_pipeline.market_index.market_metadata = {
+        f"T{i}": {"series_ticker": "KXNFLGAME"} for i in range(101)
+    }
     bot.orderbook_manager.is_ready.return_value = False
     monkeypatch.setattr(main.asyncio, "sleep", AsyncMock())
     await bot.load_kalshi_markets()
@@ -566,6 +568,7 @@ async def test_position_kill_switch_restore_and_percentiles():
 @pytest.mark.asyncio
 async def test_control_plane_status_reports_readiness_alerts_and_lease(monkeypatch):
     bot = _bot()
+    bot._pinnodds_started = True
     now = main.time.time()
     bot.pinnodds_feed.last_odds_message_at = now - 100
     bot.pinnodds_feed.connected = False
@@ -607,6 +610,18 @@ async def test_control_plane_status_reports_readiness_alerts_and_lease(monkeypat
     bot.writer_lease = SimpleNamespace(state=None, lost=True)
     unhealthy = await bot._control_plane_status()
     assert "writer_lease_unhealthy" in unhealthy["not_ready_reasons"]
+
+
+@pytest.mark.asyncio
+async def test_control_plane_does_not_alert_feed_staleness_before_feed_starts():
+    bot = _bot()
+    bot.pinnodds_feed.last_odds_message_at = None
+
+    status = await bot._control_plane_status()
+
+    assert "feed_staleness" not in {
+        alert["code"] for alert in status["alerts"]
+    }
 
 
 def test_request_shutdown_before_event_loop_and_duplicate_request():
@@ -681,8 +696,9 @@ async def test_run_handles_startup_failures(monkeypatch, failure):
     bot = _bot()
     bot.shutdown = AsyncMock()
     bot.ledger.initialize.side_effect = failure
-    await bot.run()
+    result = await bot.run()
     bot.shutdown.assert_awaited_once()
+    assert result is (True if isinstance(failure, KeyboardInterrupt) else False)
 
 
 @pytest.mark.asyncio
@@ -782,6 +798,11 @@ def test_main_entrypoint_error_paths(monkeypatch):
     monkeypatch.setattr(main.Config, "OPERATING_MODE", "shadow")
     monkeypatch.setattr(main, "LatencyBot", Mock(return_value=fake_bot))
     monkeypatch.setattr(main.signal, "signal", Mock())
+    monkeypatch.setattr(main.asyncio, "run", lambda coro: (coro.close(), False)[1])
+    with pytest.raises(SystemExit) as exc:
+        main.main()
+    assert exc.value.code == 1
+
     def keyboard(coro):
         coro.close()
         raise KeyboardInterrupt

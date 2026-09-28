@@ -433,11 +433,50 @@ class ExchangeLifecycleSupervisor:
                     task = None
                 if task is not None and hasattr(self.executor, "_log_background_task_result"):
                     task.add_done_callback(self.executor._log_background_task_result)
+        # The lifecycle stream is exchange-wide and often replays ordinary
+        # closes while startup is still reconciling thousands of markets. Do
+        # not let an unrelated historical market close hard-stop an executor
+        # before its account state has even been restored.
+        if not self._startup_reconciled:
+            if ticker:
+                self.machine.market_states[ticker] = dict(message)
+            return
+        if ticker and self.position_manager is not None and hasattr(
+            self.position_manager, "get_position"
+        ):
+            try:
+                task = asyncio.create_task(
+                    self._apply_market_event_if_exposed(event, ticker)
+                )
+            except RuntimeError:
+                task = None
+            if task is not None and hasattr(self.executor, "_log_background_task_result"):
+                task.add_done_callback(self.executor._log_background_task_result)
+            return
         if self.machine.record_market_event(event):
             if self.machine.state == ExchangeLifecycleState.EXIT_ONLY:
                 self.executor.block_new_entries(self.machine.reason)
             else:
                 self._schedule_sync()
+
+    async def _apply_market_event_if_exposed(
+        self, event: Dict[str, Any], ticker: str
+    ) -> None:
+        """Apply a market-wide hard stop only when this account has exposure."""
+        position = await self.position_manager.get_position(ticker)
+        pending = []
+        if hasattr(self.position_manager, "get_pending_orders"):
+            pending = await self.position_manager.get_pending_orders()
+        has_pending = any(
+            str(order.get("ticker") or "") == ticker for order in (pending or [])
+        )
+        if position is None and not has_pending:
+            return
+        if self.machine.record_market_event(event):
+            if self.machine.state == ExchangeLifecycleState.EXIT_ONLY:
+                self.executor.block_new_entries(self.machine.reason)
+            else:
+                await self._sync_executor()
 
     def on_reconciliation_divergence(self, summary: Dict[str, Any]) -> None:
         self.force_exit_only("reconciliation_divergence", summary=summary)

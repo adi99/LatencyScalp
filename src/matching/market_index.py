@@ -77,6 +77,20 @@ CLOSE_TIME_MAX_AGE_SECONDS = 4 * 3600
 class StaleCloseTimeError(Exception):
     """Raised when market close time data cannot be trusted for trading."""
 
+
+def _parse_close_time(value: Any) -> datetime:
+    """Normalize SDK datetime objects and REST ISO strings to aware UTC."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    else:
+        raise ValueError(f"unsupported close_time type: {type(value).__name__}")
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
 # Kalshi series tickers for sports we support
 # Source: https://docs.kalshi.com/api-reference/market/get-series-list
 # Updated: May 11, 2026 - Expanded to include all major sports categories
@@ -313,14 +327,23 @@ class KalshiMarketIndex:
     fast O(1) lookups during live trading.
     """
     
-    def __init__(self, kalshi_client):
+    def __init__(
+        self,
+        kalshi_client,
+        supported_series: Optional[List[str]] = None,
+    ):
         """
         Initialize the market index.
         
         Args:
             kalshi_client: Authenticated Kalshi API client
+            supported_series: Optional subset of series to index. When omitted,
+                all series understood by the matching engine are indexed.
         """
         self.client = kalshi_client
+        self.supported_series = (
+            None if supported_series is None else tuple(supported_series)
+        )
         
         # Lookup A: Composite key -> list of market tickers
         # Key: (series_ticker, away_code, home_code, game_date_ET, game_number)
@@ -457,7 +480,12 @@ class KalshiMarketIndex:
         self.metrics["pagination_stats"]["total_pages_fetched"] = 0
         self.metrics["pagination_stats"]["series_with_pagination"] = []
 
-        for series_ticker in SUPPORTED_SERIES:
+        series_tickers = (
+            SUPPORTED_SERIES
+            if self.supported_series is None
+            else self.supported_series
+        )
+        for series_ticker in series_tickers:
             try:
                 seen_tickers: set[str] = set()
                 markets = await self._fetch_all_markets_for_series(
@@ -651,16 +679,14 @@ class KalshiMarketIndex:
                 
                 event_ticker = market["event_ticker"]
                 title = market["title"]
-                close_time_str = market["close_time"]
+                close_time_value = market["close_time"]
                 
                 # Parse close_time to UTC datetime
                 try:
-                    close_time_utc = datetime.fromisoformat(
-                        close_time_str.replace("Z", "+00:00")
-                    )
-                except (ValueError, AttributeError) as e:
+                    close_time_utc = _parse_close_time(close_time_value)
+                except (ValueError, AttributeError, TypeError) as e:
                     logger.warning(
-                        f"Invalid close_time format for {ticker}: {close_time_str} - {e}"
+                        f"Invalid close_time format for {ticker}: {close_time_value} - {e}"
                     )
                     continue
                 
@@ -1174,13 +1200,13 @@ class KalshiMarketIndex:
                             continue
                         
                         # Parse new close time
-                        close_time_str = market_data["close_time"]
+                        close_time_value = market_data["close_time"]
                         try:
-                            close_time_utc = datetime.fromisoformat(
-                                close_time_str.replace("Z", "+00:00")
+                            close_time_utc = _parse_close_time(close_time_value)
+                        except (ValueError, AttributeError, TypeError) as e:
+                            logger.warning(
+                                f"Invalid close_time format for {ticker}: {close_time_value}"
                             )
-                        except (ValueError, AttributeError) as e:
-                            logger.warning(f"Invalid close_time format for {ticker}: {close_time_str}")
                             failed_count += 1
                             continue
                         
@@ -1336,9 +1362,14 @@ class KalshiMarketIndex:
             reverse=True
         )
         
+        series_count = len(
+            SUPPORTED_SERIES
+            if self.supported_series is None
+            else self.supported_series
+        )
         return {
-            "total_series": len(SUPPORTED_SERIES),
-            "series_with_markets": len(SUPPORTED_SERIES) - len(zero_markets),
+            "total_series": series_count,
+            "series_with_markets": series_count - len(zero_markets),
             "series_with_zero_markets": len(zero_markets),
             "zero_market_series_list": zero_markets,
             "top_10_series": [

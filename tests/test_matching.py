@@ -1,6 +1,7 @@
 """Tests for current market matching logic."""
 
 import asyncio
+from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
 import pytest
@@ -1022,6 +1023,48 @@ class TestKalshiMarketIndexRefreshSafety:
             "close_time": "2026-05-11T23:30:00Z",
             "status": "open",
         }
+
+    def test_index_accepts_sdk_datetime_close_time(self):
+        from src.matching.market_index import KalshiMarketIndex
+
+        market = self._sample_market(
+            "KXNBA-26MAY11GSWLAL-GSW",
+            "KXNBA-26MAY11GSWLAL",
+            "Golden State at Los Angeles Winner?",
+        )
+        market["close_time"] = datetime(2026, 5, 11, 23, 30, tzinfo=timezone.utc)
+        index = KalshiMarketIndex(object())
+        metadata = {}
+
+        processed = index._process_markets(
+            [market], "KXNBA", {}, [], defaultdict(list), metadata
+        )
+
+        assert processed == 1
+        assert metadata[market["ticker"]]["close_time_utc"] == market["close_time"]
+
+    @pytest.mark.asyncio
+    async def test_index_queries_only_explicit_series_subset(self):
+        from src.matching.market_index import KalshiMarketIndex
+
+        class FakeClient:
+            def __init__(self):
+                self.series = []
+
+            async def get_markets(self, **kwargs):
+                self.series.append(kwargs["series_ticker"])
+                return {"markets": [], "cursor": None}
+
+        client = FakeClient()
+        index = KalshiMarketIndex(
+            client,
+            supported_series=["KXNFL", "KXNBA"],
+        )
+
+        await index.build_index()
+
+        assert client.series == ["KXNFL", "KXNBA"]
+        assert index.get_series_report()["total_series"] == 2
 
     @pytest.mark.asyncio
     async def test_build_index_keeps_old_data_visible_until_swap(self):

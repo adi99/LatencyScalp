@@ -41,6 +41,19 @@ def test_hard_risk_fill_replay_is_idempotent():
     assert snapshot["contracts_last_minute"] == 0
 
 
+def test_order_group_status_fails_closed_in_production_but_tolerates_demo_mismatch():
+    executor = object.__new__(TradeExecutor)
+    executor.kalshi_client = SimpleNamespace(
+        base_url="https://external-api.kalshi.com/trade-api/v2"
+    )
+    assert executor._order_group_is_triggered({"is_auto_cancel_enabled": False}) is True
+    assert executor._order_group_is_triggered({"is_auto_cancel_enabled": True}) is False
+
+    executor.kalshi_client.base_url = "https://external-api.demo.kalshi.co/trade-api/v2"
+    assert executor._order_group_is_triggered({"is_auto_cancel_enabled": False}) is False
+    assert executor._demo_order_group_status_warned is True
+
+
 @pytest.mark.asyncio
 async def test_control_plane_authenticates_mutating_routes_and_exposes_metrics():
     calls = []

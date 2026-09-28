@@ -562,7 +562,7 @@ def _extract_team_codes_uncached(
                 # Validate we have exactly 2 unique suffixes
                 unique_suffixes = list(set(suffixes))
                 if len(unique_suffixes) != 2:
-                    logger.error(
+                    logger.debug(
                         f"Expected 2 unique team suffixes for {event_ticker}, "
                         f"got {len(unique_suffixes)}: {unique_suffixes}. "
                         f"REJECTING ambiguous 5-char split."
@@ -595,7 +595,7 @@ def _extract_team_codes_uncached(
                     return away_code, home_code
                 
                 elif len(valid_splits) == 0:
-                    logger.error(
+                    logger.debug(
                         f"No valid 5-char split found for {event_ticker}. "
                         f"Team codes '{team_codes}' do not match suffixes {unique_suffixes}. "
                         f"REJECTING."
@@ -612,7 +612,7 @@ def _extract_team_codes_uncached(
             # STRATEGY 3: Reject if no resolution method available
             # CRITICAL FIX: Reject ambiguous 5-char codes without resolution
             # This prevents wrong team code extraction (e.g., "DENLA" as "DE"+"NLA" instead of "DEN"+"LA")
-            logger.error(
+            logger.debug(
                 f"AMBIGUOUS 5-char team code '{team_codes}' in {event_ticker}. "
                 f"Cannot determine if split is 2+3 or 3+2 without market tickers or database match. "
                 f"REJECTING to prevent wrong team matching. "
@@ -636,7 +636,7 @@ def _extract_team_codes_uncached(
                 # Validate we have exactly 2 unique suffixes
                 unique_suffixes = list(set(suffixes))
                 if len(unique_suffixes) != 2:
-                    logger.error(
+                    logger.debug(
                         f"Expected 2 unique team suffixes for {event_ticker}, "
                         f"got {len(unique_suffixes)}: {unique_suffixes}. "
                         f"REJECTING ambiguous 7-char split."

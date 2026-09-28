@@ -330,9 +330,31 @@ class TradeExecutor:
                 logger.exception("Execution-quality queue-position sampling failed")
                 await asyncio.sleep(interval)
         
+    def _order_group_is_triggered(self, state: Dict[str, Any]) -> bool:
+        """Interpret order-group state while containing a Kalshi demo mismatch.
+
+        Production follows the documented fail-closed meaning of
+        ``is_auto_cancel_enabled``. Kalshi demo currently returns ``false`` for
+        a freshly created group and still returns it after a successful reset,
+        so that field cannot distinguish active from triggered there.
+        """
+        if state.get("is_auto_cancel_enabled"):
+            return False
+        base_url = str(getattr(self.kalshi_client, "base_url", "")).lower()
+        if "demo" not in base_url:
+            return True
+        if not getattr(self, "_demo_order_group_status_warned", False):
+            logger.warning(
+                "Kalshi demo reports is_auto_cancel_enabled=false for an active "
+                "order group; retaining the configured limit but relying on "
+                "exchange rejection if the demo group is triggered"
+            )
+            self._demo_order_group_status_warned = True
+        return False
+
     async def start(self):
         """Start executor background tasks from inside a running event loop."""
-        if getattr(self, '_entries_blocked', False):
+        if getattr(self, '_stopped', False):
             raise RuntimeError("Cannot restart an executor after emergency shutdown; reconcile a new instance")
         if self.running:
             logger.warning("Trade executor already running")
@@ -407,7 +429,7 @@ class TradeExecutor:
                 "KALSHI_ORDER_GROUP_CONTRACT_LIMIT", 100
             )))
             actual_limit = Decimal(str(group_state.get("contracts_limit_fp") or 0))
-            if not group_state.get("is_auto_cancel_enabled"):
+            if self._order_group_is_triggered(group_state):
                 self._order_group_triggered = True
                 self.block_new_entries("order_group_triggered")
                 raise RuntimeError("Kalshi order group is triggered; entries remain halted")
@@ -1090,7 +1112,7 @@ class TradeExecutor:
 
         if self.submissions_enabled and hasattr(self.kalshi_client, "get_order_group"):
             group_state = await self.kalshi_client.get_order_group()
-            if not group_state.get("is_auto_cancel_enabled"):
+            if self._order_group_is_triggered(group_state):
                 self._order_group_triggered = True
                 discrepancies.append({
                     "kind": "order_group_triggered",

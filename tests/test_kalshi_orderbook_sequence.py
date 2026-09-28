@@ -26,9 +26,10 @@ if importlib.util.find_spec("kalshi_python_async") is None:
     sys.modules["kalshi_python_async.models"] = kalshi_models
 
 from src.kalshi.websocket import KalshiOrderbookManager, KalshiWebSocket
+from src.matching.individual_sports import series_matches_sport
 
 
-def _snapshot(seq=10, ticker="TEST-MARKET"):
+def _snapshot(seq=10, ticker="TEST-MARKET", sid=None):
     return {
         "type": "orderbook_snapshot",
         "seq": seq,
@@ -37,10 +38,10 @@ def _snapshot(seq=10, ticker="TEST-MARKET"):
             "yes_dollars_fp": [["0.5000", "10.00"]],
             "no_dollars_fp": [["0.6000", "8.00"]],
         },
-    }
+    } | ({"sid": sid} if sid is not None else {})
 
 
-def _delta(seq, price="0.5000", delta="5.00", side="yes", ticker="TEST-MARKET"):
+def _delta(seq, price="0.5000", delta="5.00", side="yes", ticker="TEST-MARKET", sid=None):
     return {
         "type": "orderbook_delta",
         "seq": seq,
@@ -50,7 +51,28 @@ def _delta(seq, price="0.5000", delta="5.00", side="yes", ticker="TEST-MARKET"):
             "delta_fp": delta,
             "side": side,
         },
-    }
+    } | ({"sid": sid} if sid is not None else {})
+
+
+def test_orderbook_sequence_is_scoped_to_subscription_not_market():
+    manager = KalshiOrderbookManager()
+
+    manager.update_orderbook(_snapshot(seq=10, ticker="MARKET-A", sid=2))
+    manager.update_orderbook(_snapshot(seq=11, ticker="MARKET-B", sid=2))
+    manager.update_orderbook(_delta(seq=12, ticker="MARKET-A", sid=2))
+    manager.update_orderbook(_delta(seq=13, ticker="MARKET-B", sid=2))
+
+    assert manager.sequence_gap_count == 0
+    assert manager.is_ready("MARKET-A")
+    assert manager.is_ready("MARKET-B")
+    assert manager.get_stats("MARKET-A")["last_seq"] == 13
+    assert manager.get_stats("MARKET-B")["last_seq"] == 13
+
+
+def test_plain_league_filter_does_not_expand_to_college_family():
+    assert series_matches_sport("NFL", "KXNFLSPREAD")
+    assert not series_matches_sport("NFL", "KXNCAAFGAME")
+    assert series_matches_sport("KXNFL", "KXNCAAFGAME")
 
 
 def test_orderbook_delta_requires_next_sequence():

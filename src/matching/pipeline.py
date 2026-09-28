@@ -68,6 +68,11 @@ class PipelineConfig:
     
     # Normalization settings
     devig_method: str = "multiplicative"
+
+    # Optional deployment-specific series subset. Keeping this at None retains
+    # the complete index for library callers, while the bot can avoid querying
+    # leagues its Pinnodds feed is not configured to monitor.
+    series_tickers: Optional[List[str]] = None
     
     # Memory management
     max_unmapped_events: int = 1000  # Prevent memory leak from unbounded growth
@@ -137,7 +142,10 @@ class MarketMappingPipeline:
         self.config = config or PipelineConfig()
         
         # Stage 1: Market Index
-        self.market_index = KalshiMarketIndex(kalshi_client)
+        self.market_index = KalshiMarketIndex(
+            kalshi_client,
+            supported_series=self.config.series_tickers,
+        )
         
         # Stage 2: Normalizer
         self.normalizer = PinnacleNormalizer(

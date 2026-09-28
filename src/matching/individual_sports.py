@@ -147,14 +147,22 @@ def series_matches_sport(normalized_sport: Optional[str], series_ticker: Optiona
     if not normalized_sport or not series_ticker:
         return False
 
-    sport = str(normalized_sport).upper()
+    sport = str(normalized_sport).strip().upper()
     series = str(series_ticker).upper()
+    # User-facing league names (NFL, NBA, MLB, NHL) mean that exact Kalshi
+    # league prefix. Canonical KX names retain the broader family aliases used
+    # internally by matching (for example KXNFL may also match college football).
+    if not sport.startswith("KX"):
+        return series.startswith(f"KX{sport}")
+    sport_aliases = {sport}
 
-    if sport == series:
+    if series in sport_aliases:
         return True
 
     for canonical, prefixes in SPORT_SERIES_PREFIX_GROUPS.items():
-        if sport == canonical or sport.startswith(prefixes):
+        if canonical in sport_aliases or any(
+            alias.startswith(prefixes) for alias in sport_aliases
+        ):
             return series.startswith(prefixes)
 
     return False

@@ -2,6 +2,7 @@
 
 import logging
 import json
+import os
 import re
 import sys
 from contextvars import ContextVar
@@ -72,23 +73,26 @@ class _ConsoleSafeFormatter(_CorrelationFormatter):
         return message.encode(encoding, errors="backslashreplace").decode(encoding)
 
 
-def get_logger(name: str, log_file: Optional[str] = None, level: str = "INFO") -> logging.Logger:
+def get_logger(
+    name: str, log_file: Optional[str] = None, level: Optional[str] = None
+) -> logging.Logger:
     """
     Get configured logger.
     
     Args:
         name: Logger name
         log_file: Optional log file path
-        level: Log level
+        level: Log level. Defaults to the process-wide ``LOG_LEVEL`` value.
         
     Returns:
         Configured logger
     """
     logger = logging.getLogger(name)
+    effective_level = (level or os.getenv("LOG_LEVEL", "INFO")).upper()
     
     # Only configure if not already configured
     if not logger.handlers:
-        logger.setLevel(getattr(logging, level.upper()))
+        logger.setLevel(getattr(logging, effective_level, logging.INFO))
         
         # Console handler with color
         console_handler = logging.StreamHandler(sys.stdout)

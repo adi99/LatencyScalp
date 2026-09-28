@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import html
 import math
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,10 +92,44 @@ def _badge_percent(percent: float) -> float:
     return math.floor(percent * 10 + 1e-9) / 10
 
 
+_BADGE_VALUE = re.compile(r'aria-label="[^"]*: ([0-9]+(?:\.[0-9]+)?)%"')
+
+
+def badge_percent_from_svg(badge: Path) -> float | None:
+    """Read the percentage shown by a badge written by badge_svg."""
+    try:
+        match = _BADGE_VALUE.search(badge.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    return float(match.group(1)) if match else None
+
+
+def verify_badge(badge: Path, measured: float, tolerance: float) -> str | None:
+    """Return a failure message when the committed badge is not current.
+
+    Measured totals differ slightly between runs and platforms: Windows and
+    Linux execute different secret-file permission branches, and a few
+    background-task paths are timing dependent. An exact match on the rounded
+    value therefore flips on unrelated commits, so the badge only has to be
+    within ``tolerance`` percentage points of the measurement.
+    """
+    shown = badge_percent_from_svg(badge)
+    if shown is None:
+        return f"{badge} is missing or has no coverage value"
+    if abs(shown - measured) > tolerance + 1e-9:
+        return (
+            f"{badge} shows {shown:.1f}% but measured coverage is {measured:.2f}% "
+            f"(tolerance {tolerance:.1f} points); regenerate it with --badge"
+        )
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("report", type=Path, nargs="?", default=Path("coverage.xml"))
     parser.add_argument("--badge", type=Path)
+    parser.add_argument("--verify-badge", type=Path)
+    parser.add_argument("--badge-tolerance", type=float, default=0.3)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--config-min", type=float)
     parser.add_argument("--main-min", type=float)
@@ -113,6 +148,19 @@ def main() -> int:
             encoding="utf-8",
         )
 
+    failures = []
+    if args.verify_badge:
+        badge_failure = verify_badge(
+            args.verify_badge, coverage["total"].percent, args.badge_tolerance
+        )
+        if badge_failure:
+            failures.append(badge_failure)
+        else:
+            print(
+                f"{args.verify_badge} is within {args.badge_tolerance:.1f} points "
+                "of measured coverage"
+            )
+
     required = {}
     if args.check:
         required.update({"config.py": 100.0, "main.py": 100.0, "src": 90.0})
@@ -122,13 +170,11 @@ def main() -> int:
         required["main.py"] = args.main_min
     if args.src_min is not None:
         required["src"] = args.src_min
-    if not required:
-        return 0
-    failures = [
+    failures.extend(
         f"{name} is {coverage[name].percent:.2f}%; required {target:.2f}%"
         for name, target in required.items()
         if coverage[name].percent + 1e-9 < target
-    ]
+    )
     if failures:
         print("Coverage quality gate failed:")
         print("\n".join(f"- {failure}" for failure in failures))

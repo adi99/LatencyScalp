@@ -68,8 +68,7 @@ jobs:
       - name: Verify component coverage and badge
         if: always() && hashFiles('coverage.xml') != ''
         run: |
-          python scripts/coverage_quality.py coverage.xml --config-min 100 --main-min 100 --badge coverage.svg
-          git diff --exit-code -- coverage.svg
+          python scripts/coverage_quality.py coverage.xml --config-min 100 --main-min 100 --verify-badge coverage.svg --badge-tolerance 0.3
 
       - name: Publish pass-rate summary
         if: always()

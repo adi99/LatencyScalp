@@ -9,6 +9,7 @@ import asyncio
 import json
 import time
 import uuid
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Dict, List, Optional, Any, Callable, Awaitable
 
@@ -37,6 +38,7 @@ except ImportError as exc:
 from ..utils.logger import get_logger
 from ..utils.cache import MarketMetadataCache, OrderbookCache
 from ..utils.retry import RateLimiter, exponential_backoff
+from ..utils.timestamps import parse_timestamp
 from .websocket import KalshiWebSocket, KalshiOrderbookManager
 
 logger = get_logger(__name__)
@@ -1049,6 +1051,9 @@ class KalshiAsyncClient:
             )
             payload = self._as_dict(response)
             as_of_time = payload.get("as_of_time")
+            # The SDK model holds a datetime; the exchange JSON carries a string.
+            if isinstance(as_of_time, datetime):
+                as_of_time = parse_timestamp(as_of_time).isoformat()
             if not isinstance(as_of_time, str) or not as_of_time.strip():
                 raise RuntimeError(
                     "Malformed user-data timestamp response: missing as_of_time"

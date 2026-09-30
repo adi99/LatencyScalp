@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Optional, List, Dict, Any, Tuple
 from ..utils.logger import get_logger
+from ..utils.timestamps import parse_timestamp
 
 # Shares the executor's logger so log records keep their existing name.
 logger = get_logger("src.strategy.executor")
@@ -215,9 +216,9 @@ class ReconciliationMixin:
             return numeric / 1000 if numeric > 1_000_000_000_000 else numeric
         except (TypeError, ValueError):
             pass
-        if isinstance(raw, str):
+        if isinstance(raw, (str, datetime)):
             try:
-                return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+                return parse_timestamp(raw, naive_is_local=True).timestamp()
             except ValueError:
                 return 0.0
         return 0.0

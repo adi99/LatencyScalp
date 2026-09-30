@@ -38,19 +38,15 @@ def check_imports():
         return False
     
     try:
-        from src.matching.normalizer import PinnacleNormalizer, load_sport_mappings
-        sport_mappings = load_sport_mappings()
-        print(f"  ✅ normalizer.py ({len(sport_mappings)} sport IDs)")
+        from src.matching.normalizer import PinnacleNormalizer
+        from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
+        print(f"  ✅ normalizer.py ({len(PINNODDS_SPORTSMELD_SPORTS)} sport IDs)")
     except Exception as e:
         print(f"  ❌ normalizer.py: {e}")
         return False
     
     try:
-        from src.matching.ticker_utils import (
-            extract_team_codes_from_event_ticker,
-            extract_ticker_suffix,
-            validate_team_codes
-        )
+        from src.matching.ticker_utils import extract_ticker_suffix
         print("  ✅ ticker_utils.py")
     except Exception as e:
         print(f"  ❌ ticker_utils.py: {e}")
@@ -58,7 +54,8 @@ def check_imports():
     
     try:
         from src.matching.pipeline import MarketMappingPipeline
-        print("  ✅ pipeline.py")
+        from src.matching.sportsmeld_matcher import SportsMeldMatcher
+        print("  ✅ pipeline.py, sportsmeld_matcher.py")
     except Exception as e:
         print(f"  ❌ pipeline.py: {e}")
         return False
@@ -131,8 +128,9 @@ def check_files():
         "src/matching/normalizer.py",
         "src/matching/ticker_utils.py",
         "src/matching/pipeline.py",
-        "src/matching/cache_manager.py",
-        "src/matching/side_assigner.py",
+        "src/matching/sports.py",
+        "src/matching/sportsmeld_client.py",
+        "src/matching/sportsmeld_matcher.py",
         "src/storage/ledger.py",
         "scripts/test_sports_expansion.py",
         "tests/test_transactional_ledger.py",
@@ -213,38 +211,22 @@ def check_ticker_utils():
     
     try:
         from src.matching.ticker_utils import (
-            extract_team_codes_from_event_ticker,
             extract_ticker_suffix,
-            validate_team_codes
+            parse_game_date_from_event_ticker,
         )
         
-        # Test extract_ticker_suffix
-        suffix = extract_ticker_suffix("KXNBA-26MAY11GSWMEM-GSW")
+        suffix = extract_ticker_suffix("KXNBAGAME-26MAY11GSWMEM-GSW")
         if suffix == "GSW":
             print("  ✅ extract_ticker_suffix works")
         else:
             print(f"  ❌ extract_ticker_suffix returned '{suffix}', expected 'GSW'")
             return False
         
-        # Test extract_team_codes_from_event_ticker
-        result = extract_team_codes_from_event_ticker(
-            "KXNBA-26MAY11GSWMEM",
-            ["KXNBA-26MAY11GSWMEM-GSW", "KXNBA-26MAY11GSWMEM-MEM"]
-        )
-        if result.away_code == "GSW" and result.home_code == "MEM":
-            print("  ✅ extract_team_codes_from_event_ticker works")
+        game_date = parse_game_date_from_event_ticker("KXNBAGAME-26MAY11GSWMEM")
+        if game_date == "2026-05-11":
+            print("  ✅ parse_game_date_from_event_ticker works")
         else:
-            print(
-                "  ❌ extract_team_codes returned "
-                f"({result.away_code}, {result.home_code}), expected (GSW, MEM)"
-            )
-            return False
-        
-        # Test validate_team_codes
-        if validate_team_codes("GSW", "MEM"):
-            print("  ✅ validate_team_codes works")
-        else:
-            print("  ❌ validate_team_codes failed for valid codes")
+            print(f"  ❌ parse_game_date_from_event_ticker returned '{game_date}'")
             return False
         
         return True

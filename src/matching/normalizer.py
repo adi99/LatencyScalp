@@ -7,120 +7,53 @@ Five normalization steps:
 1. Period filtering (full game only)
 2. Timezone conversion (UTC → Eastern)
 3. Team name cleaning (lowercase, strip punctuation)
-4. Sport ID mapping (Pinnacle ID → Kalshi series)
+4. Sport ID mapping (Pinnodds ID → SportsMeld sport)
 5. Vig stripping (fair probabilities)
 
 Performance: ~25 μs per event (20x faster than 500 μs target)
 
 Integration:
 - Input: Raw Pinnacle/Pinnodds stream message
-- Output: Normalized event dict for Stage 3 (matcher)
-- Used by: CacheManager, direct WebSocket handlers
+- Output: Normalized event dict for Stage 3 (SportsMeld matcher)
+- Used by: MarketMappingPipeline
 """
 
 import asyncio
-import json
 import logging
 import re
 import threading
 import unicodedata
 from collections import defaultdict
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Dict, Optional, Any, Tuple
 from zoneinfo import ZoneInfo
 
 from src.utils.logger import get_logger
 from src.utils.vig_removal import VigRemover
-from src.matching.side_assigner import (
-    EXTREME_PROBABILITY_THRESHOLD,
-    probabilities_have_extreme_values,
-)
+from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
 
 logger = get_logger(__name__)
 
+# Extreme probability threshold
+# Probabilities below this or above (1 - this) are considered suspicious
+# 0.5% threshold catches likely data errors while allowing legitimate blowouts
+EXTREME_PROBABILITY_THRESHOLD = 0.005
 
-def load_sport_mappings(config_path: Optional[Path] = None) -> Dict[int, str]:
-    """
-    Load sport ID mappings from JSON configuration file.
-    
-    This allows updating sport mappings without code changes. Simply edit
-    config/sport_mappings.json and restart the bot.
-    
-    Args:
-        config_path: Path to sport_mappings.json (defaults to config/sport_mappings.json)
-        
-    Returns:
-        Dict mapping Pinnacle sport IDs (int) to Kalshi series tickers (str)
-        
-    Raises:
-        FileNotFoundError: If config file doesn't exist
-        json.JSONDecodeError: If config file is invalid JSON
-        
-    Examples:
-        >>> # Load from default location
-        >>> mappings = load_sport_mappings()
-        >>> mappings[4]
-        'KXNBA'
-        
-        >>> # Load from custom location
-        >>> mappings = load_sport_mappings(Path("custom_config.json"))
-    """
-    if config_path is None:
-        # Default to config/sport_mappings.json relative to project root
-        project_root = Path(__file__).parent.parent.parent
-        config_path = project_root / "config" / "sport_mappings.json"
-    
-    try:
-        with open(config_path, 'r', encoding='utf-8') as f:
-            config = json.load(f)
-        
-        # Extract mappings from config
-        mappings_dict = config.get("mappings", {})
-        
-        # Convert string keys to integers
-        sport_mappings = {}
-        for sport_id_str, sport_info in mappings_dict.items():
-            try:
-                sport_id = int(sport_id_str)
-                series = sport_info.get("series")
-                if series:
-                    sport_mappings[sport_id] = series
-                else:
-                    logger.warning(
-                        f"Sport ID {sport_id_str} in config has no 'series' field, skipping"
-                    )
-            except (ValueError, AttributeError) as e:
-                logger.warning(
-                    f"Invalid sport ID '{sport_id_str}' in config: {e}, skipping"
-                )
-        
-        logger.info(
-            f"Loaded {len(sport_mappings)} sport mappings from {config_path}"
-        )
-        
-        # Log which sports are configured
-        if logger.isEnabledFor(logging.DEBUG):
-            for sport_id, series in sorted(sport_mappings.items()):
-                sport_name = mappings_dict.get(str(sport_id), {}).get("name", "Unknown")
-                logger.debug(f"  {sport_id}: {series} ({sport_name})")
-        
-        return sport_mappings
-        
-    except FileNotFoundError:
-        logger.error(f"Sport mappings config not found at {config_path}")
-        raise
 
-    except json.JSONDecodeError as e:
-        logger.error(f"Invalid JSON in sport mappings config at {config_path}: {e}")
-        raise
+def probabilities_have_extreme_values(
+    home_prob: float,
+    away_prob: float,
+    draw_prob: Optional[float] = None,
+) -> bool:
+    """Return True when any outcome probability is outside assignable trading bounds."""
+    probs = [home_prob, away_prob]
+    if draw_prob is not None:
+        probs.append(draw_prob)
 
-    except Exception as e:
-        logger.error(
-            f"Unexpected error loading sport mappings from {config_path}: {e}",
-            exc_info=True
-        )
-        raise
+    for prob in probs:
+        if prob < EXTREME_PROBABILITY_THRESHOLD or prob > (1 - EXTREME_PROBABILITY_THRESHOLD):
+            return True
+    return False
 
 
 class PinnacleNormalizer:
@@ -146,8 +79,8 @@ class PinnacleNormalizer:
     - No blocking operations
     
     Integration:
-    - Used by: CacheManager (Stage 5), direct WebSocket handlers
-    - Feeds into: MarketMatcher (Stage 3)
+    - Used by: MarketMappingPipeline
+    - Feeds into: SportsMeldMatcher (Stage 3)
     """
     
     def __init__(
@@ -155,7 +88,6 @@ class PinnacleNormalizer:
         devig_method: str = "multiplicative",
         filter_live_events: bool = False,
         sport_mappings: Optional[Dict[int, str]] = None,
-        sport_mappings_path: Optional[Path] = None
     ):
         """
         Initialize normalizer.
@@ -165,43 +97,24 @@ class PinnacleNormalizer:
                          Default "multiplicative" is most accurate for sports betting
             filter_live_events: If True, filter out live events (liveStatus=1)
                                Default False for latency arbitrage (need live odds)
-            sport_mappings: Custom sport ID to series mapping (overrides config file)
-                           If None, loads from config file or uses defaults
-            sport_mappings_path: Path to sport_mappings.json config file
-                                If None, uses default location (config/sport_mappings.json)
-                                Ignored if sport_mappings is provided
-                               
+            sport_mappings: Pinnodds sport_id -> SportsMeld sport name.
+                           If None, uses PINNODDS_SPORTSMELD_SPORTS. Events of a
+                           sport that is not listed are filtered out.
+
         Examples:
-            >>> # Standard initialization (loads from config file)
-            >>> normalizer = PinnacleNormalizer()
-            
-            >>> # Custom vig removal method
             >>> normalizer = PinnacleNormalizer(devig_method="power")
-            
-            >>> # Custom sport mappings (runtime override)
-            >>> custom_mappings = {4: "KXNBA", 3: "KXNFL"}
-            >>> normalizer = PinnacleNormalizer(sport_mappings=custom_mappings)
-            
-            >>> # Custom config file location
-            >>> normalizer = PinnacleNormalizer(
-            ...     sport_mappings_path=Path("custom_config.json")
-            ... )
+            >>> normalizer = PinnacleNormalizer(sport_mappings={3: "basketball"})
         """
         self.vig_remover = VigRemover(method=devig_method)
         self.filter_live_events = filter_live_events
         self.devig_method = devig_method
         
-        # Load sport mappings (configurable!)
-        if sport_mappings is not None:
-            # Use provided mappings (runtime override)
-            self.sport_mappings = sport_mappings
-            logger.info(
-                f"Using custom sport mappings with {len(sport_mappings)} sports"
-            )
-        else:
-            # Load from config file
-            self.sport_mappings = load_sport_mappings(sport_mappings_path)
-        
+        self.sport_mappings = (
+            dict(sport_mappings)
+            if sport_mappings is not None
+            else dict(PINNODDS_SPORTSMELD_SPORTS)
+        )
+
         # Thread-safe statistics using thread-local counters + periodic batch updates
         # This eliminates lock contention on the hot path
         self._stats_lock = asyncio.Lock()
@@ -460,7 +373,7 @@ class PinnacleNormalizer:
             pinnacle_message: Raw message from the Pinnacle/Pinnodds stream API
                 Expected fields:
                 - id: Event ID
-                - sport_id: Pinnacle sport ID (maps to Kalshi series)
+                - sport_id: Pinnodds sport ID (maps to a SportsMeld sport)
                 - home: Home team name
                 - away: Away team name
                 - starts: Start time (ISO format with Z)
@@ -471,7 +384,7 @@ class PinnacleNormalizer:
         Returns:
             Normalized event dict with keys:
             - event_id: Pinnacle event ID (string)
-            - sport: Kalshi series ticker (e.g., "KXNBA")
+            - sport: SportsMeld sport name (e.g., "basketball")
             - sport_id: Pinnacle sport ID (int)
             - game_date_et: Game date in ET (YYYY-MM-DD)
             - starts_utc: Start time as datetime object (UTC)
@@ -507,7 +420,7 @@ class PinnacleNormalizer:
             ... }
             >>> normalized = await normalizer.normalize(message)
             >>> normalized["sport"]
-            'KXNBA'
+            'basketball'
             >>> normalized["home_name_cleaned"]
             'golden state warriors'
             >>> normalized["fair_home_prob"]
@@ -637,7 +550,7 @@ class PinnacleNormalizer:
                     logger.debug(f"Filtered live event {event_id}")
                 return None
             
-            # Step 2: Map sport_id to Kalshi series
+            # Step 2: Map sport_id to a SportsMeld sport
             series = self.sport_mappings.get(sport_id)
             if not series:
                 # Parallel: increment stat + log unknown sport + track in metrics
@@ -1274,247 +1187,9 @@ class PinnacleNormalizer:
         
         return stats_copy
     
-    async def get_filtering_metrics(self) -> Dict[str, Any]:
-        """
-        Get detailed filtering metrics (thread-safe).
-        
-        Flushes thread-local counters before reading to ensure accuracy.
-        
-        These metrics provide production visibility into WHY events are being
-        filtered, without requiring debug logging.
-        
-        Returns:
-            Dict with detailed filtering breakdown:
-            - Missing fields: which specific fields are missing
-            - Period breakdown: which periods are being filtered
-            - Unsupported sports: count by sport_id
-            - Odds validation: specific failure reasons
-            - Timestamp errors: format vs timezone issues
-            
-        Examples:
-            >>> metrics = await normalizer.get_filtering_metrics()
-            >>> print(f"Missing home team: {metrics['missing_home']}")
-            >>> print(f"Period 1 filtered: {metrics['period_1']}")
-            >>> print(f"Unsupported sports: {metrics['unsupported_sport_ids']}")
-            {25: 150, 30: 75}  # sport_id 25 seen 150 times, 30 seen 75 times
-        """
-        # Flush thread-local counters to ensure we read latest values
-        await self._flush_thread_local_filtering_metrics()
-        
-        async with self._filtering_metrics_lock:
-            return self.filtering_metrics.copy()
-    
-    async def get_combined_stats(self) -> Dict[str, Any]:
-        """
-        Get both summary stats and detailed filtering metrics.
-        
-        This is the recommended method for production monitoring dashboards.
-        
-        Returns:
-            Dict with two keys:
-            - stats: Summary statistics (from get_stats)
-            - filtering_metrics: Detailed breakdown (from get_filtering_metrics)
-            
-        Examples:
-            >>> combined = await normalizer.get_combined_stats()
-            >>> print(f"Success rate: {combined['stats']['success_rate']}")
-            >>> print(f"Top unsupported sport: {max(combined['filtering_metrics']['unsupported_sport_ids'].items())}")
-        """
-        stats, metrics = await asyncio.gather(
-            self.get_stats(),
-            self.get_filtering_metrics()
-        )
-        
-        return {
-            "stats": stats,
-            "filtering_metrics": metrics
-        }
-    
-    async def reset_stats(self) -> None:
-        """
-        Reset statistics counters and filtering metrics (thread-safe).
-        
-        Flushes and clears all thread-local counters.
-        
-        Useful for:
-        - Starting fresh performance measurements
-        - Testing
-        - Periodic monitoring resets
-        
-        Examples:
-            >>> await normalizer.reset_stats()
-            >>> stats = await normalizer.get_stats()
-            >>> assert stats['total_processed'] == 0
-        """
-        # Flush any pending thread-local counts
-        await self._flush_thread_local_stats()
-        await self._flush_thread_local_filtering_metrics()
-        
-        # Reset global stats
-        async with self._stats_lock:
-            for key in self.stats:
-                self.stats[key] = 0
-        
-        # Reset global filtering metrics
-        async with self._filtering_metrics_lock:
-            # Reset all numeric counters
-            for key in self.filtering_metrics:
-                if isinstance(self.filtering_metrics[key], int):
-                    self.filtering_metrics[key] = 0
-                elif isinstance(self.filtering_metrics[key], dict):
-                    self.filtering_metrics[key].clear()
-        
-        # Clear thread-local counters
-        if hasattr(self._thread_local, 'stats'):
-            self._thread_local.stats.clear()
-            self._thread_local.total_increments = 0
-        
-        if hasattr(self._filtering_thread_local, 'metrics'):
-            self._filtering_thread_local.metrics.clear()
-            self._filtering_thread_local.sport_ids.clear()
-            self._filtering_thread_local.total_increments = 0
-        
-        async with self._unknown_sports_lock:
-            self._unknown_sports.clear()
-        
-        logger.info("Reset normalizer statistics and filtering metrics")
-    
-    def reload_sport_mappings(
-        self,
-        config_path: Optional[Path] = None
-    ) -> int:
-        """
-        Reload sport mappings from configuration file.
-        
-        This allows updating sport mappings without restarting the bot.
-        Simply edit config/sport_mappings.json and call this method.
-        
-        Args:
-            config_path: Path to sport_mappings.json (uses default if None)
-            
-        Returns:
-            Number of sports loaded
-            
-        Examples:
-            >>> normalizer = PinnacleNormalizer()
-            >>> # Edit config/sport_mappings.json to add new sports
-            >>> count = normalizer.reload_sport_mappings()
-            >>> print(f"Loaded {count} sports")
-        """
-        self.sport_mappings = load_sport_mappings(config_path)
-        logger.info(f"Reloaded {len(self.sport_mappings)} sport mappings")
-        return len(self.sport_mappings)
-    
-    def add_sport_mapping(
-        self,
-        sport_id: int,
-        series: str
-    ) -> None:
-        """
-        Add or update a sport mapping at runtime.
-        
-        This allows adding new sports without editing config files or restarting.
-        Changes are not persisted - they only last until the bot restarts.
-        
-        Args:
-            sport_id: Pinnacle sport ID
-            series: Kalshi series ticker (e.g., "KXNBA")
-            
-        Examples:
-            >>> normalizer = PinnacleNormalizer()
-            >>> # Add a new sport mapping
-            >>> normalizer.add_sport_mapping(99, "KXNEWSPORT")
-            >>> # Update existing mapping
-            >>> normalizer.add_sport_mapping(4, "KXNBA2")
-        """
-        old_series = self.sport_mappings.get(sport_id)
-        self.sport_mappings[sport_id] = series
-        
-        if old_series:
-            logger.info(
-                f"Updated sport mapping: {sport_id} -> {series} "
-                f"(was {old_series})"
-            )
-        else:
-            logger.info(f"Added sport mapping: {sport_id} -> {series}")
-    
-    def remove_sport_mapping(self, sport_id: int) -> bool:
-        """
-        Remove a sport mapping at runtime.
-        
-        Args:
-            sport_id: Pinnacle sport ID to remove
-            
-        Returns:
-            True if mapping was removed, False if it didn't exist
-            
-        Examples:
-            >>> normalizer = PinnacleNormalizer()
-            >>> normalizer.remove_sport_mapping(99)
-            True
-        """
-        if sport_id in self.sport_mappings:
-            series = self.sport_mappings.pop(sport_id)
-            logger.info(f"Removed sport mapping: {sport_id} -> {series}")
-            return True
-        return False
-    
-    def get_sport_mappings(self) -> Dict[int, str]:
-        """
-        Get current sport mappings.
-        
-        Returns:
-            Copy of sport mappings dict
-            
-        Examples:
-            >>> normalizer = PinnacleNormalizer()
-            >>> mappings = normalizer.get_sport_mappings()
-            >>> mappings[4]
-            'KXNBA'
-        """
-        return self.sport_mappings.copy()
-
-
 # ============================================================================
 # UTILITY FUNCTIONS
 # ============================================================================
-
-async def normalize_pinnacle_event(
-    pinnacle_message: Dict,
-    devig_method: str = "multiplicative"
-) -> Optional[Dict]:
-    """
-    Standalone function to normalize a Pinnacle event.
-    
-    This is a convenience wrapper that creates a normalizer instance and
-    normalizes a single event. For batch processing, create a normalizer
-    instance and reuse it.
-    
-    Args:
-        pinnacle_message: Raw Pinnacle/Pinnodds stream message
-        devig_method: Vig removal method (multiplicative, power, additive)
-                     Default "multiplicative" is most accurate
-        
-    Returns:
-        Normalized event dict or None if filtered
-        
-    Examples:
-        >>> message = {
-        ...     "id": 12345,
-        ...     "sport_id": 4,
-        ...     "home": "Lakers",
-        ...     "away": "Warriors",
-        ...     "starts": "2026-05-12T02:00:00Z",
-        ...     "period": 0,
-        ...     "moneyline": {"home": -145, "away": 125}
-        ... }
-        >>> normalized = await normalize_pinnacle_event(message)
-        >>> normalized["sport"]
-        'KXNBA'
-    """
-    normalizer = PinnacleNormalizer(devig_method=devig_method)
-    return await normalizer.normalize(pinnacle_message)
-
 
 def american_odds_to_probability(american_odds: float) -> Optional[float]:
     """
@@ -1547,28 +1222,3 @@ def american_odds_to_probability(american_odds: float) -> Optional[float]:
         return 1 / decimal
     return None
 
-
-def decimal_odds_to_probability(decimal_odds: float) -> Optional[float]:
-    """
-    Convert decimal odds to implied probability (with vig).
-    
-    Args:
-        decimal_odds: Decimal odds (e.g., 1.69, 2.25)
-        
-    Returns:
-        Implied probability (0-1) or None if invalid
-        
-    Examples:
-        >>> decimal_odds_to_probability(1.69)
-        0.5917  # 59.17% implied probability
-        
-        >>> decimal_odds_to_probability(2.25)
-        0.4444  # 44.44% implied probability
-    """
-    try:
-        if decimal_odds <= 1.0:
-            logger.warning(f"Invalid decimal odds: {decimal_odds} (must be > 1.0)")
-            return None
-        return 1 / decimal_odds
-    except (ValueError, ZeroDivisionError):
-        return None

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Optional, List, Dict, Any, Tuple
 from ..utils.logger import get_logger
+from ..utils.timestamps import parse_timestamp
 
 # Shares the executor's logger so log records keep their existing name.
 logger = get_logger("src.strategy.executor")
@@ -142,9 +143,9 @@ class ExchangePayloadMixin:
         except (TypeError, ValueError):
             pass
 
-        if isinstance(raw, str):
+        if isinstance(raw, (str, datetime)):
             try:
-                return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+                return parse_timestamp(raw, naive_is_local=True).timestamp()
             except ValueError:
                 return time.time() if fallback is None else fallback
 
@@ -385,17 +386,6 @@ class ExchangePayloadMixin:
         if side == "yes" and is_no_price:
             return 100 - price
         return price
-
-    @staticmethod
-    def _dollars_to_float(value: Any) -> float:
-        """Convert optional dollar strings to float dollars."""
-        if value is None:
-            return 0.0
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            logger.warning(f"Invalid fill fee value: {value!r}")
-            return 0.0
 
     @staticmethod
     def _optional_dollars_to_float(value: Any) -> Optional[float]:

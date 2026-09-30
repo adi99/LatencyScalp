@@ -40,6 +40,7 @@ cp .env.example .env
 # Required fields:
 # - KALSHI_API_KEY_ID
 # - PINNODDS_API_KEY
+# - SPORTSMELD_API_KEY
 ```
 
 ### 4️⃣ Test (1 minute)

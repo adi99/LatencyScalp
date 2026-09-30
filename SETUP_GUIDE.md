@@ -163,6 +163,11 @@ KALSHI_BASE_URL=https://external-api.kalshi.com/trade-api/v2
 # ============================================
 PINNODDS_API_KEY=your-pinnodds-key-here
 PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
+
+# ============================================
+# SPORTSMELD CONFIGURATION (event and team matching)
+# ============================================
+SPORTSMELD_API_KEY=your-sportsmeld-key-here
 OPERATING_MODE=shadow
 
 # ============================================

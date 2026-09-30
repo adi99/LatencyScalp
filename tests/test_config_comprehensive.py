@@ -55,6 +55,13 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         KALSHI_PRIVATE_KEY_PATH_RAW="present",
         KALSHI_PRIVATE_KEY_PATH=str(key_dir),
         PINNODDS_API_KEY=None,
+        SPORTSMELD_API_KEY=None,
+        SPORTSMELD_BASE_URL="not-a-url",
+        SPORTSMELD_REQUESTS_PER_SECOND=0,
+        SPORTSMELD_MAX_EVENTS_PER_SOURCE=0,
+        SPORTSMELD_TIMEOUT_SECONDS=0,
+        SPORTSMELD_BATCH_INTERVAL_SECONDS=-1,
+        SPORTSMELD_NO_MATCH_RETRY_SECONDS=0,
         PINNODDS_SSE_URL="not-a-url",
         PINNODDS_DROP_BOOK_COHERENCE_SECONDS=0,
         MIN_EDGE_THRESHOLD=2,
@@ -63,6 +70,7 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         MAX_TOTAL_EXPOSURE=0,
         MAX_TRACKED_OPPORTUNITIES=0,
         MIN_DAILY_VOLUME=-1,
+        MARKET_VOLUME_REFRESH_SECONDS=0,
         MIN_ORDERBOOK_DEPTH=0,
         MIN_SPREAD_LEVELS=0,
         MAX_BID_ASK_SPREAD=-1,
@@ -161,6 +169,17 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
     assert any("Python 3.13" in error for error in errors)
     assert any("must point to a file" in error for error in errors)
     assert any("SPORTS_TO_MONITOR" in error for error in errors)
+    assert any("MARKET_VOLUME_REFRESH_SECONDS must be positive" in error for error in errors)
+    for expected in (
+        "SPORTSMELD_API_KEY is required",
+        "SPORTSMELD_BASE_URL must be an HTTP(S) URL",
+        "SPORTSMELD_REQUESTS_PER_SECOND must be positive",
+        "SPORTSMELD_MAX_EVENTS_PER_SOURCE must be positive",
+        "SPORTSMELD_TIMEOUT_SECONDS must be positive",
+        "SPORTSMELD_BATCH_INTERVAL_SECONDS must be non-negative",
+        "SPORTSMELD_NO_MATCH_RETRY_SECONDS must be positive",
+    ):
+        assert expected in errors
 
 
 def test_validate_rejects_nonpositive_per_strategy_budget():
@@ -174,9 +193,11 @@ def test_validate_conditional_credentials_and_modes(monkeypatch, tmp_path: Path)
         KALSHI_API_KEY_ID="replace-me",
         KALSHI_PRIVATE_KEY_PATH_RAW="",
         PINNODDS_API_KEY="example-token",
+        SPORTSMELD_API_KEY="your-sportsmeld-key",
     )
     errors = missing_key.validate()
     assert any("example placeholder" in error for error in errors)
+    assert "SPORTSMELD_API_KEY still contains an example placeholder" in errors
     assert "KALSHI_PRIVATE_KEY_PATH is required" in errors
 
     absent_key = _variant(
@@ -252,8 +273,11 @@ def test_validate_live_demo_replay_and_alternate_ranges(tmp_path: Path):
         OPERATING_MODE="replay",
         REPLAY_CAPTURE_SESSION_ID=None,
         REPLAY_STRATEGY_FACTORY=None,
+        SPORTSMELD_API_KEY=None,
     )
     replay_errors = replay.validate()
+    # Replay is offline, so it needs no SportsMeld credential.
+    assert not any("SPORTSMELD_API_KEY" in error for error in replay_errors)
     assert "Replay mode requires REPLAY_CAPTURE_SESSION_ID" in replay_errors
     assert any("REPLAY_STRATEGY_FACTORY" in error for error in replay_errors)
 

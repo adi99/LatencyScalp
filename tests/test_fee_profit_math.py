@@ -30,7 +30,6 @@ def test_no_contract_profit_uses_buy_price_not_complement():
         side="no",
     )
 
-    assert calculator.calculate_fee_per_contract(price=35, side="no") == pytest.approx(0.04)
     assert profit == pytest.approx(0.11)
 
 

@@ -230,31 +230,6 @@ class KalshiWebSocket:
         await self.websocket.send(json.dumps(snapshot_msg))
         logger.info(f"Requested orderbook snapshot resync for {len(tickers)} markets")
     
-    async def subscribe_trades(self, tickers: List[str]):
-        """
-        Subscribe to trade updates for markets.
-        
-        Per Kalshi docs: 'trade' is a public market-data channel.
-        It provides real-time trade execution notifications.
-        
-        Args:
-            tickers: List of market tickers
-        """
-        if not self.websocket:
-            raise RuntimeError("WebSocket not connected")
-        
-        subscribe_msg = {
-            "id": self._get_request_id(),
-            "cmd": "subscribe",
-            "params": {
-                "channels": ["trade"],
-                "market_tickers": tickers
-            }
-        }
-        
-        await self.websocket.send(json.dumps(subscribe_msg))
-        logger.info(f"Subscribed to trade channel for {len(tickers)} markets")
-    
     async def subscribe_orders(self):
         """Subscribe to authenticated user-order updates."""
         if not self.websocket:
@@ -292,28 +267,6 @@ class KalshiWebSocket:
         await self.websocket.send(json.dumps(subscribe_msg))
         logger.info("Subscribed to fill notifications")
     
-    async def subscribe_ticker(self):
-        """
-        Subscribe to ticker updates for all markets.
-        
-        Per Kalshi docs: 'ticker' is a public market-data channel that provides
-        real-time ticker updates (bid/ask prices) for all markets.
-        No market_tickers parameter needed - subscribes to all markets.
-        """
-        if not self.websocket:
-            raise RuntimeError("WebSocket not connected")
-        
-        subscribe_msg = {
-            "id": self._get_request_id(),
-            "cmd": "subscribe",
-            "params": {
-                "channels": ["ticker"]
-            }
-        }
-        
-        await self.websocket.send(json.dumps(subscribe_msg))
-        logger.info("Subscribed to ticker updates for all markets")
-
     async def subscribe_market_lifecycle(self):
         """Subscribe to activation, pause, close, determination, and settlement events."""
         if not self.websocket:
@@ -325,27 +278,6 @@ class KalshiWebSocket:
         }
         await self.websocket.send(json.dumps(subscribe_msg))
         logger.info("Subscribed to market_lifecycle_v2 updates")
-    
-    async def subscribe_market_positions(self):
-        """
-        Subscribe to market position updates.
-        
-        Per Kalshi docs: 'market_positions' is a private channel that provides
-        real-time updates on your positions in markets.
-        """
-        if not self.websocket:
-            raise RuntimeError("WebSocket not connected")
-        
-        subscribe_msg = {
-            "id": self._get_request_id(),
-            "cmd": "subscribe",
-            "params": {
-                "channels": ["market_positions"]
-            }
-        }
-        
-        await self.websocket.send(json.dumps(subscribe_msg))
-        logger.info("Subscribed to market position updates")
     
     def _get_request_id(self) -> int:
         """Generate unique request ID."""

@@ -48,6 +48,8 @@ def isolate_project_dotenv(monkeypatch):
         "KALSHI_KEY_ACCESS",
         "PINNODDS_API_KEY",
         "PINNODDS_SSE_URL",
+        "SPORTSMELD_API_KEY",
+        "SPORTSMELD_BASE_URL",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -69,6 +71,7 @@ def test_pinnodds_sse_url_defaults_when_unset(monkeypatch):
     monkeypatch.setenv("KALSHI_PROD_API_KEY_ID", "test-key")
     monkeypatch.setenv("KALSHI_PROD_PRIVATE_KEY", "tests/test_kalshi_urls.py")
     monkeypatch.setenv("PINNODDS_API_KEY", "test-pinnodds")
+    monkeypatch.setenv("SPORTSMELD_API_KEY", "test-sportsmeld")
     monkeypatch.delenv("PINNODDS_SSE_URL", raising=False)
 
     module = importlib.reload(config_module)
@@ -87,24 +90,43 @@ def test_pinnodds_api_key_is_required(monkeypatch):
     assert "PINNODDS_API_KEY is required" in module.Config.validate()
 
 
+def test_sportsmeld_api_key_is_required(monkeypatch):
+    monkeypatch.setenv("KALSHI_PROD_API_KEY_ID", "test-key")
+    monkeypatch.setenv("KALSHI_PROD_PRIVATE_KEY", "tests/test_kalshi_urls.py")
+    monkeypatch.setenv("PINNODDS_API_KEY", "test-pinnodds")
+    monkeypatch.delenv("SPORTSMELD_API_KEY", raising=False)
+
+    module = importlib.reload(config_module)
+
+    assert "SPORTSMELD_API_KEY is required" in module.Config.validate()
+
+
+def test_sportsmeld_defaults_match_the_entry_plan(monkeypatch):
+    for name in (
+        "SPORTSMELD_BASE_URL", "SPORTSMELD_REQUESTS_PER_SECOND",
+        "SPORTSMELD_MAX_EVENTS_PER_SOURCE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    module = importlib.reload(config_module)
+
+    assert module.Config.SPORTSMELD_BASE_URL == "https://sportsmeld.arbitragex.pro"
+    assert module.Config.SPORTSMELD_REQUESTS_PER_SECOND == 3
+    assert module.Config.SPORTSMELD_MAX_EVENTS_PER_SOURCE == 50
+
+
 def test_example_credentials_are_rejected_before_network_calls(monkeypatch):
     monkeypatch.setenv("KALSHI_PROD_API_KEY_ID", "your-key-id-here")
     monkeypatch.setenv("KALSHI_PROD_PRIVATE_KEY", "tests/test_kalshi_urls.py")
     monkeypatch.setenv("PINNODDS_API_KEY", "your-pinnodds-key-here")
+    monkeypatch.setenv("SPORTSMELD_API_KEY", "your-sportsmeld-key-here")
 
     module = importlib.reload(config_module)
     errors = module.Config.validate()
 
     assert "KALSHI_API_KEY_ID still contains an example placeholder" in errors
     assert "PINNODDS_API_KEY still contains an example placeholder" in errors
-
-
-def test_allow_medium_confidence_trades_defaults_false(monkeypatch):
-    monkeypatch.delenv("ALLOW_MEDIUM_CONFIDENCE_TRADES", raising=False)
-
-    module = importlib.reload(config_module)
-
-    assert module.Config.ALLOW_MEDIUM_CONFIDENCE_TRADES is False
+    assert "SPORTSMELD_API_KEY still contains an example placeholder" in errors
 
 
 def test_kalshi_private_key_path_is_project_root_relative(monkeypatch):

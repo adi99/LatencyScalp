@@ -99,7 +99,6 @@ async def test_handle_odds_update_passes_live_bids_to_evaluation():
             "H": {"pinnacle_role": "home", "ticker": "HOME", "fair_prob": .6},
             "A": {"pinnacle_role": "away", "ticker": "AWAY", "fair_prob": .4},
         },
-        "confidence": "high", "tier": 1,
     })
     async def call(func, *args):
         return await func(*args)

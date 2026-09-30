@@ -169,7 +169,6 @@ async def test_handle_odds_update_passes_outcome_count():
             "A": {"pinnacle_role": "away", "ticker": "AWAY", "fair_prob": .30},
             "TIE": {"pinnacle_role": "draw", "ticker": "TIE", "fair_prob": .25},
         },
-        "confidence": "high", "tier": 1,
     })
 
     async def call(func, *args):

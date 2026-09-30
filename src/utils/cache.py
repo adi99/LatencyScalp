@@ -4,7 +4,7 @@ Caching utilities for market metadata and other frequently accessed data.
 
 import time
 from typing import Dict, Any, Optional, List
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from collections import OrderedDict
 import asyncio
 
@@ -238,11 +238,6 @@ class MarketMetadataCache:
         
         return markets
     
-    async def get_all_tickers(self) -> List[str]:
-        """Get all cached tickers."""
-        async with self.lock:
-            return list(self.ticker_index.keys())
-    
     async def cleanup(self):
         """Clean up expired entries and rebuild indexes."""
         await self.cache.cleanup_expired()
@@ -298,26 +293,3 @@ class OrderbookCache:
         """Get cached orderbook."""
         return await self.cache.get(f"orderbook:{ticker}")
     
-    async def get_best_prices(self, ticker: str, side: str = 'yes') -> tuple[Optional[int], Optional[int]]:
-        """
-        Get best bid/ask from cached orderbook.
-        
-        Args:
-            ticker: Market ticker
-            side: 'yes' or 'no'
-            
-        Returns:
-            Tuple of (best_bid, best_ask) in cents
-        """
-        orderbook = await self.get_orderbook(ticker)
-        if not orderbook:
-            return None, None
-        
-        levels = orderbook.get(side, [])
-        if not levels:
-            return None, None
-        
-        best_bid = max((level.get('price', 0) for level in levels if level.get('type') == 'bid'), default=None)
-        best_ask = min((level.get('price', 99) for level in levels if level.get('type') == 'ask'), default=None)
-        
-        return best_bid, best_ask

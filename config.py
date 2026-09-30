@@ -134,6 +134,20 @@ class Config:
         os.getenv("PINNODDS_DROP_BOOK_COHERENCE_SECONDS", "10")
     )
     
+    # SportsMeld entity resolution (matches Pinnodds events to Kalshi markets)
+    # Docs: https://sportsmeld.arbitragex.pro/docs
+    SPORTSMELD_API_KEY = _secret_value("SPORTSMELD_API_KEY")
+    SPORTSMELD_BASE_URL = os.getenv(
+        "SPORTSMELD_BASE_URL", "https://sportsmeld.arbitragex.pro"
+    ).rstrip("/")
+    # Set to the plan's per-second limit (Bettor 3, Scout 15)
+    SPORTSMELD_REQUESTS_PER_SECOND = float(os.getenv("SPORTSMELD_REQUESTS_PER_SECOND", "3"))
+    # Set to the plan's per-source event limit (Bettor 50, Scout 500)
+    SPORTSMELD_MAX_EVENTS_PER_SOURCE = int(os.getenv("SPORTSMELD_MAX_EVENTS_PER_SOURCE", "50"))
+    SPORTSMELD_TIMEOUT_SECONDS = float(os.getenv("SPORTSMELD_TIMEOUT_SECONDS", "10"))
+    SPORTSMELD_BATCH_INTERVAL_SECONDS = float(os.getenv("SPORTSMELD_BATCH_INTERVAL_SECONDS", "1"))
+    SPORTSMELD_NO_MATCH_RETRY_SECONDS = float(os.getenv("SPORTSMELD_NO_MATCH_RETRY_SECONDS", "3600"))
+
     # Pinnodds feed circuit breaker
     # Maximum concurrent callback tasks before dropping events to prevent memory exhaustion
     PINNODDS_MAX_CONCURRENT_TASKS = int(os.getenv("PINNODDS_MAX_CONCURRENT_TASKS", "1000"))
@@ -152,9 +166,6 @@ class Config:
     MAX_TOTAL_EXPOSURE = int(os.getenv("MAX_TOTAL_EXPOSURE", "1000"))
     # User-friendly aliases are resolved to Pinnodds dropping-odds sport_id values.
     SPORTS_TO_MONITOR = os.getenv("SPORTS_TO_MONITOR", "NFL,NBA,MLB,NHL").split(",")
-    ALLOW_MEDIUM_CONFIDENCE_TRADES = (
-        os.getenv("ALLOW_MEDIUM_CONFIDENCE_TRADES", "false").lower() == "true"
-    )
     
     # Vig Removal (CRITICAL: Pinnacle odds include vig)
     DEVIG_METHOD = os.getenv("DEVIG_METHOD", "multiplicative")  # multiplicative, power, additive
@@ -170,7 +181,10 @@ class Config:
     SELECTIVE_EXECUTION_MAX_PER_FLUSH = int(os.getenv("SELECTIVE_EXECUTION_MAX_PER_FLUSH", "1"))
     
     # Liquidity Filtering
-    MIN_DAILY_VOLUME = float(os.getenv("MIN_DAILY_VOLUME", "10000"))  # Minimum $10,000 daily volume
+    # Contracts traded on the market in the last 24 hours (Kalshi's volume_24h_fp)
+    MIN_DAILY_VOLUME = float(os.getenv("MIN_DAILY_VOLUME", "10000"))
+    # How often the rolling 24h volume of indexed markets is re-read from Kalshi
+    MARKET_VOLUME_REFRESH_SECONDS = float(os.getenv("MARKET_VOLUME_REFRESH_SECONDS", "300"))
     MIN_ORDERBOOK_DEPTH = int(os.getenv("MIN_ORDERBOOK_DEPTH", "50"))  # Minimum 50 contracts at best price
     MIN_SPREAD_LEVELS = int(os.getenv("MIN_SPREAD_LEVELS", "3"))  # Minimum 3 price levels in orderbook
     MAX_BID_ASK_SPREAD = float(os.getenv("MAX_BID_ASK_SPREAD", "0.05"))  # Maximum 5 cent spread
@@ -440,6 +454,25 @@ class Config:
         if parsed_pinnodds_url.scheme not in {"http", "https"} or not parsed_pinnodds_url.netloc:
             errors.append("PINNODDS_SSE_URL must be an HTTP(S) SSE endpoint")
 
+        if cls.OPERATING_MODE != "replay" and not cls.SPORTSMELD_API_KEY:
+            errors.append("SPORTSMELD_API_KEY is required")
+        elif cls.OPERATING_MODE != "replay" and _looks_like_placeholder(cls.SPORTSMELD_API_KEY):
+            errors.append("SPORTSMELD_API_KEY still contains an example placeholder")
+
+        parsed_sportsmeld_url = urlparse(cls.SPORTSMELD_BASE_URL)
+        if parsed_sportsmeld_url.scheme not in {"http", "https"} or not parsed_sportsmeld_url.netloc:
+            errors.append("SPORTSMELD_BASE_URL must be an HTTP(S) URL")
+        if cls.SPORTSMELD_REQUESTS_PER_SECOND <= 0:
+            errors.append("SPORTSMELD_REQUESTS_PER_SECOND must be positive")
+        if cls.SPORTSMELD_MAX_EVENTS_PER_SOURCE <= 0:
+            errors.append("SPORTSMELD_MAX_EVENTS_PER_SOURCE must be positive")
+        if cls.SPORTSMELD_TIMEOUT_SECONDS <= 0:
+            errors.append("SPORTSMELD_TIMEOUT_SECONDS must be positive")
+        if cls.SPORTSMELD_BATCH_INTERVAL_SECONDS < 0:
+            errors.append("SPORTSMELD_BATCH_INTERVAL_SECONDS must be non-negative")
+        if cls.SPORTSMELD_NO_MATCH_RETRY_SECONDS <= 0:
+            errors.append("SPORTSMELD_NO_MATCH_RETRY_SECONDS must be positive")
+
         if cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS <= 0:
             errors.append(
                 "PINNODDS_DROP_BOOK_COHERENCE_SECONDS must be positive, "
@@ -466,6 +499,11 @@ class Config:
         # Liquidity thresholds (must be positive)
         if cls.MIN_DAILY_VOLUME < 0:
             errors.append(f"MIN_DAILY_VOLUME must be non-negative, got {cls.MIN_DAILY_VOLUME}")
+
+        if cls.MARKET_VOLUME_REFRESH_SECONDS <= 0:
+            errors.append(
+                f"MARKET_VOLUME_REFRESH_SECONDS must be positive, got {cls.MARKET_VOLUME_REFRESH_SECONDS}"
+            )
         
         if cls.MIN_ORDERBOOK_DEPTH <= 0:
             errors.append(f"MIN_ORDERBOOK_DEPTH must be positive, got {cls.MIN_ORDERBOOK_DEPTH}")
@@ -791,6 +829,7 @@ class Config:
         print(f"Kalshi Base URL: {cls.KALSHI_BASE_URL}")
         print(f"Kalshi WebSocket URL: {cls.KALSHI_WS_URL}")
         print(f"Pinnodds Credentials Loaded: {bool(cls.PINNODDS_API_KEY)}")
+        print(f"SportsMeld Credentials Loaded: {bool(cls.SPORTSMELD_API_KEY)}")
         print("Pinnodds Transport: SSE")
         print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")
         print(f"Min Edge Threshold: {cls.MIN_EDGE_THRESHOLD * 100}%")

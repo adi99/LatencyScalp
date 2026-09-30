@@ -1,0 +1,294 @@
+"""Tests for the SportsMeld-backed market mapping pipeline."""
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+import pytest_asyncio
+
+import src.matching.market_index as market_index_module
+import src.matching.pipeline as pipeline_module
+from src.matching import MarketMappingPipeline, PipelineConfig
+from src.matching.sports import HEAD_TO_HEAD_SERIES, PINNODDS_SPORTSMELD_SPORTS, sport_for_series
+from src.matching.market_index import SUPPORTED_SERIES
+from tests.sportsmeld_fakes import FakeSportsMeld, epl_game, mlb_game, pinnodds_message
+
+CHC_SD = "KXMLBGAME-26SEP302200CHCSD"
+
+
+class FakeKalshi:
+    def __init__(self, markets_by_series):
+        self.markets_by_series = markets_by_series
+
+    async def get_markets(self, series_ticker=None, **kwargs):
+        return {"markets": self.markets_by_series.get(series_ticker, []), "cursor": None}
+
+
+@pytest.fixture
+def pipeline(monkeypatch):
+    monkeypatch.setattr(market_index_module, "SUPPORTED_SERIES", ["KXMLBGAME", "KXEPLGAME"])
+    kalshi = FakeKalshi({"KXMLBGAME": mlb_game(), "KXEPLGAME": epl_game()})
+    return MarketMappingPipeline(kalshi, PipelineConfig(), sportsmeld_client=FakeSportsMeld())
+
+
+@pytest_asyncio.fixture
+async def ready(pipeline):
+    await pipeline.initialize()
+    return pipeline
+
+
+@pytest.mark.asyncio
+async def test_event_is_unmapped_until_sportsmeld_answers_then_carries_fresh_probabilities(ready):
+    message = pinnodds_message()
+
+    assert await ready.process(message) is None
+    assert ready.is_match_pending(message)
+
+    await ready.matcher.resolve_pending_once()
+    assignment = await ready.process(message)
+
+    assert not ready.is_match_pending(message)
+    assert assignment["event_ticker"] == CHC_SD
+    assert assignment["team_codes"] == ["SD", "CHC"]
+    home, away = assignment["team_assignments"]["SD"], assignment["team_assignments"]["CHC"]
+    assert (home["ticker"], home["pinnacle_role"]) == (f"{CHC_SD}-SD", "home")
+    assert (away["ticker"], away["pinnacle_role"]) == (f"{CHC_SD}-CHC", "away")
+    assert home["fair_prob"] + away["fair_prob"] == pytest.approx(1.0)
+    assert home["fair_prob"] > away["fair_prob"]  # -120 vs +105
+
+    # A later odds move reuses the mapping but not the old probabilities.
+    moved = pinnodds_message(moneyline={"home": 150, "away": -170})
+    again = await ready.process(moved)
+    assert again["team_assignments"]["SD"]["ticker"] == home["ticker"]
+    assert again["team_assignments"]["SD"]["fair_prob"] < 0.5 < home["fair_prob"]
+
+
+@pytest.mark.asyncio
+async def test_three_way_event_maps_the_draw_to_the_tie_market(ready):
+    message = pinnodds_message(
+        2, sport_id=1, home="Newcastle United", away="Coventry City",
+        starts="2026-10-12T19:00:00Z", moneyline={"home": -110, "away": 320, "draw": 260},
+    )
+    await ready.process(message)
+    await ready.matcher.resolve_pending_once()
+
+    assignment = await ready.process(message)
+
+    tie = assignment["team_assignments"]["TIE"]
+    assert (tie["ticker"], tie["pinnacle_role"]) == ("KXEPLGAME-26OCT12COVNEW-TIE", "draw")
+    assert set(assignment["team_codes"]) == {"NEW", "COV", "TIE"}
+    total = sum(entry["fair_prob"] for entry in assignment["team_assignments"].values())
+    assert total == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_events_that_are_filtered_are_neither_mapped_nor_pending(ready):
+    for message in (
+        {**pinnodds_message(3), "period": 1},
+        pinnodds_message(4, sport_id=11),  # esports: not offered by SportsMeld
+    ):
+        assert await ready.process(message) is None
+        assert not ready.is_match_pending(message)
+
+
+@pytest.mark.asyncio
+async def test_is_match_pending_accepts_either_id_field(ready):
+    await ready.process(pinnodds_message())
+    assert ready.is_match_pending({"id": 1})
+    assert ready.is_match_pending({"event_id": 1})
+    assert not ready.is_match_pending({})
+    assert not ready.is_match_pending({"id": 99})
+
+
+@pytest.mark.asyncio
+async def test_fresh_fair_prob_for_a_ticker(ready):
+    message = pinnodds_message()
+    await ready.process(message)
+    await ready.matcher.resolve_pending_once()
+
+    home = await ready.get_fresh_fair_prob_for_ticker(message, f"{CHC_SD}-SD")
+    away = await ready.get_fresh_fair_prob_for_ticker(message, f"{CHC_SD}-CHC")
+
+    assert home + away == pytest.approx(1.0)
+    assert await ready.get_fresh_fair_prob_for_ticker(message, "KXMLBGAME-OTHER-XX") is None
+
+
+@pytest.mark.asyncio
+async def test_fresh_fair_prob_is_none_before_a_mapping_exists(ready):
+    assert await ready.get_fresh_fair_prob_for_ticker(pinnodds_message(), f"{CHC_SD}-SD") is None
+
+
+@pytest.mark.asyncio
+async def test_fresh_fair_prob_is_none_when_the_pipeline_is_not_ready_or_fails(pipeline, monkeypatch):
+    assert await pipeline.get_fresh_fair_prob_for_ticker(pinnodds_message(), "T") is None
+
+    await pipeline.initialize()
+    monkeypatch.setattr(pipeline, "process", AsyncMock(side_effect=RuntimeError("bug")))
+    assert await pipeline.get_fresh_fair_prob_for_ticker(pinnodds_message(), "T") is None
+
+
+@pytest.mark.asyncio
+async def test_a_non_positive_probability_is_not_returned(ready, monkeypatch):
+    monkeypatch.setattr(ready, "process", AsyncMock(return_value={
+        "team_assignments": {"A": {"ticker": "T", "fair_prob": 0}},
+    }))
+    assert await ready.get_fresh_fair_prob_for_ticker({}, "T") is None
+
+
+@pytest.mark.asyncio
+async def test_process_requires_initialization(pipeline):
+    with pytest.raises(RuntimeError, match="not initialized"):
+        await pipeline.process(pinnodds_message())
+    with pytest.raises(RuntimeError, match="not initialized"):
+        await pipeline.get_stats()
+    with pytest.raises(RuntimeError, match="not initialized"):
+        await pipeline.start()
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_starts_and_stops_background_tasks_and_closes_the_client(ready):
+    with pytest.raises(RuntimeError, match="Nothing to stop"):
+        await ready.stop()
+    with pytest.raises(RuntimeError, match="already initialized"):
+        await ready.initialize()
+
+    await ready.start()
+    with pytest.raises(RuntimeError, match="already started"):
+        await ready.start()
+
+    await ready.stop()
+
+    assert ready.sportsmeld_client.closed
+    with pytest.raises(RuntimeError, match="Nothing to stop"):
+        await ready.stop()
+
+
+@pytest.mark.asyncio
+async def test_stats_cover_every_stage(ready):
+    message = pinnodds_message()
+    await ready.process(message)
+    await ready.matcher.resolve_pending_once()
+    await ready.process(message)
+
+    stats = await ready.get_stats()
+
+    assert stats["market_index"]["fixtures"] == 2
+    assert stats["normalizer"]["successful"] == 2
+    assert stats["matcher"]["resolved"] == 1
+    assert stats["sportsmeld"]["requests"] == 0  # the fake keeps its own counters
+
+
+@pytest.mark.asyncio
+async def test_refresh_rebuilds_the_index_and_retries_unmatched_events(ready):
+    ready.matcher.on_index_refreshed = lambda: calls.append("retry")
+    calls = []
+    built = []
+    real_build = ready.market_index.build_index
+
+    async def build():
+        built.append(1)
+        await real_build()
+
+    ready.market_index.build_index = build
+    await ready.refresh_market_index()
+
+    assert built == [1]
+    assert calls == ["retry"]
+
+
+@pytest.mark.asyncio
+async def test_daily_refresh_loop_stops_when_cancelled(ready, monkeypatch):
+    async def cancelled(_delay):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(pipeline_module.asyncio, "sleep", cancelled)
+    await ready._daily_refresh_loop()  # returns instead of raising
+
+
+@pytest.mark.asyncio
+async def test_daily_refresh_loop_survives_a_failed_refresh_then_waits_an_hour(ready, monkeypatch):
+    waits = []
+
+    async def sleep(delay):
+        waits.append(delay)
+        if len(waits) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(pipeline_module.asyncio, "sleep", sleep)
+    ready.refresh_market_index = AsyncMock(side_effect=RuntimeError("kalshi down"))
+
+    with pytest.raises(asyncio.CancelledError):
+        await ready._daily_refresh_loop()
+
+    assert 0 < waits[0] <= 24 * 3600
+    assert waits[1] == 3600
+
+
+@pytest.mark.asyncio
+async def test_volume_refresh_loop_refreshes_then_survives_a_failure(ready, monkeypatch):
+    calls = []
+    sleeps = []
+
+    async def sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) == 3:
+            raise asyncio.CancelledError
+
+    async def refresh():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("kalshi down")
+        return 5
+
+    monkeypatch.setattr(pipeline_module.asyncio, "sleep", sleep)
+    ready.market_index.refresh_volumes = refresh
+
+    await ready._volume_refresh_loop()  # returns when cancelled
+
+    assert calls == [1, 1]  # the failed first pass did not stop the loop
+    assert set(sleeps) == {ready.config.volume_refresh_seconds}
+
+
+@pytest.mark.asyncio
+async def test_start_runs_the_volume_refresh_task_and_stop_cancels_it(ready):
+    await ready.start()
+    task = ready._volume_task
+    assert task is not None and not task.done()
+
+    await ready.stop()
+
+    assert task.done()
+    assert ready._volume_task is None
+
+
+def test_pipeline_rejects_a_missing_or_unusable_kalshi_client():
+    with pytest.raises(ValueError, match="cannot be None"):
+        MarketMappingPipeline(None, sportsmeld_client=FakeSportsMeld())
+    with pytest.raises(ValueError, match="get_markets"):
+        MarketMappingPipeline(object(), sportsmeld_client=FakeSportsMeld())
+
+
+def test_a_client_is_built_from_config_when_none_is_given():
+    config = PipelineConfig(sportsmeld_api_key="sportsmeld_x", sportsmeld_requests_per_second=15)
+    pipeline = MarketMappingPipeline(FakeKalshi({}), config)
+    assert pipeline.sportsmeld_client._api_key == "sportsmeld_x"
+    assert pipeline.sportsmeld_client._min_interval == pytest.approx(1 / 15)
+
+
+class TestSportVocabulary:
+    def test_pinnodds_sports_use_sportsmeld_names(self):
+        assert PINNODDS_SPORTSMELD_SPORTS[3] == "basketball"
+        assert set(PINNODDS_SPORTSMELD_SPORTS.values()) <= {
+            "soccer", "basketball", "tennis", "american_football", "volleyball",
+            "ice_hockey", "baseball", "rugby",
+        }
+
+    def test_sport_for_series(self):
+        assert sport_for_series("KXNBAGAME") == "basketball"
+        assert sport_for_series("kxeplgame") == "soccer"
+        assert sport_for_series("KXNBASPREAD") is None
+        assert sport_for_series(None) is None
+
+    def test_the_index_fetches_exactly_the_head_to_head_series(self):
+        assert set(SUPPORTED_SERIES) == set(HEAD_TO_HEAD_SERIES)
+        assert not any(series.endswith(("SPREAD", "TOTAL", "PLAYER", "CHAMP")) for series in SUPPORTED_SERIES)

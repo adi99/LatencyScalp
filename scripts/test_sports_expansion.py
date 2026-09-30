@@ -132,8 +132,7 @@ async def test_index_build():
             # Market statistics
             print(f"📊 Market Statistics:")
             print(f"   Total Markets: {stats['total_markets']}")
-            print(f"   Composite Keys: {stats['composite_keys']}")
-            print(f"   Title Entries: {stats['title_entries']}")
+            print(f"   Head-to-head Fixtures: {stats['fixtures']}")
             print(f"   Events: {stats['events']}")
             print()
             

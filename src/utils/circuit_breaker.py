@@ -4,7 +4,7 @@ import asyncio
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Optional, Callable, Any
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from src.utils.logger import get_logger
 
@@ -108,21 +108,6 @@ class CircuitBreaker:
     def state(self) -> CircuitState:
         """Get current state."""
         return self._state
-    
-    @property
-    def is_closed(self) -> bool:
-        """Check if circuit is closed (normal operation)."""
-        return self._state == CircuitState.CLOSED
-    
-    @property
-    def is_open(self) -> bool:
-        """Check if circuit is open (blocking calls)."""
-        return self._state == CircuitState.OPEN
-    
-    @property
-    def is_half_open(self) -> bool:
-        """Check if circuit is half-open (testing recovery)."""
-        return self._state == CircuitState.HALF_OPEN
     
     async def call(self, func: Callable, *args, **kwargs) -> Any:
         """
@@ -324,18 +309,6 @@ class CircuitBreaker:
                     self.on_close()
             except Exception as e:
                 logger.error(f"Error in on_close callback: {e}")
-    
-    async def reset(self):
-        """Manually reset circuit breaker to closed state."""
-        async with self._lock:
-            logger.info(f"Manually resetting circuit breaker '{self.name}'")
-            await self._transition_to_closed()
-    
-    async def force_open(self):
-        """Manually force circuit breaker to open state."""
-        async with self._lock:
-            logger.warning(f"Manually opening circuit breaker '{self.name}'")
-            await self._transition_to_open()
     
     def get_stats(self) -> CircuitBreakerStats:
         """Get circuit breaker statistics."""

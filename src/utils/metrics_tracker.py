@@ -10,11 +10,10 @@ import json
 import time
 import asyncio
 import aiofiles
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 from dataclasses import dataclass, asdict
-from collections import defaultdict
 import statistics
 
 
@@ -139,37 +138,6 @@ class MetricsTracker:
         
         if should_write:
             await self._save_metrics_async()
-    
-    async def start_background_writer(self):
-        """Start background task for periodic metric writes."""
-        self.running = True
-        self.write_task = asyncio.create_task(self._background_write_loop())
-    
-    async def stop_background_writer(self):
-        """Stop background writer and flush pending writes."""
-        self.running = False
-        
-        if self.write_task:
-            self.write_task.cancel()
-            try:
-                await self.write_task
-            except asyncio.CancelledError:
-                pass
-        
-        # Flush any pending writes
-        if self.pending_writes > 0:
-            await self._save_metrics_async()
-    
-    async def _background_write_loop(self):
-        """Background loop for periodic metric writes."""
-        while self.running:
-            try:
-                await asyncio.sleep(self.batch_interval)
-                await self._maybe_write()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                print(f"Error in background write loop: {e}")
     
     async def record_trade_entry(
         self,
@@ -348,125 +316,6 @@ class MetricsTracker:
             )
         }
     
-    def get_price_range_stats(
-        self, 
-        hours: Optional[int] = None,
-        range_size: int = 5
-    ) -> List[PriceRangeStats]:
-        """Get statistics broken down by price ranges."""
-        trades = self._filter_trades_by_time(hours)
-        closed_trades = [t for t in trades if t.pnl is not None]
-        
-        if not closed_trades:
-            return []
-        
-        # Group trades by price range
-        range_groups = defaultdict(list)
-        for trade in closed_trades:
-            # Use entry price to determine range
-            range_start = (trade.entry_price // range_size) * range_size
-            range_end = range_start + range_size
-            range_key = f"{range_start}-{range_end}"
-            range_groups[range_key].append(trade)
-        
-        # Calculate stats for each range
-        stats = []
-        for range_key, range_trades in sorted(range_groups.items()):
-            wins = [t for t in range_trades if t.win]
-            losses = [t for t in range_trades if not t.win]
-            
-            total_pnl = sum(t.pnl for t in range_trades)
-            total_fees = sum(t.fees_paid for t in range_trades)
-            
-            stats.append(PriceRangeStats(
-                price_range=range_key,
-                total_trades=len(range_trades),
-                wins=len(wins),
-                losses=len(losses),
-                win_rate=len(wins) / len(range_trades),
-                total_pnl=round(total_pnl, 2),
-                avg_pnl_per_trade=round(total_pnl / len(range_trades), 2),
-                total_fees=round(total_fees, 2),
-                avg_edge=round(statistics.mean(t.edge_at_entry for t in range_trades), 4),
-                avg_duration_seconds=round(
-                    statistics.mean(t.duration_seconds for t in range_trades), 2
-                )
-            ))
-        
-        return stats
-    
-    def get_edge_threshold_analysis(
-        self, 
-        hours: Optional[int] = None
-    ) -> Dict:
-        """Analyze performance by edge threshold to help optimize settings."""
-        trades = self._filter_trades_by_time(hours)
-        closed_trades = [t for t in trades if t.pnl is not None]
-        
-        if not closed_trades:
-            return {'message': 'No closed trades to analyze'}
-        
-        # Group by edge buckets
-        edge_buckets = {
-            '0.01-0.02': [],
-            '0.02-0.03': [],
-            '0.03-0.05': [],
-            '0.05-0.10': [],
-            '0.10+': []
-        }
-        
-        for trade in closed_trades:
-            edge = trade.edge_at_entry
-            if edge < 0.02:
-                edge_buckets['0.01-0.02'].append(trade)
-            elif edge < 0.03:
-                edge_buckets['0.02-0.03'].append(trade)
-            elif edge < 0.05:
-                edge_buckets['0.03-0.05'].append(trade)
-            elif edge < 0.10:
-                edge_buckets['0.05-0.10'].append(trade)
-            else:
-                edge_buckets['0.10+'].append(trade)
-        
-        analysis = {}
-        for bucket_name, bucket_trades in edge_buckets.items():
-            if not bucket_trades:
-                continue
-            
-            wins = [t for t in bucket_trades if t.win]
-            total_pnl = sum(t.pnl for t in bucket_trades)
-            
-            analysis[bucket_name] = {
-                'trades': len(bucket_trades),
-                'win_rate': round(len(wins) / len(bucket_trades), 3),
-                'total_pnl': round(total_pnl, 2),
-                'avg_pnl': round(total_pnl / len(bucket_trades), 2),
-                'avg_fees': round(
-                    sum(t.fees_paid for t in bucket_trades) / len(bucket_trades), 2
-                )
-            }
-        
-        return analysis
-    
-    def get_recent_trades(self, count: int = 10) -> List[Dict]:
-        """Get the most recent trades."""
-        recent = sorted(self.trades, key=lambda t: t.timestamp, reverse=True)[:count]
-        return [
-            {
-                'time': datetime.fromtimestamp(t.timestamp).strftime('%Y-%m-%d %H:%M:%S'),
-                'market': t.market_ticker,
-                'side': t.side,
-                'entry': t.entry_price,
-                'exit': t.exit_price,
-                'edge': round(t.edge_at_entry, 4),
-                'pnl': round(t.pnl, 2) if t.pnl else None,
-                'fees': round(t.fees_paid, 2),
-                'duration_min': round(t.duration_seconds / 60, 1) if t.duration_seconds else None,
-                'result': 'WIN' if t.win else 'LOSS' if t.win is False else 'OPEN'
-            }
-            for t in recent
-        ]
-    
     def _filter_trades_by_time(self, hours: Optional[int]) -> List[TradeMetrics]:
         """Filter trades by time window."""
         if hours is None:
@@ -475,65 +324,3 @@ class MetricsTracker:
         cutoff = time.time() - (hours * 3600)
         return [t for t in self.trades if t.timestamp >= cutoff]
     
-    def print_summary(self, hours: Optional[int] = None):
-        """Print a formatted summary of performance."""
-        time_str = f"Last {hours} hours" if hours else "All time"
-        print(f"\n{'='*60}")
-        print(f"PERFORMANCE SUMMARY - {time_str}")
-        print(f"{'='*60}\n")
-        
-        # Overall stats
-        stats = self.get_overall_stats(hours)
-        print("OVERALL PERFORMANCE:")
-        for key, value in stats.items():
-            if key != 'message':
-                print(f"  {key.replace('_', ' ').title()}: {value}")
-        
-        # Price range breakdown
-        print(f"\n{'='*60}")
-        print("PERFORMANCE BY PRICE RANGE:")
-        print(f"{'='*60}")
-        price_stats = self.get_price_range_stats(hours)
-        
-        if price_stats:
-            print(f"\n{'Range':<12} {'Trades':<8} {'Win%':<8} {'P&L':<10} {'Avg P&L':<10} {'Avg Edge':<10}")
-            print("-" * 60)
-            for stat in price_stats:
-                print(
-                    f"{stat.price_range:<12} "
-                    f"{stat.total_trades:<8} "
-                    f"{stat.win_rate*100:<7.1f}% "
-                    f"${stat.total_pnl:<9.2f} "
-                    f"${stat.avg_pnl_per_trade:<9.2f} "
-                    f"{stat.avg_edge:<10.4f}"
-                )
-        
-        # Edge threshold analysis
-        print(f"\n{'='*60}")
-        print("PERFORMANCE BY EDGE THRESHOLD:")
-        print(f"{'='*60}")
-        edge_analysis = self.get_edge_threshold_analysis(hours)
-        
-        if 'message' not in edge_analysis:
-            print(f"\n{'Edge Range':<15} {'Trades':<8} {'Win%':<8} {'P&L':<10} {'Avg P&L':<10}")
-            print("-" * 60)
-            for edge_range, data in edge_analysis.items():
-                print(
-                    f"{edge_range:<15} "
-                    f"{data['trades']:<8} "
-                    f"{data['win_rate']*100:<7.1f}% "
-                    f"${data['total_pnl']:<9.2f} "
-                    f"${data['avg_pnl']:<9.2f}"
-                )
-        
-        # Recent trades
-        print(f"\n{'='*60}")
-        print("RECENT TRADES:")
-        print(f"{'='*60}\n")
-        recent = self.get_recent_trades(5)
-        for trade in recent:
-            print(f"{trade['time']} | {trade['market']:<20} | "
-                  f"{trade['side']:<3} | Edge: {trade['edge']:.4f} | "
-                  f"P&L: ${trade['pnl']:>6.2f} | {trade['result']}")
-        
-        print(f"\n{'='*60}\n")

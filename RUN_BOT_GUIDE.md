@@ -16,6 +16,9 @@ KALSHI_BASE_URL=https://external-api.kalshi.com/trade-api/v2
 PINNODDS_API_KEY=your_api_key
 PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
 
+# SportsMeld matching API
+SPORTSMELD_API_KEY=your_sportsmeld_key
+
 # Bot Configuration
 OPERATING_MODE=shadow  # Records decisions without submitting orders
 MIN_EDGE_THRESHOLD=0.03  # 3% minimum edge
@@ -94,7 +97,7 @@ python main.py
 
 ```
 [INFO] Received odds update: Lakers vs Warriors
-[INFO] ✅ Matched (Tier 1, high): Lakers vs Warriors → NBAWIN-LAL-2026 (52.3%) / NBAWIN-GSW-2026 (47.7%)
+[INFO] ✅ Matched: Lakers vs Warriors → NBAWIN-LAL-2026 (52.3%) / NBAWIN-GSW-2026 (47.7%)
 [INFO] Edge found on NBAWIN-LAL-2026 YES (Lakers): 3.45% (after fees)
 [INFO] [DRY RUN] Queueing trade: BUY 10 NBAWIN-LAL-2026 YES @ 49 (edge: 3.45%, client_order_id: 12345678-1234-1234-1234-123456789abc)
 [INFO] [DRY RUN] Processing order: BUY 10 NBAWIN-LAL-2026 YES @ 49 (client_order_id: 12345678-1234-1234-1234-123456789abc)
@@ -143,13 +146,15 @@ Total Exits: 38
 ============================================================
 MARKET MAPPING PIPELINE STATISTICS
 ============================================================
-Cache Hit Rate: 92.3%
-Match Rate: 95.7%
-  - Tier 1 (Direct): 850 (85.0%)
-  - Tier 2 (Fuzzy): 107 (10.7%)
-  - Tier 3 (MVE API): 0 (0.0%)
-  - No Match: 43 (4.3%)
-Side Assignment Success: 100.0%
+Mapped Events: 412
+Resolved by SportsMeld: 412
+Unmatched by SportsMeld: 43
+Rejections: {'no_match': 40, 'no_kalshi_fixture': 3}
+Still Pending: 0
+Lookup Hit Rate: 92.3%
+SportsMeld Event Calls: 58
+SportsMeld Name Calls: 824
+SportsMeld API Stats: {'requests': 882, 'rate_limited': 0, 'retries': 0, 'failures': 0}
 Total Markets Indexed: 1234
 Pipeline Latency:
   - Average: 5.23ms
@@ -165,31 +170,21 @@ Staleness Rejections: 12
 
 ## Testing Integration
 
-### Test WebSocket Integration
+### Test Kalshi WebSocket
 
 ```bash
-python scripts/test_websocket_integration.py
+python scripts/test_kalshi_websocket.py
 ```
 
-This runs a mock test with simulated odds updates.
+This connects to Kalshi and verifies the order book subscription flow. It needs valid credentials.
 
-### Test Market Index
+### Test SportsMeld
 
 ```bash
-python scripts/test_market_index.py
+python scripts/test_sportsmeld.py
 ```
 
-### Test Matcher
-
-```bash
-python scripts/test_matcher.py
-```
-
-### Test Full Integration
-
-```bash
-python scripts/test_integration.py
-```
+This sends a few name comparisons to the live SportsMeld API to verify your token and plan.
 
 ## Troubleshooting
 
@@ -215,9 +210,10 @@ python -c "from config import Config; errors = Config.validate(); print(errors)"
 ### Issue: High unmapped event rate (>10%)
 
 **Solution:**
-1. Check `TEAM_ALIASES` coverage in `src/matching/team_aliases.py`
-2. Review unmapped events in logs
-3. Add missing team aliases
+1. Look for `No Kalshi market for ...: <reason>` lines in the log; the reason says why an event was rejected
+2. Confirm the sport is one SportsMeld supports and that Kalshi lists that game
+3. Run `python scripts/test_sportsmeld.py` to check the token and plan
+4. Report wrong matches through the SportsMeld feedback form
 
 ### Issue: "Circuit breaker opened"
 
@@ -240,14 +236,13 @@ Wait 60 seconds for circuit breaker to reset.
 ### Reduce Latency
 
 1. **Use WebSocket orderbooks** (already implemented)
-2. **Increase cache TTL** (reduce API calls)
-3. **Optimize team aliases** (improve Tier 1 hit rate)
+2. **Match your plan's limits** (`SPORTSMELD_REQUESTS_PER_SECOND`, `SPORTSMELD_MAX_EVENTS_PER_SOURCE`)
 
 ### Increase Match Rate
 
-1. **Expand TEAM_ALIASES** in `src/matching/team_aliases.py`
-2. **Lower fuzzy match threshold** (may reduce confidence)
-3. **Review unmapped events** and add aliases
+1. **Upgrade the SportsMeld plan** if batches are being split (Bettor allows 50 events per source)
+2. **Lower `SPORTSMELD_NO_MATCH_RETRY_SECONDS`** to retry unmatched events sooner
+3. **Review unmatched events** in the logs and report mistakes to SportsMeld
 
 ### Reduce False Positives
 
@@ -322,8 +317,8 @@ python main.py
 # View logs
 tail -f logs/bot.log
 
-# Test integration
-python scripts/test_websocket_integration.py
+# Test Kalshi WebSocket
+python scripts/test_kalshi_websocket.py
 
 # Validate config
 python config.py

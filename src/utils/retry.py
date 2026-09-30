@@ -10,7 +10,6 @@ Implements exponential backoff for:
 import asyncio
 import time
 from typing import Callable, Any, Optional, Type, Tuple, Dict, List
-from functools import wraps
 
 from .logger import get_logger
 
@@ -110,45 +109,6 @@ async def exponential_backoff(
     raise RetryExhaustedError(
         f"Failed after {max_retries} retries: {last_exception}"
     )
-
-
-def with_exponential_backoff(
-    max_retries: int = 5,
-    initial_delay: float = 1.0,
-    max_delay: float = 60.0,
-    multiplier: float = 2.0,
-    exceptions: Tuple[Type[Exception], ...] = (Exception,)
-):
-    """
-    Decorator for adding exponential backoff to async functions.
-    
-    Args:
-        max_retries: Maximum number of retry attempts
-        initial_delay: Initial delay in seconds
-        max_delay: Maximum delay in seconds
-        multiplier: Backoff multiplier
-        exceptions: Tuple of exceptions to catch and retry
-        
-    Example:
-        @with_exponential_backoff(max_retries=3, initial_delay=1.0)
-        async def fetch_data():
-            return await api.get_data()
-    """
-    def decorator(func: Callable):
-        @wraps(func)
-        async def wrapper(*args, **kwargs):
-            return await exponential_backoff(
-                func,
-                *args,
-                max_retries=max_retries,
-                initial_delay=initial_delay,
-                max_delay=max_delay,
-                multiplier=multiplier,
-                exceptions=exceptions,
-                **kwargs
-            )
-        return wrapper
-    return decorator
 
 
 class RateLimiter:
@@ -467,124 +427,3 @@ class RateLimiter:
             'default_cost': self.default_cost,
         }
 
-
-async def retry_on_rate_limit(
-    func: Callable,
-    *args,
-    max_retries: int = 5,
-    **kwargs
-) -> Any:
-    """
-    Retry function specifically for rate limit errors (429).
-    
-    Uses exponential backoff with longer delays for rate limits.
-    
-    Args:
-        func: Async function to execute
-        *args: Positional arguments
-        max_retries: Maximum retry attempts
-        **kwargs: Keyword arguments
-        
-    Returns:
-        Result from func
-    """
-    return await exponential_backoff(
-        func,
-        *args,
-        max_retries=max_retries,
-        initial_delay=2.0,  # Longer initial delay for rate limits
-        max_delay=120.0,    # Longer max delay
-        multiplier=2.0,
-        **kwargs
-    )
-
-
-def is_retryable_error(exception: Exception) -> bool:
-    """
-    Check if an error is retryable.
-    
-    Args:
-        exception: Exception to check
-        
-    Returns:
-        True if error is retryable
-    """
-    error_str = str(exception).lower()
-    
-    # Rate limit errors (always retryable)
-    if "429" in error_str or "rate limit" in error_str or "too many requests" in error_str:
-        return True
-    
-    # Network errors (retryable)
-    if any(keyword in error_str for keyword in [
-        "timeout",
-        "connection",
-        "network",
-        "unreachable",
-        "refused"
-    ]):
-        return True
-    
-    # Temporary server errors (retryable)
-    if any(code in error_str for code in ["500", "502", "503", "504"]):
-        return True
-    
-    # Client errors (not retryable)
-    if any(code in error_str for code in ["400", "401", "403", "404"]):
-        return False
-    
-    # Unknown errors (retryable by default)
-    return True
-
-
-class BackoffStrategy:
-    """
-    Configurable backoff strategy.
-    
-    Supports:
-    - Exponential backoff
-    - Linear backoff
-    - Constant backoff
-    """
-    
-    def __init__(
-        self,
-        strategy: str = "exponential",
-        initial_delay: float = 1.0,
-        max_delay: float = 60.0,
-        multiplier: float = 2.0
-    ):
-        """
-        Initialize backoff strategy.
-        
-        Args:
-            strategy: "exponential", "linear", or "constant"
-            initial_delay: Initial delay in seconds
-            max_delay: Maximum delay in seconds
-            multiplier: Multiplier for exponential/linear backoff
-        """
-        self.strategy = strategy
-        self.initial_delay = initial_delay
-        self.max_delay = max_delay
-        self.multiplier = multiplier
-    
-    def get_delay(self, attempt: int) -> float:
-        """
-        Get delay for a given attempt.
-        
-        Args:
-            attempt: Attempt number (0-indexed)
-            
-        Returns:
-            Delay in seconds
-        """
-        if self.strategy == "exponential":
-            delay = self.initial_delay * (self.multiplier ** attempt)
-        elif self.strategy == "linear":
-            delay = self.initial_delay + (self.multiplier * attempt)
-        elif self.strategy == "constant":
-            delay = self.initial_delay
-        else:
-            raise ValueError(f"Unknown strategy: {self.strategy}")
-        
-        return min(delay, self.max_delay)

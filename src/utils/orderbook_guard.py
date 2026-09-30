@@ -43,25 +43,16 @@ class OrderbookGuard:
             return ("no" if side == "yes" else "yes"), 100 - price
         return side, price
 
-    def _market_closing_soon(self, ticker: str, metadata: Optional[Dict[str, Any]]) -> bool:
-        if self.market_index and hasattr(self.market_index, "is_market_closing_soon"):
-            try:
-                return self.market_index.is_market_closing_soon(
-                    ticker,
-                    buffer_seconds=self.market_close_buffer_seconds,
-                )
-            except StaleCloseTimeError:
-                return True
-
-        if metadata and hasattr(metadata, "get"):
-            close_time = metadata.get("close_time_utc")
-            if close_time and self.market_index and hasattr(self.market_index, "_is_closing_soon"):
-                return self.market_index._is_closing_soon(
-                    close_time,
-                    self.market_close_buffer_seconds,
-                )
-
-        return False
+    def _market_closing_soon(self, ticker: str) -> bool:
+        if not self.market_index:
+            return False
+        try:
+            return self.market_index.is_market_closing_soon(
+                ticker,
+                buffer_seconds=self.market_close_buffer_seconds,
+            )
+        except StaleCloseTimeError:
+            return True
 
     def validate(
         self,
@@ -72,7 +63,6 @@ class OrderbookGuard:
         action: str,
         price: Optional[int] = None,
         size: int = 1,
-        market_metadata: Optional[Dict[str, Any]] = None,
         require_depth: bool = True,
     ) -> OrderbookValidation:
         """Validate an entry or exit against the current local orderbook."""
@@ -91,7 +81,7 @@ class OrderbookGuard:
                 age_seconds=age,
             )
 
-        if self._market_closing_soon(ticker, market_metadata):
+        if self._market_closing_soon(ticker):
             return OrderbookValidation(
                 False,
                 f"Market closes within {self.market_close_buffer_seconds:.0f}s safety buffer",

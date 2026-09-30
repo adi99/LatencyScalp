@@ -1308,41 +1308,6 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             except Exception as e:
                 logger.error(f"Error in cleanup loop: {e}", exc_info=True)
     
-    async def get_pending_orders_stats(self) -> Dict[str, Any]:
-        """
-        Get statistics about pending orders.
-        
-        Returns:
-            Dict with pending order statistics
-        """
-        risk_reservations = await self.position_manager.get_pending_orders()
-        async with self.pending_lock:
-            current_time = time.time()
-            pending_orders = []
-            
-            for client_order_id, (timestamp, retry_count) in self.pending_client_order_ids.items():
-                age_seconds = current_time - timestamp
-                pending_orders.append({
-                    'client_order_id': client_order_id,
-                    'age_seconds': age_seconds,
-                    'retry_count': retry_count
-                })
-            
-            # Sort by age (oldest first)
-            pending_orders.sort(key=lambda x: x['age_seconds'], reverse=True)
-            
-            return {
-                'total_pending': len(pending_orders),
-                'oldest_age_seconds': pending_orders[0]['age_seconds'] if pending_orders else 0,
-                'total_retries': sum(o['retry_count'] for o in pending_orders),
-                'risk_reserved_orders': len(risk_reservations),
-                'risk_reserved_exposure': sum(
-                    order.get('exposure', 0.0)
-                    for order in risk_reservations
-                ),
-                'pending_orders': pending_orders[:10]  # Return top 10 oldest
-            }
-    
     def block_new_entries(self, reason: str = "exit_only"):
         """Synchronous admission barrier, before shutdown's first await."""
         self._entries_blocked = True
@@ -1588,17 +1553,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         
         logger.info(f"Trade {trade_id} closed at {exit_price} (reason: {close_reason})")
     
-    def get_metrics_summary(self, hours: Optional[int] = None) -> Dict:
-        """Get performance metrics summary."""
-        return self.metrics_tracker.get_overall_stats(hours=hours)
-
     def get_execution_quality_summary(self) -> Dict[str, Any]:
         """Return the rolling execution-quality diagnostic snapshot."""
         return self._quality_engine().snapshot()
-    
-    def print_metrics(self, hours: Optional[int] = None):
-        """Print formatted metrics summary."""
-        self.metrics_tracker.print_summary(hours=hours)
     
     async def stop(self):
         """Stop safely; a false safe_to_disconnect result requires continued tracking."""
@@ -1614,17 +1571,3 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return {"safe_to_disconnect": True, "positions": [], "pending_order_ids": [], "busy": False}
         return await self.emergency_stop()
     
-    def get_queue_stats(self) -> Dict[str, Any]:
-        """
-        Get order queue statistics.
-        
-        Returns:
-            Dict with queue stats
-        """
-        return {
-            'queue_size': self.order_queue.qsize(),
-            'max_queue_size': self.order_queue.maxsize,
-            'pending_orders': len(self.pending_client_order_ids),
-            'risk_reserved_orders': len(self.position_manager.pending_orders),
-            'queue_utilization': self.order_queue.qsize() / self.order_queue.maxsize
-        }

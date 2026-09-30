@@ -97,12 +97,6 @@ class PositionManager:
         self._daily_fees = Decimal("0")
         self.daily_trades = 0
     
-    def _get_position_lock(self, ticker: str) -> asyncio.Lock:
-        """Get or create lock for a specific ticker."""
-        if ticker not in self._position_locks:
-            self._position_locks[ticker] = asyncio.Lock()
-        return self._position_locks[ticker]
-
     @staticmethod
     def _exposure(size: int, price: float) -> float:
         """Return dollar exposure for contracts priced in cents."""
@@ -126,9 +120,6 @@ class PositionManager:
     def _position_key(ticker: str, side: str) -> str:
         """Return the side-specific local position key."""
         return f"{ticker}:{side}"
-
-    def _filled_exposure_unlocked(self) -> float:
-        return float(self._filled_cost_cents_unlocked() / 100)
 
     def _filled_cost_cents_unlocked(self) -> Decimal:
         return sum(

@@ -1,336 +1,177 @@
 # Market Matching Module
 
-This module maps Pinnacle/Pinnodds odds events to Kalshi sports markets.
+This module maps Pinnacle/Pinnodds odds events to Kalshi sports markets. Deciding which Kalshi game an event is, and which Kalshi outcome each team is, is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API.
 
-Pinnacle and Kalshi describe the same game very differently:
+Pinnacle and Kalshi describe the same game differently:
 
 ```python
 # Pinnacle/Pinnodds
 {
-    "sport_id": 4,
-    "home": "Golden State Warriors",
-    "away": "Memphis Grizzlies",
-    "starts": "2026-05-12T02:00:00Z",
+    "id": 12345,
+    "sport_id": 6,
+    "home": "San Diego Padres",
+    "away": "Chicago Cubs",
+    "starts": "2026-10-01T02:00:00Z",
     "period": 0,
-    "moneyline": {"home": -145, "away": 125}
+    "moneyline": {"home": -120, "away": 105}
 }
 ```
 
 ```text
-# Kalshi
-KXNBA-26MAY11GSWMEM-GSW
-KXNBA-26MAY11GSWMEM-MEM
+# Kalshi (KXMLBGAME): one event, two markets named by outcome
+KXMLBGAME-26SEP302200CHCSD-CHC   yes_sub_title "Chicago C"
+KXMLBGAME-26SEP302200CHCSD-SD    yes_sub_title "San Diego"
 ```
-
-The matching pipeline turns the raw Pinnacle event into a Kalshi ticker assignment with fresh fair probabilities for each side.
 
 ## Architecture
 
-The production path is implemented as a five-stage pipeline:
+```text
+Pinnodds update ──► Normalizer ──► SportsMeldMatcher.lookup() ──► assignment
+                                        │  (memory only)
+                          not yet known │
+                                        ▼
+                                  pending queue ──► background task ──► SportsMeld API
+                                                          │
+                                                          ▼
+                                                 validated mapping stored
+```
 
-1. **Stage 1: Market Index**
-   - Builds an in-memory index of open Kalshi sports markets at startup.
-   - Provides composite-key, title-list, and event-ticker lookups.
-   - Supports periodic refresh and close-time metadata.
+1. **Market index** (`market_index.py`). Builds an in-memory index of open Kalshi markets at startup and rebuilds it daily. Game-winner series are reduced to `KalshiFixture`s: exactly two participant markets plus at most one tie market, keyed by SportsMeld sport and ET game date. Events that do not fit that shape are left out rather than guessed at.
+2. **Normalizer** (`normalizer.py`). Validates the Pinnodds message, keeps full-game moneylines only, maps the Pinnodds `sport_id` to a SportsMeld sport, converts the start time, and removes vig. Sports SportsMeld does not support are filtered here.
+3. **Matcher** (`sportsmeld_matcher.py`). Resolves events through SportsMeld in the background.
+4. **Pipeline** (`pipeline.py`). Wires the stages together and builds the assignment with fresh probabilities.
 
-2. **Stage 2: Normalization**
-   - Validates incoming Pinnacle/Pinnodds messages.
-   - Filters unsupported sports, non-full-game periods, malformed messages, and optionally live events.
-   - Converts UTC start times to Eastern game dates.
-   - Cleans team names.
-   - Converts American odds to fair probabilities with vig removed.
-   - Supports 2-way and 3-way moneyline markets.
+## The hot path never waits on SportsMeld
 
-3. **Stage 3: Matching Cascade**
-   - Tier 1: direct lookup via `TEAM_ALIASES` and Kalshi composite keys.
-   - Tier 2: fuzzy title matching with RapidFuzz when available.
-   - Tier 3: async API fallback is reserved for future implementation.
-   - Validates matched tickers against expected team codes before returning a match.
+`SportsMeldMatcher.lookup()` answers from memory:
 
-4. **Stage 4: Side Assignment**
-   - Extracts team codes from Kalshi event tickers and market ticker suffixes.
-   - Assigns probabilities by team identity, not by fragile home/away position.
-   - Rejects ambiguous or mismatched team-code mappings to avoid wrong-direction trades.
-   - Supports 3-way markets with a `TIE` outcome.
+| Result | Meaning |
+| --- | --- |
+| `MATCHED` | A validated mapping exists; the assignment is built from it with the update's fresh probabilities |
+| `NO_MATCH` | SportsMeld could not match the event; it will not be asked again until `SPORTSMELD_NO_MATCH_RETRY_SECONDS` passes or the index is rebuilt |
+| `PENDING` | The event is new; it was queued and this update is skipped |
 
-5. **Stage 5: Caching and Maintenance**
-   - Caches static game-to-ticker mappings.
-   - Does not cache probabilities; each event uses fresh Pinnacle odds.
-   - Uses order-independent cache keys so home/away flips do not cause unnecessary misses.
-   - Evicts stale, settled, and closed-market entries.
-   - Runs background refresh and eviction tasks when started.
+A background task wakes when events are queued, waits `SPORTSMELD_BATCH_INTERVAL_SECONDS` so a burst becomes one batch, and resolves everything queued, grouped by sport and game date.
+
+## How an event is resolved
+
+1. **Event match** (`POST /api/match-events`). Pinnacle's events and the day's Kalshi fixtures are sent as two sources. Ids are echoed back, and start times are sent so SportsMeld's 12-hour window separates different games between the same teams.
+2. **Exactly one candidate.** An event matching no fixture, or more than one, is rejected.
+3. **Doubleheaders.** Two same-day games between identically named sides are offered as one candidate and separated by start time. The chosen game must start within 90 minutes of Pinnacle's start and at least 30 minutes closer than the other, and both start times must be exact (read from the Kalshi ticker). Otherwise the event is rejected.
+4. **Market type.** A three-way feed (with a draw price) only matches a Kalshi game that has a tie market, and a two-way feed only one without.
+5. **Side assignment** (`POST /api/match`). Pinnacle's home name and away name are each compared against the two Kalshi outcome names. Each must match exactly one outcome, not be flagged ambiguous, and the two must be different outcomes. The away side is never inferred by elimination.
+
+## Market volume
+
+The index also records each market's 24h volume in contracts (Kalshi's `volume_24h_fp`), which the liquidity filter compares with `MIN_DAILY_VOLUME`. Volume is a rolling figure, so a background task re-reads it every `MARKET_VOLUME_REFRESH_SECONDS` (default 300) without rebuilding the index. A missing or malformed volume counts as zero, so an unknown market is never treated as liquid.
+
+The Kalshi SDK returns timestamps as `datetime` objects rather than ISO strings; `parse_timestamp` in `src/utils/timestamps.py` accepts both, and every reader of exchange data uses it.
+
+The stored mapping is dropped when the event's start time or roles change, when it is older than 24 hours, or when any of its markets leave the index.
+
+## Rejection reasons
+
+Logged as `No Kalshi market for <home> vs <away> (event <id>): <reason>` and counted in the matcher's stats:
+
+| Reason | Cause |
+| --- | --- |
+| `no_kalshi_fixture` | Kalshi lists no head-to-head game for that sport and date |
+| `no_match` | SportsMeld found no counterpart |
+| `ambiguous_event` | SportsMeld matched more than one Kalshi game |
+| `ambiguous_doubleheader` | Same-day games could not be told apart by start time |
+| `market_type_mismatch` | Two-way feed against a three-way Kalshi game, or the reverse |
+| `side_assignment` | A team did not resolve to exactly one distinct Kalshi outcome |
+| `unusable_name` | A team name had no characters SportsMeld accepts |
+| `request_rejected` | SportsMeld refused the request (400/422) |
+
+If SportsMeld itself is unavailable, events are not rejected: they stay queued and are retried with exponential backoff, and no event trades until it is matched. A 401/403 is logged at critical level.
 
 ## Files
 
 ```text
 src/matching/
 |-- __init__.py              # Public exports
-|-- pipeline.py              # Five-stage orchestrator
-|-- market_index.py          # Stage 1: Kalshi market index
-|-- normalizer.py            # Stage 2: Pinnacle event normalization
-|-- matcher.py               # Stage 3: direct and fuzzy matching cascade
-|-- side_assigner.py         # Stage 4: ticker/probability assignment
-|-- cache_manager.py         # Stage 5: mapping cache and maintenance
-|-- team_aliases.py          # Team-name aliases and team-code helpers
-|-- team_code_database.py    # Team-code lengths and verified matchup helpers
-|-- ticker_utils.py          # Kalshi ticker parsing and confidence scoring
+|-- pipeline.py              # Orchestrator and assignment builder
+|-- market_index.py          # Kalshi market index and head-to-head fixtures
+|-- normalizer.py            # Pinnodds event normalization and vig removal
+|-- sportsmeld_matcher.py    # Background resolution and validation
+|-- sportsmeld_client.py     # SportsMeld HTTP client (rate limit, retries)
+|-- sports.py                # Pinnodds/Kalshi -> SportsMeld sport vocabulary
+|-- ticker_utils.py          # Kalshi event ticker date/time parsing
 `-- README.md                # This file
 ```
 
-## Main Entry Point
-
-Use `MarketMappingPipeline` for normal bot operation:
+## Main entry point
 
 ```python
 from src.matching import MarketMappingPipeline, PipelineConfig
 
 config = PipelineConfig(
-    cache_ttl_hours=24,
     devig_method="multiplicative",
+    sportsmeld_api_key="sportsmeld_...",
+    sportsmeld_requests_per_second=3,      # your plan's limit
+    sportsmeld_max_events_per_source=50,   # your plan's limit
 )
 
-pipeline = MarketMappingPipeline(kalshi_client, config=config)
-await pipeline.initialize()
-await pipeline.start()
+pipeline = MarketMappingPipeline(kalshi_client, config)
+await pipeline.initialize()   # builds the market index
+await pipeline.start()        # starts the SportsMeld task and daily rebuild
 
 assignment = await pipeline.process(pinnacle_message)
 if assignment:
-    await calculate_edge_and_trade(assignment)
+    ...  # trade
+elif pipeline.is_match_pending(pinnacle_message):
+    ...  # SportsMeld has not answered yet; a later update will map
 
 await pipeline.stop()
 ```
 
-`pipeline.process()` returns `None` when the event cannot be safely mapped. A successful assignment contains team-code keyed ticker mappings:
+`pipeline.process()` makes no network call. A mapped event returns:
 
 ```python
 {
     "team_assignments": {
-        "GSW": {
-            "ticker": "KXNBA-26MAY11GSWMEM-GSW",
-            "fair_prob": 0.571,
-            "pinnacle_role": "home"
-        },
-        "MEM": {
-            "ticker": "KXNBA-26MAY11GSWMEM-MEM",
-            "fair_prob": 0.429,
-            "pinnacle_role": "away"
-        }
+        "SD": {"ticker": "KXMLBGAME-26SEP302200CHCSD-SD",
+               "fair_prob": 0.53, "pinnacle_role": "home"},
+        "CHC": {"ticker": "KXMLBGAME-26SEP302200CHCSD-CHC",
+                "fair_prob": 0.47, "pinnacle_role": "away"}
     },
-    "event_ticker": "KXNBA-26MAY11GSWMEM",
-    "team_codes": ["GSW", "MEM"],
-    "confidence": "high",
-    "tier": 1,
-    "match_score": None
+    "event_ticker": "KXMLBGAME-26SEP302200CHCSD",
+    "team_codes": ["SD", "CHC"]
 }
 ```
 
-## Component Usage
+Three-way events add a `"TIE"` entry with `pinnacle_role` `"draw"`.
 
-### Market Index
+## Supported markets
 
-```python
-from src.matching import KalshiMarketIndex
-
-market_index = KalshiMarketIndex(kalshi_client)
-await market_index.build_index()
-
-tickers = market_index.lookup_by_composite_key(
-    series="KXNBA",
-    away_code="MEM",
-    home_code="GSW",
-    game_date_et="2026-05-11",
-)
-
-metadata = market_index.get_market_metadata("KXNBA-26MAY11GSWMEM-GSW")
-is_closing = market_index.is_market_closing_soon(
-    ticker="KXNBA-26MAY11GSWMEM-GSW",
-    buffer_seconds=60,
-)
-```
-
-### Normalizer
-
-```python
-from src.matching import PinnacleNormalizer
-
-normalizer = PinnacleNormalizer(devig_method="multiplicative")
-normalized = await normalizer.normalize(pinnacle_message)
-```
-
-### Matcher And Side Assigner
-
-```python
-from src.matching import MarketMatcher, SideAssigner
-
-matcher = MarketMatcher(market_index)
-assigner = SideAssigner()
-
-match_result = await matcher.match(normalized)
-if match_result:
-    assignment = assigner.assign(match_result, normalized)
-```
-
-### Cache Manager
-
-```python
-from src.matching import CacheManager
-
-cache_manager = CacheManager(
-    market_index=market_index,
-    normalizer=normalizer,
-    matcher=matcher,
-    assigner=assigner,
-    cache_ttl_hours=24,
-)
-
-assignment = await cache_manager.get_or_create(pinnacle_message)
-```
-
-## Matching Details
-
-Kalshi event tickers encode team codes in away-home order. For example:
-
-```text
-KXNBA-26FEB07GSWLAL
-```
-
-means `GSW at LAL`.
-
-The matcher and side assigner both use `ticker_utils.py` so ticker parsing is consistent across indexing and assignment. Low-confidence parses are filtered before they can pollute the index.
-
-The direct-match path is identity based:
-
-1. Clean Pinnacle team names.
-2. Convert names to team codes through `TEAM_ALIASES`.
-3. Try both possible home/away orderings in the Kalshi index.
-4. Validate returned ticker suffixes against the expected team-code set.
-5. Assign probabilities by team code.
-
-This is deliberate. Pinnacle and Kalshi can disagree on home/away designation for neutral-site or special events, but they should still agree on the two teams.
-
-## Caching Model
-
-The cache stores only static mapping data:
-
-```python
-{
-    "team_map": {
-        "GSW": "KXNBA-26MAY11GSWMEM-GSW",
-        "MEM": "KXNBA-26MAY11GSWMEM-MEM"
-    },
-    "pinnacle_home_code": "GSW",
-    "pinnacle_away_code": "MEM"
-}
-```
-
-Probabilities are rebuilt from the latest normalized Pinnacle event on every cache hit. This prevents stale odds from being reused while preserving the speed benefit of avoiding repeated matching work.
-
-Cache keys are order independent:
-
-```text
-KXNBA:GSW:MEM:2026-05-11
-```
-
-## Performance
-
-| Operation | Complexity | Expected Time |
-|-----------|------------|---------------|
-| Index build | O(n) | Startup/background task |
-| Composite lookup | O(1) | Microseconds |
-| Title-list retrieval | O(1) | Microseconds |
-| Event lookup | O(1) | Microseconds |
-| Normalization | O(1) | Sub-millisecond typical |
-| Tier 1 match | O(1) | <1 ms typical |
-| Tier 2 fuzzy match | O(n) | Low-ms typical |
-| Side assignment | O(1) | Sub-millisecond typical |
-| Cache hit | O(1) | Microseconds plus normalization |
+Only game-winner series are matched; see `HEAD_TO_HEAD_SERIES` in `sports.py`. Spread, total, prop, and futures series are indexed for metadata but never become fixtures, because a Pinnacle moneyline cannot price them. Pinnodds sports SportsMeld does not support (MMA, boxing, golf, esports) are filtered by the normalizer. To add a Kalshi series, add it to `SUPPORTED_SERIES` in `market_index.py` and to `HEAD_TO_HEAD_SERIES` in `sports.py`.
 
 ## Configuration
 
-`PipelineConfig` in `pipeline.py` controls the top-level pipeline:
-
-```python
-PipelineConfig(
-    cache_ttl_hours=24,
-    refresh_time=time(6, 0),
-    unmapped_log_path="logs/unmapped_events.log",
-    fuzzy_high_threshold=85,
-    fuzzy_medium_threshold=70,
-    devig_method="multiplicative",
-    max_unmapped_events=1000,
-    process_timeout_seconds=10.0,
-    circuit_breaker_enabled=True,
-    circuit_breaker_failure_threshold=10,
-    circuit_breaker_recovery_timeout=60.0,
-    circuit_breaker_success_threshold=3,
-)
-```
-
-Sport mappings live in `normalizer.py`. Team aliases and helper functions live in `team_aliases.py`.
-
-## Error Handling
-
-- Index build failure for one series: log and continue with other series.
-- Bad Pinnacle message: reject during normalization.
-- Unsupported sport or period: filter out before matching.
-- Missing team alias: reject and log for manual review.
-- Low-confidence ticker parse: skip the composite index entry.
-- Tier 1 miss: fall back to Tier 2 fuzzy matching.
-- Tier 2 timeout or repeated failure: open the Tier 2 circuit breaker.
-- Market closing soon: reject the match as stale.
-- Team-code mismatch: reject assignment to prevent wrong-direction trades.
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `SPORTSMELD_API_KEY` | unset | Token; required except in replay mode |
+| `SPORTSMELD_BASE_URL` | `https://sportsmeld.arbitragex.pro` | API origin |
+| `SPORTSMELD_REQUESTS_PER_SECOND` | `3` | Request spacing; set to your plan's limit |
+| `SPORTSMELD_MAX_EVENTS_PER_SOURCE` | `50` | Batch size; set to your plan's limit |
+| `SPORTSMELD_TIMEOUT_SECONDS` | `10` | Per-request timeout |
+| `SPORTSMELD_BATCH_INTERVAL_SECONDS` | `1` | How long new events accumulate into one batch |
+| `SPORTSMELD_NO_MATCH_RETRY_SECONDS` | `3600` | Delay before an unmatched event is retried |
 
 ## Monitoring
 
-Useful metrics:
-
-- Match rate.
-- Tier distribution.
-- Cache hit rate.
-- Unmapped event count.
-- Tier 2 circuit-breaker state.
-- Market index age.
-- Market index refresh duration.
-- Normalization filtering reasons.
-- Assignment rejection reasons.
-
-The pipeline exposes health and stats helpers:
-
 ```python
-health = await pipeline.health_check()
 stats = await pipeline.get_stats()
-unmapped = await pipeline.get_unmapped_events(limit=100)
+stats["matcher"]     # resolved, unmatched, rejections by reason, pending, hit_rate, API call counts
+stats["sportsmeld"]  # requests, rate_limited, retries, failures
 ```
 
-## Dependencies
+`python scripts/test_sportsmeld.py` checks the token and plan against the live API.
 
-Required by the broader bot:
+## Maintenance notes
 
-```text
-kalshi-python-async
-asyncio
-zoneinfo or tzdata
-```
-
-Optional but recommended for Tier 2 fuzzy matching:
-
-```bash
-pip install rapidfuzz
-```
-
-If RapidFuzz is not installed, Tier 2 fuzzy matching is degraded or disabled depending on import availability.
-
-## Maintenance Notes
-
-When changing matching behavior:
-
-1. Keep ticker parsing centralized in `ticker_utils.py`.
-2. Add team-name variants to `team_aliases.py`.
-3. Keep cache entries free of dynamic odds/probability data.
-4. Reject ambiguous mappings rather than guessing.
-5. Add tests for neutral-site, home/away-flipped, and malformed ticker cases.
-
-## Documentation
-
-- [README.md](../../README.md) — how the pipeline fits into the bot's entry path.
-- [RUN_BOT_GUIDE.md](../../RUN_BOT_GUIDE.md) — operational examples and troubleshooting.
+1. Never turn a doubtful SportsMeld answer into a trade. A wrong mapping is a wrong-direction trade; rejecting costs one missed opportunity.
+2. Keep Kalshi ticker parsing in `ticker_utils.py`.
+3. Report wrong matches to SportsMeld through its feedback form; they feed its retraining.
+4. Wrong or missing matches for a specific sport usually mean the Kalshi series is not in `HEAD_TO_HEAD_SERIES`, or Kalshi's outcome names for it are unusual.

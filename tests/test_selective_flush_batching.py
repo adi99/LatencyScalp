@@ -17,7 +17,6 @@ def _assignment():
             "H": {"pinnacle_role": "home", "ticker": "HOME", "fair_prob": .6},
             "A": {"pinnacle_role": "away", "ticker": "AWAY", "fair_prob": .4},
         },
-        "confidence": "high", "tier": 1,
     }
 
 

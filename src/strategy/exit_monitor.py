@@ -658,11 +658,6 @@ class PositionExitMonitor:
                 action="sell",
                 price=None,
                 size=size,
-                market_metadata=(
-                    self.market_index.get_market_metadata(ticker)
-                    if self.market_index and hasattr(self.market_index, "get_market_metadata")
-                    else None
-                ),
             )
 
         from src.utils.orderbook_guard import OrderbookGuard

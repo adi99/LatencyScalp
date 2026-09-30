@@ -20,7 +20,7 @@ Pinnodds SSE update
 Normalize event and remove bookmaker vig
         |
         v
-Match teams, date, and sport to Kalshi tickers
+Match the event to Kalshi tickers with SportsMeld
         |
         v
 Read fresh Kalshi WebSocket order books
@@ -45,7 +45,7 @@ The strategy is long-only. Entries buy YES or NO contracts at the ask; exits sel
 ## Features
 
 - Asynchronous Pinnodds SSE and Kalshi WebSocket processing.
-- Five-stage market-mapping pipeline with direct and fuzzy matching.
+- Event and team matching through the SportsMeld entity-resolution API, resolved in the background so it never slows the odds path.
 - Vig removal and fresh probability calculation on every odds update.
 - Freshness, spread, depth, volume, and market-close guards.
 - Fee-aware edge and expected-profit calculations.
@@ -70,22 +70,24 @@ The main process is orchestrated by `LatencyBot` in `main.py`.
 | Application lifecycle | `main.py`, `config.py` | Startup, configuration, background tasks, signal handling, and shutdown |
 | Kalshi integration | `src/kalshi/async_client.py`, `src/kalshi/websocket.py`, `src/kalshi/auth.py` | REST requests, authentication, subscriptions, local order books, order updates, and fills |
 | Pinnodds feed | `src/pinnacle/sse.py`, `src/pinnacle/sports.py` | SSE connection, payload adaptation, event state, and callback dispatch |
-| Market matching | `src/matching/` | Kalshi index, normalization, event matching, side assignment, aliases, and caching |
+| Market matching | `src/matching/` | Kalshi index, Pinnodds normalization, and SportsMeld event and side matching |
 | Trading strategy | `src/strategy/` | Exchange lifecycle, edge calculation, opportunity ranking, execution, positions, and exits |
 | Safety and operations | `src/utils/` | Order-book guards, liquidity checks, kill switches, circuit breakers, retries, logging, and metrics |
 | Verification | `tests/`, `scripts/` | Automated unit tests and focused connectivity/integration checks |
 
 ### Market-mapping pipeline
 
-Pinnodds and Kalshi identify the same event differently. A Pinnodds message may contain full team names, while Kalshi uses encoded tickers such as `KXNBA-26MAY11GSWMEM-GSW`.
+Pinnodds and Kalshi name the same game differently: Pinnodds says "San Diego Padres" where Kalshi says "San Diego". Matching is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API.
 
-The mapping pipeline performs five stages:
+The mapping pipeline performs three stages:
 
-1. Build an in-memory index of open Kalshi sports markets.
+1. Build an in-memory index of open Kalshi head-to-head markets, grouped into one fixture per game.
 2. Validate and normalize the Pinnodds event, convert its start time, and remove vig.
-3. Match the event using team aliases and composite keys, with fuzzy title matching as a fallback.
-4. Assign probabilities by team identity rather than relying on fragile home/away ordering.
-5. Cache static event-to-ticker mappings while rebuilding probabilities from every fresh odds update.
+3. Ask SportsMeld which Kalshi game the event is, then which Kalshi outcome each team is.
+
+SportsMeld is a remote, rate-limited service, so it is never called while an odds update is being processed. The first update for a new game is queued and skipped. A background task batches queued events, asks SportsMeld, and stores the ticker mapping; later updates for that game use the stored mapping and rebuild probabilities from the fresh odds. Every doubtful answer is rejected rather than guessed: no match, more than one candidate game, a same-day doubleheader that start times cannot separate, or a team that does not resolve to exactly one distinct outcome.
+
+Only game-winner series are matched (Kalshi spread, total, prop, and futures markets cannot be priced from a moneyline). Pinnodds sports SportsMeld does not support (MMA, boxing, golf, esports) are filtered out.
 
 See `src/matching/README.md` for the matching model and maintenance guidance.
 
@@ -93,7 +95,7 @@ See `src/matching/README.md` for the matching model and maintenance guidance.
 
 Before an entry is queued, the bot requires:
 
-- A valid high-confidence match, unless medium-confidence trading is explicitly enabled.
+- A SportsMeld-verified match, resolved before the update is evaluated.
 - Trusted close-time metadata and enough time before market close.
 - A ready, structured, and sufficiently fresh WebSocket order book.
 - An exit-adjusted edge (fair value minus ask minus the current spread) above `MIN_EDGE_THRESHOLD` after estimated fees.
@@ -120,6 +122,7 @@ Stop-loss and timeout exits may sell only the quantity available at the visible 
 - Python 3.13 or later is required by the supported Kalshi async SDK.
 - A Kalshi API key ID and RSA private key.
 - A Pinnodds API key with access to the configured SSE endpoint.
+- A SportsMeld API key on an active plan.
 - Network access to the selected Kalshi and Pinnodds endpoints.
 
 Install dependencies:
@@ -154,6 +157,7 @@ SECRET_PROVIDER=environment
 KALSHI_DEMO_API_KEY_ID=your-demo-key-id
 KALSHI_DEMO_PRIVATE_KEY=./kalshi-demo-private-key.pem
 PINNODDS_API_KEY=your-pinnodds-key
+SPORTSMELD_API_KEY=your-sportsmeld-key
 OPERATING_MODE=shadow
 INSTANCE_ROLE=writer
 ```
@@ -167,6 +171,10 @@ Important settings:
 | `OPERATING_MODE` | `shadow` | `live`, `demo`, `shadow`, or `replay` |
 | `INSTANCE_ROLE` | `writer` | `writer` owns the lease; `standby` is exchange-monitoring-only |
 | `SPORTS_TO_MONITOR` | `NFL,NBA,MLB,NHL` | Comma-separated sports requested from Pinnodds |
+| `SPORTSMELD_API_KEY` | unset | SportsMeld token; required except in replay mode |
+| `SPORTSMELD_REQUESTS_PER_SECOND` | `3` | Set to your plan's limit (Bettor 3, Scout 15) |
+| `SPORTSMELD_MAX_EVENTS_PER_SOURCE` | `50` | Set to your plan's limit (Bettor 50, Scout 500); larger slates are split across requests |
+| `SPORTSMELD_NO_MATCH_RETRY_SECONDS` | `3600` | How long an unmatched event waits before SportsMeld is asked again |
 | `MIN_EDGE_THRESHOLD` | `0.05` | Minimum fee-adjusted edge required for consideration |
 | `MAX_POSITION_SIZE` | `100` | Maximum contracts associated with one market |
 | `MAX_TOTAL_EXPOSURE` | `1000` | Maximum filled plus reserved buy exposure in dollars |
@@ -186,7 +194,8 @@ Important settings:
 | `EVENT_CAPTURE_ENABLED` | `true` | Persist normalized inputs, calculations, decisions, clocks, config hash, and code SHA |
 | `RECONCILIATION_INTERVAL_SECONDS` | `5` | Interval between live ledger/exchange reconciliation cycles |
 | `RECONCILIATION_LAG_TIMEOUT_SECONDS` | `5` | Time to wait for Kalshi's user-data view to catch up before classifying expected lag |
-| `MIN_DAILY_VOLUME` | `10000` | Minimum accepted Kalshi market volume |
+| `MIN_DAILY_VOLUME` | `10000` | Minimum contracts traded on the market in the last 24 hours (Kalshi's `volume_24h_fp`) |
+| `MARKET_VOLUME_REFRESH_SECONDS` | `300` | How often each market's rolling 24h volume is re-read from Kalshi |
 | `MIN_ORDERBOOK_DEPTH` | `50` | Minimum required depth for ordinary entries and exits |
 | `MAX_BID_ASK_SPREAD` | `0.05` | Maximum accepted spread in dollars |
 | `ORDERBOOK_STALENESS_SECONDS` | `2.0` | Maximum order-book age for normal trading |
@@ -331,7 +340,7 @@ Current coverage is automatically measured and reported by [Codecov](https://app
 **Coverage Details:**
 - **Repository threshold**: 66% enforced by CI
 - **Enforced component thresholds**: `config.py` 100%, `main.py` 100%
-- **Next component target**: raise `src/` from 62.6% to above 90%
+- **Next component target**: raise `src/` from 75.3% to above 90%
 - **Patch coverage target**: 70% for new changes
 - **Excluded from metrics**: `tests/` and `scripts/` directories
 
@@ -357,10 +366,8 @@ Useful focused checks include:
 ```bash
 python scripts/test_connection.py
 python scripts/test_kalshi_websocket.py
-python scripts/test_market_index.py
-python scripts/test_matcher.py
+python scripts/test_sportsmeld.py
 python scripts/test_sse_integration.py
-python scripts/test_integration.py
 python scripts/verify_implementation.py
 ```
 
@@ -389,19 +396,19 @@ The bot can stop admitting new positions when it detects conditions such as:
 - Loss of position-exit management.
 - A disagreement between expected and reported fill direction.
 
-The market-mapping pipeline also has a circuit breaker. Repeated failures temporarily stop mapping calls, after which a limited half-open recovery is attempted.
+The market-mapping pipeline also has a circuit breaker. Repeated failures temporarily stop mapping calls, after which a limited half-open recovery is attempted. If SportsMeld is unreachable, events stay queued and are retried with backoff; no event is traded until it has been matched.
 
 ## Monitoring and diagnostics
 
 Runtime logs include:
 
-- Mapping confidence and matching tier.
+- SportsMeld matches, rejections with their reason, and API failures.
 - Fee-adjusted edges and rejection reasons.
 - Order-book freshness and liquidity failures.
 - Queued orders, exchange acknowledgements, fills, and reconciliation.
 - Position exits and realized P&L.
 - Circuit-breaker and kill-switch transitions.
-- Periodic cache, matching, latency, queue, and exposure statistics.
+- Periodic matching, latency, queue, and exposure statistics.
 
 Final statistics are printed after a safe shutdown. Prometheus metrics support is included in the dependency set, while trade metrics are also recorded through the local metrics tracker.
 
@@ -444,7 +451,9 @@ contract, durable state, and operational metrics.
 
 ### No events are matched
 
-Not every Pinnodds event has a corresponding Kalshi market. If the unmapped rate is unexpectedly high, inspect the logs, confirm the configured sports, and review aliases in `src/matching/team_aliases.py`.
+Not every Pinnodds event has a corresponding Kalshi market. A new game is not traded on its first update while SportsMeld resolves it, which normally takes a second or two.
+
+If matches are missing, check the log for `No Kalshi market for ... : <reason>`. The reasons are `no_kalshi_fixture` (Kalshi lists no game for that sport and date), `no_match` (SportsMeld found no counterpart), `ambiguous_event`, `ambiguous_doubleheader`, `side_assignment`, `market_type_mismatch` (a two-way feed against a three-way Kalshi market or the reverse), and `unusable_name`. `python scripts/test_sportsmeld.py` verifies your key and plan against the live API; a 401/403 means the token is wrong or has no active plan.
 
 ### Order book is not ready or is stale
 
@@ -465,5 +474,6 @@ The process is retaining connectivity because positions, submitted orders, or un
 - `RUN_BOT_GUIDE.md` — operational examples and troubleshooting.
 - `KALSHI_COMPLIANCE.md` — exchange-specific considerations.
 - `src/matching/README.md` — detailed mapping-pipeline design.
+- [SportsMeld API reference](https://sportsmeld.arbitragex.pro/docs) — the matching service.
 
 Documentation and example performance figures are not guarantees of profitability or future results.

@@ -44,6 +44,7 @@ class LatencyBot:
             Config.KALSHI_API_KEY_ID,
             Config.KALSHI_PRIVATE_KEY_PATH,
             Config.PINNODDS_API_KEY,
+            Config.SPORTSMELD_API_KEY,
             Config.CONTROL_PLANE_TOKEN,
             Config.LEDGER_DATABASE_URL,
         )
@@ -126,10 +127,17 @@ class LatencyBot:
             drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS
         )
         
-        # Initialize market mapping pipeline (Stages 1-5)
+        # Initialize market mapping pipeline (Kalshi index, normalizer, SportsMeld)
         mapping_config = PipelineConfig(
-            cache_ttl_hours=24,
             devig_method=Config.DEVIG_METHOD,
+            sportsmeld_api_key=Config.SPORTSMELD_API_KEY,
+            sportsmeld_base_url=Config.SPORTSMELD_BASE_URL,
+            sportsmeld_requests_per_second=Config.SPORTSMELD_REQUESTS_PER_SECOND,
+            sportsmeld_max_events_per_source=Config.SPORTSMELD_MAX_EVENTS_PER_SOURCE,
+            sportsmeld_timeout_seconds=Config.SPORTSMELD_TIMEOUT_SECONDS,
+            sportsmeld_batch_interval_seconds=Config.SPORTSMELD_BATCH_INTERVAL_SECONDS,
+            sportsmeld_no_match_retry_seconds=Config.SPORTSMELD_NO_MATCH_RETRY_SECONDS,
+            volume_refresh_seconds=Config.MARKET_VOLUME_REFRESH_SECONDS,
         )
         self.mapping_pipeline = MarketMappingPipeline(
             kalshi_client=self.kalshi_client,
@@ -474,6 +482,17 @@ class LatencyBot:
             self.kill_switch.record_latency(pipeline_latency_ms)
             
             if not assignment:
+                if self.mapping_pipeline.is_match_pending(odds_data):
+                    # SportsMeld has not answered yet; a later update will map.
+                    logger.debug(
+                        f"Match pending for {home_team} vs {away_team} (event_id: {event_id})"
+                    )
+                    await self._capture_rejection(
+                        "match_pending", event_id=event_id,
+                        home_team=home_team, away_team=away_team,
+                    )
+                    return
+
                 # Track unmapped event
                 self._unmapped_event_count += 1
                 self.kill_switch.record_unmapped_event(event_key=unmapped_event_key)
@@ -497,9 +516,6 @@ class LatencyBot:
             # Extract assignment details from new structure
             team_assignments = assignment.get('team_assignments', {})
             team_codes = assignment.get('team_codes', [])
-            confidence = assignment.get('confidence', 'unknown')
-            tier = assignment.get('tier', 0)
-            match_score = assignment.get('match_score')
             is_two_outcome_event = self._is_two_outcome_assignment(team_assignments)
             
             # Find home and away teams
@@ -529,33 +545,10 @@ class LatencyBot:
                 )
                 return
             
-            # Log match with confidence-based level
-            if confidence == 'medium':
-                logger.info(
-                    f"⚠️  MEDIUM CONFIDENCE MATCH (Tier {tier}): {home_team} vs {away_team} → "
-                    f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
-                    + (f" [score: {match_score:.1f}]" if match_score else "")
-                )
-                if not Config.ALLOW_MEDIUM_CONFIDENCE_TRADES:
-                    logger.warning(
-                        f"Skipping trade for medium-confidence match: {home_team} vs {away_team} "
-                        f"(tier={tier}, score={match_score}). "
-                        "Set ALLOW_MEDIUM_CONFIDENCE_TRADES=true to evaluate Tier 2 fuzzy matches."
-                    )
-                    await self._capture_rejection(
-                        "medium_confidence_disabled", event_id=event_id,
-                        tier=tier, match_score=match_score,
-                    )
-                    return
-                logger.warning(
-                    f"Proceeding with medium-confidence match: {home_team} vs {away_team} "
-                    f"(tier={tier}, score={match_score})"
-                )
-            else:
-                logger.info(
-                    f"✅ Matched (Tier {tier}, {confidence}): {home_team} vs {away_team} → "
-                    f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
-                )
+            logger.info(
+                f"✅ Matched: {home_team} vs {away_team} → "
+                f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
+            )
             
             # Check for staleness before trading (check both home and away)
             home_metadata = self.mapping_pipeline.market_index.get_market_metadata(home_ticker)
@@ -620,14 +613,12 @@ class LatencyBot:
                 side="yes",
                 price=None,
                 size=1,
-                market_metadata=home_metadata,
                 require_depth=False,
             ) or not self._validate_entry_orderbook(
                 ticker=home_ticker,
                 side="no",
                 price=None,
                 size=1,
-                market_metadata=home_metadata,
                 require_depth=False,
             ):
                 await self._capture_rejection(
@@ -641,14 +632,12 @@ class LatencyBot:
                 side="yes",
                 price=None,
                 size=1,
-                market_metadata=away_metadata,
                 require_depth=False,
             ) or not self._validate_entry_orderbook(
                 ticker=away_ticker,
                 side="no",
                 price=None,
                 size=1,
-                market_metadata=away_metadata,
                 require_depth=False,
             ):
                 await self._capture_rejection(
@@ -762,7 +751,6 @@ class LatencyBot:
         side: str,
         price: int | None,
         size: int,
-        market_metadata: Dict[str, Any],
         require_depth: bool = True
     ) -> bool:
         """Require a fresh, sane, sufficiently deep orderbook before any entry."""
@@ -773,7 +761,6 @@ class LatencyBot:
             action="buy",
             price=price,
             size=size,
-            market_metadata=market_metadata,
             require_depth=require_depth,
         )
         self._record_orderbook_validation(ticker, result)
@@ -1054,7 +1041,6 @@ class LatencyBot:
             side=side,
             price=ask,
             size=size,
-            market_metadata=market_metadata,
         ):
             self._orderbook_staleness_rejection_count += 1
             await self._capture_strategy_evaluation(
@@ -1364,7 +1350,6 @@ class LatencyBot:
             side=side,
             price=ask,
             size=size,
-            market_metadata=market_metadata,
         ):
             self._orderbook_staleness_rejection_count += 1
             return None
@@ -2111,25 +2096,16 @@ class LatencyBot:
         if pipeline_stats is None:
             logger.info("Pipeline was not initialized")
         else:
-            logger.info(f"Cache Hit Rate: {pipeline_stats['cache']['hit_rate']}")
-            logger.info(f"Match Rate: {pipeline_stats['matcher']['match_rate']}")
-            logger.info(f"  - Tier 1 (Direct): {pipeline_stats['matcher']['tier1_hits']} ({pipeline_stats['matcher']['tier1_rate']})")
-            
-            # Calculate tier 2 rate
-            total_attempts = pipeline_stats['matcher']['total_attempts']
-            tier2_hits = pipeline_stats['matcher']['tier2_hits']
-            tier2_rate = f"{(tier2_hits / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
-            logger.info(f"  - Tier 2 (Fuzzy): {tier2_hits} ({tier2_rate})")
-            
-            tier3_hits = pipeline_stats['matcher']['tier3_hits']
-            tier3_rate = f"{(tier3_hits / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
-            logger.info(f"  - Tier 3 (MVE API): {tier3_hits} ({tier3_rate})")
-            
-            no_match = pipeline_stats['matcher']['no_match']
-            no_match_rate = f"{(no_match / total_attempts * 100):.2f}%" if total_attempts > 0 else "0.00%"
-            logger.info(f"  - No Match: {no_match} ({no_match_rate})")
-            
-            logger.info(f"Side Assignment Success: {pipeline_stats['assigner']['success_rate']}")
+            matcher_stats = pipeline_stats['matcher']
+            logger.info(f"Mapped Events: {matcher_stats['mapped_events']}")
+            logger.info(f"Resolved by SportsMeld: {matcher_stats['resolved']}")
+            logger.info(f"Unmatched by SportsMeld: {matcher_stats['unmatched']}")
+            logger.info(f"Rejections: {matcher_stats['rejections']}")
+            logger.info(f"Still Pending: {matcher_stats['pending']}")
+            logger.info(f"Lookup Hit Rate: {matcher_stats['hit_rate']}")
+            logger.info(f"SportsMeld Event Calls: {matcher_stats['event_calls']}")
+            logger.info(f"SportsMeld Name Calls: {matcher_stats['name_calls']}")
+            logger.info(f"SportsMeld API Stats: {pipeline_stats['sportsmeld']}")
             logger.info(f"Total Markets Indexed: {pipeline_stats['market_index']['total_markets']}")
         
         # Latency statistics

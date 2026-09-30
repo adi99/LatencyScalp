@@ -42,11 +42,14 @@ def _bot():
     )
     bot.mapping_pipeline = SimpleNamespace(
         market_index=index, initialize=AsyncMock(), start=AsyncMock(), stop=AsyncMock(),
-        process=AsyncMock(), get_stats=AsyncMock(return_value={
+        process=AsyncMock(), is_match_pending=Mock(return_value=False),
+        get_stats=AsyncMock(return_value={
             "market_index": {"total_markets": 2, "metrics": {"markets_by_series": {"x": 2}}},
-            "cache": {"hit_rate": "100%"},
-            "matcher": {"match_rate": "100%", "tier1_hits": 1, "tier1_rate": "100%", "total_attempts": 1, "tier2_hits": 0, "tier3_hits": 0, "no_match": 0},
-            "assigner": {"success_rate": "100%"},
+            "matcher": {
+                "mapped_events": 1, "resolved": 1, "unmatched": 0, "rejections": {},
+                "pending": 0, "hit_rate": "100%", "event_calls": 1, "name_calls": 2,
+            },
+            "sportsmeld": {"requests": 3, "rate_limited": 0, "retries": 0, "failures": 0},
         }),
         get_fresh_fair_prob_for_ticker=AsyncMock(return_value=.7),
         _started=True, _initialized=True,
@@ -163,9 +166,8 @@ async def test_load_markets_batches_subscriptions_and_handles_empty_and_error(mo
         await bot.load_kalshi_markets()
 
 
-def _assignment(confidence="high"):
+def _assignment():
     return {
-        "confidence": confidence, "tier": 1, "match_score": 99,
         "team_codes": ["H", "A"],
         "team_assignments": {
             "H": {"pinnacle_role": "home", "ticker": "HOME", "fair_prob": .6},
@@ -175,7 +177,7 @@ def _assignment(confidence="high"):
 
 
 @pytest.mark.asyncio
-async def test_handle_odds_update_happy_path_evaluates_both_teams(monkeypatch):
+async def test_handle_odds_update_happy_path_evaluates_both_teams():
     bot = _bot()
     bot.circuit_breaker.call.return_value = _assignment()
     bot._validate_entry_orderbook = Mock(return_value=True)
@@ -184,29 +186,27 @@ async def test_handle_odds_update_happy_path_evaluates_both_teams(monkeypatch):
     assert bot._evaluate_opportunity.await_count == 2
     assert len(bot._pipeline_latencies) == 1
 
-    bot.circuit_breaker.call.return_value = _assignment("medium")
-    monkeypatch.setattr(main.Config, "ALLOW_MEDIUM_CONFIDENCE_TRADES", True)
-    await bot.handle_odds_update({"id": "m", "home": "Home", "away": "Away"})
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode",
-    ["circuit", "unmapped", "missing_ticker", "medium", "metadata", "stale", "closing", "home_guard", "away_guard", "home_price", "away_price", "exception"],
+    ["circuit", "unmapped", "pending", "missing_ticker", "metadata", "stale", "closing", "home_guard", "away_guard", "home_price", "away_price", "exception"],
 )
 async def test_handle_odds_update_rejection_paths(monkeypatch, mode):
     bot = _bot()
     bot._capture_rejection = AsyncMock()
-    assignment = _assignment("medium" if mode == "medium" else "high")
+    assignment = _assignment()
     bot.circuit_breaker.call.return_value = assignment
     bot._validate_entry_orderbook = Mock(return_value=True)
     bot._evaluate_opportunity = AsyncMock()
-    monkeypatch.setattr(main.Config, "ALLOW_MEDIUM_CONFIDENCE_TRADES", False)
 
     if mode == "circuit":
         bot.circuit_breaker.call.side_effect = CircuitBreakerOpenError("open")
     elif mode == "unmapped":
         bot.circuit_breaker.call.return_value = None
+    elif mode == "pending":
+        bot.circuit_breaker.call.return_value = None
+        bot.mapping_pipeline.is_match_pending.return_value = True
     elif mode == "missing_ticker":
         assignment["team_assignments"]["H"]["ticker"] = ""
     elif mode == "metadata":
@@ -230,13 +230,20 @@ async def test_handle_odds_update_rejection_paths(monkeypatch, mode):
     await bot.handle_odds_update({"id": "e", "home": "Home", "away": "Away"})
     if mode != "exception":
         bot._capture_rejection.assert_awaited()
+    if mode == "pending":
+        # An event SportsMeld has not answered yet is not an unmapped event.
+        assert bot._capture_rejection.await_args.args[0] == "match_pending"
+        assert bot._unmapped_event_count == 0
+        bot.kill_switch.record_unmapped_event.assert_not_called()
+    elif mode == "unmapped":
+        assert bot._unmapped_event_count == 1
 
 
 def test_orderbook_validation_and_mark_helpers():
     bot = _bot()
     failed = SimpleNamespace(ok=False, reason="snapshot stale")
     bot.orderbook_guard.validate.return_value = failed
-    assert not bot._validate_entry_orderbook(ticker="T", side="yes", price=50, size=1, market_metadata={})
+    assert not bot._validate_entry_orderbook(ticker="T", side="yes", price=50, size=1)
     bot.kill_switch.record_orderbook_check.assert_called_with(stale=True)
     bot._record_orderbook_validation("T", SimpleNamespace(ok=False, reason="depth"))
     bot.kill_switch.record_orderbook_check.assert_called_with(stale=False)

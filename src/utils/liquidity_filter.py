@@ -20,7 +20,7 @@ logger = get_logger(__name__)
 @dataclass
 class LiquidityMetrics:
     """Liquidity metrics for a market."""
-    daily_volume: float  # Daily volume in USD
+    daily_volume: float  # Contracts traded in the last 24 hours
     orderbook_depth: int  # Contracts at best price
     spread_levels: int  # Number of price levels
     bid_ask_spread: float  # Spread in cents
@@ -35,7 +35,7 @@ class LiquidityFilter:
     Filter markets based on liquidity to avoid slippage.
     
     Checks:
-    1. Minimum daily volume (e.g., $10,000)
+    1. Minimum 24h volume in contracts (e.g., 10,000)
     2. Minimum orderbook depth (e.g., 50 contracts)
     3. Minimum spread levels (e.g., 3 price levels)
     4. Maximum bid-ask spread (e.g., 5 cents)
@@ -52,7 +52,7 @@ class LiquidityFilter:
         Initialize liquidity filter.
         
         Args:
-            min_daily_volume: Minimum daily volume in USD
+            min_daily_volume: Minimum contracts traded in the last 24 hours
             min_orderbook_depth: Minimum contracts at best price
             min_spread_levels: Minimum number of price levels
             max_bid_ask_spread: Maximum bid-ask spread in dollars
@@ -64,7 +64,7 @@ class LiquidityFilter:
         
         logger.info(
             f"Initialized liquidity filter: "
-            f"min_volume=${min_daily_volume:,.0f}, "
+            f"min_volume={min_daily_volume:,.0f} contracts, "
             f"min_depth={min_orderbook_depth}, "
             f"min_levels={min_spread_levels}, "
             f"max_spread=${max_bid_ask_spread:.2f}"
@@ -115,7 +115,9 @@ class LiquidityFilter:
         # 1. Check daily volume
         if daily_volume < self.min_daily_volume:
             is_liquid = False
-            rejection_reason = f"Low volume: ${daily_volume:,.0f} < ${self.min_daily_volume:,.0f}"
+            rejection_reason = (
+                f"Low volume: {daily_volume:,.0f} < {self.min_daily_volume:,.0f} contracts in 24h"
+            )
             logger.debug(f"{ticker}: {rejection_reason}")
         
         # 2. Check orderbook depth
@@ -139,7 +141,7 @@ class LiquidityFilter:
         if is_liquid:
             logger.info(
                 f"{ticker}: ✓ Liquid market - "
-                f"volume=${daily_volume:,.0f}, "
+                f"volume={daily_volume:,.0f} contracts, "
                 f"depth={orderbook_depth}, "
                 f"levels={spread_levels}, "
                 f"spread=${bid_ask_spread:.2f}"
@@ -358,25 +360,6 @@ class FeeCalculator:
             min_fee=self.min_fee,
             max_fee=self.max_fee,
         )
-
-    def calculate_fee_per_contract(
-        self,
-        price: int,
-        side: str = "yes",
-        is_maker: bool = False,
-        exit_price: Optional[float] = None,
-    ) -> float:
-        """
-        Round-trip fee for a single-contract position, in dollars.
-
-        Args:
-            price: Entry price in cents (the traded contract's own price;
-                buying NO at 35¢ costs 35¢)
-            side: "yes" or "no"
-            is_maker: True if maker order (limit), False if taker (market)
-            exit_price: Expected exit price in cents; defaults to ``price``
-        """
-        return self.calculate_fees(1, price, side, is_maker, exit_price=exit_price)
 
     def calculate_fees(
         self,

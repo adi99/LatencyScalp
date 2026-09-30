@@ -332,7 +332,5 @@ When changing matching behavior:
 
 ## Documentation
 
-- [MARKET_MAPPING_IMPLEMENTATION.md](../../MARKET_MAPPING_IMPLEMENTATION.md)
-- [MARKET_MAPPING_STAGE1.md](../../MARKET_MAPPING_STAGE1.md)
-- [MARKET_MAPPING_DIAGRAM.md](../../MARKET_MAPPING_DIAGRAM.md)
-- [STAGE1_SUMMARY.md](../../STAGE1_SUMMARY.md)
+- [README.md](../../README.md) — how the pipeline fits into the bot's entry path.
+- [RUN_BOT_GUIDE.md](../../RUN_BOT_GUIDE.md) — operational examples and troubleshooting.

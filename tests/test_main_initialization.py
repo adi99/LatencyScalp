@@ -75,6 +75,18 @@ def test_latency_bot_initializes_standby_without_optional_components(monkeypatch
     assert bot.control_plane is None
 
 
+def test_latency_bot_passes_configured_devig_method_to_pipeline(monkeypatch):
+    _replace_components(monkeypatch)
+    monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
+    monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
+    monkeypatch.setattr(main.Config, "DEVIG_METHOD", "power")
+
+    main.LatencyBot()
+
+    pipeline_config = main.MarketMappingPipeline.call_args.kwargs["config"]
+    assert pipeline_config.devig_method == "power"
+
+
 def test_latency_bot_exits_on_invalid_configuration(monkeypatch):
     monkeypatch.setattr(
         main.Config, "validate", classmethod(lambda cls: ["first error", "second error"])

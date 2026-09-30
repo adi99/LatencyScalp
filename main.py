@@ -129,7 +129,7 @@ class LatencyBot:
         # Initialize market mapping pipeline (Stages 1-5)
         mapping_config = PipelineConfig(
             cache_ttl_hours=24,
-            devig_method="multiplicative",
+            devig_method=Config.DEVIG_METHOD,
         )
         self.mapping_pipeline = MarketMappingPipeline(
             kalshi_client=self.kalshi_client,
@@ -885,30 +885,18 @@ class LatencyBot:
         # Fee/profit checks subtract round-trip fees exactly once downstream.
         kalshi_yes_prob = kalshi_yes_ask / 100.0
         yes_settlement_edge = fair_prob - kalshi_yes_prob
-        yes_edge_raw = self._exit_adjusted_edge(fair_prob, kalshi_yes_ask, kalshi_yes_bid)
-        yes_exit_price = self._expected_exit_price(kalshi_yes_ask, yes_edge_raw)
-        yes_edge = self.fee_calculator.adjust_edge_for_fees(
-            edge=yes_edge_raw,
-            price=kalshi_yes_ask,
-            size=1,
-            side="yes",
-            exit_price=yes_exit_price,
-        ) if yes_edge_raw is not None else None
+        yes_edge_raw, yes_exit_price, yes_edge = self._fee_adjusted_exit_edge(
+            fair_prob, kalshi_yes_ask, kalshi_yes_bid, "yes"
+        )
         yes_passes = yes_edge is not None and yes_edge >= Config.MIN_EDGE_THRESHOLD
 
         # Calculate edge for NO side
         kalshi_no_prob = kalshi_no_ask / 100.0
         no_fair_prob = 1.0 - fair_prob
         no_settlement_edge = no_fair_prob - kalshi_no_prob
-        no_edge_raw = self._exit_adjusted_edge(no_fair_prob, kalshi_no_ask, kalshi_no_bid)
-        no_exit_price = self._expected_exit_price(kalshi_no_ask, no_edge_raw)
-        no_edge = self.fee_calculator.adjust_edge_for_fees(
-            edge=no_edge_raw,
-            price=kalshi_no_ask,
-            size=1,
-            side="no",
-            exit_price=no_exit_price,
-        ) if no_edge_raw is not None else None
+        no_edge_raw, no_exit_price, no_edge = self._fee_adjusted_exit_edge(
+            no_fair_prob, kalshi_no_ask, kalshi_no_bid, "no"
+        )
         no_passes = no_edge is not None and no_edge >= Config.MIN_EDGE_THRESHOLD
         calculation = {
             "ticker": ticker, "team_name": team_name,
@@ -940,133 +928,30 @@ class LatencyBot:
             reason=None if yes_passes or no_passes else "edge_below_threshold",
         )
         
+        entry = dict(
+            ticker=ticker,
+            market=market,
+            orderbook=orderbook,
+            market_metadata=market_metadata,
+            calculation=calculation,
+            odds_data=odds_data,
+            team_code=team_code,
+            outcome_count=outcome_count,
+        )
+
         # Check YES side
         if yes_passes:
-            logger.info(f"Edge found on {ticker} YES ({team_name}): {yes_edge:.2%} (after fees)")
-            
-            size = await self.position_manager.calculate_position_size(
-                ticker=ticker,
+            await self._evaluate_side_entry(
+                side="yes",
+                label=f"YES ({team_name})",
+                fair_prob=fair_prob,
+                ask=kalshi_yes_ask,
                 edge=yes_edge,
-                price=kalshi_yes_ask
+                edge_raw=yes_edge_raw,
+                exit_price=yes_exit_price,
+                **entry,
             )
 
-            if size > 0:
-                if not self._validate_entry_orderbook(
-                    ticker=ticker,
-                    side="yes",
-                    price=kalshi_yes_ask,
-                    size=size,
-                    market_metadata=market_metadata,
-                ):
-                    self._orderbook_staleness_rejection_count += 1
-                    await self._capture_strategy_evaluation(
-                        {**calculation, "side": "yes", "size": size},
-                        "rejected", "orderbook_validation_failed",
-                    )
-                    logger.info(f"{ticker} YES: Skipped - Orderbook validation failed")
-                else:
-                    # Check liquidity and profitability
-                    from src.utils.liquidity_filter import check_market_liquidity_and_fees
-
-                    should_trade, reason = check_market_liquidity_and_fees(
-                        market=market,
-                        orderbook=orderbook,
-                        edge=yes_edge_raw,
-                        price=kalshi_yes_ask,
-                        size=size,
-                        side="yes",
-                        liquidity_filter=self.liquidity_filter,
-                        fee_calculator=self.fee_calculator,
-                        exit_price=yes_exit_price,
-                    )
-
-                    if should_trade:
-                        # Calculate expected value
-                        expected_value = self.fee_calculator.calculate_profit_after_fees(
-                            edge=yes_edge_raw,
-                            price=kalshi_yes_ask,
-                            size=size,
-                            side="yes",
-                            exit_price=yes_exit_price,
-                        )
-
-                        # Score opportunity with OpportunityScorer (if enabled)
-                        if self.opportunity_scorer:
-                            opportunity = self.opportunity_scorer.score_opportunity(
-                                ticker=ticker,
-                                side="yes",
-                                action="buy",
-                                price=kalshi_yes_ask,
-                                size=size,
-                                edge=yes_edge,
-                                market=market,
-                                orderbook=orderbook,
-                                expected_value=expected_value
-                            )
-
-                            # Only execute if opportunity meets scoring threshold
-                            if opportunity and self.opportunity_scorer.should_execute(opportunity):
-                                await self._capture_scored_opportunity(opportunity, "queued", None)
-                                self._queue_selective_opportunity(
-                                    opportunity,
-                                    pinnacle_price=fair_prob,
-                                    kalshi_price=kalshi_yes_prob,
-                                    pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
-                                    team_code=team_code,
-                                    sizing_edge=yes_edge,
-                                    risk_context=self._static_risk_context(
-                                        ticker=ticker, side="yes", market_metadata=market_metadata,
-                                        odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
-                                    ),
-                                )
-                            elif opportunity:
-                                await self._capture_scored_opportunity(
-                                    opportunity, "rejected", "score_below_threshold"
-                                )
-                                logger.info(
-                                    f"{ticker} YES: Skipped - Score too low "
-                                    f"(score: {opportunity.total_score:.2f}, threshold: {self.opportunity_scorer.min_total_score:.2f})"
-                                )
-                            else:
-                                await self._capture_strategy_evaluation(
-                                    {**calculation, "side": "yes", "size": size},
-                                    "rejected", "opportunity_scoring_failed",
-                                )
-                                logger.info(f"{ticker} YES: Skipped - Failed opportunity scoring")
-                        else:
-                            # OpportunityScorer disabled - execute directly
-                            await self.executor.execute_trade(
-                                ticker=ticker,
-                                side="yes",
-                                action="buy",
-                                price=kalshi_yes_ask,
-                                size=size,
-                                edge=yes_edge,
-                                sizing_edge=yes_edge,
-                                pinnacle_price=fair_prob,
-                                kalshi_price=kalshi_yes_prob,
-                                exit_monitor=self.exit_monitor,
-                                execution_context=self._entry_risk_context(
-                                    self._static_risk_context(
-                                        ticker=ticker, side="yes", market_metadata=market_metadata,
-                                        odds_data=odds_data, team_code=team_code,
-                                        outcome_count=outcome_count,
-                                    ),
-                                    ticker=ticker, side="yes",
-                                ),
-                            )
-                    else:
-                        await self._capture_strategy_evaluation(
-                            {**calculation, "side": "yes", "size": size},
-                            "rejected", str(reason),
-                        )
-                        logger.info(f"{ticker} YES: Skipped - {reason}")
-            else:
-                await self._capture_strategy_evaluation(
-                    {**calculation, "side": "yes", "size": size},
-                    "rejected", "position_sizing_zero",
-                )
-        
         # Check NO side. In two-outcome events this mirrors the opposing YES
         # ticker, so it is suppressed to avoid duplicate directional exposure.
         if not allow_no_side:
@@ -1081,129 +966,190 @@ class LatencyBot:
             return
 
         if no_passes:
-            logger.info(f"Edge found on {ticker} NO (vs {team_name}): {no_edge:.2%} (after fees)")
-            
-            size = await self.position_manager.calculate_position_size(
-                ticker=ticker,
+            await self._evaluate_side_entry(
+                side="no",
+                label=f"NO (vs {team_name})",
+                fair_prob=no_fair_prob,
+                ask=kalshi_no_ask,
                 edge=no_edge,
-                price=kalshi_no_ask
+                edge_raw=no_edge_raw,
+                exit_price=no_exit_price,
+                **entry,
             )
 
-            if size > 0:
-                if not self._validate_entry_orderbook(
-                    ticker=ticker,
-                    side="no",
-                    price=kalshi_no_ask,
-                    size=size,
-                    market_metadata=market_metadata,
-                ):
-                    self._orderbook_staleness_rejection_count += 1
-                    await self._capture_strategy_evaluation(
-                        {**calculation, "side": "no", "size": size},
-                        "rejected", "orderbook_validation_failed",
-                    )
-                    return
+    def _fee_adjusted_exit_edge(
+        self,
+        fair_prob: float,
+        ask_cents: int | None,
+        bid_cents: int | None,
+        side: str,
+    ) -> tuple[Optional[float], Optional[int], Optional[float]]:
+        """Return (raw exit-adjusted edge, modelled exit price, edge after fees).
 
-                from src.utils.liquidity_filter import check_market_liquidity_and_fees
-                
-                should_trade, reason = check_market_liquidity_and_fees(
-                    market=market,
-                    orderbook=orderbook,
-                    edge=no_edge_raw,
-                    price=kalshi_no_ask,
-                    size=size,
-                    side="no",
-                    liquidity_filter=self.liquidity_filter,
-                    fee_calculator=self.fee_calculator,
-                    exit_price=no_exit_price,
-                )
-                
-                if should_trade:
-                    # Calculate expected value
-                    expected_value = self.fee_calculator.calculate_profit_after_fees(
-                        edge=no_edge_raw,
-                        price=kalshi_no_ask,
-                        size=size,
-                        side="no",
-                        exit_price=no_exit_price,
-                    )
-                    
-                    # Score opportunity with OpportunityScorer (if enabled)
-                    if self.opportunity_scorer:
-                        opportunity = self.opportunity_scorer.score_opportunity(
-                            ticker=ticker,
-                            side="no",
-                            action="buy",
-                            price=kalshi_no_ask,
-                            size=size,
-                            edge=no_edge,
-                            market=market,
-                            orderbook=orderbook,
-                            expected_value=expected_value
-                        )
-                        
-                        # Only execute if opportunity meets scoring threshold
-                        if opportunity and self.opportunity_scorer.should_execute(opportunity):
-                            await self._capture_scored_opportunity(opportunity, "queued", None)
-                            self._queue_selective_opportunity(
-                                opportunity,
-                                pinnacle_price=no_fair_prob,
-                                kalshi_price=kalshi_no_prob,
-                                pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
-                                team_code=team_code,
-                                sizing_edge=no_edge,
-                                risk_context=self._static_risk_context(
-                                    ticker=ticker, side="no", market_metadata=market_metadata,
-                                    odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
-                                ),
-                            )
-                        elif opportunity:
-                            await self._capture_scored_opportunity(
-                                opportunity, "rejected", "score_below_threshold"
-                            )
-                            logger.info(
-                                f"{ticker} NO: Skipped - Score too low "
-                                f"(score: {opportunity.total_score:.2f}, threshold: {self.opportunity_scorer.min_total_score:.2f})"
-                            )
-                        else:
-                            await self._capture_strategy_evaluation(
-                                {**calculation, "side": "no", "size": size},
-                                "rejected", "opportunity_scoring_failed",
-                            )
-                            logger.info(f"{ticker} NO: Skipped - Failed opportunity scoring")
-                    else:
-                        # OpportunityScorer disabled - execute directly
-                        await self.executor.execute_trade(
-                            ticker=ticker,
-                            side="no",
-                            action="buy",
-                            price=kalshi_no_ask,
-                            size=size,
-                            edge=no_edge,
-                            sizing_edge=no_edge,
-                            pinnacle_price=no_fair_prob,
-                            kalshi_price=kalshi_no_prob,
-                            exit_monitor=self.exit_monitor,
-                            execution_context=self._entry_risk_context(
-                                self._static_risk_context(
-                                    ticker=ticker, side="no", market_metadata=market_metadata,
-                                    odds_data=odds_data, team_code=team_code,
-                                    outcome_count=outcome_count,
-                                ),
-                                ticker=ticker, side="no",
-                            ),
-                        )
-                else:
-                    await self._capture_strategy_evaluation(
-                        {**calculation, "side": "no", "size": size},
-                        "rejected", str(reason),
-                    )
-                    logger.info(f"{ticker} NO: Skipped - {reason}")
-            else:
-                await self._capture_strategy_evaluation(
-                    {**calculation, "side": "no", "size": size},
-                    "rejected", "position_sizing_zero",
-                )
+        All three are None when there is no valid bid to exit into.
+        """
+        edge_raw = self._exit_adjusted_edge(fair_prob, ask_cents, bid_cents)
+        if edge_raw is None:
+            return None, None, None
+        exit_price = self._expected_exit_price(ask_cents, edge_raw)
+        edge = self.fee_calculator.adjust_edge_for_fees(
+            edge=edge_raw,
+            price=ask_cents,
+            size=1,
+            side=side,
+            exit_price=exit_price,
+        )
+        return edge_raw, exit_price, edge
+
+    async def _evaluate_side_entry(
+        self,
+        *,
+        ticker: str,
+        side: str,
+        label: str,
+        fair_prob: float,
+        ask: int,
+        edge: float,
+        edge_raw: float,
+        exit_price: int,
+        market: Dict[str, Any],
+        orderbook: Dict[str, Any],
+        market_metadata: Dict[str, Any],
+        calculation: Dict[str, Any],
+        odds_data: Dict[str, Any] | None,
+        team_code: str | None,
+        outcome_count: int | None,
+    ) -> None:
+        """Size, guard, and route one side that cleared the edge threshold.
+
+        Args:
+            side: Contract side being bought ("yes" or "no")
+            label: Side description for the edge log line
+            fair_prob: Fair probability of this side (after vig removal)
+            ask: Kalshi ask for this side (cents)
+            edge: Exit-adjusted edge after fees
+            edge_raw: Exit-adjusted edge before fees
+            exit_price: Price the exit is modelled to sell at (cents)
+            calculation: Edge calculation recorded with every decision
+        """
+        from src.utils.liquidity_filter import check_market_liquidity_and_fees
+
+        side_name = side.upper()
+        logger.info(f"Edge found on {ticker} {label}: {edge:.2%} (after fees)")
+
+        size = await self.position_manager.calculate_position_size(
+            ticker=ticker,
+            edge=edge,
+            price=ask
+        )
+        evaluated = {**calculation, "side": side, "size": size}
+        if size <= 0:
+            await self._capture_strategy_evaluation(
+                evaluated, "rejected", "position_sizing_zero",
+            )
+            return
+
+        if not self._validate_entry_orderbook(
+            ticker=ticker,
+            side=side,
+            price=ask,
+            size=size,
+            market_metadata=market_metadata,
+        ):
+            self._orderbook_staleness_rejection_count += 1
+            await self._capture_strategy_evaluation(
+                evaluated, "rejected", "orderbook_validation_failed",
+            )
+            logger.info(f"{ticker} {side_name}: Skipped - Orderbook validation failed")
+            return
+
+        # Check liquidity and profitability
+        should_trade, reason = check_market_liquidity_and_fees(
+            market=market,
+            orderbook=orderbook,
+            edge=edge_raw,
+            price=ask,
+            size=size,
+            side=side,
+            liquidity_filter=self.liquidity_filter,
+            fee_calculator=self.fee_calculator,
+            exit_price=exit_price,
+        )
+        if not should_trade:
+            await self._capture_strategy_evaluation(evaluated, "rejected", str(reason))
+            logger.info(f"{ticker} {side_name}: Skipped - {reason}")
+            return
+
+        kalshi_prob = ask / 100.0
+        risk_context = self._static_risk_context(
+            ticker=ticker, side=side, market_metadata=market_metadata,
+            odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
+        )
+        # Calculate expected value
+        expected_value = self.fee_calculator.calculate_profit_after_fees(
+            edge=edge_raw,
+            price=ask,
+            size=size,
+            side=side,
+            exit_price=exit_price,
+        )
+
+        if not self.opportunity_scorer:
+            # OpportunityScorer disabled - execute directly
+            await self.executor.execute_trade(
+                ticker=ticker,
+                side=side,
+                action="buy",
+                price=ask,
+                size=size,
+                edge=edge,
+                sizing_edge=edge,
+                pinnacle_price=fair_prob,
+                kalshi_price=kalshi_prob,
+                exit_monitor=self.exit_monitor,
+                execution_context=self._entry_risk_context(
+                    risk_context, ticker=ticker, side=side,
+                ),
+            )
+            return
+
+        opportunity = self.opportunity_scorer.score_opportunity(
+            ticker=ticker,
+            side=side,
+            action="buy",
+            price=ask,
+            size=size,
+            edge=edge,
+            market=market,
+            orderbook=orderbook,
+            expected_value=expected_value
+        )
+
+        # Only execute if opportunity meets scoring threshold
+        if opportunity and self.opportunity_scorer.should_execute(opportunity):
+            await self._capture_scored_opportunity(opportunity, "queued", None)
+            self._queue_selective_opportunity(
+                opportunity,
+                pinnacle_price=fair_prob,
+                kalshi_price=kalshi_prob,
+                pinnacle_event_id=self._pinnacle_event_id_from_odds(odds_data),
+                team_code=team_code,
+                sizing_edge=edge,
+                risk_context=risk_context,
+            )
+        elif opportunity:
+            await self._capture_scored_opportunity(
+                opportunity, "rejected", "score_below_threshold"
+            )
+            logger.info(
+                f"{ticker} {side_name}: Skipped - Score too low "
+                f"(score: {opportunity.total_score:.2f}, threshold: {self.opportunity_scorer.min_total_score:.2f})"
+            )
+        else:
+            await self._capture_strategy_evaluation(
+                evaluated, "rejected", "opportunity_scoring_failed",
+            )
+            logger.info(f"{ticker} {side_name}: Skipped - Failed opportunity scoring")
 
     async def _capture_strategy_evaluation(
         self, calculations: Dict[str, Any], decision: str, reason: str | None,
@@ -1399,18 +1345,10 @@ class LatencyBot:
             return None
 
         kalshi_prob = ask / 100.0
-        edge_raw = self._exit_adjusted_edge(pinnacle_price, ask, bid)
-        if edge_raw is None:
-            return None
-        exit_price = self._expected_exit_price(ask, edge_raw)
-        edge = self.fee_calculator.adjust_edge_for_fees(
-            edge=edge_raw,
-            price=ask,
-            size=1,
-            side=side,
-            exit_price=exit_price,
+        edge_raw, exit_price, edge = self._fee_adjusted_exit_edge(
+            pinnacle_price, ask, bid, side
         )
-        if edge < Config.MIN_EDGE_THRESHOLD:
+        if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
             return None
 
         size = await self.position_manager.calculate_position_size(

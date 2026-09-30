@@ -139,6 +139,8 @@ class KalshiAsyncClient:
         
         # Register orderbook manager to receive WebSocket updates
         self.on_orderbook_update(self.orderbook_manager.update_orderbook)
+        if hasattr(self.orderbook_manager, "mark_stream_down"):
+            self.stream_ws.on_disconnect(self.orderbook_manager.mark_stream_down)
         self.stream_ws.on_orderbook_update(self._handle_orderbook_update)
         self.stream_ws.on_order_update(self._handle_order_update)
         self.stream_ws.on_fill(self._handle_fill_update)
@@ -618,6 +620,65 @@ class KalshiAsyncClient:
                 await self._reconnect()
             raise
     
+    async def get_series_fee(self, series_ticker: str) -> Dict[str, Any]:
+        """Return a series' ``fee_type`` and ``fee_multiplier`` (GET /series/{ticker})."""
+        self._update_activity()
+
+        async def _get_series():
+            return await self.client.get_series(series_ticker=series_ticker)
+
+        response = await self._execute_with_rate_limit(
+            _get_series,
+            bucket="read",
+            endpoint="get_series",
+            method="GET",
+            path=f"/series/{series_ticker}",
+            max_retries=4,
+            initial_delay=1.0,
+            max_delay=30.0,
+        )
+        series = self._as_dict(self._ws_payload(response).get("series")) or {}
+        return {
+            "fee_type": series.get("fee_type"),
+            "fee_multiplier": series.get("fee_multiplier"),
+        }
+
+    async def get_event_fee_overrides(self, series_ticker: str) -> Dict[str, Dict[str, Any]]:
+        """Return open events of a series that override its fees, by event ticker.
+
+        Events are listed with GET /events; an event overrides its series' fee
+        structure when ``fee_type_override`` is set.
+        """
+        self._update_activity()
+        overrides: Dict[str, Dict[str, Any]] = {}
+        cursor = None
+        while True:
+            async def _get_events(cursor=cursor):
+                return await self.client.get_events(
+                    limit=200, status="open", series_ticker=series_ticker, cursor=cursor,
+                )
+
+            response = await self._execute_with_rate_limit(
+                _get_events,
+                bucket="read",
+                endpoint="get_events",
+                method="GET",
+                path="/events",
+                max_retries=4,
+                initial_delay=1.0,
+                max_delay=30.0,
+            )
+            payload = self._ws_payload(response)
+            for event in self._extract_list_payload(payload, "events", "event"):
+                if event.get("event_ticker") and event.get("fee_type_override"):
+                    overrides[event["event_ticker"]] = {
+                        "fee_type_override": event.get("fee_type_override"),
+                        "fee_multiplier_override": event.get("fee_multiplier_override"),
+                    }
+            cursor = payload.get("cursor")
+            if not cursor:
+                return overrides
+
     async def get_market(self, ticker: str, use_cache: bool = True) -> Dict[str, Any]:
         """
         Get single market by ticker via documented REST/SDK path.

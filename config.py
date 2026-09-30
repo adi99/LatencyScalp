@@ -194,6 +194,8 @@ class Config:
     EXIT_MONITOR_INTERVAL = float(os.getenv("EXIT_MONITOR_INTERVAL", "0.5"))  # Check positions every 500ms
     MIN_HOLD_TIME_SECONDS = float(os.getenv("MIN_HOLD_TIME_SECONDS", "2.0"))  # Minimum hold time (let Kalshi catch up)
     MAX_HOLD_TIME_SECONDS = float(os.getenv("MAX_HOLD_TIME_SECONDS", "60.0"))  # Maximum hold time before forced exit
+    # Break-even exits wait longer than other profit taking so convergence has a chance first
+    BREAK_EVEN_MIN_HOLD_SECONDS = float(os.getenv("BREAK_EVEN_MIN_HOLD_SECONDS", "5.0"))
     
     # Exit Conditions
     # Target: Exit when Kalshi price converges to within X cents of Pinnacle fair value
@@ -201,6 +203,10 @@ class Config:
     
     # Stop Loss: Exit if price moves against us
     MAX_LOSS_CENTS = int(os.getenv("MAX_LOSS_CENTS", "5"))  # Maximum loss in cents before stop loss
+
+    # Edge gone: exit when the live Pinnacle fair value leaves no more than this
+    # many cents of upside over selling at the current bid now
+    EDGE_GONE_EXIT_CENTS = float(os.getenv("EDGE_GONE_EXIT_CENTS", "0"))
     
     # Minimum profit after fees to consider exit
     MIN_NET_PROFIT_DOLLARS = float(os.getenv("MIN_NET_PROFIT_DOLLARS", "0.25"))  # Minimum $0.25 profit after fees
@@ -214,16 +220,24 @@ class Config:
     # Maximum maker fee: $0.02 round-trip ($0.01 per side) at 50¢
     # Minimum fee: $0.00 at extreme prices (<2¢ or >98¢)
     
-    # Parabolic fee formula coefficients
+    # Parabolic fee formula coefficients. Markets whose series (or event) fee
+    # structure is read from Kalshi are charged KALSHI_FEE_COEFFICIENT × their
+    # fee multiplier, with the maker share set by their fee type; these values
+    # apply as-is only when a market's fee structure is unknown.
     KALSHI_FEE_COEFFICIENT = float(os.getenv("KALSHI_FEE_COEFFICIENT", "0.07"))  # 7% coefficient for takers
     KALSHI_MAKER_FEE_COEFFICIENT = float(os.getenv("KALSHI_MAKER_FEE_COEFFICIENT", "0.0175"))  # 1.75% for makers (25% of taker)
-    
+
     # Fee limits and zones. Conservative default disables fee-free pricing
     # because the general schedule still charges at $0.01/$0.99.
+    # KALSHI_MAX_FEE is not part of Kalshi's schedule; it caps only the estimate
+    # for markets whose fee structure is unknown.
     KALSHI_MAX_FEE = float(os.getenv("KALSHI_MAX_FEE", "0.02"))  # Maximum $0.02 per side
     KALSHI_MIN_FEE = float(os.getenv("KALSHI_MIN_FEE", "0.00"))  # Minimum $0.00 per side
     KALSHI_FEE_FREE_MIN_PRICE = int(os.getenv("KALSHI_FEE_FREE_MIN_PRICE", "0"))
     KALSHI_FEE_FREE_MAX_PRICE = int(os.getenv("KALSHI_FEE_FREE_MAX_PRICE", "100"))
+    # Kalshi rounds each order's fee up to the account's balance precision:
+    # $0.01 for most accounts, $0.0001 for direct members.
+    KALSHI_FEE_PRECISION_DOLLARS = float(os.getenv("KALSHI_FEE_PRECISION_DOLLARS", "0.01"))
     MIN_PROFIT_AFTER_FEES = float(os.getenv("MIN_PROFIT_AFTER_FEES", "0.01"))  # Minimum $0.01 profit per contract
     
     # Risk Management
@@ -386,8 +400,10 @@ class Config:
     MARKET_STALENESS_BUFFER_SECONDS = int(os.getenv("MARKET_STALENESS_BUFFER_SECONDS", "300"))  # Don't trade if closing within 5 min
     
     # Orderbook Staleness Protection
-    # Skip trades if orderbook data is older than this threshold
-    # Default: 2 seconds. Live entries/exits require very fresh WebSocket data.
+    # Skip trades if a book has not been confirmed current within this threshold.
+    # A book is confirmed by its own changes or by any later orderbook message on
+    # the same WebSocket connection, so quiet markets stay tradable while the
+    # feed flows. Default: 2 seconds.
     ORDERBOOK_STALENESS_SECONDS = float(os.getenv("ORDERBOOK_STALENESS_SECONDS", "2.0"))
     
     @classmethod
@@ -531,6 +547,11 @@ class Config:
                 f"MAX_HOLD_TIME_SECONDS ({cls.MAX_HOLD_TIME_SECONDS})"
             )
         
+        if cls.BREAK_EVEN_MIN_HOLD_SECONDS < 0:
+            errors.append(
+                f"BREAK_EVEN_MIN_HOLD_SECONDS must be non-negative, got {cls.BREAK_EVEN_MIN_HOLD_SECONDS}"
+            )
+
         if cls.OPPORTUNITY_TTL_SECONDS <= 0:
             errors.append(f"OPPORTUNITY_TTL_SECONDS must be positive, got {cls.OPPORTUNITY_TTL_SECONDS}")
 
@@ -559,6 +580,11 @@ class Config:
         if not 0 <= cls.KALSHI_FEE_COEFFICIENT <= 1:
             errors.append(f"KALSHI_FEE_COEFFICIENT must be between 0 and 1, got {cls.KALSHI_FEE_COEFFICIENT}")
         
+        if cls.KALSHI_FEE_PRECISION_DOLLARS not in (0.01, 0.0001):
+            errors.append(
+                "KALSHI_FEE_PRECISION_DOLLARS must be 0.01 or 0.0001 (direct members), "
+                f"got {cls.KALSHI_FEE_PRECISION_DOLLARS}"
+            )
         if not 0 <= cls.KALSHI_MAKER_FEE_COEFFICIENT <= 1:
             errors.append(f"KALSHI_MAKER_FEE_COEFFICIENT must be between 0 and 1, got {cls.KALSHI_MAKER_FEE_COEFFICIENT}")
         

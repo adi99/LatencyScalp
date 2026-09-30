@@ -15,6 +15,7 @@ from typing import Dict, List, Tuple, Optional, Any, TypedDict
 from zoneinfo import ZoneInfo
 from collections import defaultdict
 
+from src.utils.fee_schedule import MarketFee
 from src.utils.logger import get_logger
 from src.utils.timestamps import parse_timestamp
 from .sports import HEAD_TO_HEAD_SERIES, sport_for_series
@@ -252,6 +253,44 @@ class KalshiMarketIndex:
             async with self.refresh_lock:
                 self.refresh_in_progress = False
 
+    async def _attach_market_fees(
+        self, series_ticker: str, market_metadata: Dict[str, dict],
+    ) -> None:
+        """Record each market's fee structure: its series', or its event's override.
+
+        When the fees cannot be read the markets keep no fee entry, and fee
+        estimates for them fall back to the configured global coefficients.
+        """
+        get_series_fee = getattr(self.client, "get_series_fee", None)
+        get_overrides = getattr(self.client, "get_event_fee_overrides", None)
+        if get_series_fee is None or get_overrides is None:
+            return
+        try:
+            series_fee = await get_series_fee(series_ticker)
+            overrides = await get_overrides(series_ticker)
+        except Exception as e:
+            logger.warning(
+                f"Could not read fee structure for {series_ticker}; "
+                f"using configured fee coefficients: {e}"
+            )
+            return
+
+        for metadata in market_metadata.values():
+            if metadata.get("series_ticker") != series_ticker:
+                continue
+            fee = MarketFee.resolve(series_fee, overrides.get(metadata["event_ticker"]))
+            metadata["fee"] = fee
+            if fee is not None and not fee.priceable:
+                logger.warning(
+                    f"{metadata['event_ticker']} uses unsupported fee type "
+                    f"{fee.fee_type!r}; its markets will not be entered"
+                )
+
+    def get_market_fee(self, ticker: str) -> Optional[MarketFee]:
+        """Fee structure of an indexed market, or None when it is unknown."""
+        metadata = self.market_metadata.get(ticker)
+        return metadata.get("fee") if metadata else None
+
     async def _build_staging_index(self) -> Dict[str, Any]:
         """
         Populate fresh lookup structures without disturbing the active index.
@@ -281,6 +320,8 @@ class KalshiMarketIndex:
                     market_metadata,
                 )
                 self.metrics["markets_by_series"][series_ticker] = processed
+                if processed:
+                    await self._attach_market_fees(series_ticker, market_metadata)
 
                 if processed == 0:
                     self.metrics["series_with_zero_markets"].append(series_ticker)

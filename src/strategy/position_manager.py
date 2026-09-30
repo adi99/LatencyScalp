@@ -212,6 +212,13 @@ class PositionManager:
         # ``edge`` is that probability difference net of round-trip fees per
         # contract, which slightly undersizes relative to exact fee-aware
         # Kelly and never oversizes.
+        #
+        # This is settlement Kelly: it assumes the whole premium can be lost.
+        # Positions are scalped and normally exit near MAX_LOSS_CENTS at worst,
+        # but a score or injury can gap the price through the stop, so the full
+        # premium is the real worst case. Kelly for the capped scalp would need
+        # a measured win rate and average win/loss, which the bot does not
+        # track; settlement Kelly is kept as the conservative bound.
         kelly = (edge / (1.0 - price_probability)) * kelly_fraction
         cost_per_contract = price / 100
         # Kelly sizes against the strategy's bankroll. Remaining capacity is

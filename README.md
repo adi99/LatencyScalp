@@ -35,10 +35,12 @@ Apply liquidity, staleness, scoring, and exposure checks
 Queue a limit buy and reconcile exchange fills
         |
         v
-Exit on convergence, stop loss, break-even, or timeout
+Exit on convergence, stop loss, lost edge, break-even, or timeout
 ```
 
-For example, if Pinnacle's vig-adjusted probability is 60% and the corresponding Kalshi YES ask is 52 cents, the edge to settlement is approximately 8%. Positions are sold at the bid within `MAX_HOLD_TIME_SECONDS` rather than held to settlement, so the bot also subtracts the current bid/ask spread: with a 51-cent bid the realizable edge is about 7%, and with a 47-cent bid it is only about 3%. The bot estimates fees on that exit-adjusted edge, checks the current order book and risk limits, and only considers the entry if the remaining edge passes the configured threshold.
+For example, if Pinnacle's vig-adjusted probability is 60% and the corresponding Kalshi YES ask is 52 cents, the edge to settlement is approximately 8%. Positions are sold at the bid within `MAX_HOLD_TIME_SECONDS` rather than held to settlement, so the bot also subtracts the current bid/ask spread: with a 51-cent bid the realizable edge is about 7%, and with a 47-cent bid it is only about 3%. The bot then subtracts estimated round-trip Kalshi fees and only considers the entry if the remaining edge passes `MIN_EDGE_THRESHOLD`.
+
+Kalshi's taker fee for an order is `M × 0.07 × contracts × P × (1 − P)`, where M is the series' fee multiplier (1 for most markets). The bot reads each series' `fee_type` and `fee_multiplier` from Kalshi when it builds the market index, and applies any event-level override. `quadratic` series charge makers nothing, `quadratic_with_maker_fees` charges makers 0.25 of the taker rate, and `quadratic_with_combo_maker_fees` 0.5. Markets with `flat` fees are priced from a table the API does not expose, so they are not entered. If a series' fees cannot be read, its markets use the configured `KALSHI_FEE_COEFFICIENT`. Fees are rounded up per order to the account's balance precision (1¢, or $0.0001 for direct members; see [Kalshi fee rounding](https://docs.kalshi.com/getting_started/fee_rounding)). In the 7% example the exit is modelled at 59 cents, so a round trip costs about 3.4 cents per contract in a large order ($1.75 + $1.70 for 100 contracts) and 4 cents for a single contract (2 cents each way after rounding). About 3.5% of edge remains (3% for a single contract), so with the default 5% threshold this example is rejected. Near 50 cents an entry needs roughly 8.5 cents of realizable edge in a large order, or 9 cents for a single contract. The edge is first screened with the unrounded per-contract fee, then checked again with the rounded fees of the sized order, so small orders that the rounding makes unprofitable are rejected.
 
 The strategy is long-only. Entries buy YES or NO contracts at the ask; exits sell the same contracts at the bid. For ordinary two-outcome events, mirrored economic exposure is suppressed so the bot does not treat one team's YES and the opposing team's NO as independent opportunities.
 
@@ -50,7 +52,7 @@ The strategy is long-only. Entries buy YES or NO contracts at the ask; exits sel
 - Freshness, spread, depth, volume, and market-close guards.
 - Fee-aware edge and expected-profit calculations.
 - Selective opportunity ranking under a limited write-token budget.
-- Atomic position sizing with per-market, total, and correlated exposure limits.
+- Atomic position sizing with per-market, total, and correlated exposure limits. Sizes use fractional settlement Kelly, which assumes the whole premium can be lost: the stop loss normally caps a scalp's loss, but a score or injury can gap the price through it.
 - Non-blocking order queue with UUID client order IDs and duplicate protection.
 - Fill, terminal-order, open-order, and exchange-position reconciliation.
 - Explicit exchange lifecycle gating for status, maintenance, pauses, announcements, closes, settlement, feed loss, and authentication failures.
@@ -103,7 +105,7 @@ Before an entry is queued, the bot requires:
 
 - A SportsMeld-verified match, resolved before the update is evaluated.
 - Trusted close-time metadata and enough time before market close.
-- A ready, structured, and sufficiently fresh WebSocket order book.
+- A ready, structured, and sufficiently fresh WebSocket order book. A book is fresh while it changes or while later orderbook messages keep arriving on the same connection within `ORDERBOOK_STALENESS_SECONDS`, so a market that has not yet reacted to Pinnacle is still tradable. Books from a lost connection age out and ignore deltas until the new connection resends a snapshot.
 - An exit-adjusted edge (fair value minus ask minus the current spread) above `MIN_EDGE_THRESHOLD` after estimated fees.
 - Acceptable volume, depth, and bid/ask spread.
 - Positive expected profit after fees.
@@ -118,8 +120,11 @@ Open positions are checked on `EXIT_MONITOR_INTERVAL`. Exit triggers are evaluat
 
 1. Stop loss: the executable bid fell `MAX_LOSS_CENTS` below the bid recorded at entry (or below the entry price, if lower). The spread paid on entry is not counted as a loss. Positions restored from the exchange have no recorded entry bid and are measured from the entry price.
 2. Timeout: contracts held for `MAX_HOLD_TIME_SECONDS`. Each add to a position is tracked as its own lot, so only lots that reached the limit are sold; contracts added later keep their full hold window.
-3. Convergence: the Kalshi mid price reached (or passed) within `CONVERGENCE_THRESHOLD_CENTS` of the stored Pinnacle target and selling at the bid is profitable after fees.
-4. Break-even/profit-taking: a small qualifying profit exists after the minimum hold period.
+3. Convergence: the Kalshi mid price reached (or passed) within `CONVERGENCE_THRESHOLD_CENTS` of the Pinnacle target and selling at the bid is profitable after fees.
+4. Break-even/profit-taking: a small qualifying profit exists after `BREAK_EVEN_MIN_HOLD_SECONDS`.
+5. Edge gone: the live Pinnacle fair value, minus the current spread, is no more than `EDGE_GONE_EXIT_CENTS` above the current bid, so holding has no remaining upside. This catches Pinnacle reversals without waiting for the stop loss, sells only the quantity available at the bid, and does not wait for the minimum hold. Convergence and break-even take precedence when they also apply.
+
+The target follows the latest fresh Pinnacle price for the event on every check. When no fresh price is available, the last known target is kept.
 
 Stop-loss and timeout exits may sell only the quantity available at the visible bid. Missing liquidity is reported and retried; it is never counted as a completed exit.
 
@@ -181,7 +186,9 @@ Important settings:
 | `SPORTSMELD_REQUESTS_PER_SECOND` | `3` | Set to your plan's limit (Bettor 3, Scout 15) |
 | `SPORTSMELD_MAX_EVENTS_PER_SOURCE` | `50` | Set to your plan's limit (Bettor 50, Scout 500); larger slates are split across requests |
 | `SPORTSMELD_NO_MATCH_RETRY_SECONDS` | `3600` | How long an unmatched event waits before SportsMeld is asked again |
-| `MIN_EDGE_THRESHOLD` | `0.05` | Minimum fee-adjusted edge required for consideration |
+| `MIN_EDGE_THRESHOLD` | `0.05` | Minimum edge per contract after round-trip fees for the sized order |
+| `KALSHI_FEE_PRECISION_DOLLARS` | `0.01` | Precision Kalshi rounds each order's fee up to; `0.0001` for direct members |
+| `BREAK_EVEN_MIN_HOLD_SECONDS` | `5.0` | How long a position is held before a break-even exit is allowed |
 | `MAX_POSITION_SIZE` | `100` | Maximum contracts associated with one market |
 | `MAX_TOTAL_EXPOSURE` | `1000` | Maximum filled plus reserved buy exposure in dollars |
 | `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |

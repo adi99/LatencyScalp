@@ -242,3 +242,80 @@ async def test_listen_error_is_raised():
 
     with pytest.raises(WebSocketException):
         await websocket.listen()
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def time(self):
+        return self.now
+
+
+def _manager_with_clock():
+    manager = KalshiOrderbookManager()
+    manager.set_resync_callback(lambda ticker: None)
+    clock = _Clock()
+    manager.clock = clock
+    return manager, clock
+
+
+def test_quiet_book_stays_fresh_while_the_feed_flows():
+    manager, clock = _manager_with_clock()
+    manager.update_orderbook(_snapshot(seq=1, ticker="QUIET"))
+    manager.update_orderbook(_snapshot(seq=1, ticker="BUSY"))
+
+    clock.now += 10
+    manager.update_orderbook(_delta(seq=2, ticker="BUSY"))
+    clock.now += 0.5
+
+    assert manager.get_age_seconds("QUIET") == pytest.approx(0.5)
+    assert manager.get_quiet_seconds("QUIET") == pytest.approx(10.5)
+    assert not manager.is_stale("QUIET", max_age_seconds=2.0)
+
+
+def test_quiet_book_goes_stale_when_the_whole_feed_is_silent():
+    manager, clock = _manager_with_clock()
+    manager.update_orderbook(_snapshot(seq=1, ticker="QUIET"))
+
+    clock.now += 3
+
+    assert manager.get_age_seconds("QUIET") == pytest.approx(3)
+    assert manager.is_stale("QUIET", max_age_seconds=2.0)
+
+
+def test_books_from_a_lost_connection_age_out_and_ignore_deltas():
+    manager, clock = _manager_with_clock()
+    manager.update_orderbook(_snapshot(seq=1, ticker="A"))
+    clock.now += 1
+    manager.update_orderbook(_snapshot(seq=1, ticker="B"))
+
+    manager.mark_stream_down()
+    clock.now += 5
+    # The new connection's deltas flow but must not confirm or change "A".
+    manager.update_orderbook(_delta(seq=1, ticker="A", price="0.5000", delta="7.00"))
+
+    assert manager.is_ready("A")  # last-known levels remain for forced exits
+    assert manager.get_depth("A", "yes", 50) == 10
+    assert manager.get_age_seconds("A") == pytest.approx(5)
+    assert manager.is_stale("A", max_age_seconds=2.0)
+
+    manager.update_orderbook(_snapshot(seq=4, ticker="A"))
+    assert manager.get_age_seconds("A") == pytest.approx(0)
+    manager.update_orderbook(_delta(seq=5, ticker="A", price="0.5000", delta="7.00"))
+    assert manager.get_depth("A", "yes", 50) == 17
+
+
+@pytest.mark.asyncio
+async def test_listen_exit_notifies_disconnect_listeners():
+    websocket = object.__new__(KalshiWebSocket)
+    websocket.websocket = _FailingWebSocket()
+    notified = []
+    websocket.disconnect_callbacks = [lambda: notified.append(True)]
+
+    from websockets.exceptions import WebSocketException
+
+    with pytest.raises(WebSocketException):
+        await websocket.listen()
+
+    assert notified == [True]

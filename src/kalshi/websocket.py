@@ -100,7 +100,8 @@ class KalshiWebSocket:
         self.fill_callbacks = []
         self.market_callbacks = []
         self.balance_callbacks = []
-        
+        self.disconnect_callbacks = []
+
         # Subscriptions tracking
         self.subscribed_tickers = set()
         self.channel_sids: Dict[str, int] = {}  # Maps channel name to subscription ID
@@ -131,8 +132,22 @@ class KalshiWebSocket:
         """Register callback for balance updates."""
         self.balance_callbacks.append(callback)
 
+    def on_disconnect(self, callback: Callable[[], None]):
+        """Register callback run when a connection ends or is replaced."""
+        self.disconnect_callbacks.append(callback)
+
+    def _notify_disconnect(self):
+        """Tell listeners that data from the previous connection is no longer live."""
+        for callback in getattr(self, 'disconnect_callbacks', []):
+            try:
+                callback()
+            except Exception as e:
+                logger.error(f"Error in disconnect callback: {e}", exc_info=True)
+
     async def connect(self):
         """Establish WebSocket connection with authentication."""
+        # Nothing received on an earlier connection is confirmed by a new one.
+        self._notify_disconnect()
         try:
             # Generate authentication headers for WebSocket handshake
             auth_headers = self.auth.get_headers("GET", "/trade-api/ws/v2")
@@ -332,7 +347,9 @@ class KalshiWebSocket:
         except WebSocketException as e:
             logger.error(f"WebSocket error: {e}")
             raise
-    
+        finally:
+            self._notify_disconnect()
+
     async def _handle_message(self, data: Dict[str, Any]):
         """
         Handle incoming WebSocket message.
@@ -492,6 +509,7 @@ class KalshiWebSocket:
     async def close(self):
         """Close WebSocket connection."""
         self.running = False
+        self._notify_disconnect()
         if self.websocket:
             await self.websocket.close()
             self.websocket = None
@@ -520,12 +538,24 @@ class KalshiOrderbookManager:
         # SortedDict: {price: size} for O(log n) insert/delete, O(1) best bid/ask
         self.orderbooks: Dict[str, Dict[str, Dict[int, int]]] = {}
         self.snapshot_received: Dict[str, bool] = {}
+        # Time each book last changed (snapshot or delta).
         self.last_update: Dict[str, float] = {}
         self.last_seq: Dict[str, int] = {}
         self.pending_resync: Dict[str, bool] = {}
         self.sequence_gap_count = 0
         self._resync_callback: Optional[Callable[[str], Any]] = None
         self.clock = time
+
+        # A book that has not changed is still current while the connection
+        # that carries it keeps delivering orderbook messages in order. Each
+        # connection is an epoch; a book belongs to the epoch of its snapshot.
+        # ``feed_alive_at`` is the last orderbook message on the current
+        # connection, and ``_epoch_alive_at`` freezes that time for books of
+        # earlier connections so they age out instead of staying fresh.
+        self._epoch = 0
+        self.book_epoch: Dict[str, int] = {}
+        self.feed_alive_at: Optional[float] = None
+        self._epoch_alive_at: Dict[int, float] = {}
 
     def set_resync_callback(self, callback: Callable[[str], Any]):
         """Register a callback used to request fresh snapshots after seq gaps."""
@@ -673,6 +703,7 @@ class KalshiOrderbookManager:
         self.orderbooks[ticker]['no'] = self._parse_snapshot_levels(payload, 'no')
         
         self.snapshot_received[ticker] = True
+        self.book_epoch[ticker] = self._epoch
         self.last_update[ticker] = self.clock.time()
         seq = self._get_seq(data)
         if seq is not None:
@@ -706,6 +737,11 @@ class KalshiOrderbookManager:
         # Wait for snapshot before processing deltas
         if not self.snapshot_received.get(ticker, False):
             logger.warning(f"Received delta before snapshot for {ticker}, ignoring")
+            return
+        if self.book_epoch.get(ticker) != self._epoch:
+            # The book came from an earlier connection; its deltas cannot be
+            # applied until this connection delivers a fresh snapshot.
+            logger.debug(f"Delta for {ticker} before reconnect snapshot, ignoring")
             return
 
         seq = self._get_seq(data)
@@ -752,7 +788,10 @@ class KalshiOrderbookManager:
             data: Orderbook message (snapshot or delta)
         """
         msg_type = data.get('type')
-        
+
+        if msg_type in ('orderbook_snapshot', 'orderbook_delta'):
+            self.feed_alive_at = self.clock.time()
+
         if msg_type == 'orderbook_snapshot':
             self.handle_snapshot(data)
         elif msg_type == 'orderbook_delta':
@@ -910,25 +949,53 @@ class KalshiOrderbookManager:
         if not self.is_ready(ticker):
             return True
 
-        if ticker not in self.last_update:
-            return True
-        
-        age = self.clock.time() - self.last_update[ticker]
-        return age > max_age_seconds
-    
+        age = self.get_age_seconds(ticker)
+        return age is None or age > max_age_seconds
+
+    def mark_stream_down(self) -> None:
+        """Start a new epoch when the connection carrying the books is lost.
+
+        Books from the lost connection keep their levels so forced exits can
+        still use a last-known bid, but they stop being confirmed and age out.
+        Their deltas are ignored until the new connection sends a snapshot.
+        """
+        if self.feed_alive_at is not None:
+            self._epoch_alive_at[self._epoch] = self.feed_alive_at
+        self._epoch += 1
+        self.feed_alive_at = None
+        self.last_seq.clear()
+
     def get_age_seconds(self, ticker: str) -> Optional[float]:
         """
-        Get age of orderbook data in seconds.
-        
+        Seconds since the book was last known to be current.
+
+        That is the later of its last change and the last orderbook message on
+        the connection it belongs to: messages arrive in order, so a later
+        message on the same connection shows no change for this book was
+        missed. A quiet market therefore stays fresh while the feed flows.
+
         Args:
             ticker: Market ticker
-            
+
         Returns:
             Age in seconds or None if not found
         """
+        last_change = self.last_update.get(ticker)
+        if last_change is None:
+            return None
+
+        epoch = self.book_epoch.get(ticker, self._epoch)
+        alive = (
+            self.feed_alive_at if epoch == self._epoch
+            else self._epoch_alive_at.get(epoch)
+        )
+        confirmed_at = last_change if alive is None else max(last_change, alive)
+        return self.clock.time() - confirmed_at
+
+    def get_quiet_seconds(self, ticker: str) -> Optional[float]:
+        """Seconds since the book last changed."""
         if ticker not in self.last_update:
             return None
-        
         return self.clock.time() - self.last_update[ticker]
     
     def get_orderbook_snapshot(self, ticker: str) -> Optional[Dict[str, Any]]:
@@ -1024,6 +1091,7 @@ class KalshiOrderbookManager:
             'pending_resync': self.pending_resync.get(ticker, False),
             'sequence_gap_count': self.sequence_gap_count,
             'age_seconds': self.get_age_seconds(ticker),
+            'quiet_seconds': self.get_quiet_seconds(ticker),
             'is_stale': self.is_stale(ticker),
             'yes': {
                 'levels': len(orderbook['yes']),

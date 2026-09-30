@@ -298,8 +298,9 @@ class FillProcessingMixin:
                 side, action = self._extract_fill_direction(payload, metadata)
                 fill_price = self._extract_fill_price(payload, side)
                 reported_fee = self._extract_reported_fill_fee(payload)
+                fill_ticker = payload.get('market_ticker') or payload.get('ticker') or metadata['ticker']
                 fee = reported_fee if reported_fee is not None else self._calculate_estimated_fill_fee(
-                    fill_price, applied_size, self._fill_is_maker(payload)
+                    fill_price, applied_size, self._fill_is_maker(payload), ticker=fill_ticker,
                 )
                 runtime_state = await self.position_manager.export_durable_state()
                 committed = await self.ledger.commit_fill(
@@ -337,7 +338,7 @@ class FillProcessingMixin:
                         self._event_timestamp_seconds(payload) or time.time(),
                     )
                 predicted_fee = self._calculate_estimated_fill_fee(
-                    fill_price, applied_size, self._fill_is_maker(payload)
+                    fill_price, applied_size, self._fill_is_maker(payload), ticker=fill_ticker,
                 )
                 self._quality_engine().record_fill(
                     fill_id=fill_key,
@@ -531,7 +532,9 @@ class FillProcessingMixin:
         fill_fee = (
             reported_fee
             if reported_fee is not None
-            else self._calculate_estimated_fill_fee(fill_price, fill_size, is_maker_fill)
+            else self._calculate_estimated_fill_fee(
+                fill_price, fill_size, is_maker_fill, ticker=ticker,
+            )
         )
 
         identity = (ticker, side, action, fill_size, fill_price, fill_trade_id)

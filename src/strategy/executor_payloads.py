@@ -426,20 +426,28 @@ class ExchangePayloadMixin:
         except Exception:
             return default
 
-    def _calculate_estimated_fill_fee(self, price: int, size: int, is_maker: bool) -> float:
+    def _calculate_estimated_fill_fee(
+        self, price: int, size: int, is_maker: bool, ticker: Optional[str] = None,
+    ) -> float:
         """
         Estimate fill fee when Kalshi does not send a fee amount.
 
         Maker is used only when the fill confirms is_taker=false; otherwise the
-        conservative taker coefficient is used.
+        conservative taker coefficient is used. The market's own fee structure
+        applies when ``fee_lookup`` knows it.
         """
+        from ..utils.fee_schedule import fee_coefficient, lookup_market_fee
         from ..utils.liquidity_filter import kalshi_order_fee
 
-        coefficient = (
-            self._fee_config_value("KALSHI_MAKER_FEE_COEFFICIENT", 0.0175)
-            if is_maker
-            else self._fee_config_value("KALSHI_FEE_COEFFICIENT", 0.07)
+        market_fee = lookup_market_fee(getattr(self, "fee_lookup", None), ticker)
+        coefficient = fee_coefficient(
+            market_fee,
+            is_maker=is_maker,
+            base_taker_coefficient=self._fee_config_value("KALSHI_FEE_COEFFICIENT", 0.07),
+            default_maker_coefficient=self._fee_config_value("KALSHI_MAKER_FEE_COEFFICIENT", 0.0175),
         )
+        # KALSHI_MAX_FEE only bounds the global estimate (see FeeCalculator).
+        known = market_fee is not None and market_fee.priceable
         # Conservative default is no fee-free zone. Custom product overrides can
         # still narrow this range through config.
         return kalshi_order_fee(
@@ -447,7 +455,8 @@ class ExchangePayloadMixin:
             fee_free_min_price=self._fee_config_value("KALSHI_FEE_FREE_MIN_PRICE", 0),
             fee_free_max_price=self._fee_config_value("KALSHI_FEE_FREE_MAX_PRICE", 100),
             min_fee=self._fee_config_value("KALSHI_MIN_FEE", 0.0),
-            max_fee=self._fee_config_value("KALSHI_MAX_FEE", None),
+            max_fee=None if known else self._fee_config_value("KALSHI_MAX_FEE", None),
+            precision=self._fee_config_value("KALSHI_FEE_PRECISION_DOLLARS", 0.01),
         )
 
     def _extract_fill_price(self, payload: Dict[str, Any], side: str) -> Optional[int]:

@@ -12,6 +12,7 @@ from decimal import ROUND_CEILING, Decimal
 from typing import Dict, Any, Optional, Tuple
 from dataclasses import dataclass
 
+from .fee_schedule import FeeLookup, MarketFee, fee_coefficient, lookup_market_fee
 from .logger import get_logger
 
 logger = get_logger(__name__)
@@ -262,15 +263,19 @@ def kalshi_order_fee(
     fee_free_max_price: float = 100,
     min_fee: float = 0.0,
     max_fee: Optional[float] = None,
+    precision: float = 0.01,
 ) -> float:
     """
-    Kalshi's fee for one order: ceil(coefficient × C × P × (1 − P)) to the cent.
+    Kalshi's fee for one order: coefficient × C × P × (1 − P), rounded up.
 
-    Kalshi rounds the fee on the whole order, not per contract, so 100
-    contracts at 50¢ cost $1.75 rather than 100 × $0.02. The arithmetic is
-    done in Decimal because binary floats land just above exact cent values
-    (0.07 × 100 × 0.25 = 1.7500000000000002), which a ceiling turns into an
-    extra cent.
+    Per Kalshi's fee-rounding rules the fee accrues per fill, but rounding
+    overpayment is tracked across the whole order and rebated, so the order
+    as a whole pays the model fee rounded up to the account's balance
+    precision: $0.01 for most accounts, $0.0001 for direct members. 100
+    contracts at 50¢ therefore cost $1.75 rather than 100 × $0.02. The
+    arithmetic is done in Decimal because binary floats land just above exact
+    cent values (0.07 × 100 × 0.25 = 1.7500000000000002), which a ceiling
+    turns into an extra cent.
 
     Args:
         price: Contract price in cents
@@ -280,6 +285,7 @@ def kalshi_order_fee(
         fee_free_max_price: Prices above this are fee-free
         min_fee: Minimum fee per contract in dollars
         max_fee: Maximum fee per contract in dollars, if capped
+        precision: Balance precision the order's fee is rounded up to
 
     Returns:
         Fee in dollars
@@ -288,7 +294,7 @@ def kalshi_order_fee(
         return 0.0
     probability = Decimal(str(price)) / 100
     raw = Decimal(str(coefficient)) * size * probability * (1 - probability)
-    fee = raw.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+    fee = raw.quantize(Decimal(str(precision)), rounding=ROUND_CEILING)
     if max_fee is not None:
         fee = min(fee, Decimal(str(max_fee)) * size)
     fee = max(fee, Decimal(str(min_fee)) * size)
@@ -300,8 +306,10 @@ class FeeCalculator:
     Calculate Kalshi trading fees using the parabolic formula.
 
     Kalshi fee per order: ceil(coefficient × C × P × (1 − P)), where P is the
-    contract price in dollars and C the number of contracts. Takers pay the
-    0.07 coefficient; makers pay the configured maker coefficient.
+    contract price in dollars and C the number of contracts. When a market's
+    fee structure is known (``fee_lookup``), the coefficient follows its
+    series or event fee type and multiplier; otherwise takers pay the
+    configured 0.07 and makers the configured maker coefficient.
 
     The bot buys and later sells every position, so the estimates here are
     round trips: an entry order at the entry price plus an exit order at the
@@ -317,6 +325,8 @@ class FeeCalculator:
         fee_free_max_price: int = 100,
         min_profit_after_fees: float = 0.01,
         maker_fee_coefficient: Optional[float] = None,
+        fee_precision: float = 0.01,
+        fee_lookup: Optional[FeeLookup] = None,
     ):
         """
         Initialize fee calculator with parabolic formula.
@@ -330,6 +340,10 @@ class FeeCalculator:
             min_profit_after_fees: Minimum profit per contract after fees
             maker_fee_coefficient: Maker fee coefficient; a quarter of the
                 taker coefficient when not given
+            fee_precision: Balance precision each order's fee is rounded up
+                to ($0.01, or $0.0001 for direct members)
+            fee_lookup: Returns a market's fee structure by ticker, or None
+                when it is unknown
         """
         self.fee_coefficient = fee_coefficient
         self.maker_fee_coefficient = (
@@ -340,6 +354,8 @@ class FeeCalculator:
         self.fee_free_min_price = fee_free_min_price
         self.fee_free_max_price = fee_free_max_price
         self.min_profit_after_fees = min_profit_after_fees
+        self.fee_precision = fee_precision
+        self.fee_lookup = fee_lookup
 
         logger.info(
             f"Initialized fee calculator with parabolic formula: "
@@ -350,16 +366,69 @@ class FeeCalculator:
             f"min_profit=${min_profit_after_fees:.2f}"
         )
 
-    def order_fee(self, size: int, price: float, is_maker: bool = False) -> float:
+    def market_fee(self, ticker: Optional[str]) -> Optional[MarketFee]:
+        """The market's fee structure, or None when it is unknown."""
+        return lookup_market_fee(getattr(self, "fee_lookup", None), ticker)
+
+    def _fee_params(self, ticker: Optional[str], is_maker: bool) -> Tuple[float, Optional[float]]:
+        """Coefficient and per-contract cap for one order in a market.
+
+        KALSHI_MAX_FEE is not part of Kalshi's schedule; it only bounds the
+        global estimate. A market with a known fee structure is charged its
+        own rate uncapped, so a multiplier above 1 is never understated.
+        """
+        market_fee = self.market_fee(ticker)
+        coefficient = fee_coefficient(
+            market_fee,
+            is_maker=is_maker,
+            base_taker_coefficient=self.fee_coefficient,
+            default_maker_coefficient=self.maker_fee_coefficient,
+        )
+        known = market_fee is not None and market_fee.priceable
+        return coefficient, (None if known else self.max_fee)
+
+    def order_fee(
+        self, size: int, price: float, is_maker: bool = False, ticker: Optional[str] = None,
+    ) -> float:
         """Fee for a single order of ``size`` contracts at ``price`` cents."""
+        coefficient, max_fee = self._fee_params(ticker, is_maker)
         return kalshi_order_fee(
-            price, size,
-            self.maker_fee_coefficient if is_maker else self.fee_coefficient,
+            price, size, coefficient,
             fee_free_min_price=self.fee_free_min_price,
             fee_free_max_price=self.fee_free_max_price,
             min_fee=self.min_fee,
-            max_fee=self.max_fee,
+            max_fee=max_fee,
+            precision=self.fee_precision,
         )
+
+    def marginal_fee_per_contract(
+        self,
+        price: float,
+        exit_price: Optional[float] = None,
+        is_maker: bool = False,
+        ticker: Optional[str] = None,
+    ) -> float:
+        """Round-trip fee per contract before per-order rounding.
+
+        This is what each contract costs in a large order, where rounding the
+        order total up to the balance precision adds almost nothing. Used to
+        screen edges before the order size is known; the sized order is then
+        checked with its rounded fees.
+        """
+        raw_coefficient, max_fee = self._fee_params(ticker, is_maker)
+        coefficient = Decimal(str(raw_coefficient))
+
+        def one_way(at: float) -> Decimal:
+            if at < self.fee_free_min_price or at > self.fee_free_max_price:
+                return Decimal("0")
+            probability = Decimal(str(at)) / 100
+            fee = coefficient * probability * (1 - probability)
+            if max_fee is not None:
+                fee = min(fee, Decimal(str(max_fee)))
+            return max(fee, Decimal(str(self.min_fee)))
+
+        exit_at = price if exit_price is None else exit_price
+        return float(one_way(price) + one_way(exit_at))
 
     def calculate_fees(
         self,
@@ -368,6 +437,7 @@ class FeeCalculator:
         side: str = "yes",
         is_maker: bool = False,
         exit_price: Optional[float] = None,
+        ticker: Optional[str] = None,
     ) -> float:
         """
         Round-trip fees for a position: entry order plus exit order.
@@ -378,14 +448,15 @@ class FeeCalculator:
             side: "yes" or "no"
             is_maker: True if maker order (limit), False if taker (market)
             exit_price: Expected exit price in cents; defaults to ``price``
+            ticker: Market ticker, to apply its own fee structure
 
         Returns:
             Total round-trip fees in dollars
         """
         exit_at = price if exit_price is None else exit_price
         total_fees = (
-            self.order_fee(size, price, is_maker)
-            + self.order_fee(size, exit_at, is_maker)
+            self.order_fee(size, price, is_maker, ticker=ticker)
+            + self.order_fee(size, exit_at, is_maker, ticker=ticker)
         )
 
         fee_type = "maker" if is_maker else "taker"
@@ -402,9 +473,10 @@ class FeeCalculator:
         price: int,
         side: str = "yes",
         is_maker: bool = False,
+        ticker: Optional[str] = None,
     ) -> float:
         """Calculate one-way exit fees for an open position."""
-        return self.order_fee(size, price, is_maker)
+        return self.order_fee(size, price, is_maker, ticker=ticker)
 
     def estimate_unrealized_pnl(
         self,
@@ -413,6 +485,7 @@ class FeeCalculator:
         size: int,
         side: str = "yes",
         is_maker: bool = False,
+        ticker: Optional[str] = None,
     ) -> float:
         """
         Estimate net unrealized P&L if the position were closed at mark_price.
@@ -426,6 +499,7 @@ class FeeCalculator:
             mark_price,
             side,
             is_maker=is_maker,
+            ticker=ticker,
         )
         return gross_pnl - exit_fees
 
@@ -436,6 +510,7 @@ class FeeCalculator:
         size: int,
         side: str = "yes",
         exit_price: Optional[float] = None,
+        ticker: Optional[str] = None,
     ) -> float:
         """
         Calculate expected profit after round-trip fees.
@@ -446,12 +521,15 @@ class FeeCalculator:
             size: Number of contracts
             side: "yes" or "no"
             exit_price: Expected exit price in cents; defaults to ``price``
+            ticker: Market ticker, to apply its own fee structure
 
         Returns:
             Expected profit after round-trip fees in dollars
         """
         expected_profit_before_fees = edge * size
-        fees = self.calculate_fees(size, price, side, is_maker=False, exit_price=exit_price)
+        fees = self.calculate_fees(
+            size, price, side, is_maker=False, exit_price=exit_price, ticker=ticker,
+        )
         return expected_profit_before_fees - fees
 
     def is_profitable(
@@ -461,6 +539,7 @@ class FeeCalculator:
         size: int,
         side: str = "yes",
         exit_price: Optional[float] = None,
+        ticker: Optional[str] = None,
     ) -> Tuple[bool, float, str]:
         """
         Check if trade is profitable after round-trip fees.
@@ -471,11 +550,14 @@ class FeeCalculator:
             size: Number of contracts
             side: "yes" or "no"
             exit_price: Expected exit price in cents; defaults to ``price``
+            ticker: Market ticker, to apply its own fee structure
 
         Returns:
             Tuple of (is_profitable, profit_per_contract, reason)
         """
-        total_profit = self.calculate_profit_after_fees(edge, price, size, side, exit_price)
+        total_profit = self.calculate_profit_after_fees(
+            edge, price, size, side, exit_price, ticker=ticker,
+        )
         profit_per_contract = total_profit / size if size > 0 else 0
 
         # Check if price is in fee-free range
@@ -499,9 +581,10 @@ class FeeCalculator:
         self,
         edge: float,
         price: int,
-        size: int,
+        size: Optional[int],
         side: str = "yes",
         exit_price: Optional[float] = None,
+        ticker: Optional[str] = None,
     ) -> float:
         """
         Adjust edge to account for round-trip fees.
@@ -510,17 +593,23 @@ class FeeCalculator:
             edge: Expected value per contract before fees
             price: Entry price in cents
             size: Number of contracts; fees are rounded per order, so the
-                per-contract fee is highest for a single contract
+                per-contract fee is highest for a single contract. None uses
+                the unrounded per-contract fee, for when the size is unknown.
             side: "yes" or "no"
             exit_price: Expected exit price in cents; defaults to ``price``
+            ticker: Market ticker, to apply its own fee structure
 
         Returns:
             Net expected value per contract after round-trip fees
         """
+        if size is None:
+            return edge - self.marginal_fee_per_contract(price, exit_price, ticker=ticker)
         if size <= 0:
             return 0
 
-        fees = self.calculate_fees(size, price, side, is_maker=False, exit_price=exit_price)
+        fees = self.calculate_fees(
+            size, price, side, is_maker=False, exit_price=exit_price, ticker=ticker,
+        )
         return edge - fees / size
 
 
@@ -562,7 +651,7 @@ def check_market_liquidity_and_fees(
 
     # 2. Check profitability after fees
     is_profitable, profit_per_contract, reason = fee_calculator.is_profitable(
-        edge, price, size, side, exit_price=exit_price
+        edge, price, size, side, exit_price=exit_price, ticker=market.get('ticker'),
     )
     
     if not is_profitable:

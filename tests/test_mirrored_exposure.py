@@ -47,7 +47,7 @@ class _OrderbookManager:
 
 
 class _FeeCalculator:
-    def adjust_edge_for_fees(self, edge, price, size, side, exit_price=None):
+    def adjust_edge_for_fees(self, edge, price, size, side, exit_price=None, ticker=None):
         return edge
 
 

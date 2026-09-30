@@ -507,7 +507,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         if action == "buy" and size > 0:
             risk_context.setdefault(
                 "estimated_fee_per_contract",
-                self._calculate_estimated_fill_fee(price, size, False) / size,
+                self._calculate_estimated_fill_fee(price, size, False, ticker=ticker) / size,
             )
 
         if getattr(self, "read_only", False):
@@ -634,7 +634,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             size = approved_size
         if action == "buy":
             risk_context["estimated_fee_dollars"] = self._calculate_estimated_fill_fee(
-                price, size, False
+                price, size, False, ticker=ticker
             )
         
         # Reject before anything is persisted when the order cannot be queued.

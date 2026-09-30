@@ -185,6 +185,10 @@ class OpportunityScorer:
         
         # Check minimum edge threshold
         if edge < self.min_edge_threshold:
+            logger.debug(
+                f"Edge {edge:.2%} for {ticker} below scorer minimum "
+                f"{self.min_edge_threshold:.2%}, skipping"
+            )
             return None
         
         # Calculate individual scores

@@ -54,6 +54,7 @@ def _bot():
     bot.kill_switch_trip = None
     bot._pipeline_latencies = deque()
     bot._unmapped_event_count = 0
+    bot._ticker_pinnacle_event = {}
     bot._staleness_rejection_count = 0
     bot._orderbook_staleness_rejection_count = 0
     bot._active_alert_codes = set()

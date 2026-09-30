@@ -4,13 +4,14 @@ Monitors open positions via WebSocket orderbook updates and exits when:
 1. Kalshi price converges to Pinnacle fair value (profit target)
 2. Price moves against us (stop loss)
 3. Position held too long (timeout)
+4. The live Pinnacle fair value leaves no upside over selling now (edge gone)
 """
 
 import asyncio
 import time
 import logging
 import math
-from typing import Dict, Any, Optional, Tuple
+from typing import Awaitable, Callable, Dict, Any, Optional, Tuple
 from datetime import datetime, timezone
 
 from ..utils.logger import get_logger
@@ -78,15 +79,53 @@ class PositionExitMonitor:
         # when the fill closes the position.
         # Format: {position_key: (client_order_id, timestamp)}
         self.pending_exit_orders: Dict[str, Tuple[str, float]] = {}
-        
+
+        # Async (ticker, side) -> live fair probability of that contract, or
+        # None when no fresh Pinnacle price is available.
+        self.fair_value_provider: Optional[
+            Callable[[str, str], Awaitable[Optional[float]]]
+        ] = None
+
         # Statistics
         self.exits_executed = 0
         self.exits_by_reason = {
             'convergence': 0,
             'stop_loss': 0,
             'timeout': 0,
+            'edge_gone': 0,
             'break_even': 0
         }
+
+    def set_fair_value_provider(
+        self, provider: Callable[[str, str], Awaitable[Optional[float]]]
+    ) -> None:
+        """Supply live Pinnacle fair values so targets follow the market."""
+        self.fair_value_provider = provider
+
+    async def _refresh_target(
+        self, ticker: str, side: str, target_info: Dict[str, Any]
+    ) -> Optional[float]:
+        """Move the target to the live fair value; return it in cents if fresh.
+
+        Without a fresh value the last known target is kept, since it is still
+        the latest Pinnacle price the bot has seen.
+        """
+        provider = getattr(self, "fair_value_provider", None)
+        if provider is None:
+            return None
+        try:
+            fair_prob = await provider(ticker, side)
+        except Exception:
+            logger.warning(f"Could not refresh fair value for {ticker} {side}", exc_info=True)
+            return None
+        if (
+            isinstance(fair_prob, bool) or not isinstance(fair_prob, (int, float))
+            or not 0 < fair_prob < 1
+        ):
+            return None
+        fair_cents = fair_prob * 100
+        target_info['target_price'] = fair_cents
+        return fair_cents
 
     @staticmethod
     def _position_key(ticker: str, side: str) -> str:
@@ -320,6 +359,7 @@ class PositionExitMonitor:
             f"(convergence: {self.exits_by_reason['convergence']}, "
             f"stop_loss: {self.exits_by_reason['stop_loss']}, "
             f"timeout: {self.exits_by_reason['timeout']}, "
+            f"edge_gone: {self.exits_by_reason['edge_gone']}, "
             f"break_even: {self.exits_by_reason['break_even']})"
         )
     
@@ -409,7 +449,8 @@ class PositionExitMonitor:
         target_info = self.position_targets.get(self._position_key(ticker, side))
         if not target_info:
             return ExitCondition(False, None, "no_target", "Position not registered")
-        
+
+        live_fair = await self._refresh_target(ticker, side, target_info)
         target_price = target_info['target_price']
         
         # Calculate hold time in UTC so daylight-saving changes cannot make it
@@ -483,16 +524,35 @@ class PositionExitMonitor:
                 max_size=expired_size,
             )
 
+        # EDGE GONE: the trade was entered expecting Kalshi to reprice toward
+        # Pinnacle, after which the bid would sit at fair value minus the
+        # spread (the entry edge model). Once the live fair value leaves no
+        # more upside than selling at the current bid, holding only carries
+        # risk, whether Pinnacle reversed or Kalshi has already caught up.
+        # It is risk-reducing, so it skips the minimum hold and the full-size
+        # depth guard, but it yields to a convergence or break-even exit.
+        edge_gone = None
+        if live_fair is not None and not stale_price_fallback and current_ask is not None:
+            upside = live_fair - (current_ask - current_bid) - current_bid
+            if upside <= getattr(self.config, "EDGE_GONE_EXIT_CENTS", 0.0):
+                edge_gone = self._emergency_exit_at_bid(
+                    position, current_price, "edge_gone",
+                    f"Edge gone: fair={live_fair:.1f}¢ bid={current_bid}¢ ask={current_ask}¢ "
+                    f"leaves {upside:.1f}¢ upside (entry={entry_price}¢)",
+                )
+
         # Profit taking retains the original entry-quality guard and full-size
         # depth requirement. Stale-but-structured quotes are emergency-only.
         if not stale_price_fallback:
             validation = self._validate_exit_orderbook(position)
             if not validation.ok:
-                return ExitCondition(False, None, "fresh_orderbook_failed", validation.reason)
+                return edge_gone or ExitCondition(
+                    False, None, "fresh_orderbook_failed", validation.reason
+                )
         
         # Minimum hold applies only to ordinary profit taking.
         if hold_time < self.config.MIN_HOLD_TIME_SECONDS:
-            return ExitCondition(
+            return edge_gone or ExitCondition(
                 False, None, "min_hold_not_reached",
                 f"Hold time {hold_time:.1f}s < minimum {self.config.MIN_HOLD_TIME_SECONDS}s"
             )
@@ -502,7 +562,7 @@ class PositionExitMonitor:
             # Exit estimates are conservative: selling into the bid is taker-like
             # unless a later fill explicitly confirms the order rested first.
             net_profit = self._calculate_net_profit(
-                entry_price, current_price, size, side, is_maker=False
+                entry_price, current_price, size, side, is_maker=False, ticker=ticker,
             )
             
             if net_profit >= self.config.MIN_NET_PROFIT_DOLLARS:
@@ -519,9 +579,10 @@ class PositionExitMonitor:
                 )
         
         # BREAK EVEN: Small profit after reasonable hold time
-        if not stale_price_fallback and hold_time >= 5.0:  # At least 5 seconds
+        break_even_hold = getattr(self.config, "BREAK_EVEN_MIN_HOLD_SECONDS", 5.0)
+        if not stale_price_fallback and hold_time >= break_even_hold:
             net_profit = self._calculate_net_profit(
-                entry_price, current_price, size, side, is_maker=False
+                entry_price, current_price, size, side, is_maker=False, ticker=ticker,
             )
             
             if net_profit >= self.config.MIN_NET_PROFIT_DOLLARS and price_change >= 1:
@@ -530,6 +591,9 @@ class PositionExitMonitor:
                     f"Break even exit: profit=${net_profit:.2f} after {hold_time:.1f}s"
                 )
         
+        if edge_gone:
+            return edge_gone
+
         # No exit condition met
         return ExitCondition(
             False, None, "holding",
@@ -683,7 +747,8 @@ class PositionExitMonitor:
         exit_price: int,
         size: int,
         side: str,
-        is_maker: bool = False
+        is_maker: bool = False,
+        ticker: Optional[str] = None,
     ) -> float:
         """
         Calculate net profit after round-trip fees.
@@ -707,8 +772,8 @@ class PositionExitMonitor:
         
         # Calculate round-trip fees (entry + exit). Use taker fees for estimates;
         # live fill accounting can switch to maker only when Kalshi reports it.
-        entry_fee = self._calculate_kalshi_fee(entry_price, size, is_maker=is_maker)
-        exit_fee = self._calculate_kalshi_fee(exit_price, size, is_maker=is_maker)
+        entry_fee = self._calculate_kalshi_fee(entry_price, size, is_maker=is_maker, ticker=ticker)
+        exit_fee = self._calculate_kalshi_fee(exit_price, size, is_maker=is_maker, ticker=ticker)
         total_fees = entry_fee + exit_fee
         
         # Net profit
@@ -716,7 +781,9 @@ class PositionExitMonitor:
         
         return net_profit
     
-    def _calculate_kalshi_fee(self, price: int, size: int, is_maker: bool = False) -> float:
+    def _calculate_kalshi_fee(
+        self, price: int, size: int, is_maker: bool = False, ticker: Optional[str] = None,
+    ) -> float:
         """
         Kalshi fee for one order: ceil(coefficient × C × P × (1 − P)).
 
@@ -731,18 +798,26 @@ class PositionExitMonitor:
         Returns:
             Fee in dollars
         """
+        from ..utils.fee_schedule import fee_coefficient, lookup_market_fee
         from ..utils.liquidity_filter import kalshi_order_fee
 
-        coefficient = (
-            self.config.KALSHI_MAKER_FEE_COEFFICIENT if is_maker
-            else self.config.KALSHI_FEE_COEFFICIENT
+        market_index = getattr(self, "market_index", None)
+        market_fee = lookup_market_fee(getattr(market_index, "get_market_fee", None), ticker)
+        coefficient = fee_coefficient(
+            market_fee,
+            is_maker=is_maker,
+            base_taker_coefficient=self.config.KALSHI_FEE_COEFFICIENT,
+            default_maker_coefficient=self.config.KALSHI_MAKER_FEE_COEFFICIENT,
         )
+        # KALSHI_MAX_FEE only bounds the global estimate (see FeeCalculator).
+        known = market_fee is not None and market_fee.priceable
         return kalshi_order_fee(
             price, size, coefficient,
             fee_free_min_price=self.config.KALSHI_FEE_FREE_MIN_PRICE,
             fee_free_max_price=self.config.KALSHI_FEE_FREE_MAX_PRICE,
             min_fee=getattr(self.config, "KALSHI_MIN_FEE", 0.0),
-            max_fee=getattr(self.config, "KALSHI_MAX_FEE", None),
+            max_fee=None if known else getattr(self.config, "KALSHI_MAX_FEE", None),
+            precision=getattr(self.config, "KALSHI_FEE_PRECISION_DOLLARS", 0.01),
         )
 
     async def _execute_exit(self, position: Dict[str, Any], exit_condition: ExitCondition):

@@ -212,6 +212,8 @@ class LatencyBot:
             fee_free_max_price=Config.KALSHI_FEE_FREE_MAX_PRICE,
             min_profit_after_fees=Config.MIN_PROFIT_AFTER_FEES,
             maker_fee_coefficient=Config.KALSHI_MAKER_FEE_COEFFICIENT,
+            fee_precision=Config.KALSHI_FEE_PRECISION_DOLLARS,
+            fee_lookup=self.mapping_pipeline.market_index.get_market_fee,
         )
         self.orderbook_guard = OrderbookGuard(
             max_age_seconds=Config.ORDERBOOK_STALENESS_SECONDS,
@@ -238,7 +240,10 @@ class LatencyBot:
             event_recorder=self.event_recorder,
             entry_validator=self._validate_queued_entry,
         )
-        
+        # Fee estimates for orders and unreported fill fees use each market's
+        # own Kalshi fee structure.
+        self.executor.fee_lookup = self.mapping_pipeline.market_index.get_market_fee
+
         # Initialize exit monitor for latency arbitrage
         self.exit_monitor = PositionExitMonitor(
             position_manager=self.position_manager,
@@ -248,6 +253,10 @@ class LatencyBot:
             orderbook_guard=self.orderbook_guard,
             market_index=self.mapping_pipeline.market_index
         )
+        # Pinnacle event behind each mapped Kalshi ticker, so exits can follow
+        # the live fair value instead of the one seen at entry.
+        self._ticker_pinnacle_event: Dict[str, str] = {}
+        self.exit_monitor.set_fair_value_provider(self._live_fair_value)
 
         self.kill_switch = KillSwitchManager(
             KillSwitchConfig(
@@ -547,6 +556,11 @@ class LatencyBot:
                 )
                 return
             
+            pinnacle_event_id = self._pinnacle_event_id_from_odds(odds_data)
+            if pinnacle_event_id:
+                for team_data in team_assignments.values():
+                    self._ticker_pinnacle_event[team_data['ticker']] = pinnacle_event_id
+
             logger.info(
                 f"✅ Matched: {home_team} vs {away_team} → "
                 f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
@@ -850,7 +864,15 @@ class LatencyBot:
             logger.debug(f"Market {ticker} not found in index, skipping")
             await self._capture_rejection("market_not_in_index", ticker=ticker)
             return
-        
+
+        market_fee = market_metadata.get("fee")
+        if market_fee is not None and not market_fee.priceable:
+            # Kalshi's flat fees come from a table the API does not expose.
+            await self._capture_rejection(
+                "unsupported_fee_type", ticker=ticker, fee_type=market_fee.fee_type,
+            )
+            return
+
         # Construct minimal market dict with only fields needed for liquidity check
         market = {
             'ticker': ticker,
@@ -875,7 +897,7 @@ class LatencyBot:
         kalshi_yes_prob = kalshi_yes_ask / 100.0
         yes_settlement_edge = fair_prob - kalshi_yes_prob
         yes_edge_raw, yes_exit_price, yes_edge = self._fee_adjusted_exit_edge(
-            fair_prob, kalshi_yes_ask, kalshi_yes_bid, "yes"
+            fair_prob, kalshi_yes_ask, kalshi_yes_bid, "yes", ticker=ticker,
         )
         yes_passes = yes_edge is not None and yes_edge >= Config.MIN_EDGE_THRESHOLD
 
@@ -884,7 +906,7 @@ class LatencyBot:
         no_fair_prob = 1.0 - fair_prob
         no_settlement_edge = no_fair_prob - kalshi_no_prob
         no_edge_raw, no_exit_price, no_edge = self._fee_adjusted_exit_edge(
-            no_fair_prob, kalshi_no_ask, kalshi_no_bid, "no"
+            no_fair_prob, kalshi_no_ask, kalshi_no_bid, "no", ticker=ticker,
         )
         no_passes = no_edge is not None and no_edge >= Config.MIN_EDGE_THRESHOLD
         calculation = {
@@ -972,8 +994,16 @@ class LatencyBot:
         ask_cents: int | None,
         bid_cents: int | None,
         side: str,
+        size: int | None = None,
+        ticker: str | None = None,
     ) -> tuple[Optional[float], Optional[int], Optional[float]]:
         """Return (raw exit-adjusted edge, modelled exit price, edge after fees).
+
+        Kalshi rounds fees per order, so the fee per contract depends on the
+        order size. With ``size`` the fees are those of that order; without
+        it (before sizing) they are the unrounded per-contract fees, and the
+        sized order must be checked again (see ``_edge_at_size``). Fees follow
+        the market's own fee structure when ``ticker`` is given.
 
         All three are None when there is no valid bid to exit into.
         """
@@ -984,11 +1014,22 @@ class LatencyBot:
         edge = self.fee_calculator.adjust_edge_for_fees(
             edge=edge_raw,
             price=ask_cents,
-            size=1,
+            size=size,
             side=side,
             exit_price=exit_price,
+            ticker=ticker,
         )
         return edge_raw, exit_price, edge
+
+    def _edge_at_size(
+        self, edge_raw: float, ask: int, size: int, side: str, exit_price: int,
+        ticker: str | None = None,
+    ) -> float:
+        """Edge per contract after the rounded fees of an order of ``size``."""
+        return self.fee_calculator.adjust_edge_for_fees(
+            edge=edge_raw, price=ask, size=size, side=side, exit_price=exit_price,
+            ticker=ticker,
+        )
 
     async def _evaluate_side_entry(
         self,
@@ -1038,6 +1079,19 @@ class LatencyBot:
             )
             return
 
+        # Small orders pay proportionally more after per-order fee rounding.
+        edge = self._edge_at_size(edge_raw, ask, size, side, exit_price, ticker=ticker)
+        evaluated["edge_at_size"] = edge
+        if edge < Config.MIN_EDGE_THRESHOLD:
+            await self._capture_strategy_evaluation(
+                evaluated, "rejected", "edge_below_threshold_at_size",
+            )
+            logger.info(
+                f"{ticker} {side_name}: Skipped - edge {edge:.2%} after fees for "
+                f"{size} contracts is below {Config.MIN_EDGE_THRESHOLD:.2%}"
+            )
+            return
+
         if not self._validate_entry_orderbook(
             ticker=ticker,
             side=side,
@@ -1080,6 +1134,7 @@ class LatencyBot:
             size=size,
             side=side,
             exit_price=exit_price,
+            ticker=ticker,
         )
 
         if not self.opportunity_scorer:
@@ -1246,6 +1301,21 @@ class LatencyBot:
         event_id = odds_data.get("id") or odds_data.get("event_id")
         return str(event_id) if event_id is not None else None
 
+    async def _live_fair_value(self, ticker: str, side: str) -> Optional[float]:
+        """Fair probability of a held contract from the latest fresh Pinnacle odds."""
+        event_id = self._ticker_pinnacle_event.get(ticker)
+        if not event_id:
+            return None
+        event = self.pinnodds_feed.get_latest_pipeline_event(
+            event_id, max_age_seconds=Config.PINNODDS_STALENESS_SECONDS,
+        )
+        if not event:
+            return None
+        fair_prob = await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(event, ticker)
+        if fair_prob is None or not 0 < fair_prob < 1:
+            return None
+        return fair_prob if side == "yes" else 1.0 - fair_prob
+
     def _queue_selective_opportunity(
         self,
         opportunity,
@@ -1332,7 +1402,9 @@ class LatencyBot:
         if not self._validate_entry_orderbook(ticker=ticker, side=side, price=price, size=size):
             return "orderbook_validation_failed"
         bid = self.orderbook_manager.get_best_bid(ticker, side)
-        _raw, _exit_price, edge = self._fee_adjusted_exit_edge(fair_prob, price, bid, side)
+        _raw, _exit_price, edge = self._fee_adjusted_exit_edge(
+            fair_prob, price, bid, side, size=size, ticker=ticker,
+        )
         if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
             return "entry_edge_expired"
         return None
@@ -1367,7 +1439,7 @@ class LatencyBot:
 
         kalshi_prob = ask / 100.0
         edge_raw, exit_price, edge = self._fee_adjusted_exit_edge(
-            pinnacle_price, ask, bid, side
+            pinnacle_price, ask, bid, side, ticker=ticker,
         )
         if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
             return None
@@ -1378,6 +1450,10 @@ class LatencyBot:
             price=ask,
         )
         if size <= 0:
+            return None
+
+        edge = self._edge_at_size(edge_raw, ask, size, side, exit_price, ticker=ticker)
+        if edge < Config.MIN_EDGE_THRESHOLD:
             return None
 
         if not self._validate_entry_orderbook(
@@ -1506,7 +1582,13 @@ class LatencyBot:
                 
                 # Clean up orderbook cache
                 await self.kalshi_client.orderbook_cache.cache.cleanup_expired()
-                
+
+                # Forget event links for markets that left the index
+                market_index = self.mapping_pipeline.market_index
+                for ticker in list(self._ticker_pinnacle_event):
+                    if not market_index.get_market_metadata(ticker):
+                        del self._ticker_pinnacle_event[ticker]
+
                 # Log cache statistics
                 market_stats = self.kalshi_client.market_cache.get_stats()
                 orderbook_stats = self.kalshi_client.orderbook_cache.cache.get_stats()
@@ -1633,6 +1715,7 @@ class LatencyBot:
             size=size,
             side=side,
             is_maker=False,
+            ticker=ticker,
         )
 
     async def _kill_switch_state(self) -> Dict[str, Any]:

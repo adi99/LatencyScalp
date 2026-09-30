@@ -17,7 +17,10 @@ PINNODDS_SPORTSMELD_SPORTS: Dict[int, str] = {
     5: "american_football",
     6: "baseball",
     7: "rugby",
+    14: "volleyball",
 }
+
+DEFAULT_SPORTS_TO_MONITOR = ",".join(PINNODDS_SPORTSMELD_SPORTS.values())
 
 # Kalshi series that list head-to-head game winners, by SportsMeld sport.
 # Spread, total, prop, and futures series are deliberately absent: only a
@@ -43,8 +46,9 @@ _HEAD_TO_HEAD_SERIES_BY_SPORT: Dict[str, tuple] = {
     ),
     "rugby": (
         "KXRUGBY", "KXRUGBYNRLMATCH", "KXRUGBYGPREMMATCH", "KXRUGBYFRA14MATCH",
-        "KXRUGBYESLMATCH", "KXSIXNATIONSMATCH",
+        "KXRUGBYESLMATCH", "KXSIXNATIONSMATCH", "KXRUGBYMLRMATCH",
     ),
+    "volleyball": ("KXVOLLEYBALLMATCH", "KXNCAAWVMATCH"),
 }
 
 HEAD_TO_HEAD_SERIES: Dict[str, str] = {

@@ -79,6 +79,35 @@ def client(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_entry_validator_runs_after_token_wait(client):
+    waiting, resume = asyncio.Event(), asyncio.Event()
+
+    async def token_wait(*args, **kwargs):
+        waiting.set()
+        await resume.wait()
+
+    client.rate_limiter.acquire_write = token_wait
+    client.order_submission_validator = AsyncMock(return_value=None)
+    task = asyncio.create_task(client.create_order(**_order()))
+    await waiting.wait()
+    client.order_submission_validator.return_value = "entry_expired"
+    resume.set()
+    response = await task
+    assert response == {"error": "entry_expired", "not_submitted": True}
+    client.client.create_order_v2.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_retry_revalidation_preserves_uncertain_first_attempt(client):
+    client.order_submission_validator = AsyncMock(side_effect=[None, "entry_expired"])
+    client.client.create_order_v2.side_effect = TimeoutError("response lost")
+    with pytest.raises(RuntimeError, match="entry_expired"):
+        await client.create_order(**_order())
+    assert client.client.create_order_v2.await_count == 1
+    assert client.order_submission_validator.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_close_releases_generated_sdk_session(client):
     await client.close()
 

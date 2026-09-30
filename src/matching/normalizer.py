@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 from src.utils.logger import get_logger
 from src.utils.vig_removal import VigRemover
 from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
+from src.pinnacle.sports import canonical_sport_id
 
 logger = get_logger(__name__)
 
@@ -490,7 +491,7 @@ class PinnacleNormalizer:
             # ========== PHASE 1: FAST VALIDATION (SYNCHRONOUS) ==========
             # Extract required fields
             event_id = pinnacle_message.get("id")
-            sport_id = pinnacle_message.get("sport_id")
+            sport_id = canonical_sport_id(pinnacle_message.get("sport_id"), pinnacle_message)
             home = pinnacle_message.get("home")
             away = pinnacle_message.get("away")
             starts = pinnacle_message.get("starts")

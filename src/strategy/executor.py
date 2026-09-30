@@ -90,6 +90,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         submission_guard=None,
         event_recorder=None,
         execution_quality: Optional[ExecutionQualityEngine] = None,
+        entry_validator=None,
     ):
         """
         Initialize trade executor.
@@ -113,6 +114,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self.simulate_fills = not submissions_enabled if simulate_fills is None else simulate_fills
         self.submission_guard = submission_guard
         self.event_recorder = event_recorder
+        self.entry_validator = entry_validator
+        self.entry_max_age_seconds = float(self._config_value("OPPORTUNITY_TTL_SECONDS", 5.0))
+        self.kalshi_client.order_submission_validator = self._validate_entry_submission
         self._replay_context: Optional[Tuple[str, int]] = None
         self._replay_order_counter = 0
         self.deterministic_orders: List[Dict[str, Any]] = []
@@ -958,6 +962,52 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                         # not execute. Retain identifiers and reservations.
                 break
     
+    async def _validate_entry_submission(self, order_request: Dict[str, Any], *, submitting: bool = True) -> Optional[str]:
+        """Require current intent and reserved capital, including after token waits."""
+        if order_request.get("action") != "buy":
+            return None
+        client_order_id = order_request.get("client_order_id")
+        metadata = self.trade_metadata.get(client_order_id)
+        if not metadata or metadata.get("discarded") or metadata.get("terminal_status"):
+            return "entry_intent_missing"
+        if getattr(self, "_entries_blocked", False) or getattr(self, "_operator_paused", False) or getattr(self, "_stopped", False):
+            return "entries_blocked"
+        try:
+            guard = getattr(self, "submission_guard", None)
+            if guard:
+                await guard()
+            validator = getattr(self, "entry_validator", None)
+            if validator:
+                reason = await validator(metadata)
+                if reason:
+                    return reason
+            reservations = await self.position_manager.get_pending_orders()
+        except Exception:
+            logger.exception("Entry submission validation failed for %s", client_order_id)
+            return "entry_validation_failed"
+        # Recheck after every await: cleanup or a fill may have changed intent.
+        metadata = self.trade_metadata.get(client_order_id)
+        pending = self.pending_client_order_ids.get(client_order_id)
+        if not metadata or metadata.get("discarded") or metadata.get("terminal_status") or not pending:
+            return "entry_intent_missing"
+        if getattr(self, "_entries_blocked", False) or getattr(self, "_operator_paused", False) or getattr(self, "_stopped", False):
+            return "entries_blocked"
+        if time.time() - pending[0] > getattr(self, "entry_max_age_seconds", 5.0):
+            return "entry_expired"
+        if metadata.get("order_id") or metadata.get("filled_size", 0):
+            return "entry_already_accepted"
+        size = order_request.get("size", order_request.get("count", metadata["quantity"]))
+        reservation = next((row for row in reservations if row.get("client_order_id") == client_order_id), None)
+        if not reservation or any(reservation.get(key) != metadata.get(key) for key in ("ticker", "side", "action", "price")) or reservation.get("size", 0) < size:
+            return "entry_reservation_missing"
+        if any(order_request.get(key) != metadata.get(key) for key in ("ticker", "side", "action")):
+            return "entry_intent_mismatch"
+        if size != metadata["quantity"] or order_request.get("price") != metadata["price"]:
+            return "entry_intent_mismatch"
+        if submitting:
+            metadata["submission_started"] = True
+        return None
+
     async def _process_order(self, order_request: Dict[str, Any]):
         """
         Process a single order from the queue.
@@ -975,6 +1025,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return
         if getattr(self, "read_only", False):
             await self._discard_unsent_order(order_request['client_order_id'])
+            return
+        reason = await self._validate_entry_submission(order_request, submitting=False)
+        if reason:
+            logger.info("Discarding unsent entry %s: %s", order_request["client_order_id"], reason)
+            await self._discard_unsent_order(order_request["client_order_id"])
             return
         ticker = order_request['ticker']
         side = order_request['side']
@@ -1570,4 +1625,3 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             self._stopped = True
             return {"safe_to_disconnect": True, "positions": [], "pending_order_ids": [], "busy": False}
         return await self.emergency_stop()
-    

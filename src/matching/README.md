@@ -67,7 +67,7 @@ The index also records each market's 24h volume in contracts (Kalshi's `volume_2
 
 The Kalshi SDK returns timestamps as `datetime` objects rather than ISO strings; `parse_timestamp` in `src/utils/timestamps.py` accepts both, and every reader of exchange data uses it.
 
-The stored mapping is dropped when the event's start time or roles change, when it is older than 24 hours, or when any of its markets leave the index.
+The stored mapping is dropped when the event's sport, start time or roles change, when it is older than 24 hours, when any of its markets leave the index, or when the index is rebuilt. A rebuild also prevents in-flight requests against the old index from publishing mappings; pending events are resolved against the new candidates.
 
 ## Rejection reasons
 
@@ -146,6 +146,10 @@ Three-way events add a `"TIE"` entry with `pinnacle_role` `"draw"`.
 ## Supported markets
 
 Only game-winner series are matched; see `HEAD_TO_HEAD_SERIES` in `sports.py`. Spread, total, prop, and futures series are indexed for metadata but never become fixtures, because a Pinnacle moneyline cannot price them. Pinnodds sports SportsMeld does not support (MMA, boxing, golf, esports) are filtered by the normalizer. To add a Kalshi series, add it to `SUPPORTED_SERIES` in `market_index.py` and to `HEAD_TO_HEAD_SERIES` in `sports.py`.
+
+All eight SportsMeld sports are enabled by default: soccer, tennis, basketball, ice hockey, American football, baseball, rugby, and volleyball. Volleyball uses Pinnodds ID 14 and Kalshi `KXVOLLEYBALLMATCH` / `KXNCAAWVMATCH`. SSE drops using combined ID 10 are accepted as volleyball only when their `sport` or `sport_name` explicitly says Volleyball; handball and unlabelled Other events remain filtered. IDs 14 and 15 cannot be used to subscribe to Pinnodds' separate raw WebSocket service; this bot consumes SSE.
+
+See [SPORTS_COVERAGE.md](../../SPORTS_COVERAGE.md) for the public Kalshi verification and feed references.
 
 ## Configuration
 

@@ -36,6 +36,31 @@ class FakeSSEContent:
         raise StopAsyncIteration
 
 
+@pytest.mark.parametrize("source", [9400, float("nan"), float("inf"), 10010])
+def test_old_or_invalid_source_alert_cannot_update_cache(ws_client, monkeypatch, source):
+    monkeypatch.setattr("src.pinnacle.sse.time.time", lambda: 10000)
+    event = {"id": 12345, "sport_id": 4, "home": "A", "away": "B",
+             "starts": "2026-05-12T02:00:00Z", "periods": {"num_0": {"money_line": {"home": 2, "away": 2}}}}
+    assert ws_client._adapt_to_pipeline_messages(event)
+    assert ws_client._adapt_to_pipeline_messages({**event, "alerted": source,
+                                                "periods": {"num_0": {"money_line": {"home": 1.5, "away": 3}}}}) == []
+    cached = ws_client.get_latest_pipeline_event(12345, max_age_seconds=5)
+    assert cached["moneyline"] == {"home": 100, "away": 100}
+    assert ws_client.get_stats()["stale_source_updates"] == 1
+
+
+def test_source_age_is_preserved_in_cached_event(ws_client, monkeypatch):
+    monkeypatch.setattr("src.pinnacle.sse.time.time", lambda: 10000)
+    event = {"id": 12345, "sport_id": 4, "home": "A", "away": "B",
+             "starts": "2026-05-12T02:00:00Z", "alerted": 9995,
+             "age_s": 10, "periods": {"num_0": {"money_line": {"home": 2, "away": 2}}}}
+    messages = ws_client._adapt_to_pipeline_messages(event)
+    assert messages[0]["source_updated_at"] == 9990
+    assert messages[0]["received_at"] == 10000
+    assert ws_client.get_latest_pipeline_event(12345, max_age_seconds=5) is None
+    assert ws_client.get_latest_pipeline_event(12345, max_age_seconds=15) is not None
+
+
 class FakeSSEResponse:
     def __init__(self, lines):
         self.content = FakeSSEContent(lines)
@@ -431,7 +456,8 @@ async def test_sse_drop_accumulates_moneyline_sides_before_dispatch(ws_client):
 
 
 @pytest.mark.asyncio
-async def test_documented_sse_drop_with_nvp_dispatches_single_two_way_alert(ws_client):
+async def test_documented_sse_drop_with_nvp_dispatches_single_two_way_alert(ws_client, monkeypatch):
+    monkeypatch.setattr("src.pinnacle.sse.time.time", lambda: 1777625196.0)
     calls = []
 
     async def callback(data):
@@ -439,6 +465,12 @@ async def test_documented_sse_drop_with_nvp_dispatches_single_two_way_alert(ws_c
 
     await ws_client.subscribe(["NBA"])
     ws_client.on_odds_update(callback)
+
+    ws_client._adapt_to_pipeline_messages({
+        "event_id": 1629729400, "sport_id": 3,
+        "home": "Sunshine Coast Phoenix", "away": "Cairns Dolphins", "starts": 1777624200,
+        "periods": {"num_0": {"money_line": {"home": 2.86, "away": 1.54}}},
+    })
 
     await ws_client._process_sse_data(
         '[{"home": "Sunshine Coast Phoenix", "away": "Cairns Dolphins", '
@@ -628,7 +660,8 @@ def test_get_latest_pipeline_event_rejects_incoherent_book():
     assert client.get_latest_pipeline_event("1001", max_age_seconds=30.0) is None
 
 
-def test_documented_event_object_is_adapted_to_pipeline_shape(ws_client):
+def test_documented_event_object_is_adapted_to_pipeline_shape(ws_client, monkeypatch):
+    monkeypatch.setattr("src.pinnacle.sse.time.time", lambda: 1777625196.0)
     message = ws_client._event_object_to_pipeline_message(
         {
             "event_id": 1629513753,
@@ -656,7 +689,10 @@ def test_documented_event_object_is_adapted_to_pipeline_shape(ws_client):
         "liveStatus": 0,
         "moneyline": {"home": 145, "away": 190, "draw": 230},
         "source": "pinnodds_sse_event",
+        "outcome_count": 3,
         "pinnodds_event_type": "prematch",
+        "source_updated_at": 1777625196.0,
+        "received_at": 1777625196.0,
     }
 
 

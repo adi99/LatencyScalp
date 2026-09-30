@@ -422,6 +422,27 @@ class TestNamesAndRequests:
 
 class TestCachingAndLifecycle:
     @pytest.mark.asyncio
+    async def test_changed_sport_cannot_reuse_a_successful_mapping(self):
+        matcher, client, _, _ = make_matcher()
+        assert (await resolve(matcher))[0] == MATCHED
+
+        changed = normalized(sport="basketball")
+        assert matcher.lookup(changed) == (PENDING, None)
+        await matcher.resolve_pending_once()
+        assert matcher.lookup(changed) == (NO_MATCH, None)
+        assert matcher.get_stats()["rejections"] == {"no_kalshi_fixture": 1}
+        assert len(client.event_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_changed_sport_cannot_reuse_a_cached_rejection(self):
+        matcher, _, _, _ = make_matcher()
+        assert (await resolve(matcher, normalized(sport="basketball")))[0] == NO_MATCH
+
+        assert matcher.lookup(normalized())[0] == PENDING
+        await matcher.resolve_pending_once()
+        assert matcher.lookup(normalized())[0] == MATCHED
+
+    @pytest.mark.asyncio
     async def test_resolved_events_are_served_from_memory(self):
         matcher, client, _, _ = make_matcher()
         await resolve(matcher)
@@ -509,6 +530,65 @@ class TestCachingAndLifecycle:
         assert matcher.lookup(event)[0] == PENDING
 
     @pytest.mark.asyncio
+    async def test_index_refresh_rejects_a_previously_matched_ambiguous_game(self):
+        matcher, _, index, _ = make_matcher()
+        assert (await resolve(matcher))[0] == MATCHED
+        rebuilt = build_index({"KXMLBGAME": mlb_game() + mlb_game(
+            event="KXMLBGAME-26SEP302215CHCSD",
+        )})
+        index.market_metadata = rebuilt.market_metadata
+        index.fixtures = rebuilt.fixtures
+
+        matcher.on_index_refreshed()
+
+        assert matcher.lookup(normalized())[0] == PENDING
+        await matcher.resolve_pending_once()
+        assert matcher.lookup(normalized())[0] == NO_MATCH
+        assert matcher.get_stats()["rejections"] == {"ambiguous_doubleheader": 1}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refresh_stage", ["event", "side"])
+    async def test_index_refresh_during_resolution_cannot_restore_old_mapping(self, refresh_stage):
+        matcher, client, _, _ = make_matcher()
+        method_name = "match_events" if refresh_stage == "event" else "match_names"
+        original = getattr(client, method_name)
+
+        async def refresh_during_call(*args):
+            response = await original(*args)
+            matcher.on_index_refreshed()
+            return response
+
+        setattr(client, method_name, refresh_during_call)
+        matcher.lookup(normalized())
+        await matcher.resolve_pending_once()
+
+        assert matcher.get_stats()["mapped_events"] == 0
+        assert matcher.is_pending(1)
+        setattr(client, method_name, original)
+        await matcher.resolve_pending_once()
+        assert matcher.lookup(normalized())[0] == MATCHED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refresh_stage", ["event", "side"])
+    async def test_obsolete_request_failure_cannot_reject_after_refresh(self, refresh_stage):
+        matcher, client, _, _ = make_matcher()
+        method_name = "match_events" if refresh_stage == "event" else "match_names"
+        original = getattr(client, method_name)
+
+        async def fail_after_refresh(*args):
+            matcher.on_index_refreshed()
+            raise SportsMeldRequestError("obsolete payload")
+
+        setattr(client, method_name, fail_after_refresh)
+        matcher.lookup(normalized())
+        await matcher.resolve_pending_once()
+        assert matcher.lookup(normalized())[0] == PENDING
+        assert matcher.get_stats()["rejections"] == {}
+        setattr(client, method_name, original)
+        await matcher.resolve_pending_once()
+        assert matcher.lookup(normalized())[0] == MATCHED
+
+    @pytest.mark.asyncio
     async def test_pruning_forgets_expired_state(self):
         matcher, _, _, clock = make_matcher(mapping_ttl_seconds=100, no_match_retry_seconds=100)
         await resolve(matcher)
@@ -574,10 +654,18 @@ class TestApiFailures:
 
         assert len(client.event_calls) == 1
 
-    def test_backoff_is_capped(self):
+    @pytest.mark.parametrize("failures", [10, 1024, 1000000])
+    @pytest.mark.parametrize("cap", [0.5, 5.0, 60.0])
+    def test_backoff_is_capped(self, failures, cap):
+        matcher, _, _, _ = make_matcher(max_failure_backoff_seconds=cap)
+        matcher._consecutive_failures = failures
+        assert matcher._failure_backoff() == cap
+
+    @pytest.mark.parametrize("failures, expected", [(0, 1.0), (1, 2.0), (2, 4.0), (3, 5.0)])
+    def test_backoff_grows_exponentially_until_cap(self, failures, expected):
         matcher, _, _, _ = make_matcher(max_failure_backoff_seconds=5)
-        matcher._consecutive_failures = 10
-        assert matcher._failure_backoff() == 5.0
+        matcher._consecutive_failures = failures
+        assert matcher._failure_backoff() == expected
 
 
 class TestBackgroundTask:

@@ -4,6 +4,7 @@ API reference: https://sportsmeld.arbitragex.pro/docs
 """
 
 import asyncio
+import math
 import time
 from typing import Any, Dict, List, Optional
 
@@ -15,7 +16,7 @@ logger = get_logger(__name__)
 
 DEFAULT_BASE_URL = "https://sportsmeld.arbitragex.pro"
 
-# Never wait longer than this on a single rate-limit or server-error retry.
+# Cap locally calculated backoff; explicit server retry delays take precedence.
 MAX_RETRY_DELAY_SECONDS = 30.0
 
 
@@ -206,5 +207,9 @@ class SportsMeldClient:
         try:
             delay = float(retry_after)
         except (TypeError, ValueError):
-            delay = float(2 ** attempt)
-        return min(MAX_RETRY_DELAY_SECONDS, max(0.0, delay))
+            delay = float("nan")
+        if math.isfinite(delay) and delay >= 0:
+            return delay
+        if attempt >= math.log2(MAX_RETRY_DELAY_SECONDS):
+            return MAX_RETRY_DELAY_SECONDS
+        return 2.0 ** attempt

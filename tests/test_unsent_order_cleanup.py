@@ -55,6 +55,58 @@ async def _decisions(executor):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["cleaned", "expired", "reservation", "edge", "validator_error"])
+async def test_invalid_queued_entry_never_reaches_client(invalid):
+    executor = await _executor()
+    executor.submissions_enabled = True
+    executor.kalshi_client.create_order = AsyncMock()
+    await _buy(executor)
+    request = executor.order_queue.get_nowait()
+    if invalid == "cleaned":
+        await executor._drop_order_state("new")
+    elif invalid == "expired":
+        executor.entry_max_age_seconds = -1
+    elif invalid == "reservation":
+        await executor.position_manager.release_pending_order("new")
+    elif invalid == "edge":
+        executor.entry_validator = AsyncMock(return_value="entry_edge_expired")
+    else:
+        executor.entry_validator = AsyncMock(side_effect=RuntimeError("validation unavailable"))
+    await executor._process_order(request)
+    executor.kalshi_client.create_order.assert_not_awaited()
+    _assert_released(executor)
+    assert "new" not in (await _durable(executor))[1]
+    await executor.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_during_validation_invalidates_submission():
+    executor = await _executor()
+    await _buy(executor)
+    request = executor.order_queue.get_nowait()
+
+    async def cleanup(metadata):
+        await executor._drop_order_state("new")
+
+    executor.entry_validator = cleanup
+    assert await executor._validate_entry_submission(request) == "entry_intent_missing"
+    _assert_released(executor)
+    await executor.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_fresh_reserved_intent_passes_but_changed_price_does_not():
+    executor = await _executor()
+    await _buy(executor)
+    request = executor.order_queue.get_nowait()
+    assert await executor._validate_entry_submission({**request, "price": 41}) == "entry_intent_mismatch"
+    assert await executor._validate_entry_submission(request) is None
+    assert executor.trade_metadata["new"]["submission_started"] is True
+    assert await executor._validate_entry_submission({"action": "sell"}) is None
+    await executor.ledger.close()
+
+
+@pytest.mark.asyncio
 async def test_full_queue_rejects_before_anything_is_persisted():
     executor = await _executor(max_queue_size=1)
     assert await _buy(executor, "first") == "first"

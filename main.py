@@ -124,7 +124,8 @@ class LatencyBot:
             api_key=Config.PINNODDS_API_KEY,
             max_concurrent_tasks=Config.PINNODDS_MAX_CONCURRENT_TASKS,
             max_concurrent_callbacks=Config.PINNODDS_MAX_CONCURRENT_CALLBACKS,
-            drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS
+            drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS,
+            source_max_age_seconds=Config.PINNODDS_STALENESS_SECONDS,
         )
         
         # Initialize market mapping pipeline (Kalshi index, normalizer, SportsMeld)
@@ -235,6 +236,7 @@ class LatencyBot:
                 else None
             ),
             event_recorder=self.event_recorder,
+            entry_validator=self._validate_queued_entry,
         )
         
         # Initialize exit monitor for latency arbitrage
@@ -1197,6 +1199,8 @@ class LatencyBot:
             "sport": str(sport_id) if sport_id is not None else league,
             "league": league,
             "start_time": odds_data.get("starts"),
+            "pinnacle_event_id": odds_data.get("id") or odds_data.get("event_id"),
+            "source_updated_at": odds_data.get("source_updated_at"),
         }
         if side == "yes" and outcome_count and outcome_count >= 2:
             context.update(
@@ -1301,6 +1305,37 @@ class LatencyBot:
         if side == "yes":
             return fair_prob
         return 1.0 - fair_prob
+
+    async def _validate_queued_entry(self, metadata: Dict[str, Any]) -> Optional[str]:
+        """Recheck the original limit against current signals before submission."""
+        context = metadata.get("execution_context") or {}
+        event_id = context.get("pinnacle_event_id")
+        if not event_id:
+            return "missing_pinnacle_event"
+        event = self.pinnodds_feed.get_latest_pipeline_event(
+            str(event_id), max_age_seconds=min(Config.OPPORTUNITY_TTL_SECONDS, Config.PINNODDS_STALENESS_SECONDS),
+        )
+        if not event:
+            return "stale_pinnacle_signal"
+        ticker, side = metadata["ticker"], metadata["side"]
+        fair_prob = await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(event, ticker)
+        if fair_prob is None:
+            return "mapping_invalidated"
+        latest_event = self.pinnodds_feed.get_latest_pipeline_event(
+            str(event_id), max_age_seconds=min(Config.OPPORTUNITY_TTL_SECONDS, Config.PINNODDS_STALENESS_SECONDS),
+        )
+        if latest_event != event:
+            return "pinnacle_signal_changed"
+        if side == "no":
+            fair_prob = 1.0 - fair_prob
+        price, size = metadata["price"], metadata["quantity"]
+        if not self._validate_entry_orderbook(ticker=ticker, side=side, price=price, size=size):
+            return "orderbook_validation_failed"
+        bid = self.orderbook_manager.get_best_bid(ticker, side)
+        _raw, _exit_price, edge = self._fee_adjusted_exit_edge(fair_prob, price, bid, side)
+        if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
+            return "entry_edge_expired"
+        return None
 
     async def _revalidate_selective_opportunity(self, opportunity) -> Optional[Dict[str, Any]]:
         """

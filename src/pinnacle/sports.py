@@ -18,9 +18,11 @@ Sport ID Mapping (from official docs):
 - 10: Other (Volleyball, Handball)
 - 11: Esports (Dota 2, CS2, etc.)
 - 12: Golf (PGA, DP World Tour, LIV)
+- 14: Volleyball (dedicated view; combined SSE drops may use 10)
+- 15: Handball (dedicated view)
 """
 
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 
 PINNODDS_SPORT_IDS: dict[str, int] = {
@@ -53,8 +55,10 @@ PINNODDS_SPORT_IDS: dict[str, int] = {
     "KXUFC": 8,
     "BOXING": 9,
     "KXBOXING": 9,
-    "VOLLEYBALL": 10,
-    "HANDBALL": 10,
+    "VOLLEYBALL": 14,
+    "KXVOLLEYBALLMATCH": 14,
+    "KXNCAAWVMATCH": 14,
+    "HANDBALL": 15,
     "ESPORTS": 11,
     "ESPORT": 11,
     "CS2": 11,
@@ -67,6 +71,15 @@ PINNODDS_SPORT_IDS: dict[str, int] = {
 
 def _normalize_token(value: Any) -> str:
     return "".join(ch for ch in str(value).strip().upper() if ch.isalnum())
+
+
+def canonical_sport_id(sport_id: Any, payload: Mapping[str, Any]) -> Any:
+    """Separate explicitly labelled volleyball from the mixed Other feed."""
+    if sport_id == 10:
+        labels = [_normalize_token(payload.get(field, "")) for field in ("sport", "sport_name")]
+        if "VOLLEYBALL" in labels and not any(label == "HANDBALL" for label in labels):
+            return 14
+    return sport_id
 
 
 def resolve_pinnodds_sports(sports: Iterable[Any]) -> list[int]:

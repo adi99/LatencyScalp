@@ -33,6 +33,7 @@ def test_yes_entry_context_identifies_event_league_and_outcome_group():
         "sport": "3",
         "league": "KXNBA",
         "start_time": "2026-09-28T23:00:00Z",
+        "pinnacle_event_id": "p1",
         "outcome_group": "event:KXNBA-26SEP28LALBOS",
         "outcome": "LAL",
         "outcome_count": 2,

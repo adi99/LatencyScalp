@@ -16,6 +16,7 @@ wrong-direction trade.
 """
 
 import asyncio
+import math
 import re
 import time
 from collections import defaultdict
@@ -57,6 +58,7 @@ class EventIdentity:
     """What makes two Pinnacle updates the same game with the same roles."""
 
     event_id: str
+    sport: str
     starts_utc: Optional[datetime]
     home_name: str
     away_name: str
@@ -136,6 +138,7 @@ class SportsMeldMatcher:
         self._task: Optional[asyncio.Task] = None
         self._wake: Optional[asyncio.Event] = None
         self._consecutive_failures = 0
+        self._index_generation = 0
 
         self.stats: Dict[str, Any] = {
             "lookups": 0,
@@ -212,6 +215,7 @@ class SportsMeldMatcher:
             starts = None
         return EventIdentity(
             event_id=str(normalized["event_id"]),
+            sport=str(normalized["sport"]),
             starts_utc=starts,
             home_name=str(normalized["home_name_original"]),
             away_name=str(normalized["away_name_original"]),
@@ -270,7 +274,13 @@ class SportsMeldMatcher:
                 self._wake.set()
 
     def _failure_backoff(self) -> float:
-        return min(self._max_failure_backoff, float(2 ** self._consecutive_failures))
+        # Apply the cap before exponentiation, even after a prolonged outage.
+        if (
+            self._max_failure_backoff <= 1.0
+            or self._consecutive_failures >= math.log2(self._max_failure_backoff)
+        ):
+            return self._max_failure_backoff
+        return 2.0 ** self._consecutive_failures
 
     async def resolve_pending_once(self) -> None:
         """Resolve every queued event once, grouped by sport and game date."""
@@ -282,9 +292,12 @@ class SportsMeldMatcher:
 
         failed = False
         for (sport, game_date_et), events in groups.items():
+            index_generation = self._index_generation
             try:
                 await self._resolve_group(sport, game_date_et, events)
             except SportsMeldRequestError as error:
+                if index_generation != self._index_generation:
+                    continue  # Retry against the refreshed index; this failure is obsolete.
                 # The same payload would be refused again, so do not keep it queued.
                 logger.error(
                     f"SportsMeld rejected the {sport} {game_date_et} request: {error}"
@@ -314,6 +327,7 @@ class SportsMeldMatcher:
         game_date_et: str,
         events: List[PendingEvent],
     ) -> None:
+        index_generation = self._index_generation
         sendable: List[PendingEvent] = []
         for event in events:
             if sanitize_name(event.identity.home_name) and sanitize_name(event.identity.away_name):
@@ -330,6 +344,8 @@ class SportsMeldMatcher:
             return
 
         matches = await self._match_events(sport, sendable, candidates)
+        if index_generation != self._index_generation:
+            return  # Leave events pending for resolution against the new index.
 
         for event in sendable:
             matched = matches.get(event.identity.event_id, set())
@@ -355,6 +371,8 @@ class SportsMeldMatcher:
                     f"SportsMeld rejected the side request for {fixture.event_ticker}: {error}"
                 )
                 sides = None
+            if index_generation != self._index_generation:
+                return  # Do not publish a mapping from an obsolete fixture set.
             if sides is None:
                 self._reject(event, "side_assignment")
                 continue
@@ -579,7 +597,9 @@ class SportsMeldMatcher:
                 del self._no_match[event_id]
 
     def on_index_refreshed(self) -> None:
-        """Retry unmatched events: a rebuilt index may list their games now."""
+        """Revalidate all mappings against the rebuilt fixture candidates."""
+        self._index_generation += 1
+        self._resolved.clear()
         self._no_match.clear()
 
     def get_stats(self) -> Dict[str, Any]:

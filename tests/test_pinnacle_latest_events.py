@@ -30,6 +30,7 @@ def drop(side="home", price=2.5, **overrides):
         "sect": "Moneyline",
         "outcome": side,
         "to_price": price,
+        "outcome_count": 2,
         **overrides,
     }
 
@@ -66,6 +67,52 @@ EXPECTED = {
     "nvp": {"home": 300, "away": -300},
     "complete": {"home": -200, "away": 200},
 }
+
+
+@pytest.mark.asyncio
+async def test_rugby_nvp_update_preserves_known_three_way_book(client):
+    await feed(client, "complete", sport_id=12, periods={"num_0": {
+        "money_line": {"home": 2.0, "away": 4.0, "draw": 4.0}}})
+    await client._process_sse_data(json.dumps(drop("home", 2.0, sport_id=12, nvp=2.0)))
+    event = latest(client)
+    assert event["moneyline"] == {"home": 100, "away": 300, "draw": 300}
+    assert event["outcome_count"] == 3
+    assert "pinnodds_nvp_side" not in event
+
+
+@pytest.mark.asyncio
+async def test_expired_draw_cannot_turn_three_way_book_into_two_way(client, clock):
+    await feed(client, "complete", sport_id=12, periods={"num_0": {
+        "money_line": {"home": 2.0, "away": 4.0, "draw": 4.0}}})
+    clock[0] += client._drop_book_max_age_seconds + 1
+    for side in ("home", "away"):
+        await client._process_sse_data(json.dumps(drop(side, 2.0, sport_id=12, nvp=2.0)))
+    assert latest(client) is None
+    book = client._event_books["1001"]
+    assert book["outcome_count"] == 3
+    assert "draw" not in book["moneyline"]
+    await client._process_sse_data(json.dumps(drop("draw", 4.0, sport_id=12)))
+    assert latest(client)["outcome_count"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sport_id", [3, 12])
+async def test_unconfirmed_single_side_nvp_does_not_infer_complement(client, sport_id):
+    payload = drop(sport_id=sport_id, nvp=4.0)
+    payload.pop("outcome_count")
+    await client._process_sse_data(json.dumps(payload))
+    assert latest(client) is None
+    assert "pinnodds_nvp_side" not in client._event_books["1001"]
+
+
+@pytest.mark.asyncio
+async def test_changed_identity_does_not_inherit_two_way_confirmation(client):
+    await feed(client, "complete")
+    payload = drop(nvp=4.0, home="Different home team")
+    payload.pop("outcome_count")
+    await client._process_sse_data(json.dumps(payload))
+    assert latest(client) is None
+    assert "outcome_count" not in client._event_books["1001"]
 
 
 @pytest.mark.asyncio

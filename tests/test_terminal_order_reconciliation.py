@@ -266,6 +266,10 @@ async def test_failed_fill_replay_resumes_and_then_finalizes_terminal_order():
 @pytest.mark.asyncio
 async def test_ioc_http_terminal_response_retains_delayed_fill_metadata():
     e, monitor, metadata = await _executor()
+    # This fixture normally represents an accepted order; this test starts
+    # immediately before its initial HTTP submission.
+    metadata.pop("order_id")
+    e.order_metadata_by_order_id.clear()
     e.submissions_enabled = True
     e.use_batch = False
     e.kalshi_client.create_order = AsyncMock(return_value={'order': {

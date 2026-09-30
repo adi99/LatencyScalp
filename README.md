@@ -89,6 +89,12 @@ SportsMeld is a remote, rate-limited service, so it is never called while an odd
 
 Only game-winner series are matched (Kalshi spread, total, prop, and futures markets cannot be priced from a moneyline). Pinnodds sports SportsMeld does not support (MMA, boxing, golf, esports) are filtered out.
 
+Queued entries are checked again by the executor and immediately before every HTTP submission attempt, after rate-limit waits. An entry must still have its original intent and capital reservation, fit within `OPPORTUNITY_TTL_SECONDS`, and pass current signal, mapping, order-book, and fee-adjusted edge checks at its original limit price. Rejected unsent entries release their reservations; an uncertain earlier HTTP attempt stays available for reconciliation. Exit orders bypass these entry checks.
+
+Pinnodds freshness uses upstream `alerted` timestamps and `age_s` when supplied, preserving the oldest source time for cached outcomes. Old or invalid source alerts are rejected before updating the cache. Receipt time is recorded separately and serves as the fallback only when the feed provides no source age or timestamp.
+
+Single-side NVP alerts infer the opponent's probability only when an explicit `outcome_count: 2` or a complete snapshot confirms a two-way market for the same event. Known three-way books retain their draw requirement through subsequent side updates and price expiry. An unconfirmed NVP alert waits for sufficient book information. Matching requests invalidated by an index refresh cannot cache a rejection from the obsolete request.
+
 See `src/matching/README.md` for the matching model and maintenance guidance.
 
 ### Entry path
@@ -170,7 +176,7 @@ Important settings:
 | --- | ---: | --- |
 | `OPERATING_MODE` | `shadow` | `live`, `demo`, `shadow`, or `replay` |
 | `INSTANCE_ROLE` | `writer` | `writer` owns the lease; `standby` is exchange-monitoring-only |
-| `SPORTS_TO_MONITOR` | `NFL,NBA,MLB,NHL` | Comma-separated sports requested from Pinnodds |
+| `SPORTS_TO_MONITOR` | `soccer,tennis,basketball,ice_hockey,american_football,baseball,rugby,volleyball` | All eight SportsMeld sports; comma-separated sports requested from Pinnodds |
 | `SPORTSMELD_API_KEY` | unset | SportsMeld token; required except in replay mode |
 | `SPORTSMELD_REQUESTS_PER_SECOND` | `3` | Set to your plan's limit (Bettor 3, Scout 15) |
 | `SPORTSMELD_MAX_EVENTS_PER_SOURCE` | `50` | Set to your plan's limit (Bettor 50, Scout 500); larger slates are split across requests |

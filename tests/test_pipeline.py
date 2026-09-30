@@ -11,7 +11,7 @@ import src.matching.pipeline as pipeline_module
 from src.matching import MarketMappingPipeline, PipelineConfig
 from src.matching.sports import HEAD_TO_HEAD_SERIES, PINNODDS_SPORTSMELD_SPORTS, sport_for_series
 from src.matching.market_index import SUPPORTED_SERIES
-from tests.sportsmeld_fakes import FakeSportsMeld, epl_game, mlb_game, pinnodds_message
+from tests.sportsmeld_fakes import FakeSportsMeld, epl_game, market, mlb_game, pinnodds_message
 
 CHC_SD = "KXMLBGAME-26SEP302200CHCSD"
 
@@ -278,7 +278,7 @@ def test_a_client_is_built_from_config_when_none_is_given():
 class TestSportVocabulary:
     def test_pinnodds_sports_use_sportsmeld_names(self):
         assert PINNODDS_SPORTSMELD_SPORTS[3] == "basketball"
-        assert set(PINNODDS_SPORTSMELD_SPORTS.values()) <= {
+        assert set(PINNODDS_SPORTSMELD_SPORTS.values()) == {
             "soccer", "basketball", "tennis", "american_football", "volleyball",
             "ice_hockey", "baseball", "rugby",
         }
@@ -292,3 +292,35 @@ class TestSportVocabulary:
     def test_the_index_fetches_exactly_the_head_to_head_series(self):
         assert set(SUPPORTED_SERIES) == set(HEAD_TO_HEAD_SERIES)
         assert not any(series.endswith(("SPREAD", "TOTAL", "PLAYER", "CHAMP")) for series in SUPPORTED_SERIES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sport_id,series", [
+    (1, "KXEPLGAME"), (2, "KXATPMATCH"), (3, "KXNBAGAME"),
+    (4, "KXNHLGAME"), (5, "KXNFLGAME"), (6, "KXMLBGAME"),
+    (7, "KXRUGBYNRLMATCH"), (14, "KXNCAAWVMATCH"),
+])
+async def test_all_sportsmeld_sports_map_to_game_winner_contracts(monkeypatch, sport_id, series):
+    monkeypatch.setattr(market_index_module, "SUPPORTED_SERIES", [series])
+    event = f"{series}-26SEP302200AB"
+    rows = [market(f"{event}-A", event, "Team A"), market(f"{event}-B", event, "Team B")]
+    pipeline = MarketMappingPipeline(FakeKalshi({series: rows}), PipelineConfig(),
+                                     sportsmeld_client=FakeSportsMeld())
+    await pipeline.initialize()
+    message = pinnodds_message(sport_id=sport_id, home="Team A", away="Team B")
+    assert await pipeline.process(message) is None
+    await pipeline.matcher.resolve_pending_once()
+    assignment = await pipeline.process(message)
+    assert assignment["team_assignments"]["A"]["ticker"] == f"{event}-A"
+    assert assignment["team_assignments"]["B"]["ticker"] == f"{event}-B"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label,expected", [("Volleyball", "volleyball"), ("Handball", None), (None, None)])
+async def test_mixed_other_sport_requires_explicit_volleyball_label(label, expected):
+    from src.matching.normalizer import PinnacleNormalizer
+    message = pinnodds_message(sport_id=10)
+    if label:
+        message["sport"] = label
+    result = await PinnacleNormalizer().normalize(message)
+    assert (result["sport"] if result else None) == expected

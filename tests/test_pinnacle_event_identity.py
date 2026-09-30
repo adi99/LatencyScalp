@@ -38,6 +38,7 @@ def drop(side="home", **overrides):
         "starts": "2026-09-03T17:00:00Z",
         "period": 0,
         "sect": "Moneyline", "outcome": side, "to_price": 2.5,
+        "outcome_count": 2,
         **overrides,
     }
 

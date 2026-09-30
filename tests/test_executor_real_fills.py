@@ -70,6 +70,10 @@ class _PositionManager:
     async def release_pending_order(self, client_order_id, filled_size=None):
         self.released.append((client_order_id, filled_size))
 
+    async def get_pending_orders(self):
+        return [{"client_order_id": "entry-1", "ticker": "TEST-MARKET", "side": "yes",
+                 "action": "buy", "size": 5, "price": 50}]
+
 
 def _executor_with_order_metadata():
     executor = object.__new__(TradeExecutor)

@@ -14,6 +14,8 @@ from src.matching.sportsmeld_client import (
     SportsMeldError,
     SportsMeldRequestError,
 )
+from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
+from src.matching.sportsmeld_matcher import SportsMeldMatcher
 
 
 _real_sleep = asyncio.sleep
@@ -113,6 +115,55 @@ async def test_match_names_posts_the_documented_request():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sport", list(PINNODDS_SPORTSMELD_SPORTS.values()))
+async def test_documented_name_response_uses_boolean_verdict_not_confidence(sport):
+    body = {
+        "reference": "Team A", "any_match": True, "processing_time_ms": 12.4,
+        "details": [{"name": "A", "match": True, "confidence": 0.1,
+                     "ambiguous": False, "ambiguous_candidates": None,
+                     "method": "alias_matcher", "reason_code": "abbreviation",
+                     "normalized_name": "a", "qualifiers": None, "cached": False,
+                     "siamese_similarity": None, "confusable_probability": None,
+                     "alias_probability": None, "decision": "match"}],
+    }
+    script = Script((200, body))
+    server = await serve(script)
+    client = make_client(server)
+    try:
+        response = await client.match_names("Team A", ["A", "B"], sport)
+    finally:
+        await client.close()
+        await server.close()
+    assert script.requests[0]["json"]["sport"] == sport
+    assert SportsMeldMatcher._single_match(response, ["A", "B"]) == 0
+    response["details"][0]["ambiguous"] = True
+    assert SportsMeldMatcher._single_match(response, ["A", "B"]) is None
+
+
+@pytest.mark.asyncio
+async def test_documented_event_clusters_join_by_source_and_echoed_ids():
+    sources = [
+        {"name": "pinnacle", "events": [{"id": "p1", "left": "Team A", "right": "Team B", "timestamp": 1720008000}]},
+        {"name": "kalshi", "events": [{"id": "k1", "left": "B", "right": "A", "timestamp": 1720008000}]},
+    ]
+    body = {"sport": "soccer", "matched": [{"cluster_id": 0, "events": [
+        {"source": "kalshi", "id": "k1", "left": "B", "right": "A"},
+        {"source": "pinnacle", "id": "p1", "left": "Team A", "right": "Team B"},
+    ]}], "partial": [], "unmatched": {"pinnacle": []},
+        "stats": {"total_events": 2, "total_sources": 2, "full_matches": 1}}
+    script = Script((200, body))
+    server = await serve(script)
+    client = make_client(server)
+    try:
+        response = await client.match_events("soccer", sources)
+    finally:
+        await client.close()
+        await server.close()
+    assert script.requests[0]["json"] == {"sport": "soccer", "sources": sources}
+    assert list(SportsMeldMatcher._clusters(response)) == [("p1", "k1")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status,error", [(401, SportsMeldAuthError), (403, SportsMeldAuthError),
                                           (400, SportsMeldRequestError), (422, SportsMeldRequestError)])
 async def test_client_errors_are_not_retried(status, error, fast_sleep):
@@ -153,7 +204,7 @@ async def test_rate_limit_is_retried_after_the_delay_the_api_asks_for(fast_sleep
 
 
 @pytest.mark.asyncio
-async def test_retry_after_header_is_honoured_and_capped(fast_sleep):
+async def test_retry_after_header_is_honoured_without_shortening_server_delay(fast_sleep):
     script = Script(
         (429, "busy", {"Retry-After": "999"}),
         (200, {"matched": []}),
@@ -166,7 +217,27 @@ async def test_retry_after_header_is_honoured_and_capped(fast_sleep):
         await client.close()
         await server.close()
 
-    assert fast_sleep == [30.0]
+    assert fast_sleep == [999.0]
+
+
+@pytest.mark.parametrize("retry_after", [None, "invalid", "nan", "inf", -1])
+def test_invalid_retry_delay_uses_bounded_local_backoff(retry_after):
+    assert SportsMeldClient._retry_delay(0, retry_after) == 1.0
+    assert SportsMeldClient._retry_delay(1, retry_after) == 2.0
+    assert SportsMeldClient._retry_delay(1024, retry_after) == 30.0
+
+
+@pytest.mark.asyncio
+async def test_retry_after_body_is_honoured_without_shortening_server_delay(fast_sleep):
+    script = Script((429, {"retry_after": 60.0}), (200, {"matched": []}))
+    server = await serve(script)
+    client = make_client(server)
+    try:
+        await client.match_events("soccer", SOURCES)
+    finally:
+        await client.close()
+        await server.close()
+    assert fast_sleep == [60.0]
 
 
 @pytest.mark.asyncio

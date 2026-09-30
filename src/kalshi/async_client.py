@@ -866,6 +866,18 @@ class KalshiAsyncClient:
             )
             if blocked is not None:
                 return blocked
+            validator = getattr(self, "order_submission_validator", None)
+            if validator is not None and action == "buy":
+                reason = await validator({
+                    "client_order_id": client_order_id, "ticker": ticker,
+                    "side": side, "action": action, "count": count,
+                    "price": price_cents if side == "yes" else 100 - price_cents,
+                })
+                if reason:
+                    return {"error": reason, "not_submitted": not submission_attempted}
+            blocked = self._blocked_order_result(action, submission_attempted=submission_attempted)
+            if blocked is not None:
+                return blocked
             submission_attempted = True
             return await self.client.create_order_v2(**order_request.to_dict())
         

@@ -12,6 +12,41 @@ from src.matching.market_index import StaleCloseTimeError
 from src.utils.circuit_breaker import CircuitBreakerOpenError
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "missing", "stale", "mapping", "book", "edge", "changed"])
+async def test_queued_entry_revalidates_current_signal_and_original_limit(failure):
+    bot = _bot()
+    bot._validate_entry_orderbook = Mock(return_value=True)
+    bot.orderbook_manager.get_best_bid = Mock(return_value=40)
+    bot._fee_adjusted_exit_edge = Mock(return_value=(.2, 40, .2))
+    metadata = {"ticker": "HOME", "side": "no", "price": 45, "quantity": 2,
+                "execution_context": {"pinnacle_event_id": "event"}}
+    expected = None
+    if failure == "missing":
+        metadata["execution_context"] = {}
+        expected = "missing_pinnacle_event"
+    elif failure == "stale":
+        bot.pinnodds_feed.get_latest_pipeline_event.return_value = None
+        expected = "stale_pinnacle_signal"
+    elif failure == "mapping":
+        bot.mapping_pipeline.get_fresh_fair_prob_for_ticker.return_value = None
+        expected = "mapping_invalidated"
+    elif failure == "book":
+        bot._validate_entry_orderbook.return_value = False
+        expected = "orderbook_validation_failed"
+    elif failure == "edge":
+        bot._fee_adjusted_exit_edge.return_value = (0, 40, -0.1)
+        expected = "entry_edge_expired"
+    elif failure == "changed":
+        bot.pinnodds_feed.get_latest_pipeline_event.side_effect = [{"id": "event"}, None]
+        expected = "pinnacle_signal_changed"
+    assert await bot._validate_queued_entry(metadata) == expected
+    if failure is None:
+        fair, price, bid, side = bot._fee_adjusted_exit_edge.call_args.args
+        assert fair == pytest.approx(.3)
+        assert (price, bid, side) == (45, 40, "no")
+
+
 def _bot():
     bot = object.__new__(LatencyBot)
     bot.strategy_run_id = "run"

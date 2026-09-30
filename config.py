@@ -8,6 +8,7 @@ from typing import List, Optional
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 from src.utils.secrets import SecretResolutionError, SecretResolver
+from src.matching.sports import DEFAULT_SPORTS_TO_MONITOR
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -165,7 +166,7 @@ class Config:
     MAX_POSITION_SIZE = int(os.getenv("MAX_POSITION_SIZE", "100"))
     MAX_TOTAL_EXPOSURE = int(os.getenv("MAX_TOTAL_EXPOSURE", "1000"))
     # User-friendly aliases are resolved to Pinnodds dropping-odds sport_id values.
-    SPORTS_TO_MONITOR = os.getenv("SPORTS_TO_MONITOR", "NFL,NBA,MLB,NHL").split(",")
+    SPORTS_TO_MONITOR = os.getenv("SPORTS_TO_MONITOR", DEFAULT_SPORTS_TO_MONITOR).split(",")
     
     # Vig Removal (CRITICAL: Pinnacle odds include vig)
     DEVIG_METHOD = os.getenv("DEVIG_METHOD", "multiplicative")  # multiplicative, power, additive

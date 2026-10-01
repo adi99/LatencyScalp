@@ -319,3 +319,160 @@ async def test_listen_exit_notifies_disconnect_listeners():
         await websocket.listen()
 
     assert notified == [True]
+
+
+def _on(sid, message):
+    return {**message, "sid": sid}
+
+
+def test_interleaved_markets_on_one_subscription_are_not_gaps():
+    """Kalshi's seq is shared by every market on a subscription (sid)."""
+    manager = KalshiOrderbookManager()
+    resyncs = []
+    manager.set_resync_callback(resyncs.append)
+
+    manager.update_orderbook(_on(7, _snapshot(seq=1, ticker="A")))
+    manager.update_orderbook(_on(7, _snapshot(seq=2, ticker="B")))
+    manager.update_orderbook(_on(7, _delta(seq=3, ticker="A", delta="1.00")))
+    manager.update_orderbook(_on(7, _delta(seq=4, ticker="B", delta="2.00")))
+    manager.update_orderbook(_on(7, _delta(seq=5, ticker="A", delta="3.00")))
+
+    assert resyncs == []
+    assert manager.sequence_gap_count == 0
+    assert manager.get_depth("A", "yes", 50) == 14
+    assert manager.get_depth("B", "yes", 50) == 12
+    assert manager.get_stats("A")["last_seq"] == 5
+    assert manager.sid_for("B") == 7
+
+
+def test_deltas_for_unready_books_still_advance_the_subscription_sequence():
+    manager = KalshiOrderbookManager()
+    resyncs = []
+    manager.set_resync_callback(resyncs.append)
+
+    manager.update_orderbook(_on(7, _snapshot(seq=1, ticker="A")))
+    manager.update_orderbook(_on(7, _delta(seq=2, ticker="NOT-YET")))
+    manager.update_orderbook(_on(7, _delta(seq=3, ticker="A")))
+
+    assert resyncs == []
+    assert manager.is_ready("A")
+
+
+def test_gap_on_subscription_resyncs_every_ready_book_on_it_only():
+    manager = KalshiOrderbookManager()
+    resyncs = []
+    manager.set_resync_callback(resyncs.append)
+
+    manager.update_orderbook(_on(7, _snapshot(seq=1, ticker="A")))
+    manager.update_orderbook(_on(7, _snapshot(seq=2, ticker="B")))
+    manager.update_orderbook(_on(8, _snapshot(seq=1, ticker="OTHER-SUB")))
+    manager.update_orderbook(_on(7, _delta(seq=4, ticker="A", delta="9.00")))
+
+    assert sorted(resyncs) == ["A", "B"]
+    assert manager.sequence_gap_count == 1
+    assert not manager.is_ready("A") and not manager.is_ready("B")
+    assert manager.is_ready("OTHER-SUB")
+
+    # The stream continues from the gap; resent snapshots restore the books.
+    manager.update_orderbook(_on(7, _snapshot(seq=5, ticker="A")))
+    manager.update_orderbook(_on(7, _snapshot(seq=6, ticker="B")))
+    manager.update_orderbook(_on(7, _delta(seq=7, ticker="B")))
+    assert manager.is_ready("A") and manager.is_ready("B")
+    assert manager.sequence_gap_count == 1
+
+
+def test_snapshot_after_gap_is_kept_but_other_books_resync():
+    manager = KalshiOrderbookManager()
+    resyncs = []
+    manager.set_resync_callback(resyncs.append)
+
+    manager.update_orderbook(_on(7, _snapshot(seq=1, ticker="A")))
+    manager.update_orderbook(_on(7, _snapshot(seq=3, ticker="B")))
+
+    assert resyncs == ["A"]
+    assert manager.is_ready("B")
+    assert not manager.is_ready("A")
+
+
+def test_reconnect_forgets_subscription_sequences():
+    manager = KalshiOrderbookManager()
+    resyncs = []
+    manager.set_resync_callback(resyncs.append)
+
+    manager.update_orderbook(_on(7, _snapshot(seq=50, ticker="A")))
+    manager.mark_stream_down()
+    manager.update_orderbook(_on(7, _snapshot(seq=1, ticker="A")))
+    manager.update_orderbook(_on(7, _delta(seq=2, ticker="A")))
+
+    assert resyncs == []
+    assert manager.is_ready("A")
+
+
+@pytest.mark.asyncio
+async def test_resync_requests_are_batched_per_subscription():
+    from src.kalshi.async_client import KalshiAsyncClient
+
+    sent = []
+
+    class _Stream:
+        async def request_orderbook_snapshot(self, tickers, sid=None):
+            sent.append((sid, tickers))
+
+    client = object.__new__(KalshiAsyncClient)
+    client.stream_ws = _Stream()
+    client.orderbook_manager = KalshiOrderbookManager()
+    client.orderbook_manager.set_resync_callback(client._request_orderbook_resync)
+    for seq, ticker in enumerate(["A", "B", "C"], start=1):
+        client.orderbook_manager.update_orderbook(_on(7, _snapshot(seq=seq, ticker=ticker)))
+    client.orderbook_manager.update_orderbook(_on(9, _snapshot(seq=1, ticker="Z")))
+
+    client.orderbook_manager.update_orderbook(_on(7, _delta(seq=10, ticker="A")))
+    client.orderbook_manager.update_orderbook(_on(9, _delta(seq=5, ticker="Z")))
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert sorted(sent) == [(7, ["A", "B", "C"]), (9, ["Z"])]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_resync_targets_the_markets_subscription():
+    websocket = object.__new__(KalshiWebSocket)
+    websocket.websocket = _FakeWebSocket()
+    websocket.channel_sids = {"orderbook_delta": 42}
+    websocket.request_id = 0
+
+    await websocket.request_orderbook_snapshot(["A", "B"], sid=7)
+
+    assert websocket.websocket.sent[0]["params"]["sids"] == [7]
+
+
+def test_subscription_acknowledgements_advance_the_sequence():
+    """update_subscription replies take a seq on the orderbook sid."""
+    manager = KalshiOrderbookManager()
+    resyncs = []
+    manager.set_resync_callback(resyncs.append)
+
+    manager.update_orderbook(_on(2, _snapshot(seq=109, ticker="A")))
+    manager.note_sequence_ack({"type": "ok", "sid": 2, "seq": 110, "msg": {}})
+    manager.update_orderbook(_on(2, _delta(seq=111, ticker="A")))
+
+    assert resyncs == []
+    assert manager.is_ready("A")
+
+    # A missing acknowledgement is still a gap.
+    manager.note_sequence_ack({"type": "ok", "sid": 2, "seq": 113, "msg": {}})
+    assert resyncs == ["A"]
+    manager.note_sequence_ack({"type": "ok", "sid": "bad", "seq": 1})
+
+
+@pytest.mark.asyncio
+async def test_websocket_forwards_sequenced_acknowledgements_only():
+    websocket = object.__new__(KalshiWebSocket)
+    websocket.channel_sids = {}
+    acks = []
+    websocket.sequence_ack_callbacks = [acks.append, lambda data: 1 / 0]
+
+    await websocket._handle_message({"id": 5, "type": "ok", "sid": 2, "seq": 110, "msg": {}})
+    await websocket._handle_message({"id": 6, "type": "ok", "msg": {}})
+
+    assert [ack["seq"] for ack in acks] == [110]

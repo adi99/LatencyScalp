@@ -2266,14 +2266,19 @@ class LatencyBot:
             await control_plane.stop()
             self._control_plane_started = False
 
-        if getattr(self, 'latency_tracker', None):
-            await self.latency_tracker.stop()
-        event_recorder = getattr(self, "event_recorder", None)
-        if event_recorder:
-            await event_recorder.drain()
-        writer_lease = getattr(self, "writer_lease", None)
-        if writer_lease:
-            await writer_lease.stop()
+        try:
+            if getattr(self, 'latency_tracker', None):
+                await self.latency_tracker.stop()
+            event_recorder = getattr(self, "event_recorder", None)
+            if event_recorder:
+                # Bounded: a capture backlog must not keep the lease held.
+                await event_recorder.drain()
+        finally:
+            # The process has disconnected; holding the lease would only
+            # block a replacement writer.
+            writer_lease = getattr(self, "writer_lease", None)
+            if writer_lease:
+                await writer_lease.stop()
         
         # Print final statistics
         stats = await self.position_manager.get_statistics()

@@ -43,30 +43,6 @@ async def test_exchange_control_rest_methods_use_rate_limited_paths():
     assert client._execute_with_rate_limit.await_args_list[1].kwargs["path"] == "/exchange/schedule"
 
 
-@pytest.mark.asyncio
-async def test_announcements_endpoint_decodes_json_and_rejects_http_errors():
-    client = object.__new__(KalshiAsyncClient)
-    response = SimpleNamespace(
-        status=200,
-        read=AsyncMock(return_value=b'{"announcements":[{"status":"active"}]}'),
-    )
-    client.client = SimpleNamespace(call_api=AsyncMock(return_value=response))
-
-    async def execute(operation, **_kwargs):
-        return await operation()
-
-    client._execute_with_rate_limit = AsyncMock(side_effect=execute)
-    result = await client.get_exchange_announcements()
-    assert result["announcements"][0]["status"] == "active"
-    client.client.call_api.assert_awaited_with(
-        "GET", "/exchange/announcements", header_params={"Accept": "application/json"}
-    )
-
-    response.status = 503
-    with pytest.raises(RuntimeError, match="HTTP 503"):
-        await client.get_exchange_announcements()
-
-
 def test_market_lifecycle_callbacks_are_separate_from_tickers():
     client = object.__new__(KalshiAsyncClient)
     callback = Mock()

@@ -78,6 +78,8 @@ async def test_capture_replay_uses_sequence_and_simulated_clock(database_path):
         "kalshi_fill_update", source="kalshi", payload={"id": "fill"},
         wall_time=datetime(2026, 1, 1, tzinfo=timezone.utc), monotonic_ns=30,
     )
+    # Capture is asynchronous; drain flushes the queue to the ledger.
+    assert await recorder.drain() is True
     events = await ledger.list_captured_events("session-1")
     observed = []
     clock = SimulatedClock()

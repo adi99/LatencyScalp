@@ -35,7 +35,7 @@ def test_required_happy_path_and_invalid_transition():
     assert snapshot["recent_transitions"][-1]["reason"] == "entry_trading_enabled"
 
 
-def test_status_maintenance_announcement_pause_and_reconcile_recovery():
+def test_status_and_maintenance_pause_and_reconcile_recovery():
     machine = ExchangeLifecycle()
     _active(machine)
     assert machine.record_exchange_status(
@@ -53,12 +53,7 @@ def test_status_maintenance_announcement_pause_and_reconcile_recovery():
         "end_datetime": (now + timedelta(minutes=1)).isoformat(),
     }]}}, now)
     assert machine.state == ExchangeLifecycleState.PAUSED
-    machine.record_announcements({"announcements": [{
-        "type": "maintenance", "message": "Trading pause", "status": "active"
-    }]})
     machine.record_schedule({"maintenance_windows": []}, now)
-    assert machine.state == ExchangeLifecycleState.PAUSED
-    machine.record_announcements({"announcements": []})
     assert machine.state == ExchangeLifecycleState.RECONCILING
 
 
@@ -75,27 +70,45 @@ def test_reconciliation_finishing_during_exchange_pause_stays_paused():
     ("closed", "market_closed"),
     ("determined", "market_determined"),
     ("settled", "market_settled"),
+    ("finalized", "market_finalized"),
 ])
-def test_market_close_determination_and_settlement_enter_exit_only(event, reason):
+def test_market_close_and_settlement_block_only_that_market(event, reason):
+    """The lifecycle feed covers every Kalshi market; one closing is routine."""
     machine = ExchangeLifecycle()
     _active(machine)
     assert machine.record_market_event({
         "type": "market_lifecycle_v2",
         "msg": {"market_ticker": "KXTEST", "event_type": event},
-    })
-    assert machine.state == ExchangeLifecycleState.EXIT_ONLY
-    assert machine.reason == reason
+    }) == "KXTEST"
+    assert machine.state == ExchangeLifecycleState.TRADING
+    assert machine.blocked_markets == {"KXTEST": reason}
+    # Repeats change nothing, and reactivation never lifts a settlement.
+    assert machine.record_market_event({"msg": {"market_ticker": "KXTEST", "event_type": event}}) is None
+    assert machine.record_market_event({"msg": {"market_ticker": "KXTEST", "event_type": "activated"}}) is None
+    assert machine.blocked_markets == {"KXTEST": reason}
+    assert machine.snapshot()["blocked_markets"] == {"KXTEST": reason}
 
 
-def test_early_close_feed_auth_and_divergence_are_hard_stops():
+def test_early_close_blocks_the_market_and_future_close_dates_do_not():
     now = datetime.now(timezone.utc)
     machine = ExchangeLifecycle()
     _active(machine)
-    machine.record_market_event({"msg": {
+    assert machine.record_market_event({"msg": {
+        "market_ticker": "LATER", "event_type": "close_date_updated",
+        "close_time": (now + timedelta(hours=1)).isoformat(),
+    }}, now) is None
+    assert machine.record_market_event({"msg": {
         "market_ticker": "KXTEST", "event_type": "close_date_updated",
-        "close_time": (now - timedelta(seconds=1)).isoformat(),
-    }}, now)
-    assert machine.reason == "market_early_close"
+        "close_time": (now - timedelta(seconds=1)).replace(tzinfo=None).isoformat(),
+    }}, now.replace(tzinfo=None)) == "KXTEST"
+    assert machine.blocked_markets == {"KXTEST": "market_early_close"}
+    assert machine.state == ExchangeLifecycleState.TRADING
+    assert machine.record_market_event({"msg": {"event_type": "settled"}}) is None
+
+
+def test_feed_auth_and_divergence_are_hard_stops():
+    machine = ExchangeLifecycle()
+    _active(machine)
     assert machine.record_feed_state(True) is False
     assert machine.record_authentication_failure(1, 2) is False
 
@@ -114,10 +127,12 @@ def test_early_close_feed_auth_and_divergence_are_hard_stops():
 def test_deactivation_activation_and_shutdown_are_recorded():
     machine = ExchangeLifecycle()
     _active(machine)
-    machine.record_market_event({"msg": {"ticker": "T", "type": "deactivated"}})
-    assert machine.state == ExchangeLifecycleState.PAUSED
-    machine.record_market_event({"msg": {"ticker": "T", "type": "activated"}})
-    assert machine.state == ExchangeLifecycleState.RECONCILING
+    assert machine.record_market_event({"msg": {"ticker": "T", "type": "deactivated"}}) == "T"
+    assert machine.state == ExchangeLifecycleState.TRADING
+    assert machine.blocked_markets == {"T": "market_deactivated"}
+    assert machine.record_market_event({"msg": {"ticker": "T", "type": "activated"}}) == "T"
+    assert machine.blocked_markets == {}
+    assert machine.state == ExchangeLifecycleState.TRADING
     assert machine.market_states["T"]["type"] == "activated"
     assert machine.shutdown()
     assert machine.shutdown() is False
@@ -133,7 +148,6 @@ def _supervisor(*, connected=True, trading_enabled=True):
             "exchange_active": True, "trading_active": True
         }),
         get_exchange_schedule=AsyncMock(return_value={"maintenance_windows": []}),
-        get_exchange_announcements=AsyncMock(return_value={"announcements": []}),
     )
     executor = SimpleNamespace(
         pause_entries=AsyncMock(), resume_entries=Mock(), block_new_entries=Mock(),
@@ -186,9 +200,32 @@ async def test_supervisor_callbacks_and_feed_loss_fail_closed():
     _active(third.machine)
     third.on_reconciliation_divergence({"status": "unsafe_divergence"})
     third_executor.block_new_entries.assert_called_with("reconciliation_divergence")
-    third.on_market_update({"type": "market_lifecycle_v2", "msg": {
-        "ticker": "T", "event_type": "settled"
+
+
+def test_supervisor_routes_market_events_to_per_market_blocks():
+    supervisor, _, executor = _supervisor()
+    executor.block_market = Mock()
+    executor.unblock_market = Mock()
+    _active(supervisor.machine)
+    supervisor.machine.enable_trading()
+
+    supervisor.on_market_update({"type": "market_lifecycle_v2", "msg": {
+        "ticker": "OTHER-GAME", "event_type": "settled"
     }})
+    executor.block_market.assert_called_once_with("OTHER-GAME", "market_settled")
+    executor.block_new_entries.assert_not_called()
+    assert supervisor.machine.state == ExchangeLifecycleState.TRADING
+
+    supervisor.on_market_update({"msg": {"ticker": "T", "event_type": "deactivated"}})
+    supervisor.on_market_update({"msg": {"ticker": "T", "event_type": "activated"}})
+    executor.unblock_market.assert_called_once_with("T")
+
+    # An executor without per-market support is left untouched.
+    del executor.block_market
+    supervisor.on_market_update({"msg": {"ticker": "NEW", "event_type": "closed"}})
+    del executor.unblock_market
+    supervisor.on_market_update({"msg": {"ticker": "T2", "event_type": "inactive"}})
+    supervisor.on_market_update({"msg": {"ticker": "T2", "event_type": "active"}})
 
 
 @pytest.mark.asyncio

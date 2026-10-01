@@ -76,16 +76,18 @@ class ExchangeLifecycle:
         ExchangeLifecycleState.SHUTTING_DOWN: set(),
     }
 
-    _PAUSE_WORDS = ("maintenance", "pause", "halt", "suspend")
     _CLOSED_EVENTS = {"closed", "determined", "settled", "finalized"}
 
     def __init__(self) -> None:
         self.state = ExchangeLifecycleState.STARTING
         self.pause_reasons: Dict[str, Dict[str, Any]] = {}
         self.market_states: Dict[str, Dict[str, Any]] = {}
+        # Market-level events block entries on that market only. The
+        # lifecycle feed covers every Kalshi market, and markets close and
+        # settle constantly, so they must not halt the whole strategy.
+        self.blocked_markets: Dict[str, str] = {}
         self.last_exchange_status: Dict[str, Any] = {}
         self.last_schedule: Dict[str, Any] = {}
-        self.last_announcements: list[Dict[str, Any]] = []
         self.history: list[LifecycleTransition] = []
         self.reason = "process_start"
 
@@ -224,36 +226,28 @@ class ExchangeLifecycle:
             return self.pause("scheduled_maintenance", window=active)
         return self.clear_pause("scheduled_maintenance")
 
-    def record_announcements(self, value: Any) -> bool:
-        payload = self._dict(value)
-        raw_items = payload.get("announcements", value if isinstance(value, list) else [])
-        items = [self._dict(item) for item in (raw_items or [])]
-        self.last_announcements = items
-        active = [
-            item for item in items
-            if str(item.get("status", "active")).lower() == "active"
-            and any(
-                word in f"{item.get('type', '')} {item.get('message', '')}".lower()
-                for word in self._PAUSE_WORDS
-            )
-        ]
-        if active:
-            return self.pause("exchange_announcement", announcements=active)
-        return self.clear_pause("exchange_announcement")
+    def record_market_event(self, value: Any, now: Optional[datetime] = None) -> Optional[str]:
+        """Update one market's entry block; return its ticker if the block changed.
 
-    def record_market_event(self, value: Any, now: Optional[datetime] = None) -> bool:
+        Never changes the strategy-wide state: exchange-wide halts come from
+        the exchange status and schedule endpoints.
+        """
         envelope = self._dict(value)
         message = self._dict(envelope.get("msg")) or envelope
         ticker = str(message.get("market_ticker") or message.get("ticker") or "")
         event = str(message.get("event_type") or message.get("type") or "").lower()
-        if ticker:
-            self.market_states[ticker] = dict(message)
-        market_pause = f"market_deactivated:{ticker or 'unknown'}"
+        if not ticker:
+            logger.debug("Market lifecycle event without a ticker ignored: %s", message)
+            return None
+        self.market_states[ticker] = dict(message)
+        previous = self.blocked_markets.get(ticker)
+        reason = previous
         if event in {"deactivated", "inactive"}:
-            return self.pause(market_pause, ticker=ticker, event=event)
-        if event in {"activated", "active"}:
-            return self.clear_pause(market_pause)
-        if event == "close_date_updated":
+            reason = f"market_{event}"
+        elif event in {"activated", "active"}:
+            # Reactivation lifts a pause, never a close or settlement.
+            reason = None if previous in {"market_deactivated", "market_inactive"} else previous
+        elif event == "close_date_updated":
             close_time = self._time(
                 message.get("close_time") or message.get("close_date")
                 or message.get("new_close_time")
@@ -262,11 +256,16 @@ class ExchangeLifecycle:
             if current.tzinfo is None:
                 current = current.replace(tzinfo=timezone.utc)
             if close_time and close_time <= current:
-                return self.exit_only("market_early_close", ticker=ticker, close_time=str(close_time))
-            return False
-        if event in self._CLOSED_EVENTS:
-            return self.exit_only(f"market_{event}", ticker=ticker)
-        return False
+                reason = "market_early_close"
+        elif event in self._CLOSED_EVENTS:
+            reason = f"market_{event}"
+        if reason == previous:
+            return None
+        if reason is None:
+            self.blocked_markets.pop(ticker, None)
+        else:
+            self.blocked_markets[ticker] = reason
+        return ticker
 
     def record_authentication_failure(self, count: int, threshold: int) -> bool:
         if count >= threshold:
@@ -289,8 +288,8 @@ class ExchangeLifecycle:
             "reason": self.reason,
             "pause_reasons": dict(self.pause_reasons),
             "exchange_status": dict(self.last_exchange_status),
-            "announcements": list(self.last_announcements),
             "market_states": dict(self.market_states),
+            "blocked_markets": dict(self.blocked_markets),
             "recent_transitions": [asdict(item) for item in self.history[-20:]],
         }
 
@@ -324,14 +323,6 @@ class ExchangeLifecycleSupervisor:
         if hasattr(executor, "on_reconciliation_alert"):
             executor.on_reconciliation_alert(self.on_reconciliation_divergence)
 
-    def _schedule_sync(self) -> None:
-        try:
-            task = asyncio.create_task(self._sync_executor())
-        except RuntimeError:
-            return
-        if hasattr(self.executor, "_log_background_task_result"):
-            task.add_done_callback(self.executor._log_background_task_result)
-
     async def _sync_executor(self) -> None:
         state = self.machine.state
         if state in {
@@ -364,14 +355,14 @@ class ExchangeLifecycleSupervisor:
             self.task = asyncio.create_task(self._monitor())
 
     async def refresh_exchange_controls(self) -> None:
-        status, schedule, announcements = await asyncio.gather(
+        # Kalshi removed GET /exchange/announcements on 2026-07-04; status and
+        # schedule cover trading halts and maintenance windows.
+        status, schedule = await asyncio.gather(
             self.client.get_exchange_status(),
             self.client.get_exchange_schedule(),
-            self.client.get_exchange_announcements(),
         )
         self.machine.record_exchange_status(status)
         self.machine.record_schedule(schedule)
-        self.machine.record_announcements(announcements)
 
     async def _recover_after_pause(self) -> None:
         if not self._startup_reconciled or self.machine.state != ExchangeLifecycleState.RECONCILING:
@@ -433,11 +424,13 @@ class ExchangeLifecycleSupervisor:
                     task = None
                 if task is not None and hasattr(self.executor, "_log_background_task_result"):
                     task.add_done_callback(self.executor._log_background_task_result)
-        if self.machine.record_market_event(event):
-            if self.machine.state == ExchangeLifecycleState.EXIT_ONLY:
-                self.executor.block_new_entries(self.machine.reason)
-            else:
-                self._schedule_sync()
+        changed = self.machine.record_market_event(event)
+        if changed:
+            reason = self.machine.blocked_markets.get(changed)
+            if reason and hasattr(self.executor, "block_market"):
+                self.executor.block_market(changed, reason)
+            elif not reason and hasattr(self.executor, "unblock_market"):
+                self.executor.unblock_market(changed)
 
     def on_reconciliation_divergence(self, summary: Dict[str, Any]) -> None:
         self.force_exit_only("reconciliation_divergence", summary=summary)

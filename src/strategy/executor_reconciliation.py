@@ -23,8 +23,11 @@ class ReconciliationMixin:
         must then match the ledger exactly; discrepancies stop startup.
         """
         if not self.submissions_enabled:
+            # Shadow/replay never touch the exchange account, so there is
+            # nothing to compare; the lifecycle still requires a status.
             self.last_reconciliation = {
                 'timestamp': datetime.now(),
+                'status': 'completed',
                 'positions': 0,
                 'open_orders': 0,
                 'recent_fills': 0,
@@ -181,6 +184,7 @@ class ReconciliationMixin:
         seeded_fills = 0
         self.last_reconciliation = {
             'timestamp': datetime.now(),
+            'status': 'completed',
             'positions': len(normalized_positions),
             'open_orders': len(reconciled_orders),
             'recent_fills': seeded_fills,

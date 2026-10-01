@@ -101,6 +101,7 @@ class KalshiWebSocket:
         self.market_callbacks = []
         self.balance_callbacks = []
         self.disconnect_callbacks = []
+        self.sequence_ack_callbacks = []
 
         # Subscriptions tracking
         self.subscribed_tickers = set()
@@ -131,6 +132,10 @@ class KalshiWebSocket:
     def on_balance_update(self, callback: Callable[[Dict[str, Any]], None]):
         """Register callback for balance updates."""
         self.balance_callbacks.append(callback)
+
+    def on_sequence_ack(self, callback: Callable[[Dict[str, Any]], None]):
+        """Register a callback for command acknowledgements that carry a seq."""
+        self.sequence_ack_callbacks.append(callback)
 
     def on_disconnect(self, callback: Callable[[], None]):
         """Register callback run when a connection ends or is replaced."""
@@ -216,7 +221,7 @@ class KalshiWebSocket:
         self.subscribed_tickers.update(tickers)
         logger.info(f"Subscribed to orderbook_delta for {len(tickers)} markets")
 
-    async def request_orderbook_snapshot(self, tickers: List[str]):
+    async def request_orderbook_snapshot(self, tickers: List[str], sid: Optional[int] = None):
         """
         Request fresh orderbook snapshots for existing subscriptions.
 
@@ -227,7 +232,7 @@ class KalshiWebSocket:
             logger.warning("WebSocket not connected; cannot request orderbook snapshot")
             return
 
-        orderbook_sid = self.channel_sids.get("orderbook_delta")
+        orderbook_sid = sid or self.channel_sids.get("orderbook_delta")
         if not orderbook_sid:
             logger.warning("No orderbook_delta subscription sid available; cannot request snapshot")
             return
@@ -446,6 +451,14 @@ class KalshiWebSocket:
             )
         
         elif msg_type in ('subscribed', 'ok'):
+            # An update_subscription acknowledgement takes a sequence number
+            # on its subscription; consumers must see it or report a gap.
+            if data.get('sid') is not None and data.get('seq') is not None:
+                for callback in getattr(self, 'sequence_ack_callbacks', []):
+                    try:
+                        callback(data)
+                    except Exception as e:
+                        logger.error(f"Sequence acknowledgement callback failed: {e}", exc_info=True)
             # Handle subscription confirmation
             if self._record_subscription_sids(data):
                 return
@@ -540,7 +553,13 @@ class KalshiOrderbookManager:
         self.snapshot_received: Dict[str, bool] = {}
         # Time each book last changed (snapshot or delta).
         self.last_update: Dict[str, float] = {}
+        # Kalshi numbers orderbook messages per subscription (sid), across
+        # all of its markets, so sequences are tracked per sid. Messages
+        # without a sid fall back to per-ticker tracking.
         self.last_seq: Dict[str, int] = {}
+        self.sequence_keys: Dict[str, str] = {}
+        self.sid_tickers: Dict[str, set] = {}
+        self.ticker_sids: Dict[str, int] = {}
         self.pending_resync: Dict[str, bool] = {}
         self.sequence_gap_count = 0
         self._resync_callback: Optional[Callable[[str], Any]] = None
@@ -582,7 +601,6 @@ class KalshiOrderbookManager:
         """Mark a book unsafe and request a fresh snapshot once."""
         self.snapshot_received[ticker] = False
         self.pending_resync[ticker] = True
-        self.sequence_gap_count += 1
 
         if not self._resync_callback:
             logger.warning(f"No orderbook resync callback configured for {ticker}")
@@ -597,6 +615,80 @@ class KalshiOrderbookManager:
             logger.error(f"Could not schedule orderbook resync for {ticker}: {e}")
         except Exception as e:
             logger.error(f"Orderbook resync callback failed for {ticker}: {e}", exc_info=True)
+
+    def sid_for(self, ticker: str) -> Optional[int]:
+        """Subscription id that last delivered this ticker's book, if known."""
+        return self.ticker_sids.get(ticker)
+
+    def _check_sequence(self, data: Dict[str, Any], ticker: str, *, snapshot: bool) -> bool:
+        """Track the message sequence; return False if a delta must be dropped.
+
+        Every message advances its subscription's sequence, including deltas
+        for books that are not ready, or the next delta would look like a gap.
+        A gap means a message for some market on the subscription was lost,
+        so every ready book on it is resynced.
+        """
+        sid = data.get('sid')
+        try:
+            sid = int(sid) if sid is not None else None
+        except (TypeError, ValueError):
+            sid = None
+        key = f"sid:{sid}" if sid is not None else ticker
+        self.sequence_keys[ticker] = key
+        if sid is not None:
+            self.ticker_sids[ticker] = sid
+            self.sid_tickers.setdefault(key, set()).add(ticker)
+
+        seq = self._get_seq(data)
+        if seq is None:
+            if snapshot:
+                self.last_seq.pop(key, None)
+            return True
+        if snapshot and sid is None:
+            # A per-ticker snapshot replaces the book and restarts its sequence.
+            self.last_seq[key] = seq
+            return True
+        return self._advance_sequence(key, seq, ticker=ticker, snapshot=snapshot)
+
+    def note_sequence_ack(self, data: Dict[str, Any]) -> None:
+        """Advance a subscription's sequence for a command acknowledgement."""
+        seq = self._get_seq(data)
+        try:
+            sid = int(data.get('sid'))
+        except (TypeError, ValueError):
+            return
+        if seq is not None:
+            self._advance_sequence(f"sid:{sid}", seq)
+
+    def _advance_sequence(
+        self, key: str, seq: int, *, ticker: Optional[str] = None, snapshot: bool = False,
+    ) -> bool:
+        """Record ``seq`` on ``key``; on a gap resync its books.
+
+        Returns False only when the current message is a delta that must be
+        dropped because the book it would modify can no longer be trusted.
+        """
+        last_seq = self.last_seq.get(key)
+        self.last_seq[key] = seq
+        if last_seq is None or seq == last_seq + 1:
+            return True
+
+        affected = sorted(
+            other for other in self.sid_tickers.get(key, {ticker} if ticker else set())
+            if self.snapshot_received.get(other, False)
+            and not (snapshot and other == ticker)
+        )
+        if ticker and not snapshot and ticker not in affected:
+            affected.append(ticker)
+        self.sequence_gap_count += 1
+        logger.warning(
+            f"Orderbook sequence gap on {key}"
+            f"{f' at {ticker}' if ticker else ''}: expected {last_seq + 1}, got {seq}. "
+            f"Discarding {len(affected)} local book(s) and requesting snapshot resync."
+        )
+        for other in affected:
+            self._request_resync(other)
+        return snapshot or ticker is None
 
     @staticmethod
     def _log_resync_result(task: asyncio.Task):
@@ -695,7 +787,8 @@ class KalshiOrderbookManager:
         if not ticker:
             logger.warning("Snapshot missing ticker")
             return
-        
+        self._check_sequence(data, ticker, snapshot=True)
+
         # Initialize orderbook with snapshot data
         self.orderbooks[ticker] = {
             'yes': {},  # {price: size}
@@ -709,11 +802,6 @@ class KalshiOrderbookManager:
         self.snapshot_received[ticker] = True
         self.book_epoch[ticker] = self._epoch
         self.last_update[ticker] = self.clock.time()
-        seq = self._get_seq(data)
-        if seq is not None:
-            self.last_seq[ticker] = seq
-        else:
-            self.last_seq.pop(ticker, None)
         self.pending_resync[ticker] = False
         self.applied_updates[ticker] = self.applied_updates.get(ticker, 0) + 1
         
@@ -739,7 +827,9 @@ class KalshiOrderbookManager:
         if not ticker:
             logger.warning("Delta missing ticker")
             return
-        
+        if not self._check_sequence(data, ticker, snapshot=False):
+            return
+
         # Wait for snapshot before processing deltas
         if not self.snapshot_received.get(ticker, False):
             logger.warning(f"Received delta before snapshot for {ticker}, ignoring")
@@ -750,18 +840,6 @@ class KalshiOrderbookManager:
             logger.debug(f"Delta for {ticker} before reconnect snapshot, ignoring")
             return
 
-        seq = self._get_seq(data)
-        last_seq = self.last_seq.get(ticker)
-        if seq is not None and last_seq is not None and seq != last_seq + 1:
-            logger.warning(
-                f"Orderbook sequence gap for {ticker}: expected {last_seq + 1}, got {seq}. "
-                f"Discarding local book and requesting snapshot resync."
-            )
-            self._request_resync(ticker)
-            return
-        if seq is not None:
-            self.last_seq[ticker] = seq
-        
         side = payload.get('side')
         if side not in ('yes', 'no'):
             logger.warning(f"Delta has invalid side for {ticker}: {side!r}")
@@ -972,7 +1050,11 @@ class KalshiOrderbookManager:
             self._epoch_alive_at[self._epoch] = self.feed_alive_at
         self._epoch += 1
         self.feed_alive_at = None
+        # Subscription ids are per connection and may be reused by the next.
         self.last_seq.clear()
+        self.sequence_keys.clear()
+        self.sid_tickers.clear()
+        self.ticker_sids.clear()
 
     def get_age_seconds(self, ticker: str) -> Optional[float]:
         """
@@ -1096,7 +1178,7 @@ class KalshiOrderbookManager:
             'ticker': ticker,
             'ready': self.is_ready(ticker),
             'last_update': self.last_update.get(ticker),
-            'last_seq': self.last_seq.get(ticker),
+            'last_seq': self.last_seq.get(self.sequence_keys.get(ticker, ticker)),
             'pending_resync': self.pending_resync.get(ticker, False),
             'sequence_gap_count': self.sequence_gap_count,
             'age_seconds': self.get_age_seconds(ticker),

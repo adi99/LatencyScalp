@@ -892,3 +892,19 @@ def test_main_entrypoint_error_paths(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         main.main()
     assert exc.value.code == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_releases_writer_lease_even_if_capture_drain_fails():
+    bot = _bot()
+    bot.mapping_pipeline._started = True
+    bot.writer_lease = SimpleNamespace(stop=AsyncMock())
+    bot.event_recorder.drain = AsyncMock(side_effect=RuntimeError("database locked"))
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
+    try:
+        with pytest.raises(RuntimeError, match="database locked"):
+            await bot.shutdown()
+    finally:
+        monkeypatch.undo()
+    bot.writer_lease.stop.assert_awaited_once()

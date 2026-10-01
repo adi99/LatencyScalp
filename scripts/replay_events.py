@@ -53,6 +53,7 @@ async def replay(database_url: str, session_id: str, factory_path: str) -> dict:
         return {
             "session_id": session_id,
             "processed_events": processed,
+            "capture_incomplete": runner.capture_incomplete,
             "orders": orders,
             "orders_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
         }

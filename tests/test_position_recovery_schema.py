@@ -147,3 +147,21 @@ async def test_failed_startup_discards_non_durable_cache_and_does_not_start_work
     assert not executor.running
     assert executor.order_worker_task is None
     assert executor.cleanup_task is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('submissions_enabled', [True, False])
+async def test_clean_startup_reconciliation_lets_lifecycle_become_ready(submissions_enabled):
+    """A clean summary must not be read as a divergence (exit-only startup)."""
+    from src.strategy.lifecycle import ExchangeLifecycle, ExchangeLifecycleState
+
+    executor = _executor({'positions': []})
+    executor.submissions_enabled = submissions_enabled
+    summary = await executor.reconcile_state()
+
+    machine = ExchangeLifecycle()
+    machine.begin_reconciliation()
+    machine.record_exchange_status({"exchange_active": True, "trading_active": True})
+    machine.reconciliation_complete(summary)
+    assert summary['status'] == 'completed'
+    assert machine.state == ExchangeLifecycleState.READY

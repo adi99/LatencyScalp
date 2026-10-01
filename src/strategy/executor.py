@@ -144,6 +144,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self._entries_blocked = False
         self._operator_paused = False
         self._entry_block_reason: Optional[str] = None
+        # Markets closed, settled, or paused by Kalshi: no new entries there.
+        self._blocked_markets: Dict[str, str] = {}
         self._order_group_triggered = False
         self._stopped = False
         self._active_batch_flush = None
@@ -545,6 +547,16 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             )
             return None
 
+        market_block = self.market_block_reason(ticker) if action == "buy" else None
+        if market_block:
+            logger.info("Entry rejected on %s: %s", ticker, market_block)
+            self._record_order_rejection()
+            await self.ledger.record_decision(
+                f"{client_order_id}:market-blocked", "rejected", market_block,
+                {"ticker": ticker, "side": side, "action": action, "price": price, "size": size},
+            )
+            return None
+
         if action == "buy" and hasattr(self, "hard_risk"):
             pending_orders = await self.position_manager.get_pending_orders()
             risk_reason = self.hard_risk.reject_reason(
@@ -621,7 +633,10 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             )
         # Admission may have been suspended while waiting on the risk lock.
         if getattr(self, '_stopped', False) or (
-            action == 'buy' and (getattr(self, '_entries_blocked', False) or getattr(self, '_operator_paused', False))
+            action == 'buy' and (
+                getattr(self, '_entries_blocked', False) or getattr(self, '_operator_paused', False)
+                or self.market_block_reason(ticker)
+            )
         ):
             await self._clear_pending_client_order_id(client_order_id)
             await self.position_manager.release_pending_order(client_order_id)
@@ -1005,6 +1020,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return "entry_intent_missing"
         if getattr(self, "_entries_blocked", False) or getattr(self, "_operator_paused", False) or getattr(self, "_stopped", False):
             return "entries_blocked"
+        if self.market_block_reason(order_request.get("ticker")):
+            return "market_blocked"
         try:
             guard = getattr(self, "submission_guard", None)
             if guard:
@@ -1025,6 +1042,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return "entry_intent_missing"
         if getattr(self, "_entries_blocked", False) or getattr(self, "_operator_paused", False) or getattr(self, "_stopped", False):
             return "entries_blocked"
+        if self.market_block_reason(order_request.get("ticker")):
+            return "market_blocked"
         if time.time() - pending[0] > getattr(self, "entry_max_age_seconds", 5.0):
             return "entry_expired"
         if metadata.get("order_id") or metadata.get("filled_size", 0):
@@ -1423,6 +1442,19 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         if client is not None and hasattr(client, 'block_new_entries'):
             client.block_new_entries()
 
+    def block_market(self, ticker: str, reason: str) -> None:
+        """Block new entries on one market; exits there stay allowed."""
+        if self._blocked_markets.get(ticker) != reason:
+            logger.info("Entries blocked on %s: %s", ticker, reason)
+        self._blocked_markets[ticker] = reason
+
+    def unblock_market(self, ticker: str) -> None:
+        if self._blocked_markets.pop(ticker, None) is not None:
+            logger.info("Entries unblocked on %s", ticker)
+
+    def market_block_reason(self, ticker: Optional[str]) -> Optional[str]:
+        return getattr(self, "_blocked_markets", {}).get(ticker) if ticker else None
+
     async def pause_entries(self) -> Dict[str, Any]:
         """Reversibly pause new entries without disrupting exit management."""
         self._operator_paused = True
@@ -1477,6 +1509,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         snapshot.update({
             "mode": self.trading_mode(),
             "block_reason": self._entry_block_reason,
+            "blocked_markets": len(getattr(self, "_blocked_markets", {})),
             "order_group_triggered": self._order_group_triggered,
             "execution_quality_suspension_reason": getattr(
                 self, "_execution_quality_suspension_reason", None

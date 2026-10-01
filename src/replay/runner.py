@@ -7,6 +7,10 @@ import inspect
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Optional
 
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
 
 class SimulatedClock:
     def __init__(self):
@@ -47,6 +51,8 @@ class ReplayRunner:
         self.clock = clock or SimulatedClock()
         self.before_event = before_event
         self.processed = 0
+        # Set when the capture recorded dropped or unwritten events.
+        self.capture_incomplete: Optional[Dict[str, Any]] = None
 
     @classmethod
     def from_bot(cls, bot: Any, *, clock: Optional[SimulatedClock] = None) -> "ReplayRunner":
@@ -98,6 +104,9 @@ class ReplayRunner:
                 result = self.before_event(event)
                 if inspect.isawaitable(result):
                     await result
+            if event["event_type"] == "capture_incomplete":
+                self.capture_incomplete = event.get("payload") or {}
+                logger.warning("Replaying an incomplete capture: %s", self.capture_incomplete)
             handler = self.handlers.get(event["event_type"])
             if handler:
                 result = handler(event.get("normalized") or event.get("payload") or {})

@@ -55,7 +55,7 @@ The strategy is long-only and all new entries buy YES contracts at the ask, incl
 - Atomic position sizing with per-market, total, and correlated exposure limits. Sizes use fractional settlement Kelly, which assumes the whole premium can be lost: the stop loss normally caps a scalp's loss, but a score or injury can gap the price through it.
 - Non-blocking order queue with UUID client order IDs and duplicate protection.
 - Fill, terminal-order, open-order, and exchange-position reconciliation.
-- Explicit exchange lifecycle gating for status, maintenance, pauses, announcements, closes, settlement, feed loss, and authentication failures.
+- Explicit exchange lifecycle gating for exchange status, maintenance, feed loss, and authentication failures. A market that Kalshi closes, settles, closes early, or deactivates blocks new entries on that market only; exits there remain allowed.
 - Exact cost-basis accounting across partial fills and exits.
 - Automatic convergence, stop-loss, break-even, and timeout exits.
 - Circuit breakers, operational kill switches, metrics, and structured logging.
@@ -272,7 +272,7 @@ Important settings:
 | `MAX_OPEN_ORDER_COUNT` | `10` | Maximum concurrent entry orders |
 | `MAX_CONTRACTS_PER_MINUTE` | `250` | Rolling local matched-contract admission limit |
 | `MAX_TURNOVER_DOLLARS` | `5000` | Rolling turnover admission limit |
-| `EXCHANGE_LIFECYCLE_POLL_SECONDS` | `15` | Exchange-status, schedule, and announcement refresh interval |
+| `EXCHANGE_LIFECYCLE_POLL_SECONDS` | `15` | Exchange-status and schedule refresh interval |
 | `LEDGER_DATABASE_URL` | `sqlite+aiosqlite:///./data/ledger.db` | Permanent SQLite trading ledger on a local disk; one trading host |
 | `WRITER_LEASE_TTL_SECONDS` | `15` | Database writer-lease lifetime |
 | `WRITER_LEASE_RENEW_INTERVAL_SECONDS` | `5` | Lease renewal cadence; renewal failure suspends entries |

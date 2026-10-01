@@ -6,7 +6,6 @@ Trade API WebSocket for streaming orderbook/order/fill updates.
 """
 
 import asyncio
-import json
 import time
 import uuid
 from datetime import datetime
@@ -141,6 +140,8 @@ class KalshiAsyncClient:
         self.on_orderbook_update(self.orderbook_manager.update_orderbook)
         if hasattr(self.orderbook_manager, "mark_stream_down"):
             self.stream_ws.on_disconnect(self.orderbook_manager.mark_stream_down)
+        if hasattr(self.orderbook_manager, "note_sequence_ack"):
+            self.stream_ws.on_sequence_ack(self.orderbook_manager.note_sequence_ack)
         self.stream_ws.on_orderbook_update(self._handle_orderbook_update)
         self.stream_ws.on_order_update(self._handle_order_update)
         self.stream_ws.on_fill(self._handle_fill_update)
@@ -1396,12 +1397,33 @@ class KalshiAsyncClient:
         await self.stream_ws.subscribe_orderbook(tickers)
 
     def _request_orderbook_resync(self, ticker: str):
-        """Schedule a fresh orderbook snapshot after an incremental seq gap."""
+        """Schedule a fresh orderbook snapshot after an incremental seq gap.
+
+        One gap resyncs every book on its subscription, so requests are
+        coalesced into one get_snapshot message per subscription.
+        """
+        manager = getattr(self, "orderbook_manager", None)
+        sid = manager.sid_for(ticker) if hasattr(manager, "sid_for") else None
+        if not hasattr(self, "_pending_resyncs"):
+            self._pending_resyncs = {}
+        pending = self._pending_resyncs.setdefault(sid, set())
+        first = not pending
+        pending.add(ticker)
+        if not first:
+            return
         try:
-            task = asyncio.create_task(self.stream_ws.request_orderbook_snapshot([ticker]))
+            task = asyncio.create_task(self._flush_orderbook_resync(sid))
             task.add_done_callback(self._log_background_task_result)
         except RuntimeError as e:
+            self._pending_resyncs.pop(sid, None)
             logger.error(f"Could not schedule orderbook snapshot resync for {ticker}: {e}")
+
+    async def _flush_orderbook_resync(self, sid: Optional[int]):
+        # Yield once so the rest of the same gap's books join this request.
+        await asyncio.sleep(0)
+        tickers = sorted(self._pending_resyncs.pop(sid, set()))
+        if tickers:
+            await self.stream_ws.request_orderbook_snapshot(tickers, sid=sid)
 
     @staticmethod
     def _log_background_task_result(task: asyncio.Task):
@@ -1567,25 +1589,6 @@ class KalshiAsyncClient:
         )
         return self._as_dict(response)
 
-    async def get_exchange_announcements(self) -> Dict[str, Any]:
-        """Fetch exchange announcements until the generated SDK exposes this endpoint."""
-        async def request():
-            response = await self.client.call_api(
-                "GET", "/exchange/announcements", header_params={"Accept": "application/json"}
-            )
-            payload = await response.read()
-            if getattr(response, "status", 200) >= 400:
-                raise RuntimeError(
-                    f"Exchange announcements request failed with HTTP {response.status}"
-                )
-            return json.loads(payload.decode("utf-8"))
-
-        return await self._execute_with_rate_limit(
-            request,
-            bucket="read", endpoint="get_exchange_announcements", method="GET",
-            path="/exchange/announcements",
-        )
-    
     # Rate Limiting and Statistics
     
     def get_rate_limit_stats(self) -> dict:

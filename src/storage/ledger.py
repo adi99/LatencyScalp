@@ -533,25 +533,46 @@ class TransactionalLedger:
 
     async def append_captured_event(self, event: Dict[str, Any]) -> bool:
         """Append one normalized event to the deterministic replay log."""
+        return await self.append_captured_events([event]) == 1
+
+    async def append_captured_events(self, events: List[Dict[str, Any]]) -> int:
+        """Append events in order in one transaction; return how many were new.
+
+        One commit per batch keeps capture ahead of the order-book stream;
+        a commit per event (synchronous=FULL) managed only ~20 events/s.
+        """
+        if not events:
+            return 0
         async with self.engine.begin() as connection:
             await self._assert_fence(connection)
-            existing = await connection.scalar(select(captured_events.c.sequence).where(
-                captured_events.c.capture_session_id == event["capture_session_id"],
-                captured_events.c.event_id == event["event_id"],
-            ))
-            if existing is not None:
-                return False
-            await connection.execute(insert(captured_events).values(
-                capture_session_id=event["capture_session_id"],
-                event_id=event["event_id"], event_type=event["event_type"],
-                source=event["source"], payload=json_safe(event.get("payload", {})),
-                normalized=json_safe(event.get("normalized", {})),
-                config_version=event["config_version"],
-                code_commit_sha=event["code_commit_sha"],
-                wall_time=event["wall_time"], monotonic_ns=int(event["monotonic_ns"]),
-                fencing_token=self.fencing_token,
-            ))
-        return True
+            existing = set()
+            for session_id in {event["capture_session_id"] for event in events}:
+                ids = [e["event_id"] for e in events if e["capture_session_id"] == session_id]
+                existing.update((session_id, event_id) for event_id in (await connection.execute(
+                    select(captured_events.c.event_id).where(
+                        captured_events.c.capture_session_id == session_id,
+                        captured_events.c.event_id.in_(ids),
+                    ))).scalars())
+            rows = []
+            for event in events:
+                key = (event["capture_session_id"], event["event_id"])
+                if key in existing:
+                    continue
+                existing.add(key)
+                rows.append(dict(
+                    capture_session_id=event["capture_session_id"],
+                    event_id=event["event_id"], event_type=event["event_type"],
+                    source=event["source"], payload=json_safe(event.get("payload", {})),
+                    normalized=json_safe(event.get("normalized", {})),
+                    config_version=event["config_version"],
+                    code_commit_sha=event["code_commit_sha"],
+                    wall_time=event["wall_time"], monotonic_ns=int(event["monotonic_ns"]),
+                    fencing_token=self.fencing_token,
+                ))
+            # Row-by-row keeps the autoincrement sequence in observed order.
+            for row in rows:
+                await connection.execute(insert(captured_events).values(**row))
+        return len(rows)
 
     async def list_captured_events(
         self, capture_session_id: str, *, after_sequence: int = 0

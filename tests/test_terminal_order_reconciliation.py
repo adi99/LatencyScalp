@@ -125,7 +125,7 @@ async def test_fill_buffered_before_terminal_link_is_applied_first():
     assert not e.unmatched_fills_by_order_id
 
 
-@pytest.mark.parametrize('count', [None, 'garbage', 'NaN', '-1', '0.50'])
+@pytest.mark.parametrize('count', [None, 'garbage', 'NaN', '-1', '0.005'])
 @pytest.mark.asyncio
 async def test_missing_or_invalid_terminal_count_never_means_no_fills(count):
     e, monitor, metadata = await _executor()

@@ -153,7 +153,7 @@ class OpportunityScorer:
             logger.warning(f"Invalid action '{action}' for {ticker}, must be 'buy' or 'sell'")
             return None
         
-        if not isinstance(price, int) or price < 0 or price > 100:
+        if not isinstance(price, (int, float)) or price < 0 or price > 100:
             logger.warning(f"Invalid price {price} for {ticker}, must be 0-100 cents")
             return None
         

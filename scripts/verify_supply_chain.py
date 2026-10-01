@@ -30,14 +30,6 @@ def verify() -> None:
     if not DIGEST.fullmatch(docker_from):
         raise SystemExit("Dockerfile base image must be pinned by digest")
 
-    for filename in ("docker-compose.yml", "compose.production.yml"):
-        for line in (ROOT / filename).read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("image: postgres:") and not DIGEST.fullmatch(
-                stripped.removeprefix("image: ")
-            ):
-                raise SystemExit(f"{filename} database image must be pinned by digest")
-
 
 if __name__ == "__main__":
     verify()

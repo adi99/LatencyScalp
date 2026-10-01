@@ -2,7 +2,6 @@
 
 import base64
 import time
-from pathlib import Path
 from typing import Dict
 
 from cryptography.hazmat.primitives import hashes, serialization

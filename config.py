@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from src.utils.secrets import SecretResolutionError, SecretResolver
 from src.matching.sports import DEFAULT_SPORTS_TO_MONITOR
+from src.storage.sqlite import sqlite_database_path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -77,9 +78,13 @@ def _parse_strategy_budgets(value: str) -> dict[str, float]:
 
 def _resolve_ledger_url(url: str) -> str:
     prefix = "sqlite+aiosqlite:///"
-    if not url.startswith(prefix):
+    try:
+        raw_path = sqlite_database_path(url)
+    except ValueError:
+        # Keep invalid values intact so validate() reports them, never silently
+        # replace an invalid or ephemeral ledger with a different database.
         return url
-    database_path = Path(url[len(prefix):]).expanduser()
+    database_path = Path(raw_path).expanduser()
     if not database_path.is_absolute():
         database_path = PROJECT_ROOT / database_path
     return f"{prefix}{database_path.resolve().as_posix()}"
@@ -329,10 +334,12 @@ class Config:
     # Logging
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
     LOG_FILE = os.getenv("LOG_FILE", "./logs/bot.log")
-    # PostgreSQL is recommended for live deployment. The SQLite default keeps
-    # local dry runs self-contained while using the identical ledger API.
+    # Every mode uses a persistent local SQLite file on one trading host.
+    # The path is not a secret; old file/keyring settings remain readable so an
+    # obsolete backend is rejected explicitly rather than silently abandoned.
     LEDGER_DATABASE_URL = _resolve_ledger_url(
-        _secret_value("LEDGER_DATABASE_URL", "sqlite+aiosqlite:///./data/ledger.db")
+        os.getenv("LEDGER_DATABASE_URL")
+        or _secret_value("LEDGER_DATABASE_URL", "sqlite+aiosqlite:///./data/ledger.db")
     )
     CONTROL_PLANE_ENABLED = os.getenv("CONTROL_PLANE_ENABLED", "false").lower() == "true"
     CONTROL_PLANE_HOST = os.getenv("CONTROL_PLANE_HOST", "127.0.0.1")
@@ -666,10 +673,6 @@ class Config:
             errors.append("CONTROL_PLANE_TOKEN still contains an example placeholder")
         if cls.SUBMISSIONS_ENABLED and not cls.CONTROL_PLANE_ENABLED:
             errors.append("Live trading requires CONTROL_PLANE_ENABLED=true")
-        if cls.OPERATING_MODE == "live" and cls.LEDGER_DATABASE_URL.startswith("sqlite+"):
-            errors.append(
-                "Live mode requires a shared PostgreSQL ledger for cross-host writer fencing"
-            )
         if cls.OPERATING_MODE == "demo" and "demo" not in cls.KALSHI_BASE_URL.lower():
             errors.append("Demo mode requires the Kalshi demo REST environment")
         if cls.OPERATING_MODE == "live" and "demo" in cls.KALSHI_BASE_URL.lower():
@@ -827,12 +830,10 @@ class Config:
                 "must be <= 2s for live trading"
             )
 
-        if not cls.LEDGER_DATABASE_URL.startswith((
-            "postgresql+asyncpg://", "sqlite+aiosqlite:///"
-        )):
-            errors.append(
-                "LEDGER_DATABASE_URL must use postgresql+asyncpg:// or sqlite+aiosqlite:///"
-            )
+        try:
+            sqlite_database_path(cls.LEDGER_DATABASE_URL)
+        except ValueError as exc:
+            errors.append(str(exc))
         
         # Devig method (must be valid)
         valid_devig_methods = ["multiplicative", "power", "additive"]

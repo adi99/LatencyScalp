@@ -173,7 +173,7 @@ class ExecutionQualityEngine:
             "side": side,
             "action": action,
             "expected_price_cents": float(expected_price_cents),
-            "quantity": int(quantity),
+            "quantity": float(quantity),
             "submitted_at": now,
             "submitted_monotonic": time.perf_counter(),
             "time_to_start": self.time_to_start_bucket(start_time, now),
@@ -301,7 +301,7 @@ class ExecutionQualityEngine:
             "expected_price_cents": expected,
             "realized_price_cents": realized,
             "slippage_cents": slippage,
-            "quantity": int(quantity),
+            "quantity": float(quantity),
             "fill_latency_ms": latency_ms,
             "predicted_fee_dollars": float(predicted_fee_dollars),
             "actual_fee_dollars": (
@@ -315,7 +315,7 @@ class ExecutionQualityEngine:
         }
         self.fills.append(fill)
         self.fill_latencies_ms.append(latency_ms)
-        order["filled_quantity"] = order.get("filled_quantity", 0) + int(quantity)
+        order["filled_quantity"] = round(order.get("filled_quantity", 0) + float(quantity), 2)
         if order_id:
             self.record_terminal(str(order_id), filled=True)
         self._schedule_markouts(fill)

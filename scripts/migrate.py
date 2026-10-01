@@ -1,4 +1,4 @@
-"""Apply idempotent ledger schema migrations before a deployment starts."""
+"""Back up and upgrade the SQLite ledger before a deployment starts."""
 
 from __future__ import annotations
 
@@ -11,15 +11,13 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from config import Config
-from src.storage import TransactionalLedger
+from src.storage.maintenance import migrate_database
 
 
 async def migrate() -> None:
-    ledger = TransactionalLedger(Config.LEDGER_DATABASE_URL)
-    try:
-        await ledger.initialize()
-    finally:
-        await ledger.close()
+    backup = await migrate_database(Config.LEDGER_DATABASE_URL)
+    if backup:
+        print(f"Pre-migration backup: {backup}")
 
 
 if __name__ == "__main__":

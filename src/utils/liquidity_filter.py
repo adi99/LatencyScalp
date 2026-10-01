@@ -293,11 +293,11 @@ def kalshi_order_fee(
     if size <= 0 or price < fee_free_min_price or price > fee_free_max_price:
         return 0.0
     probability = Decimal(str(price)) / 100
-    raw = Decimal(str(coefficient)) * size * probability * (1 - probability)
+    raw = Decimal(str(coefficient)) * Decimal(str(size)) * probability * (1 - probability)
     fee = raw.quantize(Decimal(str(precision)), rounding=ROUND_CEILING)
     if max_fee is not None:
-        fee = min(fee, Decimal(str(max_fee)) * size)
-    fee = max(fee, Decimal(str(min_fee)) * size)
+        fee = min(fee, Decimal(str(max_fee)) * Decimal(str(size)))
+    fee = max(fee, Decimal(str(min_fee)) * Decimal(str(size)))
     return float(fee)
 
 

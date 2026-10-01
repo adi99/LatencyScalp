@@ -159,9 +159,21 @@ class PositionExitMonitor:
         """
         if side != 'yes':
             return False
+        position_key = self._position_key(ticker, side)
+        existing = self.position_targets.get(position_key)
+        if existing:
+            # One aggregate position keeps its original stop until fully
+            # closed. Partial fills and additional entry lots may update the
+            # average cost and fair target, but cannot loosen that stop.
+            existing.setdefault('stop_reference', self._stop_loss_reference(
+                existing['entry_price'], existing,
+            ))
+            existing['entry_price'] = entry_price
+            existing['target_price'] = pinnacle_fair_price
+            existing['client_order_id'] = client_order_id
+            return
         if entry_bid is None:
             entry_bid = self._current_bid(ticker, side)
-        position_key = self._position_key(ticker, side)
         self.position_targets[position_key] = {
             'ticker': ticker,
             'side': side,
@@ -199,6 +211,8 @@ class PositionExitMonitor:
         Without a recorded entry bid (e.g. positions restored from the
         exchange) it conservatively falls back to the entry price.
         """
+        if 'stop_reference' in target_info:
+            return target_info['stop_reference']
         entry_bid = target_info.get('entry_bid')
         if entry_bid is None:
             return entry_price
@@ -696,7 +710,7 @@ class PositionExitMonitor:
         self, position: Dict[str, Any], bid: int, reason: str, details: str,
         max_size: Optional[int] = None,
     ) -> ExitCondition:
-        """Liquidate only visible whole-contract liquidity; retry when unavailable."""
+        """Liquidate visible liquidity down to 0.01 contracts; retry when unavailable."""
         try:
             depth = self.orderbook_manager.get_depth(position['ticker'], position['side'], bid)
             if isinstance(depth, bool) or not isinstance(depth, (int, float)) or not math.isfinite(depth):
@@ -707,7 +721,7 @@ class PositionExitMonitor:
                 f"{reason}: bid liquidity unavailable ({exc}); retaining monitoring",
             )
 
-        size = min(position['size'], math.floor(depth))
+        size = min(position['size'], math.floor(round(depth * 100, 8)) / 100)
         if max_size is not None:
             size = min(size, max_size)
         if size <= 0:

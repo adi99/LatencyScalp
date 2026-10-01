@@ -67,8 +67,8 @@ def test_verified_flat_rows_are_skipped(row):
 
 
 @pytest.mark.parametrize(('changes', 'error'), [
-    ({'position_fp': '0.50'}, 'fractional'),
-    ({'position_fp': '-2.50'}, 'fractional'),
+    ({'position_fp': '0.50'}, 'entry price'),
+    ({'position_fp': '-2.50'}, 'entry price'),
     ({'position_fp': 'NaN'}, 'non-finite'),
     ({'position_fp': 'Infinity'}, 'non-finite'),
     ({'position_fp': 'oops'}, 'invalid position_fp'),

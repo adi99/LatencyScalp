@@ -816,7 +816,7 @@ class KalshiAsyncClient:
         
         V2 API (/portfolio/events/orders):
         - Uses single-book bid/ask sides (bid=buy YES, ask=sell YES)
-        - Prices in fixed-point dollars with up to 6 decimals (e.g., "0.650000")
+        - Prices in fixed-point dollars with up to 4 decimals (e.g., "0.6500")
         - Count in fixed-point with 2 decimals (e.g., "10.00")
         - Required fields: time_in_force, self_trade_prevention_type
         
@@ -830,8 +830,8 @@ class KalshiAsyncClient:
             action: "buy" or "sell"
             count: Number of contracts
             order_type: "limit" or "market"
-            yes_price: YES limit price in cents (1-99)
-            no_price: NO limit price in cents (1-99)
+            yes_price: YES limit price in cents, strictly between 0 and 100
+            no_price: NO limit price in cents, strictly between 0 and 100
             expiration_ts: Order expiration timestamp (seconds)
             client_order_id: Optional client order ID (UUID4 generated if not provided)
             time_in_force: Optional Kalshi time-in-force override. Use
@@ -860,6 +860,10 @@ class KalshiAsyncClient:
             client_order_id = str(uuid.uuid4())
         
         # Convert count to fixed-point string (2 decimals)
+        from ..utils.fixed_point import quantity, cents
+        count = quantity(count)
+        if count <= 0:
+            raise ValueError('Order quantity must be positive')
         count_fp = f"{count:.2f}"
         
         # YES buys use bids; YES sells use asks.
@@ -877,10 +881,11 @@ class KalshiAsyncClient:
             else:
                 raise ValueError("Limit orders require a price")
 
-        if not 1 <= price_cents <= 99:
-            raise ValueError(f"Kalshi V2 order price must be 1-99 YES-book cents, got {price_cents}")
+        price_cents = cents(price_cents, dollars=False)
+        if not 0 < price_cents < 100:
+            raise ValueError(f"Kalshi V2 order price must be between 0 and 100 YES-book cents, got {price_cents}")
         
-        price_dollars = f"{price_cents / 100:.6f}"
+        price_dollars = f"{price_cents / 100:.4f}"
         
         # Map order_type to time_in_force, while allowing callers to submit
         # IOC limit orders at their already-validated limit price.
@@ -895,7 +900,7 @@ class KalshiAsyncClient:
             client_order_id=client_order_id,
             side=book_side,  # "bid" or "ask"
             count=count_fp,
-            price=price_dollars,  # Fixed-point dollars (6 decimals)
+            price=price_dollars,  # Fixed-point dollars (4 decimals)
             time_in_force=time_in_force,
             self_trade_prevention_type="taker_at_cross",  # Cancel taker on self-trade
             expiration_time=expiration_ts,  # V2 uses expiration_time not expiration_ts

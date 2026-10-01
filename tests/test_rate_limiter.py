@@ -180,5 +180,5 @@ async def test_create_order_v2_allows_ioc_limit_orders(fast_retry):
         time_in_force="immediate_or_cancel",
     )
 
-    assert captured["price"] == "0.510000"
+    assert captured["price"] == "0.5100"
     assert captured["time_in_force"] == "immediate_or_cancel"

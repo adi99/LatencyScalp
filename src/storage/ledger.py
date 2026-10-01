@@ -7,17 +7,22 @@ effect checkpoints, positions, reservations, accounting, and outbox work.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+import sqlite3
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from sqlalchemy import (
     JSON, BigInteger, Column, Date, DateTime, Integer, MetaData, Numeric, String,
-    Table, UniqueConstraint, delete, func, insert, inspect as sa_inspect, select, text, update,
+    Table, UniqueConstraint, delete, event, func, insert, inspect as sa_inspect, select, update,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool
+
+from .sqlite import sqlite_database_path
 
 
 metadata = MetaData()
@@ -54,8 +59,8 @@ orders = Table(
     Column("side", String(8), nullable=False),
     Column("action", String(8), nullable=False),
     Column("price_cents", Numeric(18, 8), nullable=False),
-    Column("quantity", Integer, nullable=False),
-    Column("filled_quantity", Integer, nullable=False, default=0),
+    Column("quantity", Numeric(20, 2), nullable=False),
+    Column("filled_quantity", Numeric(20, 2), nullable=False, default=0),
     Column("fees", Numeric(24, 12), nullable=False, default=0),
     Column("status", String(32), nullable=False),
     Column("details", JSON, nullable=False),
@@ -70,7 +75,7 @@ fills = Table(
     Column("ticker", String(255), nullable=False),
     Column("side", String(8), nullable=False),
     Column("action", String(8), nullable=False),
-    Column("size", Integer, nullable=False),
+    Column("size", Numeric(20, 2), nullable=False),
     Column("price_cents", Numeric(18, 8), nullable=False),
     Column("fee", Numeric(24, 12), nullable=False),
     Column("raw_payload", JSON, nullable=False),
@@ -88,7 +93,7 @@ position_cost_lots = Table(
     Column("position_key", String(512), primary_key=True),
     Column("ticker", String(255), nullable=False),
     Column("side", String(8), nullable=False),
-    Column("size", Integer, nullable=False),
+    Column("size", Numeric(20, 2), nullable=False),
     Column("cost_cents", Numeric(28, 12), nullable=False),
     Column("realized_pnl", Numeric(28, 12), nullable=False),
     Column("details", JSON, nullable=False),
@@ -100,7 +105,7 @@ capital_reservations = Table(
     Column("ticker", String(255), nullable=False),
     Column("side", String(8), nullable=False),
     Column("action", String(8), nullable=False),
-    Column("size", Integer, nullable=False),
+    Column("size", Numeric(20, 2), nullable=False),
     Column("price_cents", Numeric(18, 8), nullable=False),
     Column("exposure", Numeric(24, 12), nullable=False),
     Column("details", JSON, nullable=False),
@@ -212,7 +217,7 @@ def json_safe(value: Any) -> Any:
 
 
 class TransactionalLedger:
-    """Async SQL ledger supporting PostgreSQL and SQLite URLs."""
+    """Durable SQLite ledger for a single trading host."""
 
     COMMIT_STEPS = (
         "inbox", "fill", "checkpoints", "orders", "positions",
@@ -221,12 +226,50 @@ class TransactionalLedger:
 
     def __init__(self, database_url: str, *, echo: bool = False):
         self.database_url = database_url
-        sqlite_prefix = "sqlite+aiosqlite:///"
-        if database_url.startswith(sqlite_prefix):
-            database_path = Path(database_url[len(sqlite_prefix):])
-            if str(database_path) != ":memory:":
-                database_path.parent.mkdir(parents=True, exist_ok=True)
-        self.engine: AsyncEngine = create_async_engine(database_url, echo=echo)
+        database = sqlite_database_path(database_url, allow_memory=True)
+        if database != ":memory:":
+            Path(database).parent.mkdir(parents=True, exist_ok=True)
+        self.engine: AsyncEngine = create_async_engine(
+            database_url, echo=echo, poolclass=AsyncAdaptedQueuePool,
+            pool_size=1, max_overflow=0, pool_timeout=5,
+            connect_args={"timeout": 5},
+        )
+
+        @event.listens_for(self.engine.sync_engine, "connect")
+        def configure_sqlite(dbapi_connection, _connection_record):
+            # SQLAlchemy owns transaction boundaries, including DDL and SELECT.
+            dbapi_connection.isolation_level = None
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA busy_timeout=5000")
+                # Two processes can race the initial DELETE -> WAL conversion;
+                # SQLite may return BUSY immediately despite busy_timeout.
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if (
+                            getattr(exc, "sqlite_errorcode", 0) & 0xff
+                            not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                            or time.monotonic() >= deadline
+                        ):
+                            raise
+                        dbapi_connection.run_async(lambda _: asyncio.sleep(0.05))
+                mode = cursor.fetchone()[0]
+                if database != ":memory:" and mode.lower() != "wal":
+                    raise RuntimeError("SQLite ledger requires WAL journaling")
+                cursor.execute("PRAGMA synchronous=FULL")
+            finally:
+                cursor.close()
+
+        @event.listens_for(self.engine.sync_engine, "begin")
+        def begin_sqlite(connection):
+            # Serialize short ledger transactions across processes as well as
+            # tasks. Acquire the write lock BEFORE checking the lease or a fill
+            # ID, preventing stale read-then-write decisions and lock upgrades.
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
         self.fencing_token: Optional[int] = None
         self.fencing_lease_key: Optional[str] = None
         self.fencing_owner_id: Optional[str] = None
@@ -237,30 +280,28 @@ class TransactionalLedger:
     async def initialize(self) -> None:
         async with self.engine.begin() as connection:
             await connection.run_sync(metadata.create_all)
-            # Existing deployments predate fencing_token. create_all does not
-            # alter tables, so apply this one additive migration in place.
-            columns = await connection.run_sync(
-                lambda sync_connection: {
-                    column["name"] for column in sa_inspect(sync_connection).get_columns(
-                        "strategy_decisions"
+            await connection.run_sync(self._validate_schema)
+
+    @staticmethod
+    def _validate_schema(connection) -> None:
+        """Require the current schema; startup never upgrades existing data."""
+        inspector = sa_inspect(connection)
+        for table in metadata.sorted_tables:
+            columns = {column['name']: column for column in inspector.get_columns(table.name)}
+            missing = set(table.columns.keys()) - columns.keys()
+            if missing:
+                raise RuntimeError(f"Unsupported ledger schema: {table.name} missing {sorted(missing)}")
+        for table_name, names in {
+            'orders': ('quantity', 'filled_quantity'), 'fills': ('size',),
+            'position_cost_lots': ('size',), 'capital_reservations': ('size',),
+        }.items():
+            columns = {column['name']: column for column in inspector.get_columns(table_name)}
+            for name in names:
+                column_type = columns[name]['type']
+                if not isinstance(column_type, Numeric) or column_type.scale != 2:
+                    raise RuntimeError(
+                        f"Unsupported ledger schema: {table_name}.{name} requires NUMERIC with scale 2"
                     )
-                }
-            )
-            if "fencing_token" not in columns:
-                await connection.execute(text(
-                    "ALTER TABLE strategy_decisions ADD COLUMN fencing_token BIGINT"
-                ))
-            accounting_columns = await connection.run_sync(
-                lambda sync_connection: {
-                    column["name"] for column in sa_inspect(sync_connection).get_columns(
-                        "daily_accounting"
-                    )
-                }
-            )
-            if "portfolio_state" not in accounting_columns:
-                await connection.execute(text(
-                    "ALTER TABLE daily_accounting ADD COLUMN portfolio_state JSON"
-                ))
 
     def configure_fencing(self, lease_key: str, owner_id: str, fencing_token: int) -> None:
         self.fencing_lease_key = lease_key
@@ -378,12 +419,7 @@ class TransactionalLedger:
         """Idempotent inserts, also usable inside order/fill transactions."""
         if not context or not event:
             return
-        if connection.dialect.name == 'sqlite':
-            from sqlalchemy.dialects.sqlite import insert as upsert
-        elif connection.dialect.name == 'postgresql':
-            from sqlalchemy.dialects.postgresql import insert as upsert
-        else:
-            raise RuntimeError('Latency ledger requires SQLite or PostgreSQL')
+        from sqlalchemy.dialects.sqlite import insert as upsert
         await connection.execute(upsert(latency_signals).values(
             signal_id=context['signal_id'], run_id=context.get('run_id'),
             context=json_safe(context), created_at=_utcnow(),
@@ -437,7 +473,7 @@ class TransactionalLedger:
             for position in runtime_state.get("positions", []):
                 await connection.execute(insert(position_cost_lots).values(
                     position_key=f"{position['ticker']}:{position['side']}",
-                    ticker=position["ticker"], side=position["side"], size=int(position["size"]),
+                    ticker=position["ticker"], side=position["side"], size=Decimal(str(position["size"])),
                     cost_cents=Decimal(str(position["total_cost_cents"])),
                     realized_pnl=Decimal(str(position.get("realized_pnl_exact", 0))),
                     details=json_safe(position), updated_at=now,
@@ -447,7 +483,7 @@ class TransactionalLedger:
                 await connection.execute(insert(capital_reservations).values(
                     client_order_id=reservation["client_order_id"], ticker=reservation["ticker"],
                     side=reservation["side"], action=reservation["action"],
-                    size=int(reservation["size"]), price_cents=Decimal(str(reservation["price"])),
+                    size=Decimal(str(reservation["size"])), price_cents=Decimal(str(reservation["price"])),
                     exposure=Decimal(str(reservation.get("exposure", 0))),
                     details=json_safe(reservation), updated_at=now,
                 ))
@@ -574,7 +610,7 @@ class TransactionalLedger:
                 client_order_id=fill.get("client_order_id"),
                 exchange_order_id=fill.get("exchange_order_id"),
                 ticker=fill["ticker"], side=fill["side"], action=fill["action"],
-                size=int(fill["size"]), price_cents=Decimal(str(fill["price_cents"])),
+                size=Decimal(str(fill["size"])), price_cents=Decimal(str(fill["price_cents"])),
                 fee=Decimal(str(fill.get("fee", 0))), raw_payload=json_safe(raw_payload),
                 processed_at=now,
             ))
@@ -598,7 +634,7 @@ class TransactionalLedger:
             for position in runtime_state.get("positions", []):
                 await connection.execute(insert(position_cost_lots).values(
                     position_key=f"{position['ticker']}:{position['side']}",
-                    ticker=position["ticker"], side=position["side"], size=int(position["size"]),
+                    ticker=position["ticker"], side=position["side"], size=Decimal(str(position["size"])),
                     cost_cents=Decimal(str(position["total_cost_cents"])),
                     realized_pnl=Decimal(str(position.get("realized_pnl_exact", 0))),
                     details=json_safe(position), updated_at=now,
@@ -610,7 +646,7 @@ class TransactionalLedger:
                 await connection.execute(insert(capital_reservations).values(
                     client_order_id=reservation["client_order_id"], ticker=reservation["ticker"],
                     side=reservation["side"], action=reservation["action"],
-                    size=int(reservation["size"]), price_cents=Decimal(str(reservation["price"])),
+                    size=Decimal(str(reservation["size"])), price_cents=Decimal(str(reservation["price"])),
                     exposure=Decimal(str(reservation.get("exposure", 0))),
                     details=json_safe(reservation), updated_at=now,
                 ))
@@ -684,8 +720,8 @@ class TransactionalLedger:
             "exchange_order_id": str(order["order_id"]) if order.get("order_id") else None,
             "ticker": order["ticker"], "side": order["side"], "action": order["action"],
             "price_cents": Decimal(str(order["price"])),
-            "quantity": int(order.get("quantity", order.get("size", 0))),
-            "filled_quantity": int(order.get("filled_size", 0)),
+            "quantity": Decimal(str(order.get("quantity", order.get("size", 0)))),
+            "filled_quantity": Decimal(str(order.get("filled_size", 0))),
             "fees": Decimal(str(order.get("fees_paid", 0))),
             "status": str(order.get("status") or order.get("terminal_status") or "pending"),
             "details": json_safe(order), "updated_at": now,

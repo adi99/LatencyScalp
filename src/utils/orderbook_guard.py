@@ -1,7 +1,7 @@
 """Strict orderbook freshness and structure checks for live trading."""
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from src.matching.market_index import StaleCloseTimeError
 
@@ -40,7 +40,7 @@ class OrderbookGuard:
     @staticmethod
     def _depth_price(side: str, action: str, price: int) -> tuple[str, int]:
         if action == "buy":
-            return ("no" if side == "yes" else "yes"), 100 - price
+            return ("no" if side == "yes" else "yes"), round(100 - price, 2)
         return side, price
 
     def _market_closing_soon(self, ticker: str) -> bool:

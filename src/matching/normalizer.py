@@ -24,7 +24,7 @@ import re
 import threading
 import unicodedata
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Dict, Optional, Any, Tuple
 from zoneinfo import ZoneInfo
 

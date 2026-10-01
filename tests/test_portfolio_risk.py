@@ -102,7 +102,7 @@ def test_turnover_fee_strategy_and_exposure_limits_fail_closed():
     # 0.2c per contract: the 0.1c left in the budget cannot fund even one.
     fee_block = engine.assess_entry(
         positions=[], pending_orders=[],
-        proposal=proposal(estimated_fee_dollars=0.20), now=101,
+        proposal=proposal(estimated_fee_per_contract=0.002), now=101,
     )
     assert fee_block.reason == "fee_budget"
 

@@ -1,23 +1,4 @@
 services:
-  postgres:
-    image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: latencyscalp
-      POSTGRES_USER: latencyscalp
-      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
-    secrets:
-      - postgres_password
-    volumes:
-      - ledger-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U latencyscalp -d latencyscalp"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    networks:
-      - bot-network
-
   kalshi-bot:
     build: .
     restart: unless-stopped
@@ -38,7 +19,7 @@ services:
       PINNODDS_API_KEY_FILE: /run/secrets/pinnodds_api_key
       SPORTSMELD_API_KEY_FILE: /run/secrets/sportsmeld_api_key
       CONTROL_PLANE_TOKEN_FILE: /run/secrets/control_plane_token
-      LEDGER_DATABASE_URL_FILE: /run/secrets/ledger_database_url
+      LEDGER_DATABASE_URL: sqlite+aiosqlite:////app/data/ledger.db
       CONTROL_PLANE_HOST: 0.0.0.0
     secrets:
       - kalshi_prod_api_key_id
@@ -46,12 +27,8 @@ services:
       - pinnodds_api_key
       - sportsmeld_api_key
       - control_plane_token
-      - ledger_database_url
     ports:
       - "127.0.0.1:9090:9090"
-    depends_on:
-      postgres:
-        condition: service_healthy
     networks:
       - bot-network
 
@@ -59,12 +36,7 @@ networks:
   bot-network:
     driver: bridge
 
-volumes:
-  ledger-data:
-
 secrets:
-  postgres_password:
-    file: ${POSTGRES_PASSWORD_FILE:-./secrets/postgres_password}
   kalshi_prod_api_key_id:
     file: ${KALSHI_PROD_API_KEY_ID_FILE:-./secrets/kalshi_prod_api_key_id}
   kalshi_prod_private_key:
@@ -75,5 +47,3 @@ secrets:
     file: ${SPORTSMELD_API_KEY_FILE:-./secrets/sportsmeld_api_key}
   control_plane_token:
     file: ${CONTROL_PLANE_TOKEN_FILE:-./secrets/control_plane_token}
-  ledger_database_url:
-    file: ${LEDGER_DATABASE_URL_FILE:-./secrets/ledger_database_url}

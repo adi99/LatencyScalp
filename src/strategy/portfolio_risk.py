@@ -123,7 +123,7 @@ class PortfolioRiskEngine:
     def _notional(item: Mapping[str, Any]) -> float:
         if item.get("exposure") is not None:
             return max(0.0, float(item["exposure"]))
-        size = max(0, int(item.get("size") or item.get("quantity") or 0))
+        size = max(0, float(item.get("size") or item.get("quantity") or 0))
         price = float(item.get("price") or item.get("entry_price") or 0)
         return size * price / 100.0
 
@@ -138,13 +138,9 @@ class PortfolioRiskEngine:
         return min(5.0, depth_penalty + spread / 100.0)
 
     @staticmethod
-    def _fee_per_contract(context: Mapping[str, Any], requested: int) -> float:
+    def _fee_per_contract(context: Mapping[str, Any]) -> float:
         """Estimated entry fee per contract from the proposal's context."""
-        per_contract = context.get("estimated_fee_per_contract")
-        if per_contract is not None:
-            return max(0.0, float(per_contract))
-        total = max(0.0, float(context.get("estimated_fee_dollars") or 0.0))
-        return total / requested if requested > 0 else 0.0
+        return max(0.0, float(context.get("estimated_fee_per_contract") or 0.0))
 
     def _prune(self, now: float) -> None:
         cutoff = now - self.limits.turnover_window_seconds
@@ -237,7 +233,7 @@ class PortfolioRiskEngine:
             group_name = str(context.get("outcome_group") or f"binary:{item.get('ticker')}")
             group = outcome_groups[group_name]
             outcome = str(context.get("outcome") or item.get("side") or "yes")
-            group["sizes"][outcome] += int(item.get("size") or item.get("quantity") or 0)
+            group["sizes"][outcome] += float(item.get("size") or item.get("quantity") or 0)
             group["outcome_count"] = max(
                 group["outcome_count"], int(context.get("outcome_count") or 2)
             )
@@ -315,7 +311,7 @@ class PortfolioRiskEngine:
         approved = min(approved, math.floor(max(0.0, available_turnover) * 100 / price))
         fee_spend = sum(value for _timestamp, value in self._fees)
         fee_room = self.limits.max_fee_budget - fee_spend
-        fee_per_contract = self._fee_per_contract(context, requested)
+        fee_per_contract = self._fee_per_contract(context)
         if fee_per_contract > 0:
             # Size to the remaining fee budget rather than rejecting on the
             # fee of the requested size, which other caps may already reduce.

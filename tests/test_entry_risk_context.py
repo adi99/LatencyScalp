@@ -198,20 +198,6 @@ def test_fee_budget_reduces_size_instead_of_rejecting():
     assert decision.approved_size == 50
 
 
-def test_legacy_total_fee_estimate_is_spread_per_contract():
-    engine = PortfolioRiskEngine(limits(max_fee_budget=1))
-    engine.record_fill(0, 0.5, now=100)
-    decision = engine.assess_entry(
-        positions=[], pending_orders=[],
-        proposal={
-            "ticker": "KXNBA-26SEP28LALBOS-LAL", "side": "yes", "action": "buy",
-            "size": 100, "price": 10,
-            "risk_context": {"estimated_fee_dollars": 1.0},
-        },
-        now=101,
-    )
-    assert decision.approved_size == 50
-
 
 def test_zero_fee_orders_still_blocked_once_budget_is_overspent():
     engine = PortfolioRiskEngine(limits(max_fee_budget=1))

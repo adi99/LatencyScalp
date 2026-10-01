@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import func, select
-from sqlalchemy import inspect as sa_inspect
 
 from src.storage.ledger import (
     TransactionalLedger, capital_reservations, daily_accounting,
@@ -95,7 +94,7 @@ async def test_raw_inbox_and_strategy_decisions_are_idempotent(ledger_database_p
 
 
 @pytest.mark.asyncio
-async def test_initialize_migrates_existing_daily_accounting_for_portfolio_state(
+async def test_initialize_rejects_outdated_daily_accounting_schema(
     ledger_database_path,
 ):
     connection = sqlite3.connect(ledger_database_path)
@@ -110,13 +109,27 @@ async def test_initialize_migrates_existing_daily_accounting_for_portfolio_state
     ledger = TransactionalLedger(
         f"sqlite+aiosqlite:///{ledger_database_path.as_posix()}"
     )
-    await ledger.initialize()
-    async with ledger.engine.connect() as async_connection:
-        columns = await async_connection.run_sync(
-            lambda sync_connection: {
-                column["name"]
-                for column in sa_inspect(sync_connection).get_columns("daily_accounting")
-            }
-        )
-    assert "portfolio_state" in columns
-    await ledger.close()
+    try:
+        with pytest.raises(RuntimeError, match="daily_accounting missing.*portfolio_state"):
+            await ledger.initialize()
+    finally:
+        await ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_initialize_rejects_integer_contract_columns():
+    from sqlalchemy import MetaData, Integer
+    from src.storage.ledger import metadata
+
+    ledger = TransactionalLedger('sqlite+aiosqlite:///:memory:')
+    old = MetaData()
+    for table in metadata.sorted_tables:
+        table.to_metadata(old)
+    old.tables['orders'].c.quantity.type = Integer()
+    try:
+        async with ledger.engine.begin() as connection:
+            await connection.run_sync(old.create_all)
+        with pytest.raises(RuntimeError, match='orders.quantity requires NUMERIC'):
+            await ledger.initialize()
+    finally:
+        await ledger.close()

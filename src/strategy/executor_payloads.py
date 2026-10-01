@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Optional, List, Dict, Any, Tuple
 from ..utils.logger import get_logger
 from ..utils.timestamps import parse_timestamp
+from ..utils.fixed_point import quantity, cents
 
 # Shares the executor's logger so log records keep their existing name.
 logger = get_logger("src.strategy.executor")
@@ -21,7 +22,7 @@ class ExchangePayloadMixin:
 
         Current SDK positions use signed ``position_fp`` and the held cost in
         ``market_exposure_dollars``. Only a verified flat row may be skipped;
-        malformed or fractional holdings must stop startup, not disappear.
+        malformed holdings must stop startup, not disappear.
         """
         legacy_fields = {'position', 'yes_position', 'no_position', 'avg_entry_price', 'market_ticker'}
         present_legacy_fields = sorted(legacy_fields.intersection(position))
@@ -56,14 +57,15 @@ class ExchangePayloadMixin:
             return None
         if not isinstance(ticker, str) or not ticker.strip():
             raise RuntimeError("Cannot reconcile nonzero position: missing ticker")
-        if signed != signed.to_integral_value():
-            raise RuntimeError(f"Cannot reconcile position {ticker!r}: fractional contracts are unsupported")
+        try:
+            size = quantity(abs(signed))
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
 
         side = "yes" if signed > 0 else "no"
-        size = int(abs(signed))
         # Both YES and NO exposure is the cost of the held contract, not the
         # complementary YES-book price. Preserve fractional cents.
-        entry_price_decimal = exposure * 100 / size
+        entry_price_decimal = exposure * 100 / Decimal(str(size))
         if not 0 < entry_price_decimal <= 100:
             raise RuntimeError(f"Cannot reconcile position {ticker!r}: entry price must be in (0, 100] cents")
         entry_price = float(entry_price_decimal)
@@ -172,59 +174,10 @@ class ExchangePayloadMixin:
             "unfilled",
         }
 
-    def _extract_order_price(self, order: Dict[str, Any], side: str) -> Optional[int]:
-        """Extract a limit price in cents for a reconciled open order."""
-        side_keys = (
-            [f"{side}_price_dollars", f"{side}_price_dollars_fp", f"{side}_price"]
-            if side in ("yes", "no")
-            else []
-        )
-        fallback_keys = [
-            "price_dollars",
-            "price_dollars_fp",
-            "limit_price_dollars",
-            "limit_price_dollars_fp",
-            "limit_price",
-            "price",
-            "yes_price_dollars",
-            "yes_price_dollars_fp",
-            "no_price_dollars",
-            "no_price_dollars_fp",
-            "yes_price",
-            "no_price",
-        ]
-
-        for key in side_keys + fallback_keys:
-            if key in order and order.get(key) is not None:
-                price = self._price_to_cents(order.get(key))
-                if price is not None:
-                    return self._contract_price_from_reported_key(price, key, side)
-        return None
-
-    def _extract_order_remaining_size(self, order: Dict[str, Any]) -> int:
-        """Extract remaining open size for a reconciled order."""
-        remaining = self._first_present(
-            order,
-            [
-                "remaining_count",
-                "remaining_count_fp",
-                "unfilled_count",
-                "unfilled_count_fp",
-                "open_count",
-                "open_count_fp",
-            ]
-        )
-        if remaining is not None:
-            return self._contracts_from_fp(remaining)
-
-        total = self._first_present(order, ["count", "count_fp", "quantity", "quantity_fp"])
-        filled = self._first_present(
-            order,
-            ["filled_count", "filled_count_fp", "executed_count", "executed_count_fp"]
-        )
-        total_size = self._contracts_from_fp(total)
-        filled_size = self._contracts_from_fp(filled) if filled is not None else 0
-        return max(total_size - filled_size, 0)
+    def _extract_order_remaining_size(self, order: Dict[str, Any]) -> float:
+        """Read REST order or V2 response remaining quantity."""
+        remaining = self._first_present(order, ['remaining_count_fp', 'remaining_count'])
+        return self._contracts_from_fp(remaining)
 
     def _infer_reconciled_order_intent(
         self,
@@ -239,7 +192,7 @@ class ExchangePayloadMixin:
         canonical direction is opposite an existing position is treated as a
         pending close. Otherwise the order is tracked as a conservative entry.
         """
-        ticker = order.get('ticker') or order.get('market_ticker')
+        ticker = order.get('ticker')
         held_side = position_sides.get(str(ticker)) if ticker else None
         outcome_side = self._canonical_outcome_side(order.get('outcome_side'))
         book_side = self._canonical_book_side(order.get('book_side'))
@@ -277,9 +230,9 @@ class ExchangePayloadMixin:
         position_sides: Dict[str, str]
     ) -> Optional[Dict[str, Any]]:
         """Normalize an open Kalshi order into local pending-order metadata."""
-        ticker = order.get('ticker') or order.get('market_ticker')
-        order_id = order.get('order_id') or order.get('id')
-        status = order.get('status') or order.get('state')
+        ticker = order.get('ticker')
+        order_id = order.get('order_id')
+        status = order.get('status')
 
         if not ticker or not self._is_open_order_status(status):
             return None
@@ -289,7 +242,7 @@ class ExchangePayloadMixin:
             logger.warning(f"Skipping open order with ambiguous direction during reconciliation: {order}")
             return None
 
-        price = self._extract_order_price(order, side)
+        price = self._extract_fill_price(order, side)
         size = self._extract_order_remaining_size(order)
         if price is None or size <= 0:
             logger.warning(f"Skipping open order with unusable price/size during reconciliation: {order}")
@@ -346,45 +299,42 @@ class ExchangePayloadMixin:
         return response
 
     @staticmethod
-    def _contracts_from_fp(value: Any) -> int:
-        """Convert Kalshi count_fp values like '278.00' to contract count."""
+    def _contracts_from_fp(value: Any) -> float:
+        """Preserve quantities on the exchange 0.01-contract grid."""
         try:
-            return int(float(value))
+            return quantity(value)
         except (TypeError, ValueError):
             logger.warning(f"Invalid fill count value: {value!r}")
             return 0
 
     @staticmethod
-    def _price_to_cents(value: Any) -> Optional[int]:
-        """Convert dollar fixed-point strings or cent integers to cents."""
+    def _price_to_cents(value: Any) -> Optional[float]:
+        """Convert documented fixed-point dollar prices to cents."""
         if value is None:
             return None
 
         try:
-            numeric = float(value)
+            return cents(value)
         except (TypeError, ValueError):
             logger.warning(f"Invalid fill price value: {value!r}")
             return None
 
-        if numeric <= 1:
-            return int(round(numeric * 100))
-        return int(round(numeric))
 
     @staticmethod
-    def _contract_price_from_reported_key(price: int, key: str, side: str) -> int:
+    def _contract_price_from_reported_key(price: float, key: str, side: str) -> float:
         """
         Convert exchange-reported prices into local YES/NO contract space.
 
-        Kalshi V2 generic order/fill prices are quoted on the YES book. Explicit
-        yes_price* and no_price* fields are already side-specific.
+        Documented yes_price_dollars and no_price_dollars fields are
+        side-specific; complement only when reading the opposite side.
         """
         key = key.lower()
         is_no_price = key.startswith("no_price")
 
         if side == "no" and not is_no_price:
-            return 100 - price
+            return round(100 - price, 2)
         if side == "yes" and is_no_price:
-            return 100 - price
+            return round(100 - price, 2)
         return price
 
     @staticmethod
@@ -410,12 +360,7 @@ class ExchangePayloadMixin:
 
     def _extract_reported_fill_fee(self, payload: Dict[str, Any]) -> Optional[float]:
         """Use exchange-reported fill fees when present."""
-        for key in ("fee_cost", "fee_cost_dollars", "fee_cost_dollars_fp"):
-            if key in payload:
-                fee = self._optional_dollars_to_float(payload.get(key))
-                if fee is not None:
-                    return fee
-        return None
+        return self._optional_dollars_to_float(payload.get('fee_cost'))
 
     @staticmethod
     def _fee_config_value(name: str, default: Any) -> Any:
@@ -459,26 +404,12 @@ class ExchangePayloadMixin:
             precision=self._fee_config_value("KALSHI_FEE_PRECISION_DOLLARS", 0.01),
         )
 
-    def _extract_fill_price(self, payload: Dict[str, Any], side: str) -> Optional[int]:
+    def _extract_fill_price(self, payload: Dict[str, Any], side: str) -> Optional[float]:
         """Extract side-specific fill price in cents."""
-        side_price_keys = (
-            [f"{side}_price_dollars", f"{side}_price_dollars_fp", f"{side}_price"]
-            if side in ("yes", "no")
-            else []
-        )
-        fallback_keys = [
-            "price_dollars",
-            "price_dollars_fp",
-            "price",
-            "yes_price_dollars",
-            "no_price_dollars",
-            "yes_price",
-            "no_price",
-        ]
-
-        for key in side_price_keys + fallback_keys:
-            if key in payload and payload.get(key) is not None:
-                price = self._price_to_cents(payload.get(key))
+        keys = [f'{side}_price_dollars', 'yes_price_dollars', 'no_price_dollars']
+        for key in keys:
+            if payload.get(key) is not None:
+                price = self._price_to_cents(payload[key])
                 if price is not None:
                     return self._contract_price_from_reported_key(price, key, side)
         return None
@@ -584,18 +515,17 @@ class ExchangePayloadMixin:
         )
 
     @staticmethod
-    def _terminal_fill_count(payload: Dict[str, Any]) -> Optional[int]:
+    def _terminal_fill_count(payload: Dict[str, Any]) -> Optional[float]:
         """Read an explicit cumulative fill count; absence is not zero."""
         raw = ExchangePayloadMixin._first_present(payload, [
-            'fill_count_fp', 'filled_count_fp', 'fill_count', 'filled_count',
+            'fill_count_fp', 'fill_count',
         ])
         if raw is None:
             return None
         try:
             count = Decimal(str(raw))
-            if count.is_finite() and count >= 0 and count == count.to_integral_value():
-                return int(count)
-        except InvalidOperation:
+            return quantity(count)
+        except (InvalidOperation, ValueError):
             pass
         logger.warning("Ignoring unusable terminal fill count: %r", raw)
         return None

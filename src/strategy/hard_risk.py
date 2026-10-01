@@ -34,7 +34,7 @@ class HardRiskController:
     def restore(self, rows: Iterable[Dict[str, Any]]) -> None:
         for row in rows:
             self.record_fill(
-                str(row["fill_id"]), int(row["size"]),
+                str(row["fill_id"]), float(row["size"]),
                 Decimal(str(row["price_cents"])), float(row["timestamp"]),
             )
 
@@ -72,11 +72,15 @@ class HardRiskController:
     ) -> Optional[str]:
         now = time.time()
         self._prune(now)
+        pending_orders = list(pending_orders)
         open_count, open_notional = self._pending_values(pending_orders)
-        proposed_notional = Decimal(size * price_cents) / Decimal("100")
-        minute_contracts = sum(size for ts, _fid, size, _price in self._fills if now - ts <= 60)
+        pending_contracts = sum(
+            order.get('size', 0) for order in pending_orders if order.get('action') == 'buy'
+        )
+        proposed_notional = Decimal(str(size)) * Decimal(str(price_cents)) / Decimal("100")
+        minute_contracts = round(sum(size for ts, _fid, size, _price in self._fills if now - ts <= 60), 2)
         turnover = sum(
-            Decimal(size) * price / Decimal("100")
+            Decimal(str(size)) * price / Decimal("100")
             for ts, _fid, size, price in self._fills
             if now - ts <= self.limits.turnover_window_seconds
         )
@@ -84,19 +88,20 @@ class HardRiskController:
             return "max_open_order_count"
         if open_notional + proposed_notional > self.limits.max_open_order_notional:
             return "max_open_order_notional"
-        if minute_contracts + size > self.limits.max_contracts_per_minute:
+        if round(minute_contracts + pending_contracts + size, 2) > self.limits.max_contracts_per_minute:
             return "max_contracts_per_minute"
-        if turnover + proposed_notional > self.limits.max_turnover:
+        if turnover + open_notional + proposed_notional > self.limits.max_turnover:
             return "max_turnover"
         return None
 
     def snapshot(self, pending_orders: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         now = time.time()
         self._prune(now)
+        pending_orders = list(pending_orders)
         count, notional = self._pending_values(pending_orders)
-        minute_contracts = sum(size for ts, _fid, size, _price in self._fills if now - ts <= 60)
+        minute_contracts = round(sum(size for ts, _fid, size, _price in self._fills if now - ts <= 60), 2)
         turnover = sum(
-            Decimal(size) * price / Decimal("100")
+            Decimal(str(size)) * price / Decimal("100")
             for ts, _fid, size, price in self._fills
             if now - ts <= self.limits.turnover_window_seconds
         )
@@ -104,6 +109,9 @@ class HardRiskController:
             "open_order_count": count,
             "open_order_notional": float(notional),
             "contracts_last_minute": minute_contracts,
+            "pending_buy_contracts": sum(
+                row.get('size', 0) for row in pending_orders if row.get('action') == 'buy'
+            ),
             "turnover": float(turnover),
             "limits": {
                 "open_order_count": self.limits.max_open_order_count,

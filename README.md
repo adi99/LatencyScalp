@@ -273,7 +273,7 @@ Important settings:
 | `MAX_CONTRACTS_PER_MINUTE` | `250` | Rolling local matched-contract admission limit |
 | `MAX_TURNOVER_DOLLARS` | `5000` | Rolling turnover admission limit |
 | `EXCHANGE_LIFECYCLE_POLL_SECONDS` | `15` | Exchange-status, schedule, and announcement refresh interval |
-| `LEDGER_DATABASE_URL` | local SQLite file | Durable transactional ledger; use `postgresql+asyncpg://...` in production |
+| `LEDGER_DATABASE_URL` | `sqlite+aiosqlite:///./data/ledger.db` | Permanent SQLite trading ledger on a local disk; one trading host |
 | `WRITER_LEASE_TTL_SECONDS` | `15` | Database writer-lease lifetime |
 | `WRITER_LEASE_RENEW_INTERVAL_SECONDS` | `5` | Lease renewal cadence; renewal failure suspends entries |
 | `EVENT_CAPTURE_ENABLED` | `true` | Persist normalized inputs, calculations, decisions, clocks, config hash, and code SHA |
@@ -302,11 +302,17 @@ Every fill is committed in one database transaction. The transaction records the
 
 The ledger is mandatory: there is no JSON P&L store or in-memory-only fill-processing fallback. Startup discards process-local caches, restores SQL state, and then verifies it against Kalshi. Position reconciliation accepts only the current `ticker`, signed `position_fp`, and `market_exposure_dollars` schema; legacy position fields fail closed.
 
-SQLite is the zero-setup default for local dry runs. PostgreSQL is the production backend and is configured automatically by `docker compose up --build`. Set a non-default `POSTGRES_PASSWORD` in `.env` before deployment. For a process launched outside Docker, configure, for example:
+Startup creates the current schema for a new database and validates existing databases. To upgrade an older ledger, stop the bot and run `python scripts/migrate.py`. The command creates an integrity-checked backup in `data/backups/`, upgrades legacy integer contract quantities and the older accounting schema in a transaction, and preserves existing rows. Unknown schema changes are rejected. Do not delete a ledger to bypass validation.
+
+SQLite is the storage backend for every mode, including live. No database server is required. For a process launched outside Docker, configure:
 
 ```env
-LEDGER_DATABASE_URL=postgresql+asyncpg://latencyscalp:secret@localhost:5432/latencyscalp
+LEDGER_DATABASE_URL=sqlite+aiosqlite:///./data/ledger.db
 ```
+
+Both Compose files mount `./data` at `/app/data` and use `/app/data/ledger.db`. The URL is ordinary configuration, not a database-password secret. The ledger uses WAL journaling, `synchronous=FULL`, a five-second lock timeout, and a single pooled connection per process. Short transactions serialize at the database write lock, including lease checks and duplicate-fill checks. Keep the database on a local disk, not a network share or synchronized folder.
+
+Create a consistent backup while the bot is running with `python scripts/backup_ledger.py`. It includes committed WAL records, checks integrity, and never overwrites an existing backup. Copy completed backups to separate storage for disk-failure protection. Preserve the whole data directory across container replacements; never discard WAL files from a running database.
 
 The crash-recovery acceptance matrix is executable with:
 
@@ -322,7 +328,7 @@ Live mode also runs a reconciliation daemon every five seconds. Each cycle waits
 
 ### Single writer and deterministic replay
 
-A writer must atomically acquire an account/subaccount-scoped database lease before connecting. The lease issues a monotonically increasing fencing token, and every persisted strategy decision and captured event carries that token. A healthy owner makes a second writer refuse startup. Failed renewal immediately blocks entries, and stale-token writes are rejected in the database. Live mode requires PostgreSQL so the lease is shared across hosts and containers; SQLite remains suitable for one-host shadow, demo, and replay work. Set `INSTANCE_ROLE=standby` for a read-only process that continuously monitors exchange positions, orders, and balance but cannot write state, resume entries, or submit orders.
+A writer must atomically acquire an account/subaccount-scoped database lease before connecting. The lease issues a monotonically increasing fencing token, and every persisted strategy decision and captured event carries that token. A healthy owner makes a second writer refuse startup. Failed renewal immediately blocks entries, and stale-token writes are rejected in the database. Run the trading account on one host, with all its instances pointing to the same local SQLite file. Separate files or hosts cannot coordinate the writer lease. Database transactions acquire the SQLite write lock before checking ownership, so concurrent writers cannot race the fencing check. Set `INSTANCE_ROLE=standby` for a read-only process that continuously monitors exchange positions, orders, and balance but cannot write state, resume entries, or submit orders.
 
 The capture stream stores normalized Pinnodds updates, Kalshi order-book snapshots/deltas, order/fill updates, strategy inputs and rejection reasons, wall and monotonic clocks, a secret-free configuration fingerprint, and the Git commit SHA. `shadow` runs the live feeds and strategy but records deterministic orders without submission. `demo` submits to Kalshi's separate demo API. `replay` reads a capture in durable sequence order and advances a simulated clock through the same registered callbacks.
 

@@ -108,11 +108,11 @@ class ReconciliationMixin:
             include_cost_basis=True
         )
         local_by_key = {
-            (row['ticker'], row['side']): int(row['size'])
+            (row['ticker'], row['side']): float(row['size'])
             for row in local_positions
         }
         exchange_by_key = {
-            (row['ticker'], row['side']): int(row['size'])
+            (row['ticker'], row['side']): float(row['size'])
             for row in normalized_positions
         }
         if local_by_key != exchange_by_key:
@@ -323,7 +323,7 @@ class ReconciliationMixin:
                 "reason": "account values must be finite and non-negative",
             }
 
-        max_contract_value = Decimal(sum(int(row["size"]) for row in local_positions) * 100)
+        max_contract_value = sum((Decimal(str(row["size"])) for row in local_positions), Decimal(0)) * 100
         equity = cash + portfolio_value
         summary = {
             "cash_cents": str(cash),
@@ -443,11 +443,11 @@ class ReconciliationMixin:
         ledger_state = await self.ledger.load_runtime_state()
         local_positions = await self.position_manager.get_all_positions(include_cost_basis=True)
         local_by_key = {
-            (row["ticker"], row["side"]): int(row["size"])
+            (row["ticker"], row["side"]): float(row["size"])
             for row in local_positions
         }
         exchange_by_key = {
-            (row["ticker"], row["side"]): int(row["size"])
+            (row["ticker"], row["side"]): float(row["size"])
             for row in normalized_positions
         }
         snapshot["caught_up"] = (
@@ -516,11 +516,11 @@ class ReconciliationMixin:
                         if unresolved_is_recent or not snapshot["caught_up"]
                         else "unsafe_divergence"
                     ),
-                    "ledger_quantity": int(reservation.get("size", 0)),
+                    "ledger_quantity": float(reservation.get("size", 0)),
                 })
                 continue
-            ledger_quantity = int(reservation.get("size", 0))
-            exchange_quantity = int(exchange_order.get("quantity", 0))
+            ledger_quantity = float(reservation.get("size", 0))
+            exchange_quantity = float(exchange_order.get("quantity", 0))
             if ledger_quantity != exchange_quantity:
                 discrepancies.append({
                     "kind": "pending_quantity_mismatch", "entity_key": client_order_id,
@@ -534,7 +534,7 @@ class ReconciliationMixin:
                     "kind": "exchange_order_without_reservation",
                     "entity_key": client_order_id,
                     "classification": snapshot_classification,
-                    "exchange_quantity": int(exchange_order.get("quantity", 0)),
+                    "exchange_quantity": float(exchange_order.get("quantity", 0)),
                 })
 
         equity, equity_error = self._account_equity_summary(
@@ -590,6 +590,7 @@ class ReconciliationMixin:
                 await asyncio.sleep(max(self.reconciliation_interval_seconds, 0.05))
                 if not self.running:
                     break
+                await self._retry_committed_fill_work()
                 await self.run_continuous_reconciliation_once()
                 self._reconciliation_failures = 0
             except asyncio.CancelledError:

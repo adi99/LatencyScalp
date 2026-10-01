@@ -69,3 +69,43 @@ CI verifies hashed dependencies and digest-pinned bases, runs the migration and 
 smoke tests, then enforces the unit and coverage gates. Back up the ledger before a
 schema change; migrations must remain backward-compatible with the last-known-good
 image so an automatic rollback remains safe.
+
+## SQLite storage and backups
+
+Every mode uses a persistent local SQLite ledger. The Compose files set
+`LEDGER_DATABASE_URL=sqlite+aiosqlite:////app/data/ledger.db` and bind-mount
+`./data:/app/data`. There is no database server or database-password secret.
+For a direct Python launch, the default is the project's `data/ledger.db`.
+Keep `data` and `logs` writable by the container user.
+
+Use one trading host per account and the same file for every local instance.
+The database lease still rejects a second active writer. A copy of the file on
+another host cannot provide shared ownership protection. Use local storage;
+network shares and file-sync folders are unsupported.
+
+Before upgrading an existing schema, stop/drain the writer and wait for its lease
+release or expiry, then run `python scripts/migrate.py` (or run that command in a
+one-off bot container). It refuses an active writer, saves an integrity-checked
+snapshot under `data/backups`, and upgrades known older schemas transactionally.
+Existing fills, positions, accounting, and event history are retained. Unknown
+schema changes fail without replacing records. The deployment controller's
+migration step also requires the old writer to have been stopped first.
+
+For routine online backups:
+
+```sh
+python scripts/backup_ledger.py
+# Or choose a new output path:
+python scripts/backup_ledger.py --output data/backups/manual-backup.db
+```
+
+The backup API includes committed records still in the WAL. Do not copy only the
+live `.db` file or remove its `-wal`/`-shm` companions. Copy completed snapshots to
+separate storage. To restore, stop all instances, preserve the current database
+and its companion files, put the verified backup at the configured path, migrate
+if necessary, and let startup reconcile with Kalshi before entries resume.
+
+Old PostgreSQL deployments must export and verify their history before switching
+the URL; changing configuration alone does not transfer records. The application
+now rejects PostgreSQL URLs. Removing its Compose service does not delete an
+existing PostgreSQL Docker volume; retain that volume until migration is verified.

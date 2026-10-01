@@ -51,6 +51,10 @@ kalshi-private-key.pem
 # Database
 *.db
 *.sqlite
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
 
 # OS
 .DS_Store

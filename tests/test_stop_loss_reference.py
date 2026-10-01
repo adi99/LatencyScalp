@@ -67,6 +67,7 @@ async def test_stop_reference_never_exceeds_entry_price():
 @pytest.mark.asyncio
 async def test_explicit_entry_bid_overrides_book_lookup():
     monitor, position, book = _monitor("yes", entry_bid=50)
+    monitor.unregister_position('TEST', 'yes')
     monitor.register_position("TEST", "yes", 55, 70, "entry-1", entry_bid=52)
     book.bid, book.ask = 47, 52
     assert (await monitor._check_exit_conditions(position)).reason == "stop_loss"
@@ -97,3 +98,41 @@ def test_book_lookup_errors_leave_entry_bid_unset():
 def test_reconciled_positions_use_entry_price_reference():
     target = {"entry_price": 55.0, "reconciled_from_exchange": True}
     assert PositionExitMonitor._stop_loss_reference(55.0, target) == 55.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('additional_order', [False, True])
+async def test_buy_fill_preserves_original_stop_when_average_cost_falls(additional_order):
+    from tests.test_terminal_order_reconciliation import _executor, _fill
+
+    executor, monitor, metadata = await _executor()
+    configured, _position, book = _monitor('yes', entry_bid=49, entry_ask=50)
+    monitor.config = configured.config
+    monitor.orderbook_manager = book
+    monitor.orderbook_guard = configured.orderbook_guard
+    monitor.market_index = configured.market_index
+    await executor.handle_fill_update(_fill(metadata, size=5))
+    original_time = monitor.position_targets['TEST:yes']['entry_time']
+
+    book.bid, book.ask = 44, 46
+    if additional_order:
+        metadata = dict(metadata, client_order_id='entry-2', order_id='exchange-2',
+                        quantity=5, filled_size=0, applied_fill_size=0, fees_paid=0.)
+        executor._store_order_metadata('entry-2', metadata)
+        executor.order_metadata_by_order_id['exchange-2'] = metadata
+    fill = _fill(metadata, trade_id='fill-2', size=5)
+    fill.update(order_id=metadata['order_id'], yes_price_dollars='0.4000')
+    await executor.handle_fill_update(fill)
+
+    position = await executor.position_manager.get_position('TEST', 'yes')
+    assert position['entry_price'] == 45
+    target = monitor.position_targets['TEST:yes']
+    assert target['entry_bid'] == 49
+    assert target['entry_time'] == original_time
+    assert monitor._stop_loss_reference(position['entry_price'], target) == 49
+    assert (await monitor._check_exit_conditions(position)).reason == 'stop_loss'
+
+    # A fully closed position must not pass its stop to the next trade.
+    monitor.mark_position_closed('TEST', 'stop_loss', side='yes')
+    monitor.register_position('TEST', 'yes', 46, 70, 'next-entry')
+    assert monitor._stop_loss_reference(46, monitor.position_targets['TEST:yes']) == 44

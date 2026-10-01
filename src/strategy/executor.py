@@ -601,19 +601,24 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         if expired_existing_order:
             await self.position_manager.release_pending_order(client_order_id)
 
-        approved_size = await self.position_manager.reserve_pending_order(
-            client_order_id=client_order_id,
-            ticker=ticker,
-            side=side,
-            action=action,
-            size=size,
-            price=price,
-            edge=sizing_edge if action == "buy" else edge,
-            max_pending_orders=self.max_concurrent_orders,
-            max_pending_notional=float(self.hard_risk.limits.max_open_order_notional)
-            if hasattr(self, "hard_risk") else None,
-            risk_context=risk_context,
-        )
+        # A fill releases its pending quantity before recording rolling activity.
+        # Serialize admission with that whole transaction so no capacity is
+        # temporarily available between those two operations (or on rollback).
+        async with self._fill_state_lock():
+            approved_size = await self.position_manager.reserve_pending_order(
+                client_order_id=client_order_id,
+                ticker=ticker,
+                side=side,
+                action=action,
+                size=size,
+                price=price,
+                edge=sizing_edge if action == "buy" else edge,
+                max_pending_orders=self.max_concurrent_orders,
+                max_pending_notional=float(self.hard_risk.limits.max_open_order_notional)
+                if hasattr(self, "hard_risk") else None,
+                risk_context=risk_context,
+                hard_risk=getattr(self, 'hard_risk', None),
+            )
         # Admission may have been suspended while waiting on the risk lock.
         if getattr(self, '_stopped', False) or (
             action == 'buy' and (getattr(self, '_entries_blocked', False) or getattr(self, '_operator_paused', False))
@@ -1032,6 +1037,16 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return "entry_intent_mismatch"
         if size != metadata["quantity"] or order_request.get("price") != metadata["price"]:
             return "entry_intent_mismatch"
+        if hasattr(self, 'hard_risk'):
+            async with self._fill_state_lock():
+                current_pending = await self.position_manager.get_pending_orders()
+                reason = self.hard_risk.reject_reason(
+                    size=size, price_cents=metadata['price'],
+                    pending_orders=[row for row in current_pending
+                                    if row.get('client_order_id') != client_order_id],
+                )
+                if reason:
+                    return reason
         if submitting:
             metadata["submission_started"] = True
         return None

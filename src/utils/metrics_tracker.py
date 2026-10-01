@@ -260,7 +260,7 @@ class MetricsTracker:
         self.trades.append(partial_trade)
         
         # Update the open trade to reflect remaining position
-        remaining_size = total_size - exit_size
+        remaining_size = round(total_size - exit_size, 2)
         if remaining_size > 0:
             # Keep the trade open with reduced quantity
             original_metrics.quantity = remaining_size

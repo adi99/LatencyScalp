@@ -101,13 +101,11 @@ def check_config():
         else:
             print("  ⚠️  PINNODDS_API_KEY not set (expected for testing)")
 
-        if Config.LEDGER_DATABASE_URL.startswith((
-            "postgresql+asyncpg://", "sqlite+aiosqlite:///"
-        )):
+        if Config.LEDGER_DATABASE_URL.startswith("sqlite+aiosqlite:///"):
             backend = Config.LEDGER_DATABASE_URL.split(":", 1)[0]
             print(f"  ✅ LEDGER_DATABASE_URL uses {backend}")
         else:
-            print("  ❌ LEDGER_DATABASE_URL must use PostgreSQL or SQLite")
+            print("  ❌ LEDGER_DATABASE_URL must use SQLite")
             return False
         
         return True

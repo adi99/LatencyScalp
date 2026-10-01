@@ -10,6 +10,10 @@ __pycache__
 *.key
 *.db
 *.sqlite
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
 .coverage
 coverage.xml
 htmlcov

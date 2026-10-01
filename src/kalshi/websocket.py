@@ -623,7 +623,8 @@ class KalshiOrderbookManager:
             return None
 
         try:
-            return int(round(float(value) * 100))
+            from ..utils.fixed_point import cents
+            return cents(value)
         except (TypeError, ValueError):
             logger.warning(f"Invalid orderbook price value: {value!r}")
             return None
@@ -643,15 +644,16 @@ class KalshiOrderbookManager:
             return None
 
         if side == 'no':
-            return 100 - price
+            return round(100 - price, 2)
 
         return price
 
     @staticmethod
-    def _size_to_contracts(value: Any) -> int:
-        """Convert Kalshi fixed-point contract sizes to whole contracts."""
+    def _size_to_contracts(value: Any) -> float:
+        """Convert Kalshi sizes and signed deltas at 0.01-contract precision."""
         try:
-            return int(float(value))
+            from ..utils.fixed_point import quantity
+            return quantity(value, signed=True)
         except (TypeError, ValueError):
             logger.warning(f"Invalid orderbook size value: {value!r}")
             return 0
@@ -662,9 +664,7 @@ class KalshiOrderbookManager:
         levels: Dict[int, int] = {}
 
         fixed_point_key = f"{side}_dollars_fp"
-        dollar_key = f"{side}_dollars"
-
-        raw_levels = payload.get(fixed_point_key) or payload.get(dollar_key)
+        raw_levels = payload.get(fixed_point_key)
         if raw_levels is None:
             return levels
 
@@ -767,7 +767,7 @@ class KalshiOrderbookManager:
             logger.warning(f"Delta has invalid side for {ticker}: {side!r}")
             return
 
-        price = self._price_to_cents(payload.get('price_dollars') or payload.get('price_dollars_fp'))
+        price = self._price_to_cents(payload.get('price_dollars'))
         if price is None:
             return
         price = self._yes_price_to_internal_bid_cents(price, side)
@@ -776,7 +776,7 @@ class KalshiOrderbookManager:
 
         delta = self._size_to_contracts(payload.get('delta_fp'))
         current_size = self.orderbooks[ticker][side].get(price, 0)
-        new_size = current_size + delta
+        new_size = round(current_size + delta, 2)
 
         if new_size <= 0:
             self.orderbooks[ticker][side].pop(price, None)
@@ -870,7 +870,7 @@ class KalshiOrderbookManager:
         
         # Best ask for YES = 100 - best bid for NO
         best_opposite_bid = max(opposite_levels.keys())
-        return 100 - best_opposite_bid
+        return round(100 - best_opposite_bid, 2)
     
     def get_best_bid_ask(self, ticker: str, side: str = 'yes') -> tuple[Optional[int], Optional[int]]:
         """
@@ -1057,7 +1057,7 @@ class KalshiOrderbookManager:
         for price, size in orderbook['no'].items():
             # NO bid at P implies YES ask at (100 - P)
             yes_levels.append({
-                'price': 100 - price,
+                'price': round(100 - price, 2),
                 'type': 'ask',
                 'size': size
             })
@@ -1065,7 +1065,7 @@ class KalshiOrderbookManager:
         for price, size in orderbook['yes'].items():
             # YES bid at P implies NO ask at (100 - P)
             no_levels.append({
-                'price': 100 - price,
+                'price': round(100 - price, 2),
                 'type': 'ask',
                 'size': size
             })

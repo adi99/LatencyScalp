@@ -4,6 +4,7 @@ import asyncio
 import copy
 from dataclasses import dataclass
 from decimal import Decimal
+from ..utils.fixed_point import quantity, contract_sum
 from typing import Dict, List, Optional, Any
 from datetime import datetime, timezone
 from ..utils.logger import get_logger
@@ -100,7 +101,7 @@ class PositionManager:
     @staticmethod
     def _exposure(size: int, price: float) -> float:
         """Return dollar exposure for contracts priced in cents."""
-        return float(Decimal(str(price)) * size / 100)
+        return float(Decimal(str(price)) * Decimal(str(size)) / 100)
 
     @staticmethod
     def _correlation_key(ticker: str) -> str:
@@ -129,7 +130,7 @@ class PositionManager:
 
     def _pending_buy_cost_cents_unlocked(self) -> Decimal:
         return sum((
-            Decimal(str(order['price'])) * order['size']
+            Decimal(str(order['price'])) * Decimal(str(order['size']))
             for order in self.pending_orders.values()
             if order.get('action') == "buy"
         ), Decimal("0"))
@@ -173,7 +174,7 @@ class PositionManager:
                     order.get('action') == "buy" and
                     order.get('correlation_key') == correlation_key
                 ):
-                    total += Decimal(str(order['price'])) * order['size']
+                    total += Decimal(str(order['price'])) * Decimal(str(order['size']))
 
         return float(total / 100)
 
@@ -281,6 +282,7 @@ class PositionManager:
         max_pending_notional: Optional[float] = None,
         kelly_fraction: float = 0.25,
         risk_context: Optional[Dict[str, Any]] = None,
+        hard_risk=None,
     ) -> int:
         """
         Reserve risk for an order before it leaves the queue.
@@ -366,7 +368,7 @@ class PositionManager:
                         order.get('side') == side
                     )
                 )
-                sellable_size = max(held_size - pending_sell_size, 0)
+                sellable_size = max(contract_sum(held_size, -pending_sell_size), 0)
                 approved_size = min(size, sellable_size)
                 if approved_size <= 0:
                     logger.warning(
@@ -378,6 +380,15 @@ class PositionManager:
 
             if approved_size <= 0:
                 return 0
+
+            if action == 'buy' and hard_risk is not None:
+                reason = hard_risk.reject_reason(
+                    size=approved_size, price_cents=price,
+                    pending_orders=self.pending_orders.values(),
+                )
+                if reason:
+                    logger.warning('Hard risk rejected %s: %s', ticker, reason)
+                    return 0
 
             self.pending_orders[client_order_id] = {
                 'client_order_id': client_order_id,
@@ -410,7 +421,7 @@ class PositionManager:
                 self.pending_orders.pop(client_order_id, None)
                 return
 
-            remaining_size = max(order.get('size', 0) - filled_size, 0)
+            remaining_size = max(contract_sum(order.get('size', 0), -filled_size), 0)
             if remaining_size <= 0:
                 self.pending_orders.pop(client_order_id, None)
                 return
@@ -437,6 +448,7 @@ class PositionManager:
         pinnacle_target_price: Optional[int] = None,
         client_order_id: Optional[str] = None,
         risk_context: Optional[Dict[str, Any]] = None,
+        entry_fee: Optional[float] = None,
     ):
         """
         Add or update a position (ATOMIC operation).
@@ -452,7 +464,7 @@ class PositionManager:
         """
         async with self._global_lock:
             position_key = self._position_key(ticker, side)
-            fill_cost = Decimal(str(price)) * size
+            fill_cost = Decimal(str(price)) * Decimal(str(size))
             # Timezone-aware UTC: local wall-clock times jump at daylight-
             # saving changes, which would distort hold-time limits.
             now = datetime.now(timezone.utc)
@@ -478,10 +490,10 @@ class PositionManager:
                 # Add actual fill cost, not the rounded/display average of prior fills.
                 basis = self._position_accounting[position_key]
                 basis.cost_cents += fill_cost
-                total_size = pos['size'] + size
+                total_size = contract_sum(pos['size'], size)
                 
                 pos['size'] = total_size
-                pos['entry_price'] = float(basis.cost_cents / total_size)
+                pos['entry_price'] = float(basis.cost_cents / Decimal(str(total_size)))
                 # Each add keeps its own entry time so the hold-time limit
                 # applies per lot rather than from the first entry.
                 pos.setdefault('lots', []).append({'size': size, 'entry_time': now})
@@ -491,6 +503,12 @@ class PositionManager:
                     pos['pinnacle_target_price'] = pinnacle_target_price
                 if risk_context:
                     pos['risk_context'] = dict(risk_context)
+
+            if entry_fee is not None:
+                pos = self.positions[position_key]
+                pos['remaining_entry_fees'] = str(
+                    Decimal(str(pos.get('remaining_entry_fees', '0'))) + Decimal(str(entry_fee))
+                )
             
             logger.info(f"Position updated: {ticker} {side} {size}@{price}")
     
@@ -550,9 +568,9 @@ class PositionManager:
             basis = self._position_accounting[position_key]
             entry_cost_cents = (
                 basis.cost_cents if close_size == pos['size']
-                else basis.cost_cents * close_size / pos['size']
+                else basis.cost_cents * Decimal(str(close_size)) / Decimal(str(pos['size']))
             )
-            pnl = (Decimal(str(exit_price)) * close_size - entry_cost_cents) / 100
+            pnl = (Decimal(str(exit_price)) * Decimal(str(close_size)) - entry_cost_cents) / 100
             
             self._rollover_daily_pnl_if_needed()
             self._daily_pnl += pnl
@@ -560,12 +578,15 @@ class PositionManager:
                 self.portfolio_risk.record_realized_pnl(float(pnl))
 
             # Update position (ATOMIC)
-            pos['size'] -= close_size
+            if 'remaining_entry_fees' in pos:
+                fees = Decimal(str(pos['remaining_entry_fees']))
+                pos['remaining_entry_fees'] = str(fees - fees * Decimal(str(close_size)) / Decimal(str(pos['size'])))
+            pos['size'] = contract_sum(pos['size'], -close_size)
             basis.cost_cents -= entry_cost_cents
             basis.realized_pnl += pnl
             pos['realized_pnl'] = float(basis.realized_pnl)
             if pos['size'] > 0:
-                pos['entry_price'] = float(basis.cost_cents / pos['size'])
+                pos['entry_price'] = float(basis.cost_cents / Decimal(str(pos['size'])))
                 self._consume_lots_unlocked(pos, close_size)
             
             # Remove if fully closed
@@ -640,13 +661,13 @@ class PositionManager:
         for lot in lots if isinstance(lots, list) else []:
             lot_time = cls._parse_entry_time(lot.get('entry_time')) if isinstance(lot, dict) else None
             try:
-                lot_size = int(lot.get('size', 0))
+                lot_size = quantity(lot.get('size', 0))
             except (AttributeError, TypeError, ValueError):
                 lot_size = 0
             if lot_time is None or lot_size <= 0:
                 return [{'size': size, 'entry_time': entry_time}]
             restored.append({'size': lot_size, 'entry_time': lot_time})
-        if sum(lot['size'] for lot in restored) != size:
+        if contract_sum(*(lot['size'] for lot in restored)) != size:
             return [{'size': size, 'entry_time': entry_time}]
         return restored
 
@@ -659,8 +680,8 @@ class PositionManager:
         remaining = close_size
         while remaining > 0 and lots:
             taken = min(remaining, lots[0]['size'])
-            lots[0]['size'] -= taken
-            remaining -= taken
+            lots[0]['size'] = contract_sum(lots[0]['size'], -taken)
+            remaining = contract_sum(remaining, -taken)
             if lots[0]['size'] <= 0:
                 lots.pop(0)
         if lots:
@@ -831,7 +852,7 @@ class PositionManager:
 
             for position in positions:
                 ticker = position.get('ticker')
-                size = int(position.get('size') or 0)
+                size = quantity(position.get('size') or 0)
                 if not ticker or size <= 0:
                     continue
 
@@ -855,7 +876,7 @@ class PositionManager:
                     'side': side,
                     'size': size,
                     # Recovered dollar exposure can imply fractional-cent cost.
-                    'entry_price': float(cost_cents / size),
+                    'entry_price': float(cost_cents / Decimal(str(size))),
                     'entry_edge': float(position.get('entry_edge') or 0.0),
                     'entry_time': entry_time,
                     'lots': self._restore_lots(position.get('lots'), size, entry_time),
@@ -864,6 +885,8 @@ class PositionManager:
                     'client_order_id': position.get('client_order_id'),
                     'risk_context': dict(position.get('risk_context') or {}),
                 }
+                if 'remaining_entry_fees' in position:
+                    replacements[position_key]['remaining_entry_fees'] = str(position['remaining_entry_fees'])
 
             self.positions = replacements
             self._position_accounting = accounting
@@ -887,8 +910,8 @@ class PositionManager:
             for order in orders:
                 client_order_id = order.get('client_order_id')
                 ticker = order.get('ticker')
-                size = int(order.get('quantity') or order.get('size') or 0)
-                price = int(order.get('price') or 0)
+                size = quantity(order.get('quantity') or order.get('size') or 0)
+                price = float(order.get('price') or 0)
                 action = order.get('action')
 
                 if not client_order_id or not ticker or size <= 0 or price <= 0:

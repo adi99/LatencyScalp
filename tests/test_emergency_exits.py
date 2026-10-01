@@ -148,8 +148,8 @@ async def test_unknown_bid_liquidity_defers_and_retains_monitoring(side, reason,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ["yes"])
-@pytest.mark.parametrize("depth", [0, -1, 0.5])
-async def test_no_whole_contract_bid_depth_defers(side, depth):
+@pytest.mark.parametrize("depth", [0, -1, 0.005])
+async def test_less_than_minimum_contract_bid_depth_defers(side, depth):
     monitor, position, _, _ = setup(side, depth=depth)
     condition = await monitor._check_exit_conditions(position)
     assert not condition.should_exit

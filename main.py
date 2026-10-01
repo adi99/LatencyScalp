@@ -1761,7 +1761,7 @@ class LatencyBot:
             return 0.0
 
         entry_price = int(position.get('entry_price') or 0)
-        size = int(position.get('size') or 0)
+        size = float(position.get('size') or 0)
         if size <= 0:
             return 0.0
 

@@ -33,7 +33,6 @@ tzdata>=2023.3  # Required for zoneinfo on Windows
 # Performance monitoring
 prometheus-client>=0.19.0
 
-# Durable transactional ledger (PostgreSQL in production, SQLite in tests/dev)
+# Durable SQLite trading ledger (all modes)
 sqlalchemy[asyncio]>=2.0.36,<3.0.0
-asyncpg>=0.30.0,<1.0.0
 aiosqlite>=0.20.0,<1.0.0

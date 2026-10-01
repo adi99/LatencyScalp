@@ -1,8 +1,10 @@
 """Order-update and fill processing for the trade executor."""
 
 import asyncio
+import copy
 import time
 from decimal import Decimal
+from ..utils.fixed_point import contract_sum
 from typing import Optional, List, Dict, Any
 from ..utils.logger import get_logger
 
@@ -42,13 +44,13 @@ class FillProcessingMixin:
         if isinstance(nested_order, dict):
             payload = nested_order
         client_order_id = payload.get('client_order_id')
-        order_id = payload.get('order_id') or payload.get('id')
+        order_id = payload.get('order_id')
 
         if order_id:
-            status_key = payload.get('status') or payload.get('state') or 'unknown'
+            status_key = payload.get('status') or 'unknown'
             version_key = (
                 payload.get('ts_ms') or payload.get('ts') or payload.get('updated_time')
-                or payload.get('fill_count_fp') or payload.get('filled_count_fp') or 'snapshot'
+                or payload.get('fill_count_fp') or payload.get('fill_count') or 'snapshot'
             )
             try:
                 task = asyncio.create_task(self._persist_order_websocket_event(
@@ -70,7 +72,7 @@ class FillProcessingMixin:
 
         fills = self._link_order_id(str(client_order_id), str(order_id))
         self._quality_engine().record_ack(str(client_order_id), str(order_id))
-        status = str(payload.get('status') or payload.get('state') or "").lower()
+        status = str(payload.get('status') or "").lower()
         if status == "rejected":
             self._record_order_rejection()
         if status in self.TERMINAL_ORDER_STATUSES:
@@ -119,7 +121,7 @@ class FillProcessingMixin:
         metadata.setdefault('terminal_seen_at', time.time())
         count = self._terminal_fill_count(payload)
         if count is not None:
-            count -= metadata.get('reconciled_fill_count', 0)
+            count = contract_sum(count, -metadata.get('reconciled_fill_count', 0))
             if count < 0:
                 logger.warning("Terminal count predates reconciled fills for %s", metadata['client_order_id'])
                 return
@@ -144,7 +146,15 @@ class FillProcessingMixin:
             status=metadata.get('terminal_status')) if tracker else None
         if event:
             metadata.setdefault('latency_events', []).append(event)
-        await self._drop_order_state(metadata['client_order_id'])
+        try:
+            await self._drop_order_state(metadata['client_order_id'])
+        except Exception:
+            # Cleanup can fail after releasing the local reservation but
+            # before persisting it. Keep it retryable without undoing fills.
+            metadata['terminal_reconciled'] = False
+            if event:
+                metadata['latency_events'].remove(event)
+            raise
         if tracker:
             tracker.record_event(event)
         if metadata.get('action') == 'sell':
@@ -176,8 +186,8 @@ class FillProcessingMixin:
             if metadata.get('terminal_fill_count') is None and hasattr(client, 'get_order'):
                 response = await client.get_order(order_id)
                 order = self._order_response_payload(response)
-                status = str(order.get('status') or order.get('state') or '').lower()
-                if (order.get('order_id') or order.get('id')) == order_id and status in self.TERMINAL_ORDER_STATUSES:
+                status = str(order.get('status') or '').lower()
+                if (order.get('order_id')) == order_id and status in self.TERMINAL_ORDER_STATUSES:
                     self._note_terminal_order(metadata, order, status)
             async with self._fill_state_lock():
                 if await self._finalize_terminal_order(metadata):
@@ -254,9 +264,12 @@ class FillProcessingMixin:
         fill_price: int
     ):
         """Record entry metrics from actual fill size and price."""
+        # All entries into a held position share its first entry's metrics ID.
+        position = await self.position_manager.get_position(metadata['ticker'], metadata['side'])
+        client_order_id = (position or {}).get('client_order_id') or client_order_id
         existing = self.metrics_tracker.open_trades.get(client_order_id)
         if existing:
-            total_quantity = existing.quantity + fill_size
+            total_quantity = contract_sum(existing.quantity, fill_size)
             if total_quantity <= 0:
                 return
 
@@ -272,6 +285,10 @@ class FillProcessingMixin:
             await self.metrics_tracker._maybe_write()
             return
 
+        # Recovery may have a durable position but no metrics-file entry yet.
+        if position:
+            fill_size = position.get('size', fill_size)
+            fill_price = position.get('entry_price', fill_price)
         await self.metrics_tracker.record_trade_entry(
             trade_id=client_order_id,
             market_ticker=metadata['ticker'],
@@ -295,13 +312,14 @@ class FillProcessingMixin:
             payload = self._message_payload(update)
             fill_key = self._extract_fill_key(payload)
             if fill_key in self.processed_fill_ids:
+                await self._retry_committed_fill_unlocked(fill_key)
                 return
             checkpoint = await self._checkpoint_fill_effects(fill_key, payload, metadata)
             try:
                 applied_size = await self._apply_fill_update_unlocked(update, metadata)
                 if metadata is None or applied_size is None:
                     return
-                metadata['applied_fill_size'] += applied_size
+                metadata['applied_fill_size'] = contract_sum(metadata['applied_fill_size'], applied_size)
 
                 state = self._fill_effect_states.get(fill_key, {})
                 side, action = self._extract_fill_direction(payload, metadata)
@@ -348,38 +366,78 @@ class FillProcessingMixin:
                     await self._rollback_fill_effects(checkpoint)
                     self.processed_fill_ids.add(fill_key)
                     return
-                self.processed_fill_ids.add(fill_key)
-                if tracker:
-                    tracker.record_event(latency_event)
-                # Terminal cleanup persists runtime state and releases the
-                # reservation, so it must only run once the fill is durable.
-                if metadata.get('terminal_status'):
-                    await self._finalize_terminal_order(metadata)
-                if hasattr(self, "hard_risk"):
-                    self.hard_risk.record_fill(
-                        fill_key, applied_size, Decimal(str(fill_price)),
-                        self._event_timestamp_seconds(payload) or time.time(),
-                    )
-                predicted_fee = self._calculate_estimated_fill_fee(
-                    fill_price, applied_size, self._fill_is_maker(payload), ticker=fill_ticker,
-                )
-                self._quality_engine().record_fill(
-                    fill_id=fill_key,
-                    client_order_id=str(metadata.get('client_order_id')),
-                    order_id=payload.get('order_id'),
-                    realized_price_cents=fill_price,
-                    quantity=applied_size,
-                    predicted_fee_dollars=predicted_fee,
-                    actual_fee_dollars=reported_fee,
-                    filled_at=self._event_timestamp_seconds(payload) or time.time(),
-                )
-                self.unmatched_fill_ids.discard(fill_key)
-                self._fill_effect_states.pop(fill_key, None)
-                await self._drain_ledger_outbox()
             except Exception:
                 self.persistence_failure_count = getattr(self, 'persistence_failure_count', 0) + 1
                 await self._rollback_fill_effects(checkpoint)
                 raise
+
+            # The database now owns this fill. Never restore its pre-commit
+            # checkpoint because a downstream observer or cleanup failed.
+            self.processed_fill_ids.add(fill_key)
+            self.unmatched_fill_ids.discard(fill_key)
+            self._fill_effect_states.pop(fill_key, None)
+            if not hasattr(self, '_committed_fill_work'):
+                self._committed_fill_work = {}
+            self._committed_fill_work[fill_key] = {
+                'metadata': metadata, 'payload': payload, 'tracker': tracker,
+                'latency_event': latency_event, 'applied_size': applied_size,
+                'fill_price': fill_price, 'reported_fee': reported_fee,
+                'ticker': fill_ticker,
+                'timestamp': self._event_timestamp_seconds(payload) or time.time(),
+                'completed': set(),
+            }
+            await self._retry_committed_fill_unlocked(fill_key)
+
+    async def _retry_committed_fill_work(self) -> None:
+        """Retry downstream work without replaying committed position effects."""
+        async with self._fill_state_lock():
+            for fill_key in list(getattr(self, '_committed_fill_work', {})):
+                await self._retry_committed_fill_unlocked(fill_key)
+
+    async def _retry_committed_fill_unlocked(self, fill_key: str) -> None:
+        work = getattr(self, '_committed_fill_work', {}).get(fill_key)
+        if work is None:
+            return
+        metadata, payload = work['metadata'], work['payload']
+        # Independent steps still run if another step fails. Successful steps
+        # are not repeated; the durable outbox remains retryable after restart.
+        for step in ('risk', 'latency', 'terminal', 'quality', 'outbox'):
+            if step in work['completed']:
+                continue
+            try:
+                if step == 'risk' and hasattr(self, 'hard_risk'):
+                    self.hard_risk.record_fill(
+                        fill_key, work['applied_size'], Decimal(str(work['fill_price'])),
+                        work['timestamp'],
+                    )
+                elif step == 'latency' and work['tracker']:
+                    work['tracker'].record_event(work['latency_event'])
+                # Terminal cleanup persists runtime state and releases the
+                # reservation, so it must only run once the fill is durable.
+                elif step == 'terminal' and metadata.get('terminal_status'):
+                    await self._finalize_terminal_order(metadata)
+                elif step == 'quality':
+                    predicted_fee = self._calculate_estimated_fill_fee(
+                        work['fill_price'], work['applied_size'],
+                        self._fill_is_maker(payload), ticker=work['ticker'],
+                    )
+                    self._quality_engine().record_fill(
+                        fill_id=fill_key,
+                        client_order_id=str(metadata.get('client_order_id')),
+                        order_id=payload.get('order_id'),
+                        realized_price_cents=work['fill_price'],
+                        quantity=work['applied_size'],
+                        predicted_fee_dollars=predicted_fee,
+                        actual_fee_dollars=work['reported_fee'],
+                        filled_at=work['timestamp'],
+                    )
+                elif step == 'outbox':
+                    await self._drain_ledger_outbox()
+                work['completed'].add(step)
+            except Exception:
+                logger.exception('Committed fill %s: %s deferred for retry', fill_key, step)
+        if len(work['completed']) == 5:
+            self._committed_fill_work.pop(fill_key, None)
 
     @staticmethod
     def _clone_fill_state(value):
@@ -437,6 +495,10 @@ class FillProcessingMixin:
             'orders': orders,
             'effect_state': self._clone_fill_state(self._fill_effect_states.get(fill_key)),
             'processed': fill_key in self.processed_fill_ids,
+            'metrics_open': {key: copy.deepcopy(self.metrics_tracker.open_trades.get(key))
+                             for key in client_order_ids},
+            'metrics_trade_count': len(getattr(self.metrics_tracker, 'trades', [])),
+            'metrics_pending_writes': getattr(self.metrics_tracker, 'pending_writes', 0),
             'unmatched': fill_key in self.unmatched_fill_ids,
             'position_manager': await self.position_manager.checkpoint_fill_effects(
                 position_keys=position_keys,
@@ -447,6 +509,14 @@ class FillProcessingMixin:
     async def _rollback_fill_effects(self, checkpoint: Dict[str, Any]) -> None:
         """Undo one uncommitted fill without reverting concurrent order state."""
         await self.position_manager.rollback_fill_effects(checkpoint['position_manager'])
+        for key, saved in checkpoint['metrics_open'].items():
+            if saved is None:
+                self.metrics_tracker.open_trades.pop(key, None)
+            else:
+                self.metrics_tracker.open_trades[key] = saved
+        if hasattr(self.metrics_tracker, 'trades'):
+            del self.metrics_tracker.trades[checkpoint['metrics_trade_count']:]
+        self.metrics_tracker.pending_writes = checkpoint['metrics_pending_writes']
 
         for client_order_id, saved in checkpoint['orders'].items():
             order = saved['object']
@@ -566,7 +636,7 @@ class FillProcessingMixin:
             raise RuntimeError(f"Conflicting payloads received for fill {fill_key}")
 
         if not state.get('metadata_accounted'):
-            metadata['filled_size'] = metadata.get('filled_size', 0) + fill_size
+            metadata['filled_size'] = contract_sum(metadata.get('filled_size', 0), fill_size)
             metadata['fees_paid'] = metadata.get('fees_paid', 0.0) + fill_fee
             metadata.setdefault('fill_fee_details', []).append({
                 'fill_id': fill_trade_id,
@@ -608,6 +678,7 @@ class FillProcessingMixin:
                     ),
                     client_order_id=metadata.get('client_order_id'),
                     risk_context=metadata.get('execution_context'),
+                    entry_fee=fill_fee,
                 )
                 state['position_applied'] = True
             if not state.get('reservation_released'):
@@ -688,7 +759,9 @@ class FillProcessingMixin:
             exit_proportion = fill_size / entry_size if entry_size > 0 else 1.0
             
             # Allocate entry fees proportionally to this exit
-            entry_fees = entry_metadata.get('fees_paid', 0.0) * exit_proportion
+            entry_fees = float(Decimal(str(position_before.get(
+                'remaining_entry_fees', entry_metadata.get('fees_paid', 0.0)
+            ))) * Decimal(str(fill_size)) / Decimal(str(entry_size)))
             exit_fees = fill_fee
             total_fees = entry_fees + exit_fees
             
@@ -704,7 +777,7 @@ class FillProcessingMixin:
             )
             
             # Update remaining entry fees in metadata
-            if position_after:
+            if position_after and 'remaining_entry_fees' not in position_before:
                 remaining_proportion = 1.0 - exit_proportion
                 entry_metadata['fees_paid'] = entry_metadata.get('fees_paid', 0.0) * remaining_proportion
             state['metrics_recorded'] = True

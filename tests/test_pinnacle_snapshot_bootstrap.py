@@ -64,6 +64,20 @@ async def test_first_alert_fetches_three_way_snapshot_without_outcome_count(clie
 
 
 @pytest.mark.asyncio
+async def test_snapshot_bootstrap_preserves_original_sse_receipt_identity(client):
+    calls = []
+    client.on_odds_update(calls.append)
+    await client._process_sse_data(json.dumps(drop()))
+    trigger = dict(client._snapshot_drops['123'])
+    await drain(client)
+    cached = client.get_latest_pipeline_event('123', max_age_seconds=5)
+    for field in ('alert_id', 'received_at', 'alert_received_monotonic_ns'):
+        assert calls[0][field] == trigger[field]
+        assert cached[field] == trigger[field]
+    assert 'verification_received_at' in calls[0]
+
+
+@pytest.mark.asyncio
 async def test_two_way_snapshot_allows_later_nvp_without_confirmation_field(client):
     client.session.get.return_value = response({"events": [event(periods={"num_0": {
         "money_line": {"home": 2, "away": 2}}})]})

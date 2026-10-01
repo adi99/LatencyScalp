@@ -554,6 +554,10 @@ class KalshiOrderbookManager:
         # earlier connections so they age out instead of staying fresh.
         self._epoch = 0
         self.book_epoch: Dict[str, int] = {}
+        # Increment only after an accepted snapshot/delta, for observational
+        # consumers that must not mistake rejected messages for price changes.
+        self.applied_updates: Dict[str, int] = {}
+        self.last_update_applied = False
         self.feed_alive_at: Optional[float] = None
         self._epoch_alive_at: Dict[int, float] = {}
 
@@ -711,12 +715,14 @@ class KalshiOrderbookManager:
         else:
             self.last_seq.pop(ticker, None)
         self.pending_resync[ticker] = False
+        self.applied_updates[ticker] = self.applied_updates.get(ticker, 0) + 1
         
         logger.info(
             f"Orderbook snapshot: {ticker} "
             f"(YES: {len(self.orderbooks[ticker]['yes'])} levels, "
             f"NO: {len(self.orderbooks[ticker]['no'])} levels)"
         )
+        return True
     
     def handle_delta(self, data: Dict[str, Any]):
         """
@@ -778,6 +784,8 @@ class KalshiOrderbookManager:
             self.orderbooks[ticker][side][price] = new_size
 
         self.last_update[ticker] = self.clock.time()
+        self.applied_updates[ticker] = self.applied_updates.get(ticker, 0) + 1
+        return True
     
     def update_orderbook(self, data: Dict[str, Any]):
         """
@@ -788,14 +796,15 @@ class KalshiOrderbookManager:
             data: Orderbook message (snapshot or delta)
         """
         msg_type = data.get('type')
+        self.last_update_applied = False
 
         if msg_type in ('orderbook_snapshot', 'orderbook_delta'):
             self.feed_alive_at = self.clock.time()
 
         if msg_type == 'orderbook_snapshot':
-            self.handle_snapshot(data)
+            self.last_update_applied = bool(self.handle_snapshot(data))
         elif msg_type == 'orderbook_delta':
-            self.handle_delta(data)
+            self.last_update_applied = bool(self.handle_delta(data))
         else:
             logger.warning(f"Ignoring non-orderbook message type: {msg_type}")
     

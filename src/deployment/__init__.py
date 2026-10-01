@@ -1,6 +1,7 @@
 """Staged, health-gated deployment primitives."""
 
 from .rollout import (
+    LatencyValidationPolicy,
     DeploymentStage,
     RollbackTriggered,
     RolloutManager,
@@ -10,5 +11,5 @@ from .rollout import (
 
 __all__ = [
     "DeploymentStage", "RollbackTriggered", "RolloutManager", "RolloutState",
-    "healthy_snapshot",
+    "healthy_snapshot", "LatencyValidationPolicy",
 ]

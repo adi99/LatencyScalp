@@ -19,7 +19,7 @@ async def test_queued_entry_revalidates_current_signal_and_original_limit(failur
     bot._validate_entry_orderbook = Mock(return_value=True)
     bot.orderbook_manager.get_best_bid = Mock(return_value=40)
     bot._fee_adjusted_exit_edge = Mock(return_value=(.2, 40, .2))
-    metadata = {"ticker": "HOME", "side": "no", "price": 45, "quantity": 2,
+    metadata = {"ticker": "HOME", "side": "yes", "price": 45, "quantity": 2,
                 "execution_context": {"pinnacle_event_id": "event"}}
     expected = None
     if failure == "missing":
@@ -43,8 +43,8 @@ async def test_queued_entry_revalidates_current_signal_and_original_limit(failur
     assert await bot._validate_queued_entry(metadata) == expected
     if failure is None:
         fair, price, bid, side = bot._fee_adjusted_exit_edge.call_args.args
-        assert fair == pytest.approx(.3)
-        assert (price, bid, side) == (45, 40, "no")
+        assert fair == pytest.approx(.7)
+        assert (price, bid, side) == (45, 40, "yes")
 
 
 def _bot():
@@ -354,7 +354,7 @@ async def test_capture_queue_and_fresh_price_helpers():
 
 
 @pytest.mark.asyncio
-async def test_evaluate_opportunity_executes_profitable_yes_and_no(monkeypatch):
+async def test_evaluate_opportunity_executes_only_profitable_yes(monkeypatch):
     bot = _bot()
     bot._capture_strategy_evaluation = AsyncMock()
     bot._validate_entry_orderbook = Mock(return_value=True)
@@ -369,14 +369,14 @@ async def test_evaluate_opportunity_executes_profitable_yes_and_no(monkeypatch):
         kalshi_yes_bid=9, kalshi_no_bid=9,
     )
 
-    assert bot.executor.execute_trade.await_count == 2
-    assert {call.kwargs["side"] for call in bot.executor.execute_trade.await_args_list} == {"yes", "no"}
+    assert bot.executor.execute_trade.await_count == 1
+    assert bot.executor.execute_trade.await_args.kwargs['side'] == 'yes'
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode",
-    ["metadata", "snapshot", "yes_zero", "yes_guard", "no_zero", "no_guard", "illiquid", "mirrored"],
+    ["metadata", "snapshot", "yes_zero", "yes_guard", "illiquid"],
 )
 async def test_evaluate_opportunity_rejections(monkeypatch, mode):
     bot = _bot()
@@ -386,7 +386,7 @@ async def test_evaluate_opportunity_rejections(monkeypatch, mode):
     liquidity = Mock(return_value=(True, "ok"))
     monkeypatch.setattr("src.utils.liquidity_filter.check_market_liquidity_and_fees", liquidity)
     monkeypatch.setattr(main.Config, "MIN_EDGE_THRESHOLD", .05)
-    fair, yes_ask, no_ask, allow_no = .5, 10, 10, True
+    fair, yes_ask, no_ask = .5, 10, 10
     if mode == "metadata":
         bot.mapping_pipeline.market_index.get_market_metadata.side_effect = None
         bot.mapping_pipeline.market_index.get_market_metadata.return_value = None
@@ -396,16 +396,10 @@ async def test_evaluate_opportunity_rejections(monkeypatch, mode):
         bot.position_manager.calculate_position_size.side_effect = [0, 2]
     elif mode == "yes_guard":
         bot._validate_entry_orderbook.side_effect = [False, True]
-    elif mode == "no_zero":
-        bot.position_manager.calculate_position_size.side_effect = [2, 0]
-    elif mode == "no_guard":
-        bot._validate_entry_orderbook.side_effect = [True, False]
     elif mode == "illiquid":
         liquidity.return_value = (False, "thin")
-    elif mode == "mirrored":
-        allow_no = False
     await bot._evaluate_opportunity(
-        "HOME", fair, yes_ask, no_ask, "Home", True, allow_no_side=allow_no,
+        "HOME", fair, yes_ask, no_ask, "Home", True,
         kalshi_yes_bid=yes_ask - 1, kalshi_no_bid=no_ask - 1,
     )
     assert bot._capture_strategy_evaluation.awaited or bot._capture_rejection.awaited
@@ -445,7 +439,7 @@ async def test_evaluate_opportunity_scoring_paths(monkeypatch, score_mode):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("score_mode", ["execute", "low", "none"])
-async def test_evaluate_no_side_scoring_paths(monkeypatch, score_mode):
+async def test_profitable_no_is_never_scored_or_queued(monkeypatch, score_mode):
     bot = _bot()
     bot._capture_strategy_evaluation = AsyncMock()
     bot._capture_scored_opportunity = AsyncMock()
@@ -466,12 +460,10 @@ async def test_evaluate_no_side_scoring_paths(monkeypatch, score_mode):
     await bot._evaluate_opportunity(
         "HOME", .2, 90, 20, "Home", True, kalshi_yes_bid=89, kalshi_no_bid=19,
     )
-    if score_mode == "execute":
-        bot._queue_selective_opportunity.assert_called_once()
-    elif score_mode == "low":
-        bot._capture_scored_opportunity.assert_awaited()
-    else:
-        bot._capture_strategy_evaluation.assert_awaited()
+    bot.opportunity_scorer.score_opportunity.assert_not_called()
+    bot._queue_selective_opportunity.assert_not_called()
+    bot.executor.execute_trade.assert_not_awaited()
+    assert bot._capture_strategy_evaluation.await_args.args[2] == 'yes_only_entries'
 
 
 @pytest.mark.asyncio
@@ -480,7 +472,7 @@ async def test_evaluate_no_side_scoring_paths(monkeypatch, score_mode):
 )
 async def test_revalidate_selective_opportunity_paths(monkeypatch, mode):
     bot = _bot()
-    opportunity = SimpleNamespace(ticker="HOME", side="yes", execution={})
+    opportunity = SimpleNamespace(ticker="HOME", side="yes", execution={}, price=45, size=2)
     bot._resolve_fresh_pinnacle_price = AsyncMock(return_value=.8)
     bot._validate_entry_orderbook = Mock(return_value=True)
     liquidity = Mock(return_value=(True, "ok"))
@@ -513,7 +505,7 @@ async def test_revalidate_selective_opportunity_paths(monkeypatch, mode):
         ("event", {"id": "event"}, 0, "yes", None),
         ("event", {"id": "event"}, 1, "yes", None),
         ("event", {"id": "event"}, .7, "yes", .7),
-        ("event", {"id": "event"}, .7, "no", .3),
+        ("event", {"id": "event"}, .7, "no", None),
     ],
 )
 async def test_live_fair_value_requires_fresh_valid_probability(event_id, event, fair_prob, side, expected):
@@ -527,7 +519,7 @@ async def test_live_fair_value_requires_fresh_valid_probability(event_id, event,
         assert result is None
     else:
         assert result == pytest.approx(expected)
-    if event_id is None:
+    if event_id is None or side != 'yes':
         bot.pinnodds_feed.get_latest_pipeline_event.assert_not_called()
     elif event is None:
         bot.mapping_pipeline.get_fresh_fair_prob_for_ticker.assert_not_awaited()

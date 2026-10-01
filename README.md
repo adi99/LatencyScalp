@@ -42,7 +42,7 @@ For example, if Pinnacle's vig-adjusted probability is 60% and the corresponding
 
 Kalshi's taker fee for an order is `M × 0.07 × contracts × P × (1 − P)`, where M is the series' fee multiplier (1 for most markets). The bot reads each series' `fee_type` and `fee_multiplier` from Kalshi when it builds the market index, and applies any event-level override. `quadratic` series charge makers nothing, `quadratic_with_maker_fees` charges makers 0.25 of the taker rate, and `quadratic_with_combo_maker_fees` 0.5. Markets with `flat` fees are priced from a table the API does not expose, so they are not entered. If a series' fees cannot be read, its markets use the configured `KALSHI_FEE_COEFFICIENT`. Fees are rounded up per order to the account's balance precision (1¢, or $0.0001 for direct members; see [Kalshi fee rounding](https://docs.kalshi.com/getting_started/fee_rounding)). In the 7% example the exit is modelled at 59 cents, so a round trip costs about 3.4 cents per contract in a large order ($1.75 + $1.70 for 100 contracts) and 4 cents for a single contract (2 cents each way after rounding). About 3.5% of edge remains (3% for a single contract), so with the default 5% threshold this example is rejected. Near 50 cents an entry needs roughly 8.5 cents of realizable edge in a large order, or 9 cents for a single contract. The edge is first screened with the unrounded per-contract fee, then checked again with the rounded fees of the sized order, so small orders that the rounding makes unprofitable are rejected.
 
-The strategy is long-only. Entries buy YES or NO contracts at the ask; exits sell the same contracts at the bid. For ordinary two-outcome events, mirrored economic exposure is suppressed so the bot does not treat one team's YES and the opposing team's NO as independent opportunities.
+The strategy is long-only and all new entries buy YES contracts at the ask, including three-outcome football events. NO buys are rejected during evaluation, queue validation, executor admission, and API submission. Exits sell held YES contracts at the bid. NO sells are also rejected, and NO positions or pending NO exits are not registered for exit monitoring. An alert still evaluates both mapped teams: YES-only entry does not restrict evaluation to the outcome whose odds dropped.
 
 ## Features
 
@@ -131,6 +131,46 @@ The default connection is `/odds-drop-prematch`. Pinnodds' [comparison page](htt
 
 The endpoint here is **receipt of the Kalshi IOC order result**. Its `fill_count` reports immediate fills; an IOC can fill fully, partially, or not at all. Measure source timestamp → alert receipt → decision → submission → result/fill, and report P50/P95/P99 for the actual deployment. The existing pipeline and order-ack metrics cover portions of this path, not a complete source-to-fill benchmark. These example totals do not establish that the bot will beat a Kalshi price update.
 
+### Alert and order timing observations
+
+`LatencyTracker` links each eligible side candidate to its original Pinnodds alert ID, odds-version hash, source time, local receipt clocks, ticker/side, fair probability, intended quantity and initial approved price. The context travels through ranking, reservations, order metadata and fills. Later signal verification is recorded separately and never replaces the original alert context. REST snapshot bootstrap preserves the triggering SSE receipt identity.
+
+Two first-observed milestones are tracked against that original signal:
+
+- **Gap closed:** the current ask and spread leave less than `MIN_EDGE_THRESHOLD` after rounded round-trip fees, or expected profit per contract falls below `MIN_PROFIT_AFTER_FEES`, for the original intended quantity.
+- **Converged:** the Kalshi midpoint reaches within `CONVERGENCE_THRESHOLD_CENTS` below the original fair value or passes it. This observation is separate from the executable-bid and net-profit checks required for an actual exit.
+
+`Latency observation` logs contain decision, queue admission, each actual SDK attempt, attempt failure, HTTP response, order result, verification and committed-fill boundaries. SDK-attempt timing begins after token waits and submission validation, and retries receive separate attempt numbers. Fill observations retain local WebSocket receipt, processing time, exchange execution time and exchange order/fill IDs separately. Fills discovered by REST reconciliation have no invented WebSocket receipt time.
+
+Local durations must use monotonic clocks from the same process; exchange timestamps and local wall clocks remain separate. The tracker reconstructs the receipt-time local book from recent accepted updates when available. Otherwise `book_timeline_start` identifies a handler-time or decision-time baseline; that partial coverage cannot establish what happened before the baseline. Snapshots/deltas rejected by the book manager do not become price observations. Sequence gaps, unready books, disconnects and missing pre-decision history mark comparisons uncertain, and a reconnect does not resume an old signal's comparison.
+
+The book callback adds no network or database waits. Defaults bound active signals to 512 with a 120-second lifetime, recent book samples and stage events to 4096 each, per-signal book history to 64, and the publication queue to 1024. A worker persists observations in `latency_signals` and `latency_observations`, independently of optional event capture. These tables are created by the existing ledger migration. Overflow and publication failures mark evidence incomplete; the status report also identifies a truncated rolling window.
+
+Order intent and original signal context are saved with reservations. Before each SDK attempt, submission intent is committed to the ledger, followed by fresh validation and the actual HTTP boundary. Failure to persist that intent prevents a new submission; an earlier uncertain attempt remains reserved for reconciliation. This extra database commit contributes to the measured alert-to-submission latency. Fill timing and the observed book coverage are committed in the same transaction as the fill and position changes. Duplicate fill IDs and observation IDs are idempotent. Terminal counts must agree with locally applied fills before an order is considered finalized. Process clock IDs prevent comparing monotonic timestamps across restarts.
+
+`/status` exposes `latency_timing`, including P50/P95/P99 and sample counts for alert-to-decision, decision/queue-to-HTTP, attempt-to-response, alert-to-first/final-fill and alert-to-gap-closed. `/metrics` exports the corresponding `latency_scalp_<stage>_<percentile>_ms` and sample gauges, order outcome counts, observed fill rate, and dropped/publication-failure counts. Empty distributions are `null` in JSON; exported zero gauges must be read together with their sample count. This is a bounded current-process view. Use the ledger report for evidence across restarts:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/latency_report.py --database-url "sqlite+aiosqlite:///data/ledger.db" --run-id YOUR_RUN_ID --output latency-report.json
+```
+
+Supply the actual configured database URL. The command queries existing tables without initializing the bot or submitting orders. `--limit-signals` defaults to the most recent 512 signals; every observation for each selected signal is read. Omit `--run-id` to inspect multiple runs. Missing tables require running the existing migration first.
+
+Order outcomes are `filled_before_gap`, `filled_after_gap`, `mixed_partial_fills`, `unfilled`, `uncertain`, `pending`, `rejected`, and `shadow`. Individual partial fills retain their own classifications. Unfinalized partial orders, missing local fill receipts, unavailable receipt-time books, disconnects, and incompatible process clocks prevent a confident order classification. An HTTP acknowledgement alone never counts as a fill or proves an order was unfilled. Fill-to-gap ordering describes what this process observed. Exchange fill and book timestamps are compared separately when both exist; neither comparison proves that Pinnacle caused Kalshi's reaction. `fair_minus_fill_cents` is gross price advantage against the original fair value, not realized profit after fees.
+
+### Fixed entry limits and staged latency validation
+
+Ranked entries retain their original approved limit and cannot increase their original quantity. A fresh ask above that limit rejects the candidate. A lower ask can execute at a better price under the same limit. The executor rejects a price above the original signal's cap and rechecks current signals and executable depth after token waits and retry backoff. IOC orders keep the same limit and client order ID across retries, following Kalshi's [V2 order API](https://docs.kalshi.com/api-reference/orders/create-order-v2). Fill observations use the documented [user fill stream](https://docs.kalshi.com/websockets/user-fills).
+
+Validate changes in this sequence:
+
+1. Run offline replay and regression checks: `python -m pytest -q tests/test_latency_evidence.py tests/test_latency_tracker.py tests/test_event_driven_exits.py tests/test_terminal_order_reconciliation.py`. Tests cover YES/NO fills on either side of a book reaction, partial fills, fill-before-ack, retries, duplicate messages, gaps, restart recovery, and atomic fill/evidence rollback at every transaction checkpoint.
+2. Collect a shadow run with real feeds and no submissions. Confirm original signal IDs, receipt-time book coverage, gap milestones, shadow order outcomes, and zero evidence drops/failures. Shadow mode cannot measure actual alert-to-fill latency.
+3. Collect a demo run using the existing demo configuration and restricted sizing. Require reconciled terminal counts, actual fill samples, and separately reported local/exchange ordering. Inspect the ledger report for that run. Demo latency describes the demo environment.
+4. Advance through the existing tiny-production and production stages only after measuring the target deployment. The deployment CLI accepts `--require-latency-evidence`, `--latency-min-signals`, `--latency-min-fills`, `--latency-max-uncertain-fraction`, and `--latency-max-p95-ms`. These optional gates require stage-appropriate samples and complete evidence in addition to existing health/reconciliation checks; failure uses the existing rollback path. Set sample requirements and a latency budget from measured targets. Allow enough observation time before requesting a gated promotion; a fresh process without samples fails the gate.
+
+Implementation and offline tests do not establish a live speed advantage. Shadow/demo collection and deployment are separate operational steps.
+
 ### Entry path
 
 Before an entry is queued, the bot requires:
@@ -148,11 +188,11 @@ Queued orders reserve risk capacity before they fill. This prevents concurrent s
 
 ### Exit path
 
-Open positions are checked on `EXIT_MONITOR_INTERVAL`. Exit triggers are evaluated in this order:
+Open positions are checked immediately after Kalshi WebSocket order-book snapshots and deltas, with `EXIT_MONITOR_INTERVAL` as a periodic fallback for timeouts and recovery. Updates wake a single exit worker rather than submitting orders from the WebSocket callback; bursts are coalesced and pending exits suppress duplicate sells. This follows Kalshi's [snapshot-then-delta stream](https://docs.kalshi.com/websockets/orderbook-updates). Exit triggers are evaluated in this order:
 
 1. Stop loss: the executable bid fell `MAX_LOSS_CENTS` below the bid recorded at entry (or below the entry price, if lower). The spread paid on entry is not counted as a loss. Positions restored from the exchange have no recorded entry bid and are measured from the entry price.
 2. Timeout: contracts held for `MAX_HOLD_TIME_SECONDS`. Each add to a position is tracked as its own lot, so only lots that reached the limit are sold; contracts added later keep their full hold window.
-3. Convergence: the Kalshi mid price reached (or passed) within `CONVERGENCE_THRESHOLD_CENTS` of the Pinnacle target and selling at the bid is profitable after fees.
+3. Convergence: the Kalshi mid price reached (or passed) within `CONVERGENCE_THRESHOLD_CENTS` of the Pinnacle target and selling at the bid meets `MIN_NET_PROFIT_DOLLARS` after round-trip fees. There is no minimum hold for convergence; fresh executable quotes and the existing liquidity checks are still required.
 4. Break-even/profit-taking: a small qualifying profit exists after `BREAK_EVEN_MIN_HOLD_SECONDS`.
 5. Edge gone: the live Pinnacle fair value, minus the current spread, is no more than `EDGE_GONE_EXIT_CENTS` above the current bid, so holding has no remaining upside. This catches Pinnacle reversals without waiting for the stop loss, sells only the quantity available at the bid, and does not wait for the minimum hold. Convergence and break-even take precedence when they also apply.
 

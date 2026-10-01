@@ -1,0 +1,186 @@
+"""Deterministic timing reports from durable or in-memory evidence.
+
+Primary outcomes describe LOCAL observation ordering, never causal proof that
+Kalshi reacted to Pinnacle. Exchange ordering is a separate, optional comparison.
+"""
+
+from collections import Counter, defaultdict
+import math
+
+
+OUTCOMES = ('filled_before_gap', 'filled_after_gap', 'mixed_partial_fills',
+            'unfilled', 'uncertain', 'pending', 'rejected', 'shadow')
+LATENCIES = ('alert_to_decision', 'decision_to_http', 'queue_to_http',
+             'attempt_to_response', 'alert_to_first_fill', 'alert_to_final_fill', 'alert_to_gap_closed')
+
+
+def distribution(values):
+    values = sorted(value for value in values if math.isfinite(value) and value >= 0)
+    return {'samples': len(values), **{
+        name: values[max(0, math.ceil(fraction * len(values)) - 1)] if values else None
+        for name, fraction in (('p50', .5), ('p95', .95), ('p99', .99))}}
+
+
+def elapsed(start, end):
+    if not start or not end:
+        return None
+    a, b = start.get('monotonic_ns'), end.get('monotonic_ns')
+    if not isinstance(a, int) or not isinstance(b, int) or b < a:
+        return None
+    return (b - a) / 1e6
+
+
+def build_latency_report(signals, events):
+    """Reduce idempotently; event IDs and fill IDs prevent retry/replay counts."""
+    contexts = {row['signal_id']: row.get('context', row) for row in signals}
+    grouped = defaultdict(list)
+    seen = set()
+    for event in events:
+        event = event.get('details', event)
+        event_id = event.get('event_id')
+        if event_id is not None and event_id in seen:
+            continue
+        if event_id is not None:
+            seen.add(event_id)
+        grouped[event['signal_id']].append(event)
+    samples = {name: [] for name in LATENCIES}
+    outcomes, fill_outcomes = Counter(), Counter()
+    records, advantages = [], []
+    submitted, filled_orders, confirmed_orders = 0, 0, 0
+    filled_quantity, requested_quantity = 0, 0
+    incomplete_signals = 0
+
+    def add(name, start, end):
+        value = elapsed(start, end)
+        if value is not None:
+            samples[name].append(value)
+
+    for signal_id, context in contexts.items():
+        rows = grouped[signal_id]
+        origin_clock = context.get('clock_session_id')
+        same_clock = lambda row: bool(row) and origin_clock is not None and row.get('clock_session_id') == origin_clock
+        incomplete = any(row.get('telemetry_incomplete') or row.get('stage') in {
+            'book_timeline_uncertain', 'signal_recovered', 'publication_failed',
+        } for row in rows)
+        incomplete_signals += int(incomplete)
+        gaps = [row for row in rows if row['stage'] == 'gap_closed']
+        gaps.extend(row['book_evidence']['gap'] for row in rows
+                    if (row.get('book_evidence') or {}).get('gap'))
+        gap = min(gaps, key=lambda row: (row.get('boundary') or {}).get('monotonic_ns', 0)) if gaps else None
+        orders = defaultdict(list)
+        for row in rows:
+            if row.get('client_order_id'):
+                orders[row['client_order_id']].append(row)
+        if origin_clock:
+            add('alert_to_decision', context.get('received'), context.get('decision_completed'))
+        if gap and same_clock(gap):
+            add('alert_to_gap_closed', context.get('received'), gap.get('boundary'))
+        for order_id, order_rows in orders.items():
+            queue = next((r for r in order_rows if r['stage'] == 'order_queued'), None)
+            intent = next((r for r in order_rows if r['stage'] == 'order_intent'), None)
+            prepared = [r for r in order_rows if r['stage'] == 'http_attempt_prepared']
+            attempts = [r for r in order_rows if r['stage'] == 'http_attempt_started']
+            responses = [r for r in order_rows if r['stage'] == 'http_response_received']
+            terminal = next((r for r in reversed(order_rows)
+                             if r['stage'] == 'order_terminal' and r.get('terminal_reconciled')), None)
+            rejected = any(r['stage'] == 'entry_rejected' for r in order_rows)
+            shadow = any(r['stage'] == 'shadow_order' for r in order_rows)
+            uncertain_submission = any(r['stage'] == 'submission_uncertain' for r in order_rows)
+            fills = {}
+            for row in order_rows:
+                if row['stage'] == 'fill_processed':
+                    fills.setdefault(row['fill_id'], row)
+            actual_fills = list(fills.values())
+            quantity = sum(row['quantity'] for row in actual_fills)
+            admitted = queue or intent or {}
+            requested = admitted.get('approved_quantity', context.get('intended_quantity', 0))
+            is_submitted = bool(prepared or attempts or actual_fills or terminal)
+            submitted += int(is_submitted and not shadow and not rejected)
+            filled_orders += int(bool(actual_fills) and not shadow)
+            requested_quantity += requested if is_submitted and not shadow and not rejected else 0
+            filled_quantity += quantity if not shadow else 0
+            finalized = (terminal.get('filled_quantity') == quantity if terminal else
+                         requested > 0 and quantity == requested)
+            confirmed_orders += int(finalized)
+            first_attempt = next((r for r in attempts if same_clock(r)), None)
+            if first_attempt:
+                add('decision_to_http', context.get('decision_completed'), first_attempt['observed'])
+                if queue and same_clock(queue):
+                    add('queue_to_http', queue['observed'], first_attempt['observed'])
+            for attempt in attempts:
+                response = next((r for r in responses if r.get('attempt') == attempt.get('attempt')
+                                 and r.get('clock_session_id') == attempt.get('clock_session_id')), None)
+                if response:
+                    add('attempt_to_response', attempt['observed'], response['observed'])
+            timed_fills = [r for r in actual_fills if same_clock(r) and r.get('received')
+                           and elapsed(context.get('received'), r['received']) is not None]
+            timed_fills.sort(key=lambda r: r['received']['monotonic_ns'])
+            if timed_fills:
+                add('alert_to_first_fill', context.get('received'), timed_fills[0]['received'])
+            if finalized and len(timed_fills) == len(actual_fills) and timed_fills:
+                add('alert_to_final_fill', context.get('received'), timed_fills[-1]['received'])
+
+            classified = []
+            for fill in actual_fills:
+                label = 'uncertain'
+                receive_ns = (fill.get('received') or {}).get('monotonic_ns')
+                if (not incomplete and same_clock(fill) and receive_ns is not None
+                        and context.get('book_timeline_start') == 'sse_receipt'
+                        and elapsed(context.get('received'), fill.get('received')) is not None):
+                    gap_ns = (gap.get('boundary') or {}).get('monotonic_ns') if gap else None
+                    coverage = (fill.get('book_evidence') or {}).get('coverage_through')
+                    if gap is None and elapsed(fill.get('received'), coverage) is not None:
+                        label = 'filled_before_gap'
+                    elif same_clock(gap) and gap_ns is not None and gap_ns != receive_ns:
+                        label = 'filled_before_gap' if receive_ns < gap_ns else 'filled_after_gap'
+                fill_outcomes[label] += 1
+                exchange_label = 'uncertain'
+                gap_exchange = gap.get('exchange_ts_ms') if gap else None
+                fill_exchange = fill.get('exchange_ts_ms')
+                try:
+                    a, b = float(fill_exchange), float(gap_exchange)
+                    if not incomplete and math.isfinite(a) and math.isfinite(b) and a != b:
+                        exchange_label = 'before_gap' if a < b else 'after_gap'
+                except (ValueError, TypeError):
+                    pass
+                advantage = context['fair_probability'] * 100 - fill['price_cents']
+                advantages.append(advantage)
+                classified.append({'fill_id': fill['fill_id'], 'quantity': fill['quantity'],
+                                   'local_outcome': label, 'exchange_ordering': exchange_label,
+                                   'fair_minus_fill_cents': advantage})
+            if shadow:
+                outcome = 'shadow'
+            elif actual_fills:
+                labels = {row['local_outcome'] for row in classified}
+                if 'uncertain' in labels or not finalized:
+                    outcome = 'uncertain'
+                elif len(labels) > 1:
+                    outcome = 'mixed_partial_fills'
+                else:
+                    outcome = next(iter(labels))
+            elif finalized:
+                outcome = 'unfilled'
+            elif rejected and not attempts:
+                outcome = 'rejected'
+            elif prepared or attempts or uncertain_submission:
+                outcome = 'uncertain'
+            else:
+                outcome = 'pending'
+            outcomes[outcome] += 1
+            records.append({'signal_id': signal_id, 'client_order_id': order_id,
+                            'outcome': outcome, 'finalized': finalized,
+                            'requested_quantity': requested, 'filled_quantity': quantity,
+                            'fills': classified})
+    return {
+        'basis': 'local_observation_ordering', 'signal_count': len(contexts),
+        'incomplete_signals': incomplete_signals,
+        'outcomes': {name: outcomes[name] for name in OUTCOMES},
+        'fill_outcomes': dict(fill_outcomes), 'orders': records,
+        'submitted_orders': submitted, 'filled_orders': filled_orders,
+        'confirmed_orders': confirmed_orders,
+        'observed_order_fill_rate': filled_orders / submitted if submitted else None,
+        'observed_quantity_fill_rate': filled_quantity / requested_quantity if requested_quantity else None,
+        'fair_minus_fill_cents': {'samples': len(advantages),
+                                 'mean': sum(advantages) / len(advantages) if advantages else None},
+        'latency_ms': {name: distribution(values) for name, values in samples.items()},
+    }

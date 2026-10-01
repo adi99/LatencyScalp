@@ -1,0 +1,427 @@
+"""Bounded alert/order timing with durable submission and fill evidence.
+
+Local monotonic timestamps establish observation ordering only. Exchange event
+timestamps are retained separately and must not be subtracted from local clocks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict, defaultdict, deque
+from copy import deepcopy
+import hashlib
+import json
+import time
+import uuid
+from functools import wraps
+
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+def observational(method):
+    """Telemetry failures must never change order, fill, or risk behavior."""
+    @wraps(method)
+    def guarded(*args, **kwargs):
+        try:
+            return method(*args, **kwargs)
+        except Exception:
+            logger.exception('Latency observation failed in %s', method.__name__)
+            return None
+    return guarded
+
+
+def timestamp() -> dict:
+    return {'wall_time': time.time(), 'monotonic_ns': time.monotonic_ns()}
+
+
+def alert_context(odds: dict) -> dict:
+    """Preserve feed receipt identity; missing/replayed clocks are explicit."""
+    return {
+        'alert_id': odds.get('alert_id') or str(uuid.uuid4()),
+        'event_id': str(odds.get('event_id') or odds.get('id') or ''),
+        'odds_version': hashlib.sha256(json.dumps({
+            'moneyline': odds.get('moneyline'),
+            'source_updated_at': odds.get('source_updated_at'),
+        }, sort_keys=True, default=str).encode()).hexdigest(),
+        'source_updated_at': odds.get('source_updated_at'),
+        'received': {
+            'wall_time': odds.get('received_at'),
+            'monotonic_ns': odds.get('alert_received_monotonic_ns'),
+        },
+        'receipt_clock_available': odds.get('alert_received_monotonic_ns') is not None,
+    }
+
+
+class LatencyTracker:
+    """Tracks first book milestones and stage events using bounded storage."""
+
+    def __init__(self, books, fees, *, min_edge, min_profit, convergence_cents,
+                 recorder=None, ledger=None, run_id=None, mode=None, max_signals=512, ttl_seconds=120,
+                 max_events=4096, queue_size=1024):
+        self.books, self.fees = books, fees
+        self.min_edge, self.min_profit = min_edge, min_profit
+        self.convergence_cents = convergence_cents
+        self.recorder = recorder
+        self.ledger = ledger
+        self.run_id = run_id or str(uuid.uuid4())
+        self.clock_session_id = str(uuid.uuid4())
+        self.mode = mode
+        self.persistence_failures = 0
+        self.report_incomplete = False
+        self.window_truncated = False
+        self.contexts = OrderedDict()
+        self.max_signals, self.ttl_seconds = max_signals, ttl_seconds
+        self.signals = OrderedDict()
+        self.by_ticker = defaultdict(set)
+        self.by_order = {}
+        self.events = deque(maxlen=max_events)
+        self.queue = asyncio.Queue(maxsize=queue_size)
+        self.dropped_events = 0
+        self.worker = None
+        # Recent accepted updates bridge awaits between alert handling and the
+        # eligible decision. One global ring bounds this pre-registration data.
+        self.book_history = deque(maxlen=max_events)
+        self.history_evicted_through_ns = 0
+        self.last_book_versions = OrderedDict()
+
+    async def start(self):
+        if self.worker is None:
+            self.worker = asyncio.create_task(self._publish())
+
+    async def stop(self):
+        if self.worker is not None:
+            # Bounded drain: observability must not hold shutdown indefinitely.
+            try:
+                await asyncio.wait_for(self.queue.join(), timeout=2)
+            except asyncio.TimeoutError:
+                pass
+            self.worker.cancel()
+            await asyncio.gather(self.worker, return_exceptions=True)
+            self.worker = None
+
+    async def _publish(self):
+        while True:
+            event, context = await self.queue.get()
+            try:
+                event['telemetry_incomplete'] |= self.report_incomplete
+                if self.ledger is not None:
+                    await self.ledger.record_latency(event, context)
+                logger.info('Latency observation: %s', event)
+                if self.recorder is not None:
+                    # Capture uses publication time for replay ordering; actual
+                    # boundary clocks remain in the payload.
+                    await self.recorder.capture('latency_observation', source='latency', payload=event)
+            except Exception:
+                self.persistence_failures += 1
+                self.report_incomplete = True
+                state = self.signals.get(event['signal_id'])
+                if state:
+                    state['telemetry_incomplete'] = True
+                logger.exception('Could not publish latency observation')
+            finally:
+                self.queue.task_done()
+
+    def _emit(self, signal_id, stage, **details):
+        state = self.signals.get(signal_id, {})
+        event = {'event_id': str(uuid.uuid4()), 'signal_id': signal_id, 'stage': stage,
+                 'clock_session_id': self.clock_session_id, 'observed': timestamp(),
+                 'telemetry_incomplete': state.get('telemetry_incomplete', False), **details}
+        if len(self.events) == self.events.maxlen:
+            self.window_truncated = True
+        self.events.append(event)
+        try:
+            self.queue.put_nowait((deepcopy(event), deepcopy(self.contexts.get(signal_id))))
+        except asyncio.QueueFull:
+            self.dropped_events += 1
+            self.report_incomplete = True
+            if signal_id in self.signals:
+                self.signals[signal_id]['telemetry_incomplete'] = True
+        return event
+
+    @observational
+    def event_for_context(self, context, client_order_id, stage, **details):
+        if not context:
+            return None
+        self.expire()
+        state = self.signals.get(context['signal_id'])
+        evidence = {}
+        if stage == 'fill_processed' and state:
+            evidence = {'book_evidence': {
+                'coverage_through': timestamp(),
+                'gap': deepcopy(state.get('milestone_events', {}).get('gap_closed')),
+            }}
+        return {'event_id': str(uuid.uuid4()), 'signal_id': context['signal_id'],
+                'client_order_id': client_order_id, 'stage': stage,
+                'clock_session_id': self.clock_session_id, 'observed': timestamp(),
+                'telemetry_incomplete': self.report_incomplete or not state or
+                    state['uncertain'] or state['telemetry_incomplete'] or
+                    not self.books.is_ready(context['ticker']), **evidence, **details}
+
+    @observational
+    def record_event(self, event):
+        if event:
+            self._emit(event['signal_id'], event['stage'], **{
+                key: value for key, value in event.items() if key not in {'signal_id', 'stage'}})
+
+    @observational
+    def register_order(self, context, client_order_id):
+        if not context:
+            return
+        signal_id = context['signal_id']
+        self.contexts[signal_id] = deepcopy(context)
+        self.by_order[client_order_id] = signal_id
+        if context.get('clock_session_id') != self.clock_session_id:
+            self._emit(signal_id, 'signal_recovered', client_order_id=client_order_id)
+        while len(self.contexts) > self.max_signals:
+            self.contexts.popitem(last=False)
+            self.window_truncated = True
+
+    async def prepare_attempt(self, client_order_id, attempt):
+        """Durable intent precedes HTTP; actual send timing follows revalidation."""
+        context = self.contexts.get(self.by_order.get(client_order_id))
+        if context is None or self.ledger is None:
+            return
+        event = self.event_for_context(context, client_order_id, 'http_attempt_prepared', attempt=attempt)
+        try:
+            if event is None:
+                raise RuntimeError('Could not construct submission timing intent')
+            await self.ledger.record_latency(event, context)
+        except Exception:
+            self.persistence_failures += 1
+            self.report_incomplete = True
+            self._emit(context['signal_id'], 'publication_failed', client_order_id=client_order_id,
+                       reason='submission_intent_persistence_failed')
+            raise
+        self.events.append(event)
+
+    def report(self):
+        from .latency_report import build_latency_report
+        events = list(self.events)
+        if self.report_incomplete:
+            events.extend({'signal_id': key, 'stage': 'book_timeline_uncertain'} for key in self.contexts)
+        report = build_latency_report(list(self.contexts.values()), events)
+        report.update(dropped_events=self.dropped_events, persistence_failures=self.persistence_failures,
+                      evidence_incomplete=self.report_incomplete,
+                      window_truncated=self.window_truncated,
+                      run_id=self.run_id, mode=self.mode)
+        return report
+
+    def _remove(self, signal_id, reason):
+        state = self.signals.pop(signal_id)
+        self.by_ticker[state['context']['ticker']].discard(signal_id)
+        if not self.by_ticker[state['context']['ticker']]:
+            self.by_ticker.pop(state['context']['ticker'])
+        for order_id in state['orders']:
+            self.by_order.pop(order_id, None)
+        self._emit(signal_id, 'tracking_ended', reason=reason)
+
+    def expire(self):
+        now = time.monotonic_ns()
+        while self.signals:
+            signal_id, state = next(iter(self.signals.items()))
+            if now - state['created_ns'] < self.ttl_seconds * 1e9:
+                break
+            self._remove(signal_id, 'ttl_expired')
+
+    def begin(self, alert, *, ticker, side, fair_prob, size, price, receipt_book=None):
+        self.expire()
+        while len(self.signals) >= self.max_signals:
+            self._remove(next(iter(self.signals)), 'capacity_evicted')
+        signal_id = str(uuid.uuid4())
+        bid, ask = self.books.get_best_bid_ask(ticker, side)
+        context = deepcopy(alert)
+        context.update(signal_id=signal_id, ticker=ticker, side=side,
+                       run_id=self.run_id, clock_session_id=self.clock_session_id, mode=self.mode,
+                       fair_probability=fair_prob, intended_quantity=size,
+                       approved_entry_price_cents=price,
+                       receipt_book=deepcopy(receipt_book),
+                       decision_book={'bid': bid, 'ask': ask},
+                       decision_completed=timestamp())
+        at_sse_receipt = receipt_book and receipt_book.get('observation_basis') == 'sse_receipt'
+        context['book_timeline_start'] = (
+            'sse_receipt' if at_sse_receipt else 'handler_receipt' if receipt_book else 'decision'
+        )
+        state = {'context': context, 'created_ns': time.monotonic_ns(),
+                 'orders': set(), 'milestones': {}, 'uncertain': False,
+                 'milestone_events': {},
+                 'telemetry_incomplete': False,
+                 'book_updates': deque(maxlen=64),
+                 'version': getattr(self.books, 'applied_updates', {}).get(ticker, 0)}
+        self.signals[signal_id] = state
+        self.contexts[signal_id] = deepcopy(context)
+        while len(self.contexts) > self.max_signals:
+            self.contexts.popitem(last=False)
+            self.window_truncated = True
+        self.by_ticker[ticker].add(signal_id)
+        self._emit(signal_id, 'decision_completed', context=deepcopy(context))
+        start_ns = ((alert.get('received') if at_sse_receipt else alert.get('handler_received'))
+                    or {}).get('monotonic_ns')
+        if receipt_book and receipt_book.get('ready'):
+            self._evaluate(signal_id, receipt_book['bid'], receipt_book['ask'],
+                           {'baseline': True, 'boundary': receipt_book['observed'],
+                            'bid_depth': receipt_book.get('bid_depth')})
+        if start_ns and start_ns <= self.history_evicted_through_ns:
+            self.invalidate(ticker, 'pre_decision_history_evicted')
+        elif start_ns:
+            for sample in self.book_history:
+                if sample['ticker'] in (None, ticker) and sample['boundary']['monotonic_ns'] >= start_ns:
+                    if sample.get('uncertain_reason'):
+                        self.invalidate(ticker, sample['uncertain_reason'])
+                        break
+                    sample_bid, sample_ask = sample['quotes'][side]
+                    self._evaluate(signal_id, sample_bid, sample_ask,
+                                   {**sample['event'], 'bid_depth': sample['depths'][side]})
+        # Registration may already be past the target; record that explicitly.
+        self._evaluate(signal_id, bid, ask, {'baseline': True,
+                                           'boundary': context['decision_completed']})
+        return deepcopy(context)
+
+    @observational
+    def bind_order(self, context, client_order_id, *, quantity, price):
+        self.expire()
+        signal_id = (context or {}).get('signal_id')
+        state = self.signals.get(signal_id)
+        if state is None:
+            return
+        state['orders'].add(client_order_id)
+        self.by_order[client_order_id] = signal_id
+        self._emit(signal_id, 'order_queued', client_order_id=client_order_id,
+                   approved_quantity=quantity, limit_price_cents=price)
+
+    @observational
+    def stage(self, client_order_id, stage, **details):
+        self.expire()
+        signal_id = self.by_order.get(client_order_id)
+        if signal_id is not None:
+            return self._emit(signal_id, stage, client_order_id=client_order_id, **details)
+
+    @observational
+    def refresh(self, context, odds, fair_prob):
+        signal_id = (context or {}).get('signal_id')
+        if signal_id in self.signals:
+            refreshed = alert_context(odds)
+            self._emit(signal_id, 'signal_verified', verified_alert=refreshed,
+                       verified_fair_probability=fair_prob)
+
+    def invalidate(self, ticker=None, reason='stream_disconnected'):
+        ids = tuple(self.by_ticker.get(ticker, ())) if ticker else tuple(self.signals)
+        for signal_id in ids:
+            state = self.signals[signal_id]
+            if not state['uncertain']:
+                state['uncertain'] = True
+                self._emit(signal_id, 'book_timeline_uncertain', reason=reason)
+
+    @observational
+    def on_disconnect(self):
+        self._remember({'ticker': None, 'boundary': timestamp(),
+                        'uncertain_reason': 'stream_disconnected'})
+        self.invalidate()
+
+    def _remember(self, sample):
+        if len(self.book_history) == self.book_history.maxlen:
+            self.history_evicted_through_ns = self.book_history[0]['boundary']['monotonic_ns']
+        self.book_history.append(sample)
+
+    def book_at(self, ticker, side, received):
+        """Last accepted local book at SSE receipt, when history covers it."""
+        received_ns = (received or {}).get('monotonic_ns')
+        if received_ns is None or received_ns <= self.history_evicted_through_ns:
+            return None
+        for sample in reversed(self.book_history):
+            if sample['ticker'] not in (ticker, None):
+                continue
+            if sample['boundary']['monotonic_ns'] > received_ns:
+                continue
+            if sample.get('uncertain_reason'):
+                return None
+            bid, ask = sample['quotes'][side]
+            return {'bid': bid, 'ask': ask, 'ready': True,
+                    'bid_depth': sample['depths'][side], 'observed': deepcopy(received),
+                    'book_observed': deepcopy(sample['boundary']),
+                    'observation_basis': 'sse_receipt',
+                    'seq': sample['event'].get('seq'), 'sid': sample['event'].get('sid')}
+        return None
+
+    @observational
+    def on_orderbook_update(self, update):
+        self.expire()
+        msg = update.get('msg') if isinstance(update.get('msg'), dict) else update
+        ticker = msg.get('market_ticker') or msg.get('ticker')
+        if not ticker or update.get('type') not in ('orderbook_snapshot', 'orderbook_delta'):
+            return
+        ids = tuple(self.by_ticker.get(ticker, ()))
+        if not self.books.is_ready(ticker):
+            self._remember({'ticker': ticker, 'boundary': timestamp(),
+                            'uncertain_reason': 'book_unready_or_sequence_gap'})
+            self.invalidate(ticker, 'book_unready_or_sequence_gap')
+            return
+        if not getattr(self.books, 'last_update_applied', False):
+            return
+        version = getattr(self.books, 'applied_updates', {}).get(ticker, 0)
+        # Only accepted updates produce observations, including before a
+        # candidate is registered. Invalid deltas leave this version unchanged.
+        if version <= self.last_book_versions.get(ticker, 0):
+            return
+        self.last_book_versions[ticker] = version
+        self.last_book_versions.move_to_end(ticker)
+        if len(self.last_book_versions) > self.book_history.maxlen:
+            self.last_book_versions.popitem(last=False)
+        event = {
+            'boundary': timestamp(), 'seq': update.get('seq'), 'sid': update.get('sid'),
+            'exchange_ts_ms': msg.get('ts_ms'), 'exchange_ts': msg.get('ts'),
+            'sending_ts_ms': update.get('sending_ts_ms'),
+            'message_type': update.get('type'),
+        }
+        quotes = {side: self.books.get_best_bid_ask(ticker, side) for side in ('yes', 'no')}
+        depths = {side: self.books.get_depth(ticker, side, bid) if bid is not None else 0
+                  for side, (bid, _ask) in quotes.items()}
+        self._remember({'ticker': ticker, 'version': version, 'boundary': event['boundary'],
+                        'quotes': quotes, 'depths': depths, 'event': event})
+        for signal_id in ids:
+            state = self.signals[signal_id]
+            if state['uncertain'] or version <= state['version']:
+                continue
+            state['version'] = version
+            bid, ask = quotes[state['context']['side']]
+            self._evaluate(signal_id, bid, ask, {**event, 'bid_depth': depths[state['context']['side']]})
+
+    def _evaluate(self, signal_id, bid, ask, book_event):
+        state = self.signals[signal_id]
+        context = state['context']
+        if state['uncertain']:
+            return
+        if not self.books.is_ready(context['ticker']):
+            self.invalidate(context['ticker'], 'baseline_book_unready')
+            return
+        if bid is None or ask is None or not 0 < bid < ask < 100:
+            self.invalidate(context['ticker'], 'unusable_quote')
+            return
+        size, fair = context['intended_quantity'], context['fair_probability']
+        spread = ask - bid
+        state['book_updates'].append({'bid': bid, 'ask': ask, **deepcopy(book_event)})
+        raw_edge = fair - ask / 100 - spread / 100
+        exit_price = min(99, max(1, round((fair * 100) - spread)))
+        fee_args = dict(edge=raw_edge, price=ask, size=size, side=context['side'],
+                        exit_price=exit_price, ticker=context['ticker'])
+        edge = self.fees.adjust_edge_for_fees(**fee_args)
+        profit = self.fees.calculate_profit_after_fees(**fee_args)
+        conditions = {
+            'gap_closed': edge < self.min_edge or profit / size < self.min_profit,
+            'converged': fair * 100 - (bid + ask) / 2 <= self.convergence_cents,
+        }
+        for milestone, reached in conditions.items():
+            if reached and milestone not in state['milestones']:
+                observed = book_event.get('boundary') or timestamp()
+                state['milestones'][milestone] = observed
+                depth = (book_event['bid_depth'] if 'bid_depth' in book_event else
+                         self.books.get_depth(context['ticker'], context['side'], bid))
+                event = self._emit(signal_id, milestone, bid=bid, ask=ask,
+                           edge_after_fees=edge, expected_profit_dollars=profit,
+                           **{**book_event, 'boundary': observed, 'bid_depth': depth})
+                state['milestone_events'][milestone] = deepcopy(event)
+
+    def snapshot(self, signal_id):
+        self.expire()
+        return deepcopy(self.signals.get(signal_id))

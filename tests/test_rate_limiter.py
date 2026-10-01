@@ -156,35 +156,6 @@ async def test_retried_write_reacquires_tokens(fast_retry):
 
 
 @pytest.mark.asyncio
-async def test_create_order_v2_converts_no_price_to_yes_book_price(fast_retry):
-    client = object.__new__(KalshiAsyncClient)
-    client.rate_limiter = RateLimiter(read_limit=200, write_limit=100, read_capacity=200, write_capacity=100)
-    client.api_error_callbacks = []
-    client._closing = False
-    captured = {}
-
-    async def create_order_v2(**kwargs):
-        captured.update(kwargs)
-        return _Response({"order_id": "order-1", "client_order_id": kwargs["client_order_id"]})
-
-    client.client = SimpleNamespace(create_order_v2=create_order_v2)
-
-    result = await client.create_order(
-        ticker="TEST",
-        side="no",
-        action="buy",
-        count=3,
-        no_price=40,
-        client_order_id="client-1",
-    )
-
-    assert result == {"order_id": "order-1", "client_order_id": "client-1"}
-    assert captured["side"] == "ask"
-    assert captured["price"] == "0.600000"
-    assert captured["count"] == "3.00"
-
-
-@pytest.mark.asyncio
 async def test_create_order_v2_allows_ioc_limit_orders(fast_retry):
     client = object.__new__(KalshiAsyncClient)
     client.rate_limiter = RateLimiter(read_limit=200, write_limit=100, read_capacity=200, write_capacity=100)

@@ -22,6 +22,7 @@ from src.strategy.position_manager import PositionManager
 from src.strategy.executor import TradeExecutor
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.opportunity_scorer import OpportunityScorer
+from src.strategy.latency_tracker import LatencyTracker, alert_context, timestamp
 from src.strategy.lifecycle import ExchangeLifecycleSupervisor
 from src.strategy.portfolio_risk import PortfolioRiskEngine, PortfolioRiskLimits
 from src.storage import DatabaseLeaderLease, LeaseUnavailable, TransactionalLedger
@@ -259,6 +260,24 @@ class LatencyBot:
         # the live fair value instead of the one seen at entry.
         self._ticker_pinnacle_event: Dict[str, str] = {}
         self.exit_monitor.set_fair_value_provider(self._live_fair_value)
+        # The client's book-maintenance callback is registered first, so exit
+        # checks see the applied snapshot/delta rather than the previous book.
+        self.kalshi_client.on_orderbook_update(self.exit_monitor.on_orderbook_update)
+        self.latency_tracker = (
+            LatencyTracker(
+                self.orderbook_manager, self.fee_calculator,
+                min_edge=Config.MIN_EDGE_THRESHOLD,
+                min_profit=Config.MIN_PROFIT_AFTER_FEES,
+                convergence_cents=Config.CONVERGENCE_THRESHOLD_CENTS,
+                recorder=self.event_recorder,
+                ledger=self.ledger, run_id=self.strategy_run_id, mode=Config.OPERATING_MODE,
+            ) if Config.OPERATING_MODE != 'replay' else None
+        )
+        self.executor.latency_tracker = self.latency_tracker
+        self.kalshi_client.latency_tracker = self.latency_tracker
+        if self.latency_tracker:
+            self.kalshi_client.on_orderbook_update(self.latency_tracker.on_orderbook_update)
+            self.kalshi_client.stream_ws.on_disconnect(self.latency_tracker.on_disconnect)
 
         self.kill_switch = KillSwitchManager(
             KillSwitchConfig(
@@ -445,13 +464,38 @@ class LatencyBot:
             logger.error(f"Failed to initialize market mapping pipeline: {e}")
             raise
     
+    def _annotate_latency_alert(self, odds_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Attach local observations without making telemetry a trading gate."""
+        odds_data = dict(odds_data)
+        if not getattr(self, 'latency_tracker', None):
+            return odds_data
+        try:
+            context = alert_context(odds_data)
+            context['handler_received'] = timestamp()
+            context['receipt_books'] = {}
+            for ticker, event_id in self._ticker_pinnacle_event.items():
+                if str(event_id) == context['event_id']:
+                    for side in ('yes', 'no'):
+                        bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+                        context['receipt_books'][f'{ticker}:{side}'] = self.latency_tracker.book_at(
+                            ticker, side, context['received'],
+                        ) or {
+                            'bid': bid, 'ask': ask,
+                            'bid_depth': self.orderbook_manager.get_depth(ticker, side, bid)
+                            if bid is not None else 0,
+                            'ready': self.orderbook_manager.is_ready(ticker),
+                            'observed': context['handler_received'],
+                        }
+            odds_data['_latency_alert'] = context
+        except Exception:
+            logger.exception('Could not observe alert receipt book')
+        return odds_data
+
     async def handle_odds_update(self, odds_data: Dict[str, Any]):
-        """
-        Handle real-time odds update from Pinnacle.
-        
-        Args:
-            odds_data: Odds update data with fields: id, home, away, sport_id, starts, moneyline
-        """
+        """Handle a real-time Pinnacle event with home/away moneyline odds."""
+        # Capture local books before the first await, retaining the feed's
+        # original receipt clocks separately from this handler boundary.
+        odds_data = self._annotate_latency_alert(odds_data)
         await self.event_recorder.capture(
             "pinnodds_update", source="pinnodds", payload=odds_data,
             normalized=odds_data,
@@ -529,7 +573,6 @@ class LatencyBot:
             # Extract assignment details from new structure
             team_assignments = assignment.get('team_assignments', {})
             team_codes = assignment.get('team_codes', [])
-            is_two_outcome_event = self._is_two_outcome_assignment(team_assignments)
             
             # Find home and away teams
             home_ticker = None
@@ -691,7 +734,6 @@ class LatencyBot:
                 is_home=True,
                 odds_data=odds_data,
                 team_code=home_team_code,
-                allow_no_side=not is_two_outcome_event,
                 kalshi_yes_bid=yes_bid,
                 kalshi_no_bid=no_bid,
                 outcome_count=len(team_assignments),
@@ -724,7 +766,6 @@ class LatencyBot:
                 is_home=False,
                 odds_data=odds_data,
                 team_code=away_team_code,
-                allow_no_side=not is_two_outcome_event,
                 kalshi_yes_bid=yes_bid,
                 kalshi_no_bid=no_bid,
                 outcome_count=len(team_assignments),
@@ -838,7 +879,6 @@ class LatencyBot:
         is_home: bool,
         odds_data: Dict[str, Any] | None = None,
         team_code: str | None = None,
-        allow_no_side: bool = True,
         kalshi_yes_bid: int | None = None,
         kalshi_no_bid: int | None = None,
         outcome_count: int | None = None,
@@ -933,12 +973,12 @@ class LatencyBot:
                 max(0.0, no_edge_raw - no_edge) if no_edge is not None else None
             ),
             "minimum_edge": Config.MIN_EDGE_THRESHOLD,
-            "allow_no_side": allow_no_side,
+            "allowed_entry_side": "yes",
         }
         await self._capture_strategy_evaluation(
             calculation,
-            decision="candidate" if yes_passes or no_passes else "rejected",
-            reason=None if yes_passes or no_passes else "edge_below_threshold",
+            decision="candidate" if yes_passes else "rejected",
+            reason=None if yes_passes else "edge_below_threshold",
         )
         
         entry = dict(
@@ -965,29 +1005,9 @@ class LatencyBot:
                 **entry,
             )
 
-        # Check NO side. In two-outcome events this mirrors the opposing YES
-        # ticker, so it is suppressed to avoid duplicate directional exposure.
-        if not allow_no_side:
-            if no_passes:
-                await self._capture_strategy_evaluation(
-                    {**calculation, "side": "no"}, "rejected", "mirrored_opposing_yes"
-                )
-                logger.info(
-                    f"{ticker} NO: Skipped - mirrored by opposing YES side "
-                    "in two-outcome event"
-                )
-            return
-
         if no_passes:
-            await self._evaluate_side_entry(
-                side="no",
-                label=f"NO (vs {team_name})",
-                fair_prob=no_fair_prob,
-                ask=kalshi_no_ask,
-                edge=no_edge,
-                edge_raw=no_edge_raw,
-                exit_price=no_exit_price,
-                **entry,
+            await self._capture_strategy_evaluation(
+                {**calculation, "side": "no"}, "rejected", "yes_only_entries",
             )
 
     def _fee_adjusted_exit_edge(
@@ -1066,6 +1086,10 @@ class LatencyBot:
         """
         from src.utils.liquidity_filter import check_market_liquidity_and_fees
 
+        if side != "yes":
+            await self._capture_rejection("yes_only_entries", ticker=ticker, side=side)
+            return
+
         side_name = side.upper()
         logger.info(f"Edge found on {ticker} {label}: {edge:.2%} (after fees)")
 
@@ -1138,6 +1162,18 @@ class LatencyBot:
             exit_price=exit_price,
             ticker=ticker,
         )
+
+        tracker = getattr(self, 'latency_tracker', None)
+        if tracker:
+            try:
+                alert = (odds_data or {}).get('_latency_alert') or alert_context(odds_data or {})
+                risk_context['latency_signal'] = tracker.begin(
+                    alert, ticker=ticker, side=side, fair_prob=fair_prob,
+                    size=size, price=ask,
+                    receipt_book=alert.get('receipt_books', {}).get(f'{ticker}:{side}'),
+                )
+            except Exception:
+                logger.exception('Could not register latency signal')
 
         if not self.opportunity_scorer:
             # OpportunityScorer disabled - execute directly
@@ -1304,7 +1340,9 @@ class LatencyBot:
         return str(event_id) if event_id is not None else None
 
     async def _live_fair_value(self, ticker: str, side: str) -> Optional[float]:
-        """Fair probability of a held contract from the latest fresh Pinnacle odds."""
+        """Fair probability of a held YES contract from fresh Pinnacle odds."""
+        if side != 'yes':
+            return None
         event_id = self._ticker_pinnacle_event.get(ticker)
         if not event_id:
             return None
@@ -1316,7 +1354,7 @@ class LatencyBot:
         fair_prob = await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(event, ticker)
         if fair_prob is None or not 0 < fair_prob < 1:
             return None
-        return fair_prob if side == "yes" else 1.0 - fair_prob
+        return fair_prob
 
     def _queue_selective_opportunity(
         self,
@@ -1378,12 +1416,17 @@ class LatencyBot:
         if fair_prob is None or fair_prob <= 0:
             return None
 
-        if side == "yes":
-            return fair_prob
-        return 1.0 - fair_prob
+        contract_fair = fair_prob if side == 'yes' else 1.0 - fair_prob
+        tracker = getattr(self, 'latency_tracker', None)
+        if tracker:
+            tracker.refresh((execution.get('risk_context') or {}).get('latency_signal'),
+                            pinnacle_event, contract_fair)
+        return contract_fair
 
     async def _validate_queued_entry(self, metadata: Dict[str, Any]) -> Optional[str]:
         """Recheck the original limit against current signals before submission."""
+        if metadata.get("side") != "yes":
+            return "yes_only_entries"
         context = metadata.get("execution_context") or {}
         event_id = context.get("pinnacle_event_id")
         if not event_id:
@@ -1408,7 +1451,16 @@ class LatencyBot:
             return "pinnacle_signal_changed"
         if side == "no":
             fair_prob = 1.0 - fair_prob
+        tracker = getattr(self, 'latency_tracker', None)
+        if tracker:
+            tracker.refresh(context.get('latency_signal'), event, fair_prob)
         price, size = metadata["price"], metadata["quantity"]
+        signal = context.get('latency_signal') or {}
+        if price > signal.get('approved_entry_price_cents', price):
+            return 'original_entry_limit_exceeded'
+        _bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+        if ask is None or ask > price:
+            return 'original_entry_limit_no_longer_executable'
         if not self._validate_entry_orderbook(ticker=ticker, side=side, price=price, size=size):
             return "orderbook_validation_failed"
         bid = self.orderbook_manager.get_best_bid(ticker, side)
@@ -1427,6 +1479,9 @@ class LatencyBot:
         entry guards using current Kalshi and Pinnacle prices instead of queue-time
         snapshots.
         """
+        if opportunity.side != "yes":
+            return None
+
         from src.utils.liquidity_filter import check_market_liquidity_and_fees
 
         ticker = opportunity.ticker
@@ -1447,6 +1502,10 @@ class LatencyBot:
         if ask is None:
             return None
 
+        original_price = opportunity.price
+        if ask > original_price:
+            return None
+        ask = original_price
         kalshi_prob = ask / 100.0
         edge_raw, exit_price, edge = self._fee_adjusted_exit_edge(
             pinnacle_price, ask, bid, side, ticker=ticker,
@@ -1459,6 +1518,7 @@ class LatencyBot:
             edge=edge,
             price=ask,
         )
+        size = min(size, opportunity.size)
         if size <= 0:
             return None
 
@@ -1933,6 +1993,8 @@ class LatencyBot:
             if not lease_valid:
                 reasons.append("writer_lease_unhealthy")
         ready = not reasons
+        latency_tracker = getattr(self, 'latency_tracker', None)
+        latency_timing = latency_tracker.report() if latency_tracker else None
         metric_values = {
             "latency_scalp_ready": int(ready),
             "latency_scalp_open_positions": len(positions),
@@ -1977,6 +2039,16 @@ class LatencyBot:
             "latency_scalp_portfolio_turnover": portfolio_risk.get("turnover", 0),
             "latency_scalp_portfolio_fee_spend": portfolio_risk.get("fee_spend", 0),
         }
+        if latency_timing:
+            for stage, values in latency_timing['latency_ms'].items():
+                for percentile in ('p50', 'p95', 'p99'):
+                    metric_values[f'latency_scalp_{stage}_{percentile}_ms'] = values[percentile] or 0
+                metric_values[f'latency_scalp_{stage}_samples'] = values['samples']
+            for outcome, count in latency_timing['outcomes'].items():
+                metric_values[f'latency_scalp_timing_{outcome}_orders'] = count
+            metric_values['latency_scalp_timing_dropped_events_total'] = latency_timing['dropped_events']
+            metric_values['latency_scalp_timing_persistence_failures_total'] = latency_timing['persistence_failures']
+            metric_values['latency_scalp_timing_observed_fill_rate'] = latency_timing['observed_order_fill_rate'] or 0
         return {
             "strategy_run_id": self.strategy_run_id,
             "operating_mode": Config.OPERATING_MODE,
@@ -1996,6 +2068,7 @@ class LatencyBot:
             "risk": risk,
             "portfolio_risk": portfolio_risk,
             "execution_quality": execution_quality,
+            "latency_timing": latency_timing,
             "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "books_synchronized": books_synchronized},
             "reconciliation": reconciliation,
             "alerts": alerts,
@@ -2012,6 +2085,8 @@ class LatencyBot:
         
         try:
             await self.ledger.initialize()
+            if getattr(self, 'latency_tracker', None):
+                await self.latency_tracker.start()
             if self.writer_lease:
                 lease_state = await self.writer_lease.start()
                 logger.info(
@@ -2191,6 +2266,8 @@ class LatencyBot:
             await control_plane.stop()
             self._control_plane_started = False
 
+        if getattr(self, 'latency_tracker', None):
+            await self.latency_tracker.stop()
         event_recorder = getattr(self, "event_recorder", None)
         if event_recorder:
             await event_recorder.drain()

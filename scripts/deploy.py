@@ -15,7 +15,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.deployment import DeploymentStage, RolloutManager
+from src.deployment import DeploymentStage, RolloutManager, LatencyValidationPolicy
 
 
 def _run_compose(compose_file: Path, environment: dict, *arguments: str) -> None:
@@ -41,9 +41,19 @@ def main() -> None:
     parser.add_argument("--status-url", default="http://127.0.0.1:9090/status")
     parser.add_argument("--healthy-checks", type=int, default=3)
     parser.add_argument("--health-interval", type=float, default=5.0)
+    parser.add_argument('--require-latency-evidence', action='store_true')
+    parser.add_argument('--latency-min-signals', type=int, default=1)
+    parser.add_argument('--latency-min-fills', type=int, default=1)
+    parser.add_argument('--latency-max-uncertain-fraction', type=float, default=0.0)
+    parser.add_argument('--latency-max-p95-ms', type=float)
     args = parser.parse_args()
     manager = RolloutManager(args.state_file, required_healthy_checks=args.healthy_checks)
     environment = dict(os.environ)
+    latency_policy = LatencyValidationPolicy(
+        min_signals=args.latency_min_signals, min_fill_samples=args.latency_min_fills,
+        max_uncertain_fraction=args.latency_max_uncertain_fraction,
+        max_alert_to_fill_p95_ms=args.latency_max_p95_ms,
+    ) if args.require_latency_evidence else None
 
     def env_for(image: str, stage: DeploymentStage) -> dict:
         values = dict(environment)
@@ -78,6 +88,7 @@ def main() -> None:
     state = manager.promote(
         target, args.image, migrate=migrate, deploy=deploy, probe=probe,
         rollback=rollback,
+        latency_policy=latency_policy,
     )
     print(json.dumps({"stage": state.stage, "image": state.image}, sort_keys=True))
 

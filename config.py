@@ -193,8 +193,8 @@ class Config:
     MAX_BID_ASK_SPREAD = float(os.getenv("MAX_BID_ASK_SPREAD", "0.05"))  # Maximum 5 cent spread
     
     # Exit Strategy Parameters (Latency Arbitrage)
-    EXIT_MONITOR_INTERVAL = float(os.getenv("EXIT_MONITOR_INTERVAL", "0.5"))  # Check positions every 500ms
-    MIN_HOLD_TIME_SECONDS = float(os.getenv("MIN_HOLD_TIME_SECONDS", "2.0"))  # Minimum hold time (let Kalshi catch up)
+    EXIT_MONITOR_INTERVAL = float(os.getenv("EXIT_MONITOR_INTERVAL", "0.5"))  # Periodic fallback; book updates wake checks immediately
+    MIN_HOLD_TIME_SECONDS = float(os.getenv("MIN_HOLD_TIME_SECONDS", "2.0"))  # Small-profit exits only; convergence exits immediately
     MAX_HOLD_TIME_SECONDS = float(os.getenv("MAX_HOLD_TIME_SECONDS", "60.0"))  # Maximum hold time before forced exit
     # Break-even exits wait longer than other profit taking so convergence has a chance first
     BREAK_EVEN_MIN_HOLD_SECONDS = float(os.getenv("BREAK_EVEN_MIN_HOLD_SECONDS", "5.0"))

@@ -496,6 +496,14 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         if client_order_id is None:
             client_order_id = self._new_client_order_id()
 
+        if side != "yes":
+            self._record_order_rejection()
+            await self.ledger.record_decision(
+                f'{client_order_id}:yes-only', 'rejected',
+                'yes_only_entries' if action == 'buy' else 'yes_only_orders',
+                {'ticker': ticker, 'side': side, 'action': action},
+            )
+            return None
         if action == "buy" and sizing_edge is None:
             raise ValueError("sizing_edge is required for buy orders")
 
@@ -504,6 +512,10 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # is passed per contract so the fee budget sizes the order it actually
         # approves, not the requested size that other limits may reduce.
         risk_context = dict(execution_context or {})
+        original_signal = risk_context.get('latency_signal') or {}
+        if action == 'buy' and price > original_signal.get('approved_entry_price_cents', price):
+            self._record_order_rejection()
+            return None
         if action == "buy" and size > 0:
             risk_context.setdefault(
                 "estimated_fee_per_contract",
@@ -712,6 +724,10 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # Put order in queue (non-blocking for WebSocket handler)
         try:
             self.order_queue.put_nowait(order_request)
+            tracker = getattr(self, 'latency_tracker', None)
+            if tracker and action == 'buy':
+                tracker.bind_order(risk_context.get('latency_signal'), client_order_id,
+                                   quantity=size, price=price)
             # Only log queue size if it's getting full (>50% capacity)
             if logger.isEnabledFor(logging.DEBUG) and self.order_queue.qsize() > self.order_queue.maxsize // 2:
                 logger.debug(f"Order queued: {client_order_id} (queue size: {self.order_queue.qsize()})")
@@ -763,6 +779,14 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             raise RuntimeError("Trade metadata capacity reached; refusing to evict unreconciled order intent")
 
         self.trade_metadata[client_order_id] = metadata
+        tracker = getattr(self, 'latency_tracker', None)
+        context = (metadata.get('execution_context') or {}).get('latency_signal')
+        if tracker and context:
+            tracker.register_order(context, client_order_id)
+            if not metadata.get('latency_events'):
+                event = tracker.event_for_context(context, client_order_id, 'order_intent',
+                    approved_quantity=metadata['quantity'], limit_price_cents=metadata['price'])
+                metadata['latency_events'] = [event]
 
     def set_replay_event(self, capture_session_id: str, sequence: int) -> None:
         self._replay_context = (capture_session_id, sequence)
@@ -964,8 +988,12 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
     
     async def _validate_entry_submission(self, order_request: Dict[str, Any], *, submitting: bool = True) -> Optional[str]:
         """Require current intent and reserved capital, including after token waits."""
+        if order_request.get('side') == 'no':
+            return 'yes_only_entries' if order_request.get('action') == 'buy' else 'yes_only_orders'
         if order_request.get("action") != "buy":
             return None
+        if order_request.get('side') != 'yes':
+            return 'yes_only_entries'
         client_order_id = order_request.get("client_order_id")
         metadata = self.trade_metadata.get(client_order_id)
         if not metadata or metadata.get("discarded") or metadata.get("terminal_status"):
@@ -1048,6 +1076,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         )
         
         if not self.submissions_enabled and not getattr(self, "simulate_fills", True):
+            tracker = getattr(self, 'latency_tracker', None)
+            if tracker:
+                event = tracker.stage(client_order_id, 'shadow_order')
+                if event:
+                    self.trade_metadata[client_order_id].setdefault('latency_events', []).append(event)
             shadow_order = {
                 key: value for key, value in order_request.items()
                 if key != "exit_monitor"
@@ -1177,6 +1210,10 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             
             order_payload = self._order_response_payload(order_response)
             order_id = order_payload.get('order_id') or order_payload.get('id')
+            tracker = getattr(self, 'latency_tracker', None)
+            if tracker:
+                tracker.stage(client_order_id, 'order_result', exchange_order_id=order_id,
+                              status=order_payload.get('status'))
             
             if order_id:
                 if metadata and metadata.get('submission_started_at'):
@@ -1439,6 +1476,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             or metadata.get('submission_uncertain') or metadata.get('filled_size', 0)
         ):
             return
+        tracker = getattr(self, 'latency_tracker', None)
+        if tracker and metadata:
+            event = tracker.stage(client_order_id, 'entry_rejected', reason='unsent_order_discarded')
+            if event:
+                metadata.setdefault('latency_events', []).append(event)
         await self._drop_order_state(client_order_id)
 
     async def _discard_queued_entries(self):

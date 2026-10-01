@@ -41,7 +41,12 @@ async def test_stop_triggers_on_bid_moving_max_loss_below_entry_bid(side, move, 
     book.bid = 50 - move
     book.ask = book.bid + 5
     condition = await monitor._check_exit_conditions(position)
-    assert (condition.reason == "stop_loss") is stops
+    if side == 'no':
+        assert not condition.should_exit
+        assert condition.reason == 'yes_only_orders'
+        return
+    else:
+        assert (condition.reason == "stop_loss") is stops
     assert condition.should_exit is stops
     if stops:
         assert condition.exit_price == book.bid

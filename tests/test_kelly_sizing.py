@@ -76,7 +76,7 @@ async def test_entry_sizes_on_fee_adjusted_edge(monkeypatch):
     bot = _fee_bot(monkeypatch)
     await bot._evaluate_opportunity(
         "HOME", .60, 52, 49, "Home", True,
-        allow_no_side=False, kalshi_yes_bid=51, kalshi_no_bid=44,
+        kalshi_yes_bid=51, kalshi_no_bid=44,
     )
 
     # Exit-adjusted edge 7c, minus 2c round-trip fees.
@@ -88,7 +88,7 @@ async def test_entry_sizes_on_fee_adjusted_edge(monkeypatch):
 @pytest.mark.asyncio
 async def test_selective_revalidation_sizes_on_fee_adjusted_edge(monkeypatch):
     bot = _fee_bot(monkeypatch)
-    opportunity = Mock(ticker="HOME", side="yes", execution={})
+    opportunity = Mock(ticker="HOME", side="yes", execution={}, price=52, size=2)
     bot._resolve_fresh_pinnacle_price = AsyncMock(return_value=.60)
     bot.orderbook_manager.get_best_bid_ask = Mock(return_value=(51, 52))
 

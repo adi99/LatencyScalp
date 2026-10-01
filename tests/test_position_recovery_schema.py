@@ -97,7 +97,7 @@ def test_missing_quantity_cost_or_ambiguous_side_fails_closed(row):
 
 
 @pytest.mark.asyncio
-async def test_recovery_restores_both_sides_and_registers_exit_management():
+async def test_recovery_keeps_exchange_visibility_but_only_monitors_yes_exits():
     executor = _executor({'positions': [
         _position(ticker='YES-MARKET'),
         _position(ticker='NO-MARKET', position_fp='-10.00', market_exposure_dollars='3.0500'),
@@ -114,8 +114,8 @@ async def test_recovery_restores_both_sides_and_registers_exit_management():
     restored = monitor.register_reconciled_state(positions)
 
     assert summary['positions'] == 2
-    assert restored['positions'] == 2
-    assert set(monitor.position_targets) == {'YES-MARKET:yes', 'NO-MARKET:no'}
+    assert restored['positions'] == 1
+    assert set(monitor.position_targets) == {'YES-MARKET:yes'}
     assert positions[0]['entry_price'] == 50.5
     assert positions[1]['entry_price'] == 30.5
     assert await executor.position_manager.get_total_exposure() == pytest.approx(8.10)

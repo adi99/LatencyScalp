@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import time
+import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
@@ -236,7 +237,9 @@ class PinnoddsSSEClient:
 
     async def _process_sse_data(self, payload_text: str) -> None:
         """Parse one SSE data payload."""
-        self.last_message_at = time.time()
+        received_at = time.time()
+        received_monotonic_ns = time.monotonic_ns()
+        self.last_message_at = received_at
         self.sse_frames_count += 1
 
         try:
@@ -254,6 +257,12 @@ class PinnoddsSSEClient:
             if not self._validate_message(item):
                 logger.warning("Invalid Pinnodds message structure, skipping: %r", item)
                 continue
+
+            # Stamp before bootstrap queues REST work; all alerts in one SSE
+            # frame share its receipt clocks but have distinct identities.
+            item = {**item, 'alert_id': str(uuid.uuid4()),
+                    'received_at': received_at,
+                    'alert_received_monotonic_ns': received_monotonic_ns}
 
             # REST is available only on a connected feed, keeping replay offline.
             if self.session is not None and self.connected and self.running and "periods" not in item:
@@ -383,6 +392,16 @@ class PinnoddsSSEClient:
             messages = self._adapt_to_pipeline_messages(snapshot)
             if messages:
                 self._event_books[key]["_rest_snapshot"] = True
+                if latest.get('alert_id'):
+                    # A snapshot completes/verifies the triggering alert. Do
+                    # not relabel its REST receipt as a new SSE arrival.
+                    receipt = {field: latest.get(field) for field in (
+                        'alert_id', 'alert_received_monotonic_ns', 'received_at',
+                    )}
+                    for message in messages:
+                        message['verification_received_at'] = message.get('received_at')
+                        message.update(receipt)
+                    self._event_books[key].update(receipt)
             if dispatch:
                 for message in messages:
                     await self._dispatch_message(message)
@@ -444,12 +463,14 @@ class PinnoddsSSEClient:
 
     def _adapt_to_pipeline_messages(self, data: Dict[str, Any]) -> list[Dict[str, Any]]:
         """Convert documented Pinnodds payloads into the normalizer's input shape."""
-        received_at = time.time()
+        received_at = data.get('received_at', time.time())
         source_updated_at = self._source_timestamp(data, received_at)
         if source_updated_at is None or not -5.0 <= received_at - source_updated_at <= self._source_max_age_seconds:
             self.stale_source_count += 1
             return []
-        data = {**data, "source_updated_at": source_updated_at, "received_at": received_at}
+        data = {**data, "source_updated_at": source_updated_at, "received_at": received_at,
+                "alert_id": data.get('alert_id') or str(uuid.uuid4()),
+                "alert_received_monotonic_ns": data.get('alert_received_monotonic_ns') or time.monotonic_ns()}
         full_event = self._event_object_to_pipeline_message(data)
         if full_event is not None:
             self._replace_event_book(full_event)
@@ -544,6 +565,8 @@ class PinnoddsSSEClient:
             "source": "pinnodds_sse_event",
             "source_updated_at": data.get("source_updated_at", time.time()),
             "received_at": data.get("received_at", time.time()),
+            **{field: data[field] for field in ('alert_id', 'alert_received_monotonic_ns')
+               if field in data},
             "pinnodds_event_type": data.get("event_type"),
         }
 
@@ -633,6 +656,8 @@ class PinnoddsSSEClient:
                 "pinnodds_drop": deepcopy(drop),
                 "updated_at": now,
                 "received_at": drop.get("received_at", now),
+                "alert_id": drop.get("alert_id"),
+                "alert_received_monotonic_ns": drop.get("alert_received_monotonic_ns"),
             }
         )
         if outcome_count is not None:
@@ -680,7 +705,8 @@ class PinnoddsSSEClient:
             "source_updated_at": min((book.get("outcome_updated_at") or {}).values(), default=book.get("source_updated_at", time.time())),
             "received_at": book.get("received_at", book.get("updated_at")),
         }
-        for field in ("pinnodds_drop", "pinnodds_nvp_side", "pinnodds_event_type"):
+        for field in ("pinnodds_drop", "pinnodds_nvp_side", "pinnodds_event_type",
+                      "alert_id", "alert_received_monotonic_ns"):
             if field in book:
                 message[field] = deepcopy(book[field])
         if book.get("outcome_count") is not None:
@@ -795,6 +821,8 @@ class PinnoddsSSEClient:
             "outcome_count": 2,
             "source_updated_at": drop.get("source_updated_at", time.time()),
             "received_at": drop.get("received_at", time.time()),
+            **{field: drop[field] for field in ('alert_id', 'alert_received_monotonic_ns')
+               if field in drop},
             "pinnodds_drop": deepcopy(drop),
             "pinnodds_nvp_side": side,
         }

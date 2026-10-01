@@ -823,12 +823,10 @@ class KalshiAsyncClient:
         Side Conversion:
         - yes + buy  → bid (buy YES)
         - yes + sell → ask (sell YES)
-        - no + buy   → ask (buy NO = sell YES)
-        - no + sell  → bid (sell NO = buy YES)
         
         Args:
             ticker: Market ticker
-            side: "yes" or "no" (internally converted to bid/ask)
+            side: "yes" (NO orders are rejected)
             action: "buy" or "sell"
             count: Number of contracts
             order_type: "limit" or "market"
@@ -847,6 +845,9 @@ class KalshiAsyncClient:
             RuntimeError: Shutdown blocks a retry after an SDK submission was
                 attempted; the executor must reconcile the uncertain outcome.
         """
+        if side != 'yes':
+            return {'error': 'yes_only_entries' if action == 'buy' else 'yes_only_orders',
+                    'not_submitted': True}
         blocked = self._blocked_order_result(action)
         if blocked is not None:
             return blocked
@@ -861,22 +862,13 @@ class KalshiAsyncClient:
         # Convert count to fixed-point string (2 decimals)
         count_fp = f"{count:.2f}"
         
-        # Convert yes/no + buy/sell to bid/ask
-        # bid = buy YES (or sell NO)
-        # ask = sell YES (or buy NO)
-        if side == "yes":
-            book_side = "bid" if action == "buy" else "ask"
-        else:  # side == "no"
-            book_side = "ask" if action == "buy" else "bid"
+        # YES buys use bids; YES sells use asks.
+        book_side = "bid" if action == "buy" else "ask"
         
-        # V2 always quotes price from the YES book. A NO price maps to
-        # the complementary YES price.
-        if side == "yes":
-            price_cents = yes_price if yes_price is not None else (
-                100 - no_price if no_price is not None else None
-            )
-        else:
-            price_cents = (100 - no_price) if no_price is not None else yes_price
+        # V2 quotes the YES book; accept an optional complementary quote.
+        price_cents = yes_price if yes_price is not None else (
+            100 - no_price if no_price is not None else None
+        )
 
         if price_cents is None:
             if order_type == "market":
@@ -916,9 +908,10 @@ class KalshiAsyncClient:
         )
         
         submission_attempted = False
+        attempt_number = 0
 
         async def _create_order_v2():
-            nonlocal submission_attempted
+            nonlocal submission_attempted, attempt_number
             # Recheck after every token wait/backoff, immediately before the SDK.
             # Returning normally stops retries; an earlier HTTP attempt may have
             # reached the exchange, so never label that case definitively unsent.
@@ -927,12 +920,20 @@ class KalshiAsyncClient:
             )
             if blocked is not None:
                 return blocked
+            tracker = getattr(self, 'latency_tracker', None)
+            if tracker:
+                try:
+                    await tracker.prepare_attempt(client_order_id, attempt_number + 1)
+                except Exception:
+                    logger.exception('Cannot persist submission timing intent')
+                    return {'error': 'latency_intent_persistence_failed',
+                            'not_submitted': not submission_attempted}
             validator = getattr(self, "order_submission_validator", None)
             if validator is not None and action == "buy":
                 reason = await validator({
                     "client_order_id": client_order_id, "ticker": ticker,
                     "side": side, "action": action, "count": count,
-                    "price": price_cents if side == "yes" else 100 - price_cents,
+                    "price": price_cents,
                 })
                 if reason:
                     return {"error": reason, "not_submitted": not submission_attempted}
@@ -940,7 +941,21 @@ class KalshiAsyncClient:
             if blocked is not None:
                 return blocked
             submission_attempted = True
-            return await self.client.create_order_v2(**order_request.to_dict())
+            attempt_number += 1
+            request_payload = order_request.to_dict()
+            tracker = getattr(self, 'latency_tracker', None)
+            if tracker:
+                tracker.stage(client_order_id, 'http_attempt_started', attempt=attempt_number)
+            try:
+                response = await self.client.create_order_v2(**request_payload)
+            except Exception as exc:
+                if tracker:
+                    tracker.stage(client_order_id, 'http_attempt_failed',
+                                  attempt=attempt_number, error_type=type(exc).__name__)
+                raise
+            if tracker:
+                tracker.stage(client_order_id, 'http_response_received', attempt=attempt_number)
+            return response
         
         try:
             response = await self._execute_with_rate_limit(
@@ -1462,6 +1477,9 @@ class KalshiAsyncClient:
 
     def _handle_fill_update(self, update: Dict[str, Any]):
         """Dispatch streaming fill updates to registered callbacks."""
+        update = {**update, '_latency_received': {
+            'wall_time': time.time(), 'monotonic_ns': time.monotonic_ns(),
+        }}
         payload = self._ws_payload(update)
         fill = payload.get("fill") if isinstance(payload.get("fill"), dict) else payload
         if isinstance(fill, dict) and fill:

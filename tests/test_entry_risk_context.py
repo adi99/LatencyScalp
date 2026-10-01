@@ -124,7 +124,7 @@ async def test_direct_entry_passes_complete_context(monkeypatch):
 
     await bot._evaluate_opportunity(
         "KXNBA-26SEP28LALBOS-LAL", .60, 52, 49, "Lakers", True, ODDS, "LAL",
-        allow_no_side=False, kalshi_yes_bid=51, kalshi_no_bid=44, outcome_count=2,
+        kalshi_yes_bid=51, kalshi_no_bid=44, outcome_count=2,
     )
 
     context = bot.executor.execute_trade.await_args.kwargs["execution_context"]

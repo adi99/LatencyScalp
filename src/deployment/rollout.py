@@ -36,6 +36,49 @@ class RolloutState:
     failed_candidate: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class LatencyValidationPolicy:
+    """Explicit evidence gate; thresholds must reflect measured bot targets."""
+    min_signals: int = 1
+    min_fill_samples: int = 1
+    max_uncertain_fraction: float = 0.0
+    max_alert_to_fill_p95_ms: Optional[float] = None
+
+    def __post_init__(self):
+        if self.min_signals < 1 or self.min_fill_samples < 1:
+            raise ValueError('Evidence sample requirements must be positive')
+        if not 0 <= self.max_uncertain_fraction <= 1:
+            raise ValueError('Uncertain fraction must be between zero and one')
+        if self.max_alert_to_fill_p95_ms is not None and self.max_alert_to_fill_p95_ms <= 0:
+            raise ValueError('Latency budget must be positive')
+
+    def accepts(self, report: Dict[str, Any], stage: DeploymentStage) -> bool:
+        if report.get('signal_count', 0) < self.min_signals:
+            return False
+        if (report.get('evidence_incomplete') or report.get('incomplete_signals') or
+                report.get('dropped_events') or report.get('persistence_failures')):
+            return False
+        expected_mode = 'live' if stage in {DeploymentStage.TINY_PRODUCTION, DeploymentStage.PRODUCTION} else stage.value
+        modes = report.get('modes') or [report.get('mode')]
+        if modes != [expected_mode]:
+            return False
+        if stage == DeploymentStage.SHADOW:
+            return report.get('outcomes', {}).get('shadow', 0) > 0 and report.get('submitted_orders', 0) == 0
+        submitted = report.get('submitted_orders', 0)
+        if not submitted:
+            return False
+        if report.get('confirmed_orders', 0) != submitted:
+            return False
+        outcomes = report.get('outcomes', {})
+        if (outcomes.get('uncertain', 0) + outcomes.get('pending', 0)) / submitted > self.max_uncertain_fraction:
+            return False
+        samples = report.get('latency_ms', {}).get('alert_to_first_fill', {})
+        if samples.get('samples', 0) < self.min_fill_samples:
+            return False
+        p95 = samples.get('p95')
+        return p95 is not None and (self.max_alert_to_fill_p95_ms is None or p95 <= self.max_alert_to_fill_p95_ms)
+
+
 def healthy_snapshot(snapshot: Dict[str, Any], stage: DeploymentStage) -> bool:
     """Require readiness and an explicitly healthy reconciliation result."""
     if stage == DeploymentStage.REPLAY:
@@ -91,6 +134,7 @@ class RolloutManager:
         deploy: Callable[[str, DeploymentStage], None],
         probe: Callable[[], Dict[str, Any]],
         rollback: Callable[[str, DeploymentStage], None],
+        latency_policy: Optional[LatencyValidationPolicy] = None,
     ) -> RolloutState:
         if not _DIGEST.fullmatch(candidate_image):
             raise ValueError("candidate image must be pinned as repository@sha256:digest")
@@ -100,8 +144,12 @@ class RolloutManager:
             migrate()
             deploy(candidate_image, target)
             for _ in range(self.required_healthy_checks):
-                if not healthy_snapshot(probe(), target):
+                snapshot = probe()
+                if not healthy_snapshot(snapshot, target):
                     raise RuntimeError("health or reconciliation gate failed")
+                if latency_policy is not None and target != DeploymentStage.REPLAY:
+                    if not latency_policy.accepts(snapshot.get('latency_timing') or {}, target):
+                        raise RuntimeError('latency evidence gate failed')
         except Exception as exc:
             if previous.image and previous.stage:
                 rollback(previous.image, DeploymentStage(previous.stage))

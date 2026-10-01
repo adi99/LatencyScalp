@@ -76,6 +76,21 @@ class ControlPlaneServer:
             }.items()
         }
         self.app = web.Application()
+        from src.strategy.latency_report import LATENCIES, OUTCOMES
+        timing_metrics = {
+            f'latency_scalp_{stage}_{percentile}_ms': f'Local {stage} {percentile} in milliseconds'
+            for stage in LATENCIES for percentile in ('p50', 'p95', 'p99')}
+        timing_metrics.update({f'latency_scalp_{stage}_samples': f'Local {stage} sample count'
+                               for stage in LATENCIES})
+        timing_metrics.update({f'latency_scalp_timing_{outcome}_orders': f'Observed {outcome} orders'
+                               for outcome in OUTCOMES})
+        timing_metrics.update({
+            'latency_scalp_timing_dropped_events_total': 'Dropped timing publications',
+            'latency_scalp_timing_persistence_failures_total': 'Failed timing publications',
+            'latency_scalp_timing_observed_fill_rate': 'Observed submitted orders with fills',
+        })
+        self._gauges.update({name: Gauge(name, description, registry=self.registry)
+                             for name, description in timing_metrics.items()})
         self.app.router.add_get("/healthz", self._health)
         self.app.router.add_get("/readyz", self._ready)
         self.app.router.add_get("/metrics", self._metrics)

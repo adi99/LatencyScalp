@@ -38,7 +38,7 @@ class PositionExitMonitor:
     Monitor open positions and execute exits when conditions are met.
     
     Uses WebSocket orderbook updates for real-time price monitoring.
-    Checks positions every 500ms for exit opportunities.
+    Wakes on orderbook updates, with periodic checks for timeouts and recovery.
     """
     
     def __init__(
@@ -69,6 +69,9 @@ class PositionExitMonitor:
         # Monitoring state
         self.running = False
         self.monitor_task = None
+        # One worker coalesces bursts without blocking the WebSocket reader or
+        # racing periodic checks into duplicate sell orders.
+        self._orderbook_changed = asyncio.Event()
         
         # Track Pinnacle target prices for each position
         # Format: {ticker: {'side': 'yes', 'target_price': 55, 'entry_time': datetime}}
@@ -146,7 +149,7 @@ class PositionExitMonitor:
 
         Args:
             ticker: Market ticker
-            side: "yes" or "no"
+            side: "yes" (NO positions are not monitored)
             entry_price: Entry price in cents
             pinnacle_fair_price: Pinnacle fair value in cents (target for convergence)
             client_order_id: Client order ID for tracking
@@ -154,6 +157,8 @@ class PositionExitMonitor:
                 when omitted; it is the stop-loss reference (see
                 _stop_loss_reference).
         """
+        if side != 'yes':
+            return False
         if entry_bid is None:
             entry_bid = self._current_bid(ticker, side)
         position_key = self._position_key(ticker, side)
@@ -213,7 +218,7 @@ class PositionExitMonitor:
         entry_price = position.get('entry_price')
         size = position.get('size', 0)
 
-        if not ticker or side not in ("yes", "no") or not entry_price or size <= 0:
+        if not ticker or side != "yes" or not entry_price or size <= 0:
             logger.warning(f"Cannot register invalid reconciled position: {position}")
             return False
 
@@ -250,7 +255,7 @@ class PositionExitMonitor:
         ticker = order.get('ticker')
         side = order.get('side')
         client_order_id = order.get('client_order_id')
-        if not ticker or side not in ("yes", "no") or not client_order_id:
+        if not ticker or side != "yes" or not client_order_id:
             logger.warning(f"Cannot register invalid reconciled exit order: {order}")
             return False
 
@@ -329,6 +334,29 @@ class PositionExitMonitor:
         self.unregister_position(ticker, side=side)
         logger.info(f"Position closed by fill and removed from exit monitoring: {ticker}")
     
+    def on_orderbook_update(self, update: Dict[str, Any]) -> None:
+        """Wake after the local book has applied a Kalshi snapshot or delta.
+
+        https://docs.kalshi.com/websockets/orderbook-updates
+        The callback only signals work; all validation and HTTP stay off the
+        synchronous WebSocket dispatch path.
+        """
+        if not self.running:
+            return
+        msg = update.get('msg') if isinstance(update.get('msg'), dict) else update
+        ticker = msg.get('market_ticker') or msg.get('ticker')
+        if ticker and self._position_key(ticker, 'yes') in self.position_targets:
+            self._orderbook_changed.set()
+
+    async def _wait_for_next_check(self) -> None:
+        try:
+            await asyncio.wait_for(
+                self._orderbook_changed.wait(),
+                timeout=self.config.EXIT_MONITOR_INTERVAL,
+            )
+        except asyncio.TimeoutError:
+            pass
+
     async def start(self):
         """Start the exit monitoring loop."""
         if self.running:
@@ -365,19 +393,21 @@ class PositionExitMonitor:
     
     async def _monitoring_loop(self):
         """
-        Main monitoring loop - checks positions every 500ms.
-        Uses WebSocket orderbook data for real-time price updates.
+        Serialize event-driven checks and periodic timeout/recovery checks.
         """
         logger.info("Exit monitoring loop started")
         
         while self.running:
             try:
+                # Clear before checking: updates arriving during an awaited
+                # evaluation/submission remain set for an immediate next pass.
+                self._orderbook_changed.clear()
                 # Get all open positions
                 positions = await self.position_manager.get_all_positions()
                 
                 if not positions:
                     # No positions to monitor
-                    await asyncio.sleep(self.config.EXIT_MONITOR_INTERVAL)
+                    await self._wait_for_next_check()
                     continue
                 
                 # Check each position for exit conditions
@@ -413,8 +443,7 @@ class PositionExitMonitor:
                             ticker, position['side'], exit_condition.reason, exit_condition.details,
                         )
                 
-                # Sleep until next check
-                await asyncio.sleep(self.config.EXIT_MONITOR_INTERVAL)
+                await self._wait_for_next_check()
             
             except asyncio.CancelledError:
                 logger.info("Exit monitoring loop cancelled")
@@ -441,6 +470,8 @@ class PositionExitMonitor:
         """
         ticker = position['ticker']
         side = position['side']
+        if side != 'yes':
+            return ExitCondition(False, None, 'yes_only_orders', 'NO position exits are disabled')
         entry_price = position['entry_price']
         entry_time = position['entry_time']
         size = position['size']
@@ -550,14 +581,8 @@ class PositionExitMonitor:
                     False, None, "fresh_orderbook_failed", validation.reason
                 )
         
-        # Minimum hold applies only to ordinary profit taking.
-        if hold_time < self.config.MIN_HOLD_TIME_SECONDS:
-            return edge_gone or ExitCondition(
-                False, None, "min_hold_not_reached",
-                f"Hold time {hold_time:.1f}s < minimum {self.config.MIN_HOLD_TIME_SECONDS}s"
-            )
-        
         # CONVERGENCE TARGET: Kalshi price converged to Pinnacle target
+        # A repricing scalp should exit immediately, even within minimum hold.
         if not stale_price_fallback and distance_from_target <= self.config.CONVERGENCE_THRESHOLD_CENTS:
             # Exit estimates are conservative: selling into the bid is taker-like
             # unless a later fill explicitly confirms the order rested first.
@@ -578,6 +603,13 @@ class PositionExitMonitor:
                     f"${self.config.MIN_NET_PROFIT_DOLLARS}"
                 )
         
+        # Minimum hold still applies to discretionary small-profit exits.
+        if hold_time < self.config.MIN_HOLD_TIME_SECONDS:
+            return edge_gone or ExitCondition(
+                False, None, "min_hold_not_reached",
+                f"Hold time {hold_time:.1f}s < minimum {self.config.MIN_HOLD_TIME_SECONDS}s"
+            )
+
         # BREAK EVEN: Small profit after reasonable hold time
         break_even_hold = getattr(self.config, "BREAK_EVEN_MIN_HOLD_SECONDS", 5.0)
         if not stale_price_fallback and hold_time >= break_even_hold:
@@ -830,6 +862,8 @@ class PositionExitMonitor:
         """
         ticker = position['ticker']
         side = position['side']
+        if side != 'yes':
+            return
         size = position['size']
         entry_price = position['entry_price']
         exit_price = exit_condition.exit_price

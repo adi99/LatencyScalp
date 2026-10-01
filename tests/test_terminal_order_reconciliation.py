@@ -86,14 +86,14 @@ async def test_terminal_before_fill_retains_identity_and_exposure(status, side):
     await e.handle_fill_update(fill)  # WebSocket replay must remain idempotent.
     position = await e.position_manager.get_position('TEST', side)
     assert position['size'] == 5
-    assert f'TEST:{side}' in monitor.position_targets
+    assert (f'TEST:{side}' in monitor.position_targets) == (side == 'yes')
     assert await e.position_manager.get_pending_orders() == []
     assert e.unmatched_fills_by_order_id == {}
     assert metadata['terminal_reconciled']
     assert len(e.position_manager.trades) == 1
 
 
-@pytest.mark.parametrize('side', ['yes', 'no'])
+@pytest.mark.parametrize('side', ['yes'])
 @pytest.mark.asyncio
 async def test_late_sell_fills_block_replacement_exit_until_all_are_applied(side):
     e, monitor, metadata = await _executor('sell', side)

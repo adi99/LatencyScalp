@@ -100,7 +100,7 @@ async def test_entry_fee_checks_receive_expected_exit_price(monkeypatch):
 
     await bot._evaluate_opportunity(
         "HOME", .60, 52, 49, "Home", True,
-        allow_no_side=False, kalshi_yes_bid=51, kalshi_no_bid=44,
+        kalshi_yes_bid=51, kalshi_no_bid=44,
     )
 
     # Fair 60c minus the 1c spread: the modelled exit is at 59c.
@@ -121,7 +121,7 @@ async def test_selective_revalidation_passes_expected_exit_price(monkeypatch):
     bot.orderbook_manager.get_best_bid_ask = Mock(return_value=(51, 52))
 
     assert await bot._revalidate_selective_opportunity(
-        SimpleNamespace(ticker="HOME", side="yes", execution={})
+        SimpleNamespace(ticker="HOME", side="yes", execution={}, price=52, size=2)
     )
     assert bot.fee_calculator.adjust_edge_for_fees.call_args.kwargs["exit_price"] == 59
     assert liquidity.call_args.kwargs["exit_price"] == 59

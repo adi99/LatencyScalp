@@ -76,7 +76,6 @@ async def test_two_outcome_events_skip_mirrored_no_opportunities():
         kalshi_no_ask=50,
         team_name="Home",
         is_home=True,
-        allow_no_side=False,
         kalshi_yes_bid=89,
         kalshi_no_bid=49,
     )

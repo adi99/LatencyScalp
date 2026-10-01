@@ -137,7 +137,16 @@ class FillProcessingMixin:
         if expected is None or metadata.get('applied_fill_size', metadata.get('filled_size', 0)) != expected:
             return False
         metadata['terminal_reconciled'] = True
+        tracker = getattr(self, 'latency_tracker', None)
+        context = (metadata.get('execution_context') or {}).get('latency_signal')
+        event = tracker.event_for_context(context, metadata['client_order_id'], 'order_terminal',
+            terminal_reconciled=True, filled_quantity=metadata.get('filled_size', 0),
+            status=metadata.get('terminal_status')) if tracker else None
+        if event:
+            metadata.setdefault('latency_events', []).append(event)
         await self._drop_order_state(metadata['client_order_id'])
+        if tracker:
+            tracker.record_event(event)
         if metadata.get('action') == 'sell':
             self._remove_order_metadata(metadata['client_order_id'])
         return True
@@ -303,6 +312,17 @@ class FillProcessingMixin:
                     fill_price, applied_size, self._fill_is_maker(payload), ticker=fill_ticker,
                 )
                 runtime_state = await self.position_manager.export_durable_state()
+                tracker = getattr(self, 'latency_tracker', None)
+                context = (metadata.get('execution_context') or {}).get('latency_signal')
+                latency_event = tracker.event_for_context(
+                    context, metadata.get('client_order_id'), 'fill_processed',
+                    fill_id=fill_key, exchange_order_id=payload.get('order_id'),
+                    quantity=applied_size, price_cents=fill_price,
+                    received=update.get('_latency_received'),
+                    exchange_timestamp=self._event_timestamp_seconds(payload),
+                    exchange_ts_ms=payload.get('ts_ms'), exchange_ts=payload.get('ts'),
+                    sending_ts_ms=update.get('sending_ts_ms'),
+                ) if tracker else None
                 committed = await self.ledger.commit_fill(
                     fill={
                         'exchange_fill_id': fill_key,
@@ -318,6 +338,7 @@ class FillProcessingMixin:
                     checkpoints=[key for key, value in state.items() if value is True],
                     runtime_state=runtime_state,
                     order=metadata,
+                    latency_event=latency_event,
                     outbox_events=[{
                         'topic': 'fill_committed',
                         'payload': {'fill_id': fill_key, 'client_order_id': metadata.get('client_order_id')},
@@ -328,6 +349,8 @@ class FillProcessingMixin:
                     self.processed_fill_ids.add(fill_key)
                     return
                 self.processed_fill_ids.add(fill_key)
+                if tracker:
+                    tracker.record_event(latency_event)
                 # Terminal cleanup persists runtime state and releases the
                 # reservation, so it must only run once the fill is durable.
                 if metadata.get('terminal_status'):

@@ -85,7 +85,7 @@ def setup(side="yes", reason="stop_loss", size=8, depth=2):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("reason", ["stop_loss", "timeout"])
 @pytest.mark.parametrize("size,depth,expected", [(2, 2, 2), (8, 2, 2), (8, 100, 8)])
 @pytest.mark.parametrize("constraint", ["depth", "wide_spread", "closing_soon"])
@@ -116,7 +116,7 @@ async def test_emergency_ignores_entry_filters_and_sells_only_bid_liquidity(side
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("reason", ["stop_loss", "timeout"])
 async def test_minimum_hold_never_delays_emergency(side, reason):
     monitor, position, book, index = setup(side, reason)
@@ -129,7 +129,7 @@ async def test_minimum_hold_never_delays_emergency(side, reason):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("reason", ["stop_loss", "timeout"])
 @pytest.mark.parametrize("depth", [None, "2", True, float("nan"), float("inf"), RuntimeError("unavailable")])
 async def test_unknown_bid_liquidity_defers_and_retains_monitoring(side, reason, depth):
@@ -147,7 +147,7 @@ async def test_unknown_bid_liquidity_defers_and_retains_monitoring(side, reason,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("depth", [0, -1, 0.5])
 async def test_no_whole_contract_bid_depth_defers(side, depth):
     monitor, position, _, _ = setup(side, depth=depth)
@@ -170,7 +170,7 @@ async def test_missing_depth_api_defers_without_assuming_full_liquidity():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("age", [0.5, 10, None])
 @pytest.mark.parametrize("bid,ask", [(None, 60), (None, None), (44, 44), (60, 44), (0, 60), (44, 100)])
 async def test_missing_or_unstructured_quote_never_forces_an_exit(side, age, bid, ask):
@@ -186,7 +186,7 @@ async def test_missing_or_unstructured_quote_never_forces_an_exit(side, age, bid
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("reason", ["stop_loss", "timeout"])
 @pytest.mark.parametrize("age", [10, None])
 async def test_existing_stale_structured_policy_keeps_emergency_partial_exits(side, reason, age):
@@ -201,7 +201,7 @@ async def test_existing_stale_structured_policy_keeps_emergency_partial_exits(si
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("failure", ["depth", "wide_spread", "closing_soon", "stale", "min_hold", "none"])
 @pytest.mark.parametrize("profit_reason", ["convergence", "break_even"])
 async def test_ordinary_profit_taking_keeps_filters_and_full_position_size(side, failure, profit_reason):
@@ -221,7 +221,7 @@ async def test_ordinary_profit_taking_keeps_filters_and_full_position_size(side,
     elif failure == "min_hold":
         position["entry_time"] = datetime.now()
     condition = await monitor._check_exit_conditions(position)
-    if failure == "none":
+    if failure == "none" or (failure == "min_hold" and profit_reason == "convergence"):
         assert condition.should_exit
         assert condition.reason == profit_reason
         assert condition.exit_size is None
@@ -233,7 +233,7 @@ async def test_ordinary_profit_taking_keeps_filters_and_full_position_size(side,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("new_depth,expected", [(1, 1), (0, None), (None, None), (100, 2)])
 async def test_emergency_rechecks_depth_before_submission(side, new_depth, expected):
     monitor, position, book, _ = setup(side)
@@ -249,7 +249,7 @@ async def test_emergency_rechecks_depth_before_submission(side, new_depth, expec
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 async def test_partial_liquidation_resumes_after_accounting_releases_pending(side):
     monitor, position, _, _ = setup(side, size=3)
     condition = await monitor._check_exit_conditions(position)
@@ -301,7 +301,7 @@ async def test_unavailable_snapshot_with_stale_in_exception_is_not_stale_fallbac
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize(
     "pending",
     [("terminal-unreconciled", 0.0), "unexpected-pending-shape"],
@@ -313,10 +313,10 @@ async def test_monitor_never_expires_pending_exit_by_age(monkeypatch, side, pend
     monitor.running = True
     monitor._check_exit_conditions = AsyncMock()
 
-    async def finish_iteration(delay):
+    async def finish_iteration():
         monitor.running = False
 
-    monkeypatch.setattr("src.strategy.exit_monitor.asyncio.sleep", finish_iteration)
+    monkeypatch.setattr(monitor, "_wait_for_next_check", finish_iteration)
     await monitor._monitoring_loop()
     assert monitor.pending_exit_orders[key] == pending
     assert key in monitor.position_targets
@@ -335,7 +335,7 @@ async def test_failed_submission_keeps_monitoring_without_pending_exit(failure):
     assert monitor.exits_executed == 0
 
 
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("target", [None, 65.875])
 def test_reconciled_position_preserves_fractional_basis_and_target(side, target):
     monitor, position, _, _ = setup(side)
@@ -350,7 +350,7 @@ def test_reconciled_position_preserves_fractional_basis_and_target(side, target)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 async def test_fractional_reconciled_target_is_not_rounded_into_convergence(side):
     monitor, position, book, _ = setup(side, depth=100)
     position.update(
@@ -367,7 +367,7 @@ async def test_fractional_reconciled_target_is_not_rounded_into_convergence(side
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("missing", ["snapshot", "manager", "bid"])
 async def test_timeout_missing_fresh_book_reports_liquidity_and_keeps_pending(side, missing):
     monitor, position, book, _ = setup(side, "timeout")
@@ -392,7 +392,7 @@ async def test_timeout_missing_fresh_book_reports_liquidity_and_keeps_pending(si
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("reason", ["stop_loss", "timeout"])
 @pytest.mark.parametrize("depth", [2, 100])
 async def test_fresh_bid_only_book_can_liquidate_emergency(side, reason, depth):
@@ -412,7 +412,7 @@ async def test_fresh_bid_only_book_can_liquidate_emergency(side, reason, depth):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("age", [10, None])
 async def test_stale_bid_only_book_does_not_relax_existing_structure_policy(side, age):
     monitor, position, book, _ = setup(side, "timeout")
@@ -424,7 +424,7 @@ async def test_stale_bid_only_book_does_not_relax_existing_structure_policy(side
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 async def test_bid_only_book_does_not_enable_ordinary_profit_taking(side):
     monitor, position, book, _ = setup(side, depth=100)
     position["entry_time"] = datetime.now() - timedelta(seconds=20)
@@ -435,7 +435,7 @@ async def test_bid_only_book_does_not_enable_ordinary_profit_taking(side):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("reason", ["stop_loss", "timeout"])
 @pytest.mark.parametrize("missing", ["depth", "empty_depth", "bid"])
 async def test_monitor_warns_when_urgent_exit_is_deferred(monkeypatch, caplog, side, reason, missing):
@@ -451,10 +451,10 @@ async def test_monitor_warns_when_urgent_exit_is_deferred(monkeypatch, caplog, s
         reason = "timeout"
     monitor.running = True
 
-    async def finish_iteration(delay):
+    async def finish_iteration():
         monitor.running = False
 
-    monkeypatch.setattr("src.strategy.exit_monitor.asyncio.sleep", finish_iteration)
+    monkeypatch.setattr(monitor, "_wait_for_next_check", finish_iteration)
     with caplog.at_level("WARNING", logger="src.strategy.exit_monitor"):
         await monitor._monitoring_loop()
     warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]

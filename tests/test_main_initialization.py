@@ -56,6 +56,12 @@ def test_latency_bot_initializes_all_production_components(monkeypatch):
     assert bot.exchange_lifecycle is instances["ExchangeLifecycleSupervisor"]
     assert bot.running is False
     instances["KalshiAsyncClient"].on_api_error.assert_called_once()
+    instances["KalshiAsyncClient"].on_orderbook_update.assert_any_call(
+        instances["PositionExitMonitor"].on_orderbook_update
+    )
+    instances["KalshiAsyncClient"].on_orderbook_update.assert_any_call(
+        bot.latency_tracker.on_orderbook_update
+    )
     instances["TradeExecutor"].on_fill_mismatch.assert_called_once()
 
 

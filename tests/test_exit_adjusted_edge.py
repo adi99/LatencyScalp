@@ -44,7 +44,7 @@ async def test_settlement_edge_alone_does_not_trigger_entry(monkeypatch):
     # but a 5c spread leaves only 3c when the position is sold at the bid.
     await bot._evaluate_opportunity(
         "HOME", .60, 52, 49, "Home", True,
-        allow_no_side=False, kalshi_yes_bid=47, kalshi_no_bid=44,
+        kalshi_yes_bid=47, kalshi_no_bid=44,
     )
 
     bot.executor.execute_trade.assert_not_awaited()
@@ -61,7 +61,7 @@ async def test_sizing_profit_and_execution_use_exit_adjusted_edge(monkeypatch):
     bot, liquidity = _evaluating_bot(monkeypatch)
     await bot._evaluate_opportunity(
         "HOME", .60, 52, 49, "Home", True,
-        allow_no_side=False, kalshi_yes_bid=51, kalshi_no_bid=44,
+        kalshi_yes_bid=51, kalshi_no_bid=44,
     )
 
     bot.executor.execute_trade.assert_awaited_once()
@@ -119,7 +119,7 @@ async def test_handle_odds_update_passes_live_bids_to_evaluation():
 @pytest.mark.parametrize("bid,passes", [(79, True), (70, False), (None, False)])
 async def test_selective_revalidation_uses_exit_adjusted_edge(monkeypatch, bid, passes):
     bot, _liquidity = _evaluating_bot(monkeypatch)
-    opportunity = SimpleNamespace(ticker="HOME", side="yes", execution={})
+    opportunity = SimpleNamespace(ticker="HOME", side="yes", execution={}, price=80, size=10)
     bot._resolve_fresh_pinnacle_price = AsyncMock(return_value=.87)
     bot.orderbook_manager.get_best_bid_ask = Mock(return_value=(bid, 80))
 

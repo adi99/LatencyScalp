@@ -58,7 +58,7 @@ async def test_large_order_trades_an_edge_that_one_contract_would_not(monkeypatc
 
     await bot._evaluate_opportunity(
         "HOME", .607, 51, 49, "Home", True,
-        allow_no_side=False, kalshi_yes_bid=50, kalshi_no_bid=48,
+        kalshi_yes_bid=50, kalshi_no_bid=48,
     )
 
     bot.executor.execute_trade.assert_awaited_once()
@@ -73,7 +73,7 @@ async def test_small_order_is_rejected_after_rounded_fees(monkeypatch):
 
     await bot._evaluate_opportunity(
         "HOME", .607, 51, 49, "Home", True,
-        allow_no_side=False, kalshi_yes_bid=50, kalshi_no_bid=48,
+        kalshi_yes_bid=50, kalshi_no_bid=48,
     )
 
     bot.executor.execute_trade.assert_not_awaited()

@@ -22,6 +22,21 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 metadata = MetaData()
 
+latency_signals = Table(
+    "latency_signals", metadata,
+    Column("signal_id", String(255), primary_key=True),
+    Column("run_id", String(255), index=True),
+    Column("context", JSON, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+latency_observations = Table(
+    "latency_observations", metadata,
+    Column("sequence", Integer, primary_key=True, autoincrement=True),
+    Column("event_id", String(255), unique=True, nullable=False),
+    Column("signal_id", String(255), index=True, nullable=False),
+    Column("details", JSON, nullable=False),
+)
+
 inbox = Table(
     "event_inbox", metadata,
     Column("event_id", String(255), primary_key=True),
@@ -357,6 +372,52 @@ class TransactionalLedger:
                 orders.c.client_order_id == values["client_order_id"]
             ))
             await connection.execute(insert(orders).values(**values))
+            await self._write_order_latency(connection, order)
+
+    async def _write_latency(self, connection, event, context):
+        """Idempotent inserts, also usable inside order/fill transactions."""
+        if not context or not event:
+            return
+        if connection.dialect.name == 'sqlite':
+            from sqlalchemy.dialects.sqlite import insert as upsert
+        elif connection.dialect.name == 'postgresql':
+            from sqlalchemy.dialects.postgresql import insert as upsert
+        else:
+            raise RuntimeError('Latency ledger requires SQLite or PostgreSQL')
+        await connection.execute(upsert(latency_signals).values(
+            signal_id=context['signal_id'], run_id=context.get('run_id'),
+            context=json_safe(context), created_at=_utcnow(),
+        ).on_conflict_do_nothing(index_elements=['signal_id']))
+        await connection.execute(upsert(latency_observations).values(
+            event_id=event['event_id'], signal_id=context['signal_id'],
+            details=json_safe(event),
+        ).on_conflict_do_nothing(index_elements=['event_id']))
+
+    async def _write_order_latency(self, connection, order):
+        context = (order.get('execution_context') or {}).get('latency_signal')
+        for event in order.get('latency_events', []):
+            await self._write_latency(connection, event, context)
+
+    async def record_latency(self, event, context):
+        async with self.engine.begin() as connection:
+            await self._assert_fence(connection)
+            await self._write_latency(connection, event, context)
+
+    async def latency_evidence(self, *, limit_signals=512, run_id=None):
+        """Bound by signals, never truncate a selected signal's evidence."""
+        if not 1 <= limit_signals <= 10000:
+            raise ValueError('limit_signals must be between 1 and 10000')
+        query = select(latency_signals).order_by(latency_signals.c.created_at.desc()).limit(limit_signals)
+        if run_id is not None:
+            query = query.where(latency_signals.c.run_id == run_id)
+        async with self.engine.connect() as connection:
+            signals = [dict(row) for row in (await connection.execute(query)).mappings()]
+            ids = [row['signal_id'] for row in signals]
+            events = [row['details'] for row in (await connection.execute(
+                select(latency_observations).where(latency_observations.c.signal_id.in_(ids))
+                .order_by(latency_observations.c.sequence)
+            )).mappings()] if ids else []
+        return signals, events
 
     async def sync_runtime_state(
         self, runtime_state: Dict[str, Any], order_rows: Iterable[Dict[str, Any]] = ()
@@ -371,6 +432,7 @@ class TransactionalLedger:
                     orders.c.client_order_id == values["client_order_id"]
                 ))
                 await connection.execute(insert(orders).values(**values))
+                await self._write_order_latency(connection, order)
             await connection.execute(delete(position_cost_lots))
             for position in runtime_state.get("positions", []):
                 await connection.execute(insert(position_cost_lots).values(
@@ -485,6 +547,7 @@ class TransactionalLedger:
         checkpoints: Iterable[str], runtime_state: Dict[str, Any],
         order: Dict[str, Any], outbox_events: Optional[List[Dict[str, Any]]] = None,
         failure_injector: Optional[Callable[[str], None]] = None,
+        latency_event: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Atomically commit a fill and every durable trading effect.
 
@@ -526,6 +589,9 @@ class TransactionalLedger:
                 orders.c.client_order_id == str(order["client_order_id"])
             ))
             await connection.execute(insert(orders).values(**self._order_values(order, now)))
+            await self._write_order_latency(connection, order)
+            await self._write_latency(connection, latency_event,
+                                      (order.get('execution_context') or {}).get('latency_signal'))
             self._trip("orders", failure_injector)
 
             await connection.execute(delete(position_cost_lots))

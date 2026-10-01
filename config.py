@@ -127,6 +127,8 @@ class Config:
     
     # Pinnodds API
     PINNODDS_API_KEY = _secret_value("PINNODDS_API_KEY")
+    PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS", "0"))
+    PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS", "0.05"))
     PINNODDS_SSE_URL = os.getenv(
         "PINNODDS_SSE_URL",
         "https://pinnodds.com/odds-drop-prematch",

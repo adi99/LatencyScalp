@@ -126,6 +126,8 @@ class LatencyBot:
             max_concurrent_callbacks=Config.PINNODDS_MAX_CONCURRENT_CALLBACKS,
             drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS,
             source_max_age_seconds=Config.PINNODDS_STALENESS_SECONDS,
+            snapshot_min_interval_seconds=Config.PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS,
+            snapshot_retry_delay_seconds=Config.PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS,
         )
         
         # Initialize market mapping pipeline (Kalshi index, normalizer, SportsMeld)
@@ -1363,7 +1365,11 @@ class LatencyBot:
             max_age_seconds=max_age_seconds,
         )
         if not pinnacle_event:
-            return None
+            pinnacle_event = await self.pinnodds_feed.get_fresh_pipeline_event(
+                str(event_id), max_age_seconds=max_age_seconds,
+            )
+            if not pinnacle_event:
+                return None
 
         fair_prob = await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(
             pinnacle_event,
@@ -1386,7 +1392,11 @@ class LatencyBot:
             str(event_id), max_age_seconds=min(Config.OPPORTUNITY_TTL_SECONDS, Config.PINNODDS_STALENESS_SECONDS),
         )
         if not event:
-            return "stale_pinnacle_signal"
+            event = await self.pinnodds_feed.get_fresh_pipeline_event(
+                str(event_id), max_age_seconds=min(Config.OPPORTUNITY_TTL_SECONDS, Config.PINNODDS_STALENESS_SECONDS),
+            )
+            if not event:
+                return "stale_pinnacle_signal"
         ticker, side = metadata["ticker"], metadata["side"]
         fair_prob = await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(event, ticker)
         if fair_prob is None:

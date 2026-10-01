@@ -40,6 +40,8 @@ class PinnoddsSSEClient:
         event_state_ttl_seconds: Optional[float] = None,
         max_event_state_entries: int = 10000,
         source_max_age_seconds: float = 30.0,
+        snapshot_min_interval_seconds: float = 0,
+        snapshot_retry_delay_seconds: float = 0.05,
     ):
         """
         Initialize the Pinnodds streaming client.
@@ -59,6 +61,19 @@ class PinnoddsSSEClient:
         self.api_key = api_key
         self._source_max_age_seconds = source_max_age_seconds
         self.stale_source_count = 0
+        self._snapshot_min_interval_seconds = snapshot_min_interval_seconds
+        if not math.isfinite(snapshot_min_interval_seconds) or snapshot_min_interval_seconds < 0:
+            raise ValueError("snapshot_min_interval_seconds must be finite and nonnegative")
+        if not math.isfinite(snapshot_retry_delay_seconds) or snapshot_retry_delay_seconds < 0:
+            raise ValueError("snapshot_retry_delay_seconds must be finite and nonnegative")
+        self._snapshot_retry_delay_seconds = snapshot_retry_delay_seconds
+        self._snapshot_lock = asyncio.Lock()
+        self._snapshot_next_request_at = 0.0
+        self._snapshot_retry_at: Dict[str, float] = {}
+        self._snapshot_tasks: Dict[str, asyncio.Task] = {}
+        self._snapshot_drops: Dict[str, Dict[str, Any]] = {}
+        self.snapshot_requests = 0
+        self.snapshot_failures = 0
 
         self.session: Optional[aiohttp.ClientSession] = None
         self.response: Optional[aiohttp.ClientResponse] = None
@@ -240,8 +255,192 @@ class PinnoddsSSEClient:
                 logger.warning("Invalid Pinnodds message structure, skipping: %r", item)
                 continue
 
-            for message in self._adapt_to_pipeline_messages(item):
+            # REST is available only on a connected feed, keeping replay offline.
+            if self.session is not None and self.connected and self.running and "periods" not in item:
+                if self._bootstrap_snapshot(item):
+                    continue
+            elif "periods" in item:
+                self._snapshot_drops.pop(str(self._first_present(item, "event_id", "id")), None)
+            messages = self._adapt_to_pipeline_messages(item)
+            for message in messages:
                 await self._dispatch_message(message)
+            if not messages and self.session is not None and self.connected and self.running:
+                self._bootstrap_snapshot(item, refresh=True)
+
+    def _bootstrap_snapshot(self, drop: Dict[str, Any], *, refresh: bool = False) -> bool:
+        """Schedule bounded, deduplicated REST work without blocking the stream."""
+        if "periods" in drop or not self._is_full_game_drop(drop):
+            return False
+        sport_id = canonical_sport_id(self._coerce_int(drop.get("sport_id")), drop)
+        event_id = self._first_present(drop, "event_id", "id")
+        if event_id is None or sport_id is None or (self._subscribed_sport_ids and sport_id not in self._subscribed_sport_ids):
+            return False
+        if self._normalize_market(self._first_present(drop, "market", "sect", "section")) not in self.MONEYLINE_MARKETS:
+            return False
+        if self._normalize_side(self._first_present(drop, "side", "outcome")) is None:
+            return False
+        now = time.time()
+        source_time = self._source_timestamp(drop, now)
+        if source_time is None or not -5 <= now - source_time <= self._source_max_age_seconds:
+            return False  # The normal adapter records the stale-source rejection.
+        key = str(event_id)
+        book = self._event_books.get(key)
+        changed = book is not None and self._raw_identity_changed(book, drop, sport_id)
+        if changed:
+            self._event_books.pop(key)
+            self._snapshot_retry_at.pop(key, None)
+        needs_snapshot = refresh or changed or not book or book.get("outcome_count") not in (2, 3)
+        if not needs_snapshot and key not in self._snapshot_tasks:
+            return False
+        if key not in self._snapshot_tasks and now < self._snapshot_retry_at.get(key, 0):
+            return True
+        if key not in self._snapshot_tasks and len(self.active_tasks) >= self.max_concurrent_tasks:
+            self.dropped_events_count += 1
+            return True
+        self._snapshot_drops[key] = deepcopy(drop)
+        self._event_state_seen_at[key] = now
+        if key not in self._snapshot_tasks:
+            task = asyncio.create_task(self._load_snapshot(key))
+            self._snapshot_tasks[key] = task
+            self.active_tasks.add(task)
+            task.add_done_callback(self.active_tasks.discard)
+        self._cleanup_event_state(now)
+        return True
+
+    async def get_fresh_pipeline_event(self, event_id: str, *, max_age_seconds: float) -> Optional[Dict[str, Any]]:
+        """Complete any necessary refresh before pre-buy validation returns."""
+        key = str(event_id)
+        fresh = self.get_latest_pipeline_event(key, max_age_seconds=max_age_seconds)
+        if fresh is not None:
+            return fresh
+        if self.session is None or not self.running or not self.connected:
+            return None
+        task = self._snapshot_tasks.get(key)
+        if task is None:
+            book = self._event_books.get(key)
+            if (not book or time.time() < self._snapshot_retry_at.get(key, 0)
+                    or self._snapshot_next_request_at > time.monotonic()
+                    or len(self.active_tasks) >= self.max_concurrent_tasks):
+                return None
+            self._snapshot_drops[key] = deepcopy(book)
+            task = asyncio.create_task(self._load_snapshot(key, dispatch=False))
+            self._snapshot_tasks[key] = task
+            self.active_tasks.add(task)
+            task.add_done_callback(self.active_tasks.discard)
+        try:
+            # A slow refresh cannot keep an entry past its freshness budget.
+            await asyncio.wait_for(asyncio.shield(task), timeout=max_age_seconds)
+        except asyncio.TimeoutError:
+            return None
+        return self.get_latest_pipeline_event(key, max_age_seconds=max_age_seconds)
+
+    async def _load_snapshot(self, key: str, *, dispatch: bool = True) -> None:
+        """Attempt immediately; retry a failed verification once after 50 ms."""
+        try:
+            for attempt in range(2):
+                if await self._load_snapshot_attempt(key, dispatch=dispatch):
+                    break
+                if (attempt or not self.running or not self.connected
+                        or key not in self._snapshot_drops
+                        or self._snapshot_next_request_at > time.monotonic() + self._snapshot_retry_delay_seconds):
+                    break  # Respect server throttling and authentication cooldowns.
+                await asyncio.sleep(self._snapshot_retry_delay_seconds)
+        finally:
+            self._snapshot_tasks.pop(key, None)
+            self._snapshot_drops.pop(key, None)
+
+    async def _load_snapshot_attempt(self, key: str, *, dispatch: bool = True) -> bool:
+        try:
+            async with self._snapshot_lock:
+                await asyncio.sleep(max(0, self._snapshot_next_request_at - time.monotonic()))
+                if not self.running or not self.connected:
+                    return False
+                trigger = self._snapshot_drops.get(key)
+                if trigger is None:
+                    return False
+                self._snapshot_next_request_at = time.monotonic() + self._snapshot_min_interval_seconds
+                snapshot = await self._fetch_moneyline_snapshot(key)
+            latest = self._snapshot_drops.get(key)
+            if snapshot is None or latest is None or not self.running or not self.connected:
+                return False
+            sport_id = canonical_sport_id(self._coerce_int(latest.get("sport_id")), latest)
+            # REST does not always echo doubleheader aliases; validate any it
+            # does provide, then retain the triggering alert's explicit aliases.
+            identity = self._game_identity(snapshot)
+            if identity and identity != self._game_identity(latest):
+                raise ValueError("Snapshot game metadata changed")
+            snapshot = {**snapshot, **self._game_identity(latest)}
+            adapted = self._event_object_to_pipeline_message(snapshot)
+            if adapted is None or self._raw_identity_changed(adapted, latest, sport_id):
+                raise ValueError("Snapshot does not match the latest alert's event identity")
+            periods = snapshot.get("periods") or {}
+            period = periods.get("num_0", periods.get("0", {}))
+            moneyline = period.get("money_line", period.get("moneyline", {}))
+            if (adapted["outcome_count"] == 3 or "draw" in moneyline) and "draw" not in adapted["moneyline"]:
+                raise ValueError("Snapshot draw price is missing or invalid")
+            # Fetching observes the current complete book. Do not replay an
+            # older buffered drop over prices observed after that drop.
+            messages = self._adapt_to_pipeline_messages(snapshot)
+            if messages:
+                self._event_books[key]["_rest_snapshot"] = True
+            if dispatch:
+                for message in messages:
+                    await self._dispatch_message(message)
+            self._snapshot_retry_at.pop(key, None)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.snapshot_failures += 1
+            self._snapshot_retry_at[key] = time.time() + self._snapshot_retry_delay_seconds
+            logger.warning("Pinnodds moneyline snapshot failed for event %s: %s", key, type(exc).__name__)
+            return False
+
+    async def _fetch_moneyline_snapshot(self, key: str) -> Optional[Dict[str, Any]]:
+        parsed = urlparse(self._build_sse_url())
+        prematch = "prematch" in parsed.path
+        path = "/kit/v1/prematch/markets" if prematch else "/kit/v1/details"
+        url = urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
+        query = dict(parse_qsl(parsed.query))
+        headers = {"Accept": "application/json"}
+        api_key = self.api_key or query.get("key")
+        if api_key:
+            headers["x-portal-apikey"] = api_key
+        self.snapshot_requests += 1
+        response = await self.session.get(
+            url, params={"event_id": key}, headers=headers,
+            timeout=aiohttp.ClientTimeout(total=10),
+        )
+        try:
+            if response.status != 200:
+                delay = 300 if response.status in (401, 403) else self._snapshot_retry_delay_seconds
+                if response.status == 429:
+                    try:
+                        delay = float(response.headers.get("Retry-After", 60))
+                        if not math.isfinite(delay) or delay < 0:
+                            delay = 60
+                    except (ValueError, TypeError):
+                        delay = 60
+                self._snapshot_next_request_at = max(self._snapshot_next_request_at, time.monotonic() + delay)
+                raise ValueError("Snapshot HTTP request rejected")
+            expected_board = "prematch" if prematch else "live"
+            age_ms = float(response.headers.get("X-Data-Age-Ms", "nan"))
+            if (response.headers.get("X-Data-Status") != "fresh"
+                    or response.headers.get("X-Data-Board") != expected_board
+                    or not math.isfinite(age_ms) or not 0 <= age_ms <= self._source_max_age_seconds * 1000):
+                raise ValueError("Snapshot board is not fresh")
+            observed_at = time.time()
+            payload = await response.json()
+            events = payload.get("events") if isinstance(payload, dict) else None
+            if not isinstance(events, list):
+                events = [payload] if isinstance(payload, dict) else []
+            matches = [event for event in events if isinstance(event, dict)
+                       and str(self._first_present(event, "event_id", "id")) == key]
+            if len(matches) != 1 or matches[0].get("special") or matches[0].get("special_category"):
+                raise ValueError("Snapshot event missing, ambiguous or a special market")
+            return {**matches[0], "source_updated_at": observed_at - age_ms / 1000, "received_at": observed_at}
+        finally:
+            response.release()
 
     def _adapt_to_pipeline_messages(self, data: Dict[str, Any]) -> list[Dict[str, Any]]:
         """Convert documented Pinnodds payloads into the normalizer's input shape."""
@@ -400,7 +599,7 @@ class PinnoddsSSEClient:
         source_updated_at = drop.get("source_updated_at", now)
         self._event_state_seen_at[key] = now
         if previous is not None and (
-            (previous.get("source") == "pinnodds_sse_event" and outcome_count != 3)
+            (previous.get("source") == "pinnodds_sse_event" and outcome_count != 3 and not previous.get("_rest_snapshot"))
             or "pinnodds_nvp_side" in previous
             or (outcome_count == 3 and previous.get("outcome_count") == 2)
         ):
@@ -538,9 +737,8 @@ class PinnoddsSSEClient:
         """
         Convert a documented single-outcome drop with ``nvp`` into a two-way book.
 
-        Complement inference requires an explicit two-outcome declaration or a
-        complete two-way snapshot for the same event identity. Sport alone does
-        not establish the market's outcome count.
+        The complete snapshot supplies the outcome count; no confirmation field
+        is required in the drop. Sport alone cannot establish that count.
         """
         if not self._is_full_game_drop(drop):
             return None
@@ -607,11 +805,8 @@ class PinnoddsSSEClient:
         previous = previous or {}
         if (sport_id == PinnoddsSSEClient.SOCCER_SPORT_ID or side == "draw"
                 or previous.get("outcome_count") == 3
-                or "draw" in (previous.get("moneyline") or {})
-                or drop.get("outcome_count") == 3):
+                or "draw" in (previous.get("moneyline") or {})):
             return 3
-        if "outcome_count" in drop:
-            return 2 if type(drop["outcome_count"]) is int and drop["outcome_count"] == 2 else None
         return 2 if previous.get("outcome_count") == 2 else None
 
     def _purge_old_book_prices(self, book: dict[str, Any], now: float) -> None:
@@ -643,6 +838,8 @@ class PinnoddsSSEClient:
             self._latest_event_sequence.pop(key, None)
             self._event_locks.pop(key, None)
             self._event_state_seen_at.pop(key, None)
+            self._snapshot_retry_at.pop(key, None)
+            self._snapshot_drops.pop(key, None)
 
         overflow = max(0, len(self._event_state_seen_at) - self._max_event_state_entries)
         if overflow <= 0:
@@ -660,6 +857,8 @@ class PinnoddsSSEClient:
             self._latest_event_sequence.pop(key, None)
             self._event_locks.pop(key, None)
             self._event_state_seen_at.pop(key, None)
+            self._snapshot_retry_at.pop(key, None)
+            self._snapshot_drops.pop(key, None)
             removed += 1
 
     def _book_ready(self, book: dict[str, Any]) -> bool:
@@ -1019,6 +1218,9 @@ class PinnoddsSSEClient:
             "total_events": self.total_events_count,
             "stale_events_skipped": self.stale_events_skipped_count,
             "stale_source_updates": self.stale_source_count,
+            "snapshot_requests": self.snapshot_requests,
+            "snapshot_failures": self.snapshot_failures,
+            "pending_snapshots": len(self._snapshot_tasks),
             "sse_frames": self.sse_frames_count,
             "control_messages": self.control_messages_count,
             "filtered_sports": self.filtered_sport_count,

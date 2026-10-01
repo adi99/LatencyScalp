@@ -147,6 +147,7 @@ def _bot():
     bot.pinnodds_feed = SimpleNamespace(
         close=AsyncMock(), run=AsyncMock(), on_odds_update=Mock(), connected=True,
         last_odds_message_at=None, get_latest_pipeline_event=Mock(return_value={"id": "event"}),
+        get_fresh_pipeline_event=AsyncMock(return_value=None),
         get_stats=Mock(return_value=defaultdict(int)),
     )
     bot.circuit_breaker = SimpleNamespace(call=AsyncMock(), get_stats=Mock(return_value=SimpleNamespace(
@@ -163,6 +164,29 @@ def _bot():
     )
     bot.ledger = SimpleNamespace(initialize=AsyncMock(), close=AsyncMock())
     return bot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_result", [None, {"id": "event"}])
+async def test_prebuy_verifies_refreshed_signal_before_accepting_entry(refresh_result):
+    bot = _bot()
+    bot.pinnodds_feed.get_latest_pipeline_event.side_effect = [None, refresh_result]
+    bot.pinnodds_feed.get_fresh_pipeline_event.return_value = refresh_result
+    bot._validate_entry_orderbook = Mock(return_value=True)
+    bot.orderbook_manager.get_best_bid = Mock(return_value=40)
+    bot._fee_adjusted_exit_edge = Mock(return_value=(.2, 40, .2))
+    metadata = {"ticker": "HOME", "side": "yes", "price": 45, "quantity": 2,
+                "execution_context": {"pinnacle_event_id": "event"}}
+    result = await bot._validate_queued_entry(metadata)
+    bot.pinnodds_feed.get_fresh_pipeline_event.assert_awaited_once()
+    if refresh_result is None:
+        assert result == "stale_pinnacle_signal"
+        bot._validate_entry_orderbook.assert_not_called()
+        bot.mapping_pipeline.get_fresh_fair_prob_for_ticker.assert_not_awaited()
+    else:
+        assert result is None
+        bot._validate_entry_orderbook.assert_called_once()
+        bot._fee_adjusted_exit_edge.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -452,7 +476,7 @@ async def test_evaluate_no_side_scoring_paths(monkeypatch, score_mode):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["pinnacle", "metadata", "snapshot", "ask", "edge", "size", "guard", "liquidity", "success"]
+    "mode", ["pinnacle", "metadata", "snapshot", "ask", "edge", "size", "sized_edge", "guard", "liquidity", "success"]
 )
 async def test_revalidate_selective_opportunity_paths(monkeypatch, mode):
     bot = _bot()
@@ -472,10 +496,43 @@ async def test_revalidate_selective_opportunity_paths(monkeypatch, mode):
         bot.fee_calculator.adjust_edge_for_fees.side_effect = None
         bot.fee_calculator.adjust_edge_for_fees.return_value = 0
     elif mode == "size": bot.position_manager.calculate_position_size.return_value = 0
+    elif mode == "sized_edge": bot._edge_at_size = Mock(return_value=0)
     elif mode == "guard": bot._validate_entry_orderbook.return_value = False
     elif mode == "liquidity": liquidity.return_value = (False, "thin")
     result = await bot._revalidate_selective_opportunity(opportunity)
     assert (result is not None) is (mode == "success")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_id,event,fair_prob,side,expected",
+    [
+        (None, {"id": "event"}, .7, "yes", None),
+        ("event", None, .7, "yes", None),
+        ("event", {"id": "event"}, None, "yes", None),
+        ("event", {"id": "event"}, 0, "yes", None),
+        ("event", {"id": "event"}, 1, "yes", None),
+        ("event", {"id": "event"}, .7, "yes", .7),
+        ("event", {"id": "event"}, .7, "no", .3),
+    ],
+)
+async def test_live_fair_value_requires_fresh_valid_probability(event_id, event, fair_prob, side, expected):
+    bot = _bot()
+    if event_id is not None:
+        bot._ticker_pinnacle_event["HOME"] = event_id
+    bot.pinnodds_feed.get_latest_pipeline_event.return_value = event
+    bot.mapping_pipeline.get_fresh_fair_prob_for_ticker.return_value = fair_prob
+    result = await bot._live_fair_value("HOME", side)
+    if expected is None:
+        assert result is None
+    else:
+        assert result == pytest.approx(expected)
+    if event_id is None:
+        bot.pinnodds_feed.get_latest_pipeline_event.assert_not_called()
+    elif event is None:
+        bot.mapping_pipeline.get_fresh_fair_prob_for_ticker.assert_not_awaited()
+    else:
+        bot.mapping_pipeline.get_fresh_fair_prob_for_ticker.assert_awaited_once_with(event, "HOME")
 
 
 @pytest.mark.asyncio
@@ -524,7 +581,12 @@ async def test_background_loops_cover_work_cancel_and_error(monkeypatch):
         bot.running = False
 
     monkeypatch.setattr(main.asyncio, "sleep", one_iteration)
+    bot._ticker_pinnacle_event = {"HOME": "active-event", "EXPIRED": "old-event"}
+    bot.mapping_pipeline.market_index.get_market_metadata.side_effect = (
+        lambda ticker: {"ticker": ticker} if ticker == "HOME" else None
+    )
     await bot._cache_cleanup_loop()
+    assert bot._ticker_pinnacle_event == {"HOME": "active-event"}
     bot.running = True
     await bot._stats_logging_loop()
     bot.running = True

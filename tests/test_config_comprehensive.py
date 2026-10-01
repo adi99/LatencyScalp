@@ -76,6 +76,7 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         MAX_BID_ASK_SPREAD=-1,
         EXIT_MONITOR_INTERVAL=0,
         MIN_HOLD_TIME_SECONDS=-1,
+        BREAK_EVEN_MIN_HOLD_SECONDS=-1,
         MAX_HOLD_TIME_SECONDS=0,
         OPPORTUNITY_TTL_SECONDS=0,
         SELECTIVE_EXECUTION_FLUSH_INTERVAL_SECONDS=0,
@@ -84,6 +85,7 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         MAX_LOSS_CENTS=-1,
         MIN_NET_PROFIT_DOLLARS=-1,
         KALSHI_FEE_COEFFICIENT=2,
+        KALSHI_FEE_PRECISION_DOLLARS=0.001,
         KALSHI_MAKER_FEE_COEFFICIENT=-1,
         KALSHI_MAX_FEE=-1,
         KALSHI_MIN_FEE=-1,
@@ -166,6 +168,8 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
     errors = invalid.validate()
 
     assert len(errors) > 60
+    assert any("BREAK_EVEN_MIN_HOLD_SECONDS must be non-negative" in error for error in errors)
+    assert any("KALSHI_FEE_PRECISION_DOLLARS must be 0.01 or 0.0001" in error for error in errors)
     assert any("Python 3.13" in error for error in errors)
     assert any("must point to a file" in error for error in errors)
     assert any("SPORTS_TO_MONITOR" in error for error in errors)

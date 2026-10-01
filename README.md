@@ -95,9 +95,41 @@ Queued entries are checked again by the executor and immediately before every HT
 
 Pinnodds freshness uses upstream `alerted` timestamps and `age_s` when supplied, preserving the oldest source time for cached outcomes. Old or invalid source alerts are rejected before updating the cache. Receipt time is recorded separately and serves as the fallback only when the feed provides no source age or timestamp.
 
-Single-side NVP alerts infer the opponent's probability only when an explicit `outcome_count: 2` or a complete snapshot confirms a two-way market for the same event. Known three-way books retain their draw requirement through subsequent side updates and price expiry. An unconfirmed NVP alert waits for sufficient book information. Matching requests invalidated by an index refresh cannot cache a rejection from the obsolete request.
+On the first full-game moneyline alert, the connected feed fetches a complete Pinnodds REST snapshot in the background (`/kit/v1/prematch/markets` for prematch or `/kit/v1/details` for live). The snapshot supplies the two-way or three-way structure; SSE alerts do not need an `outcome_count` field. Subsequent two-way NVP alerts can infer the opponent's probability. Three-way books retain their draw requirement through side updates and price expiry, and unusable books trigger a fresh snapshot. REST data must pass the documented freshness-header and event-identity checks. Failed fetches leave the event uninitialized and retry on later alerts after a cooldown. REST access is required on the Pinnodds plan.
+
+REST requests have no default pacing delay (`PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS=0`). Before buying, the bot validates the cached signal; if it is stale, it immediately fetches a snapshot and waits for verification. A failed fetch gets one retry after `PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS` (default 0.05 seconds / 50 ms). A successful refresh goes straight through current mapping, order-book, edge and reservation checks to submission. If both attempts fail, the bot does not buy. Pre-buy refreshes return to the original entry rather than dispatching duplicate strategy callbacks. HTTP 429 responses respect `Retry-After`; authentication failures retain their longer cooldown. Cached, usable events need no REST call. Network response time still contributes to execution latency. Fetching is bounded and deduplicated per event, and replay stays offline. Matching requests invalidated by an index refresh cannot cache a rejection from the obsolete request.
 
 See `src/matching/README.md` for the matching model and maintenance guidance.
+
+### Latency from Pinnacle price change to Kalshi buy result
+
+[Pinnodds' comparison page](https://pinnodds.com/#compare) advertises **30–150 ms typical push latency** from a Pinnacle price change. This is a provider claim, not a measurement of this deployment or a guaranteed total execution time. The [Kalshi Create Order V2 reference](https://docs.kalshi.com/api-reference/orders/create-order-v2) documents order results but does not give a fixed request/response latency.
+
+For an event whose moneyline and SportsMeld mapping are already cached:
+
+```text
+Total = Pinnodds feed latency + additional delivery delay
+      + bot checks/persistence + execution queue/ranking wait
+      + Kalshi rate-limit wait + Kalshi order request/response
+```
+
+There is no default REST pacing delay, and a usable cached signal requires no Pinnodds REST call. The selective execution loop wakes on new opportunities; its default 100 ms interval is a fallback cadence, not a mandatory sleep before every buy. Backlogs can add further delay.
+
+**Illustrative calculation only — the bot and HTTP timings below are assumed, not benchmarked.** Assume the advertised push range applies to the selected feed, no additional delivery or rate-limit delay, 20 ms for bot checks/persistence, a 0–100 ms ranking allowance with no backlog, and 200 ms for a successful Kalshi order round trip:
+
+| Path for an already mapped event | Added Pinnodds verification time assumed | Alert receipt → Kalshi result | Pinnacle change → Kalshi result |
+| --- | --- | --- | --- |
+| Fresh cached moneyline | 0 ms | 220–320 ms | **250–470 ms** |
+| Stale book; first REST refresh succeeds | 200 ms | 420–520 ms | **450–670 ms** |
+| First refresh fails; retry succeeds | 200 ms failed attempt + 50 ms retry wait + 200 ms successful attempt | 670–770 ms | **700–920 ms** |
+
+For example, the cached path is `(30–150) + 20 + (0–100) + 200 = 250–470 ms`. A failed snapshot retry is delayed by `PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS` (default **50 ms**); successful verification proceeds directly through the remaining checks to submission. Actual HTTP durations, queues and throttling must replace the assumed numbers above. If verification fails twice, or the entry expires or loses its edge, there is no buy result to time.
+
+New games also need a complete snapshot, the default **1-second SportsMeld batching delay**, matching API responses, and a subsequent usable update after matching. They are excluded from the cached-path estimate; the wait for that next update has no fixed bound.
+
+The default connection is `/odds-drop-prematch`. Pinnodds' [comparison page](https://pinnodds.com/#compare) lists a **5-second prematch refresh**, while its [API documentation](https://pinnodds.com/docs#prematch) describes a **30-second prematch polling cycle**. Confirm the active feed's timing before applying the 30–150 ms push figure to prematch alerts. Upstream polling or an optional `recheck` hold contributes before alert receipt and is not the bot's REST retry delay.
+
+The endpoint here is **receipt of the Kalshi IOC order result**. Its `fill_count` reports immediate fills; an IOC can fill fully, partially, or not at all. Measure source timestamp → alert receipt → decision → submission → result/fill, and report P50/P95/P99 for the actual deployment. The existing pipeline and order-ack metrics cover portions of this path, not a complete source-to-fill benchmark. These example totals do not establish that the bot will beat a Kalshi price update.
 
 ### Entry path
 

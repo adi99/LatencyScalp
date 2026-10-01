@@ -56,6 +56,8 @@ def latest(client):
 
 
 async def feed(client, kind, **overrides):
+    if kind == "nvp" and client._is_full_game_drop(drop(**overrides)):
+        client._adapt_to_pipeline_messages(complete(**overrides))
     payload = {
         "full": lambda: complete(**overrides),
         "nvp": lambda: drop(nvp=4.0, **overrides),

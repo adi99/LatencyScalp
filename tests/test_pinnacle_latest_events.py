@@ -53,6 +53,7 @@ async def feed(client, kind, **overrides):
         payload = [drop(**overrides), drop("away", 1.8, **overrides)]
     elif kind == "nvp":
         payload = drop(nvp=4.0, **overrides)
+        client._adapt_to_pipeline_messages(complete(**overrides))
     else:
         payload = complete(**overrides)
     await client._process_sse_data(json.dumps(payload))
@@ -139,6 +140,7 @@ async def test_every_format_is_cached_before_callback(client, kind):
     ("away", {"home": -300, "away": 300}),
 ])
 async def test_nvp_preserves_complement_and_metadata(client, side, expected):
+    client._adapt_to_pipeline_messages(complete())
     await client._process_sse_data(json.dumps(drop(side, nvp=4.0, is_live=True)))
     event = latest(client)
     assert event["moneyline"] == expected

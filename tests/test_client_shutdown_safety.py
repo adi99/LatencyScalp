@@ -79,6 +79,41 @@ def client(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_sdk_buy_waits_for_successful_snapshot_verification(client, recovers):
+    import time
+    from src.pinnacle.sse import PinnoddsSSEClient
+    from tests.test_pinnacle_snapshot_bootstrap import event, response
+
+    feed = PinnoddsSSEClient(snapshot_min_interval_seconds=0, snapshot_retry_delay_seconds=.05)
+    feed.running = feed.connected = True
+    feed.session = SimpleNamespace(get=AsyncMock(side_effect=[
+        TimeoutError("first verification failed"),
+        response() if recovers else TimeoutError("retry failed"),
+    ]))
+    feed._adapt_to_pipeline_messages(event(source_updated_at=time.time() - 10))
+
+    async def verify(request):
+        fresh = await feed.get_fresh_pipeline_event("123", max_age_seconds=5)
+        return None if fresh is not None else "stale_pinnacle_signal"
+
+    async def buy(**kwargs):
+        assert feed.session.get.await_count == 2
+        assert feed.get_latest_pipeline_event("123", max_age_seconds=5) is not None
+        return _response()
+
+    client.order_submission_validator = verify
+    client.client.create_order_v2.side_effect = buy
+    result = await client.create_order(**_order())
+    assert feed.session.get.await_count == 2
+    if recovers:
+        client.client.create_order_v2.assert_awaited_once()
+    else:
+        client.client.create_order_v2.assert_not_awaited()
+        assert result == {"error": "stale_pinnacle_signal", "not_submitted": True}
+
+
+@pytest.mark.asyncio
 async def test_entry_validator_runs_after_token_wait(client):
     waiting, resume = asyncio.Event(), asyncio.Event()
 

@@ -471,3 +471,30 @@ def test_betfair_message_limit_is_bounded(limit):
     errors = _variant(BETFAIR_ODDS_VERIFICATION_MODE="observe", OPERATING_MODE="shadow",
                       BETFAIR_ODDS_API_KEY="real", BETFAIR_ODDS_MAX_MESSAGE_BYTES=limit)._validate_betfair_odds()
     assert "BETFAIR_ODDS_MAX_MESSAGE_BYTES must be between 1 and 67108864" in errors
+
+
+@pytest.mark.parametrize("requested,betfair_mode,expected", [
+    (None, "off", True),           # Pinnodds only: verify against REST
+    ("", "observe", True),         # observe never blocks, so REST stays on
+    ("  ", "observe", True),
+    (None, "enforce", False),      # Betfair blocks unconfirmed entries itself
+    ("", "enforce", False),
+    ("true", "enforce", True),     # explicit values win
+    (" TRUE ", "off", True),
+    ("false", "observe", False),
+    ("no", "off", False),
+])
+def test_rest_verification_defaults_off_only_in_betfair_enforce_mode(requested, betfair_mode, expected):
+    assert config._rest_verification_enabled(requested, betfair_mode) is expected
+
+
+@pytest.mark.parametrize("window", [0, 31])
+def test_betfair_suspension_window_must_be_in_range(window):
+    errors = _variant(
+        BETFAIR_ODDS_VERIFICATION_MODE="observe", OPERATING_MODE="shadow",
+        BETFAIR_ODDS_API_KEY="real", BETFAIR_ODDS_WS_URL="wss://betfair-odds.com/betfair/live/v1/stream",
+        BETFAIR_ODDS_WS_MODE="full", BETFAIR_ODDS_MAX_AGE_SECONDS=45, BETFAIR_ODDS_MIN_LIQUIDITY=20,
+        BETFAIR_ODDS_MAX_SPREAD=0.03, BETFAIR_ODDS_START_TOLERANCE_MINUTES=30, BETFAIR_ODDS_MIN_EDGE=0,
+        BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS=window,
+    )._validate_betfair_odds()
+    assert errors == ["BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS must be finite and in (0, 30]"]

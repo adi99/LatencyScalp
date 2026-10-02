@@ -1,5 +1,7 @@
 """Feed subscriptions must cover all supported sports without admitting handball."""
 
+import time
+
 import pytest
 
 from src.matching.sports import DEFAULT_SPORTS_TO_MONITOR, PINNODDS_SPORTSMELD_SPORTS
@@ -25,7 +27,8 @@ async def test_volleyball_sse_subscription_separates_mixed_sport_drops(sport_id,
             "to_price": 2.0, "nvp": 2.0, "is_live": True, "outcome_count": 2}
     if label:
         drop["sport"] = label
-    client._adapt_to_pipeline_messages({**drop, "event_id": 1,
+    # Untimestamped events are rejected as stale; give the snapshot a source time.
+    client._adapt_to_pipeline_messages({**drop, "event_id": 1, "alerted": time.time(),
         "periods": {"num_0": {"money_line": {"home": 2.0, "away": 2.0}}}})
     message = client._drop_to_pipeline_message(drop)
     assert (message is not None) is accepted

@@ -80,7 +80,10 @@ def client(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recovers", [True, False])
-async def test_sdk_buy_waits_for_successful_snapshot_verification(client, recovers):
+async def test_sdk_buy_waits_for_snapshot_retry_but_rest_cannot_rescue_stale_signal(client, recovers):
+    # The pre-buy refresh retries a failed snapshot once. REST prices carry no
+    # per-price publication time, so even a successful snapshot cannot make a
+    # stale signal fresh: the stale entry is never submitted.
     import time
     from src.pinnacle.sse import PinnoddsSSEClient
     from tests.test_pinnacle_snapshot_bootstrap import event, response
@@ -97,20 +100,12 @@ async def test_sdk_buy_waits_for_successful_snapshot_verification(client, recove
         fresh = await feed.get_fresh_pipeline_event("123", max_age_seconds=5)
         return None if fresh is not None else "stale_pinnacle_signal"
 
-    async def buy(**kwargs):
-        assert feed.session.get.await_count == 2
-        assert feed.get_latest_pipeline_event("123", max_age_seconds=5) is not None
-        return _response()
-
     client.order_submission_validator = verify
-    client.client.create_order_v2.side_effect = buy
     result = await client.create_order(**_order())
     assert feed.session.get.await_count == 2
-    if recovers:
-        client.client.create_order_v2.assert_awaited_once()
-    else:
-        client.client.create_order_v2.assert_not_awaited()
-        assert result == {"error": "stale_pinnacle_signal", "not_submitted": True}
+    assert feed.get_latest_pipeline_event("123", max_age_seconds=5) is None
+    client.client.create_order_v2.assert_not_awaited()
+    assert result == {"error": "stale_pinnacle_signal", "not_submitted": True}
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,7 @@ import time
 import uuid
 from functools import wraps
 
+from src.pinnacle.limits import pinnacle_stake_limit
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -46,6 +47,10 @@ def alert_context(odds: dict) -> dict:
             'source_updated_at': odds.get('source_updated_at'),
         }, sort_keys=True, default=str).encode()).hexdigest(),
         'source_updated_at': odds.get('source_updated_at'),
+        # Pinnacle's max stake on the alerted selection; None when unknown.
+        'pinnacle_limit': pinnacle_stake_limit(odds),
+        # No-vig probability move since the previous alert on this outcome.
+        'pinnacle_nvp_move': odds.get('_pinnacle_nvp_move'),
         'received': {
             'wall_time': odds.get('received_at'),
             'monotonic_ns': odds.get('alert_received_monotonic_ns'),

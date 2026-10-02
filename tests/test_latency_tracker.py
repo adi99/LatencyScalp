@@ -1,6 +1,7 @@
 """Offline timing boundaries and accepted-book correlation regressions."""
 
 import asyncio
+import time
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -223,8 +224,9 @@ async def test_fill_receipt_and_exchange_time_are_separate_and_duplicates_ignore
 
 def test_sse_identity_and_monotonic_receipt_survive_cached_event():
     feed = PinnoddsSSEClient('https://test.example/odds-drop', 'test')
+    # Untimestamped events are rejected as stale; supply the source time.
     event = {'event_id': 1, 'sport_id': 4, 'home': 'A', 'away': 'B',
-             'starts': '2026-10-02T00:00:00Z',
+             'starts': '2026-10-02T00:00:00Z', 'alerted': time.time(),
              'periods': {'num_0': {'money_line': {'home': 2, 'away': 2}}}}
     message = feed._adapt_to_pipeline_messages(event)[0]
     cached = feed.get_latest_pipeline_event('1', max_age_seconds=10)

@@ -276,3 +276,66 @@ def test_streamed_betfair_market_structure_requires_unique_ready_match(monkeypat
     bot.betfair_odds_feed.feed_age_seconds.return_value = 0
     bot.betfair_odds_verifier._comparable_market.side_effect = lambda *_: ("WIN", [])
     assert bot._betfair_outcome_count(PINNACLE) is None
+
+
+def test_market_structure_is_unknown_without_a_verifier_or_a_match(monkeypatch):
+    bot = _bot_with_verifier(VERIFIED, "enforce", monkeypatch)
+    bot.betfair_odds_verifier.match_event = Mock(return_value=(None, "no_betfair_odds_event"))
+    assert bot._betfair_outcome_count(PINNACLE) is None
+    bot.betfair_odds_verifier = None
+    assert bot._betfair_outcome_count(PINNACLE) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running,mode", [(False, "enforce"), (True, "observe")])
+async def test_suspension_retry_only_runs_while_enforcing(monkeypatch, running, mode):
+    bot = _bot_with_verifier(VERIFIED, mode, monkeypatch)
+    bot.running = running
+    bot._pending_betfair_alerts = {"event": True}
+    bot.pinnodds_feed.get_latest_pipeline_event = Mock()
+    await bot._on_betfair_suspension("live", "BF", "WIN")
+    bot.pinnodds_feed.get_latest_pipeline_event.assert_not_called()
+    assert bot._pending_betfair_alerts == {"event": True}
+
+
+@pytest.mark.asyncio
+async def test_suspension_retry_forgets_drops_that_are_no_longer_fresh(monkeypatch):
+    bot = _bot_with_verifier(VERIFIED, "enforce", monkeypatch)
+    bot._pending_betfair_alerts = {"event": True}
+    bot.pinnodds_feed.get_latest_pipeline_event = Mock(return_value=None)
+    bot.handle_odds_update = AsyncMock()
+    await bot._on_betfair_suspension("live", "BF", "WIN")
+    assert bot._pending_betfair_alerts == {}
+    bot.handle_odds_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pending_suspension_retries_are_bounded_oldest_first(monkeypatch):
+    bot = _bot_with_verifier(VerificationResult(False, "stale_quote"), "enforce", monkeypatch)
+    bot._pending_betfair_alerts = {f"old-{i}": True for i in range(1024)}
+    await bot._betfair_odds_check({**PINNACLE, "pinnodds_drop": {"outcome": "Home"}},
+                                  ticker="HOME", fair_prob=.7, ask=45, stage="decision")
+    assert len(bot._pending_betfair_alerts) == 1024
+    assert "old-0" not in bot._pending_betfair_alerts
+    assert "event" in bot._pending_betfair_alerts
+
+
+@pytest.mark.asyncio
+async def test_betfair_key_prevents_pinnodds_refresh_when_revalidating_fair_value(monkeypatch):
+    bot = _bot_with_verifier(VERIFIED, "enforce", monkeypatch)
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", "offline-betfair")
+    bot.pinnodds_feed.get_latest_pipeline_event = Mock(return_value=None)
+    bot.pinnodds_feed.get_fresh_pipeline_event = AsyncMock()
+    opportunity = SimpleNamespace(ticker="HOME",
+                                  execution={"pinnacle_event_id": "event", "team_code": "NYY"})
+    assert await bot._resolve_fresh_pinnacle_price(opportunity, "yes") is None
+    bot.pinnodds_feed.get_fresh_pipeline_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_outcome_without_a_fair_price_is_not_evaluated(monkeypatch):
+    bot = _bot_with_verifier(VERIFIED, "enforce", monkeypatch)
+    bot.mapping_pipeline.market_index.get_market_metadata.reset_mock()
+    await bot._evaluate_opportunity("HOME", None, 52, 49, "Home", True)
+    bot.mapping_pipeline.market_index.get_market_metadata.assert_not_called()
+    bot.event_recorder.capture.assert_not_awaited()

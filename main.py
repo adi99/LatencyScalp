@@ -15,6 +15,8 @@ from typing import Dict, Any, Optional
 from config import Config
 from src.kalshi.async_client import KalshiAsyncClient
 from src.kalshi.websocket import KalshiOrderbookManager
+from src.pinnacle.limits import pinnacle_stake_limit
+from src.pinnacle.nvp import NvpMoveTracker
 from src.pinnacle.sse import PinnoddsSSEClient
 from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier, VerificationResult
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
@@ -294,6 +296,7 @@ class LatencyBot:
         # The client's book-maintenance callback is registered first, so exit
         # checks see the applied snapshot/delta rather than the previous book.
         self.kalshi_client.on_orderbook_update(self.exit_monitor.on_orderbook_update)
+        self.nvp_tracker = NvpMoveTracker()
         self.latency_tracker = (
             LatencyTracker(
                 self.orderbook_manager, self.fee_calculator,
@@ -344,7 +347,8 @@ class LatencyBot:
                 min_edge_threshold=Config.MIN_EDGE_THRESHOLD,
                 min_total_score=Config.MIN_OPPORTUNITY_SCORE,
                 max_opportunities=Config.MAX_TRACKED_OPPORTUNITIES,
-                opportunity_ttl=Config.OPPORTUNITY_TTL_SECONDS
+                opportunity_ttl=Config.OPPORTUNITY_TTL_SECONDS,
+                limit_rank_weight=Config.PINNACLE_LIMIT_RANK_WEIGHT,
             )
             logger.info("✓ Opportunity scorer enabled for selective execution")
         else:
@@ -526,7 +530,7 @@ class LatencyBot:
         """Handle a real-time Pinnacle event with home/away moneyline odds."""
         # Capture local books before the first await, retaining the feed's
         # original receipt clocks separately from this handler boundary.
-        odds_data = self._annotate_latency_alert(odds_data)
+        odds_data = self._annotate_latency_alert(self._observe_nvp_move(odds_data))
         await self.event_recorder.capture(
             "pinnodds_update", source="pinnodds", payload=odds_data,
             normalized=odds_data,
@@ -891,6 +895,29 @@ class LatencyBot:
             return None
         return min(99, max(1, round(ask_cents + exit_edge * 100)))
 
+    def _observe_nvp_move(self, odds_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Attach the alerted outcome's no-vig probability move since its last alert.
+
+        Every alert updates the history, including ones later rejected or still
+        awaiting a SportsMeld match, so the next alert has a baseline.
+        """
+        tracker = getattr(self, "nvp_tracker", None)
+        if tracker is None:
+            return odds_data
+        return {**odds_data, "_pinnacle_nvp_move": tracker.observe(odds_data)}
+
+    @staticmethod
+    def _pinnacle_signal_fields(odds_data: Dict[str, Any] | None) -> Dict[str, Any]:
+        """Pinnacle limit and no-vig move behind the alert, with configured minimums."""
+        drop = (odds_data or {}).get("pinnodds_drop")
+        return {
+            "pinnacle_limit": pinnacle_stake_limit(odds_data),
+            "pinnacle_limit_outcome": drop.get("outcome") if isinstance(drop, dict) else None,
+            "pinnacle_min_limit": Config.pinnacle_min_limit((odds_data or {}).get("sport_id")),
+            "pinnacle_nvp_move": (odds_data or {}).get("_pinnacle_nvp_move"),
+            "pinnacle_min_nvp_move": Config.PINNACLE_MIN_NVP_MOVE,
+        }
+
     @staticmethod
     def _is_two_outcome_assignment(team_assignments: Dict[str, Any]) -> bool:
         """Return True when NO on one side mirrors YES on the other side."""
@@ -1010,6 +1037,9 @@ class LatencyBot:
             ),
             "minimum_edge": Config.MIN_EDGE_THRESHOLD,
             "allowed_entry_side": "yes",
+            # Recorded with every evaluation so thresholds can be chosen from
+            # shadow data.
+            **self._pinnacle_signal_fields(odds_data),
         }
         await self._capture_strategy_evaluation(
             calculation,
@@ -1127,6 +1157,33 @@ class LatencyBot:
             return
 
         side_name = side.upper()
+        signal_fields = self._pinnacle_signal_fields(odds_data)
+        min_limit = signal_fields["pinnacle_min_limit"]
+        if min_limit > 0:
+            limit = signal_fields["pinnacle_limit"]
+            if limit is None or limit < min_limit:
+                reason = "pinnacle_limit_missing" if limit is None else "pinnacle_limit_below_minimum"
+                await self._capture_strategy_evaluation(
+                    {**calculation, **signal_fields, "side": side}, "rejected", reason,
+                )
+                logger.info(
+                    f"{ticker} {side_name}: Skipped - Pinnacle limit {limit} "
+                    f"below minimum {min_limit:g}"
+                )
+                return
+        # Only a known small move is a margin change; a first alert on a
+        # selection has no baseline and is not treated as one.
+        min_nvp_move = signal_fields["pinnacle_min_nvp_move"]
+        nvp_move = signal_fields["pinnacle_nvp_move"]
+        if min_nvp_move > 0 and nvp_move is not None and nvp_move < min_nvp_move:
+            await self._capture_strategy_evaluation(
+                {**calculation, **signal_fields, "side": side}, "rejected", "pinnacle_nvp_unmoved",
+            )
+            logger.info(
+                f"{ticker} {side_name}: Skipped - Pinnacle no-vig probability moved "
+                f"{nvp_move:+.4f}, below {min_nvp_move:g} (margin change)"
+            )
+            return
         logger.info(f"Edge found on {ticker} {label}: {edge:.2%} (after fees)")
 
         size = await self.position_manager.calculate_position_size(
@@ -1253,7 +1310,8 @@ class LatencyBot:
             edge=edge,
             market=market,
             orderbook=orderbook,
-            expected_value=expected_value
+            expected_value=expected_value,
+            pinnacle_limit=signal_fields["pinnacle_limit"],
         )
 
         # Only execute if opportunity meets scoring threshold
@@ -1311,6 +1369,7 @@ class LatencyBot:
             "urgency_score": opportunity.urgency_score,
             "total_score": opportunity.total_score,
             "minimum_score": self.opportunity_scorer.min_total_score,
+            "pinnacle_limit": getattr(opportunity, "pinnacle_limit", None),
         }, decision, reason)
 
     @staticmethod

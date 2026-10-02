@@ -36,6 +36,9 @@ class Opportunity:
     expected_value: float = 0.0
     total_score: float = 0.0
     execution: Dict[str, Any] = field(default_factory=dict)
+    # Pinnacle's max stake behind the triggering alert; None when unknown.
+    # It orders queued opportunities but never changes total_score.
+    pinnacle_limit: Optional[float] = None
     
     def __post_init__(self):
         """Calculate total score after initialization."""
@@ -80,7 +83,8 @@ class OpportunityScorer:
         min_edge_threshold: float = 0.02,
         min_total_score: float = 0.6,
         max_opportunities: int = 100,
-        opportunity_ttl: float = 5.0
+        opportunity_ttl: float = 5.0,
+        limit_rank_weight: float = 0.0,
     ):
         """
         Initialize opportunity scorer.
@@ -90,11 +94,15 @@ class OpportunityScorer:
             min_total_score: Minimum total score to execute (0-1)
             max_opportunities: Maximum opportunities to track
             opportunity_ttl: Time-to-live for opportunities in seconds
+            limit_rank_weight: Ranking bonus for the largest Pinnacle limit
+                among queued opportunities (see rank_score); 0 ranks by
+                total_score alone
         """
         self.min_edge_threshold = min_edge_threshold
         self.min_total_score = min_total_score
         self.max_opportunities = max_opportunities
         self.opportunity_ttl = opportunity_ttl
+        self.limit_rank_weight = limit_rank_weight
         self.clock = time
         
         # Track opportunities
@@ -121,7 +129,8 @@ class OpportunityScorer:
         edge: float,
         market: Dict[str, Any],
         orderbook: Dict[str, Any],
-        expected_value: float = 0.0
+        expected_value: float = 0.0,
+        pinnacle_limit: Optional[float] = None,
     ) -> Optional[Opportunity]:
         """
         Score a trading opportunity with input validation.
@@ -136,6 +145,7 @@ class OpportunityScorer:
             market: Market metadata
             orderbook: Orderbook data
             expected_value: Expected value in dollars
+            pinnacle_limit: Pinnacle's max stake behind the signal, for ranking
             
         Returns:
             Opportunity object if it meets minimum thresholds, None otherwise
@@ -209,7 +219,8 @@ class OpportunityScorer:
             liquidity_score=liquidity_score,
             size_score=size_score,
             urgency_score=urgency_score,
-            expected_value=expected_value
+            expected_value=expected_value,
+            pinnacle_limit=pinnacle_limit,
         )
         opp.timestamp = self.clock.time()
         
@@ -503,8 +514,7 @@ class OpportunityScorer:
         ]
         self.opportunities.append(opportunity)
         
-        # Sort by total score (highest first)
-        self.opportunities.sort(key=lambda x: x.total_score, reverse=True)
+        self._sort_by_rank()
         
         # Limit to max opportunities
         if len(self.opportunities) > self.max_opportunities:
@@ -528,7 +538,9 @@ class OpportunityScorer:
             self._cleanup_stale_opportunities()
             self._last_cleanup_time = current_time
         
-        # Return top N
+        # Limits are ranked relative to the current queue, which may have
+        # changed since the last insertion.
+        self._sort_by_rank()
         return self.opportunities[:limit]
 
     def pop_best_opportunities(self, limit: int = 10) -> List[Opportunity]:
@@ -547,6 +559,30 @@ class OpportunityScorer:
             ]
         return best
     
+    def rank_score(self, opportunity: Opportunity, max_limit: Optional[float] = None) -> float:
+        """Queue order: total_score plus a bonus for a larger Pinnacle limit.
+
+        The bonus is ``limit_rank_weight × limit / largest limit queued``, so
+        the move Pinnacle backs with the most money gains the full weight and
+        an unknown limit gains nothing. Limits are compared only with each
+        other, so no unit or scale is assumed. Admission still uses
+        total_score against min_total_score.
+        """
+        if max_limit is None:
+            max_limit = self._max_queued_limit()
+        limit = opportunity.pinnacle_limit or 0.0
+        if self.limit_rank_weight <= 0 or max_limit <= 0:
+            return opportunity.total_score
+        return opportunity.total_score + self.limit_rank_weight * limit / max_limit
+
+    def _max_queued_limit(self) -> float:
+        return max((o.pinnacle_limit or 0.0 for o in self.opportunities), default=0.0)
+
+    def _sort_by_rank(self):
+        """Order by rank_score, highest first; ties keep insertion order."""
+        max_limit = self._max_queued_limit()
+        self.opportunities.sort(key=lambda o: self.rank_score(o, max_limit), reverse=True)
+
     def _cleanup_stale_opportunities(self):
         """
         Remove stale opportunities (optimized with in-place filtering).

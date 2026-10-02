@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from src.utils.secrets import SecretResolutionError, SecretResolver
 from src.matching.sports import DEFAULT_SPORTS_TO_MONITOR
+from src.pinnacle.limits import parse_sport_limits
 from src.storage.sqlite import sqlite_database_path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -40,6 +41,20 @@ def _betfair_odds_mode(requested: Optional[str], api_key: Optional[str]) -> str:
     if not (api_key or "").strip():
         return "off"
     return (requested or "observe").strip().lower()
+
+
+def _rest_verification_enabled(requested: Optional[str], betfair_mode: str) -> bool:
+    """Pinnodds REST entry verification: on by default, off when betfair-odds enforces.
+
+    In enforce mode the betfair-odds stream blocks entries it cannot confirm
+    against a fresh price, from its local cache without a network wait on the
+    buy path. Observe mode never blocks, so REST stays on there. An explicit
+    true/false wins.
+    """
+    requested = (requested or "").strip().lower()
+    if requested:
+        return requested == "true"
+    return betfair_mode != "enforce"
 
 
 def _secret_file(name: str) -> Optional[str]:
@@ -148,7 +163,6 @@ class Config:
     PINNODDS_API_KEY = _secret_value("PINNODDS_API_KEY")
     PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS", "0"))
     PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS", "0.05"))
-    PINNODDS_REST_VERIFICATION_ENABLED = os.getenv("PINNODDS_REST_VERIFICATION_ENABLED", "true").lower() == "true"
     PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS = float(os.getenv("PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS", "1.0"))
     # In-play only: the live drop stream (https://pinnodds.com/docs).
     PINNODDS_SSE_URL = os.getenv(
@@ -158,7 +172,23 @@ class Config:
     PINNODDS_DROP_BOOK_COHERENCE_SECONDS = float(
         os.getenv("PINNODDS_DROP_BOOK_COHERENCE_SECONDS", "10")
     )
-    
+    # Minimum Pinnacle max stake (the alert's `limit`, in the feed's units) for
+    # an entry. 0 disables the filter; limits are still recorded. A positive
+    # minimum rejects alerts without a usable limit, including REST snapshots.
+    PINNACLE_MIN_LIMIT = float(os.getenv("PINNACLE_MIN_LIMIT", "0"))
+    # Per-sport overrides, e.g. "soccer:2000,tennis:500"; unlisted sports use
+    # PINNACLE_MIN_LIMIT.
+    PINNACLE_MIN_LIMIT_BY_SPORT = os.getenv("PINNACLE_MIN_LIMIT_BY_SPORT", "")
+    # Selective-execution ranking bonus for the queued opportunity with the
+    # largest Pinnacle limit (scaled relative to the queue). Reorders only;
+    # MIN_OPPORTUNITY_SCORE admission is unchanged. 0 ranks by score alone.
+    PINNACLE_LIMIT_RANK_WEIGHT = float(os.getenv("PINNACLE_LIMIT_RANK_WEIGHT", "0.2"))
+    # Minimum rise in the alerted outcome's no-vig probability (1 / nvp) since
+    # the previous alert on it, in probability points (0.005 = 0.5 points).
+    # Smaller moves are margin changes, not new opinions. 0 disables; the
+    # first alert on a selection has nothing to compare and is not blocked.
+    PINNACLE_MIN_NVP_MOVE = float(os.getenv("PINNACLE_MIN_NVP_MOVE", "0"))
+
     # SportsMeld entity resolution (matches Pinnodds events to Kalshi markets)
     # Docs: https://sportsmeld.arbitragex.pro/docs
     SPORTSMELD_API_KEY = _secret_value("SPORTSMELD_API_KEY")
@@ -181,6 +211,10 @@ class Config:
     # No API key always means off: Pinnodds only.
     BETFAIR_ODDS_VERIFICATION_MODE = _betfair_odds_mode(
         os.getenv("BETFAIR_ODDS_VERIFICATION_MODE"), BETFAIR_ODDS_API_KEY
+    )
+    # Defaults to off only in betfair-odds enforce mode; see _rest_verification_enabled.
+    PINNODDS_REST_VERIFICATION_ENABLED = _rest_verification_enabled(
+        os.getenv("PINNODDS_REST_VERIFICATION_ENABLED"), BETFAIR_ODDS_VERIFICATION_MODE,
     )
     # In-play only: the live-only stream, the low-latency one (one socket per plan).
     BETFAIR_ODDS_WS_URL = os.getenv(
@@ -245,7 +279,7 @@ class Config:
     MARKET_VOLUME_REFRESH_SECONDS = float(os.getenv("MARKET_VOLUME_REFRESH_SECONDS", "300"))
     MIN_ORDERBOOK_DEPTH = int(os.getenv("MIN_ORDERBOOK_DEPTH", "50"))  # Minimum 50 contracts at best price
     MIN_SPREAD_LEVELS = int(os.getenv("MIN_SPREAD_LEVELS", "3"))  # Minimum 3 price levels in orderbook
-    MAX_BID_ASK_SPREAD = float(os.getenv("MAX_BID_ASK_SPREAD", "0.05"))  # Maximum 5 cent spread
+    MAX_BID_ASK_SPREAD = float(os.getenv("MAX_BID_ASK_SPREAD", "0.03"))  # Maximum 3 cent spread; exits pay it, so wide books eat the edge
     
     # Exit Strategy Parameters (Latency Arbitrage)
     EXIT_MONITOR_INTERVAL = float(os.getenv("EXIT_MONITOR_INTERVAL", "0.5"))  # Periodic fallback; book updates wake checks immediately
@@ -466,6 +500,34 @@ class Config:
     ORDERBOOK_STALENESS_SECONDS = float(os.getenv("ORDERBOOK_STALENESS_SECONDS", "2.0"))
     
     @classmethod
+    def pinnacle_min_limit(cls, sport_id) -> float:
+        """Minimum Pinnacle limit for a Pinnodds sport id; 0 means no filter.
+
+        An invalid override string fails closed (validation rejects it at
+        startup, so this only guards configuration changed afterwards).
+        """
+        try:
+            by_sport = parse_sport_limits(cls.PINNACLE_MIN_LIMIT_BY_SPORT)
+        except ValueError:
+            return float("inf")
+        return by_sport.get(sport_id, cls.PINNACLE_MIN_LIMIT)
+
+    @classmethod
+    def _validate_pinnacle_limits(cls) -> List[str]:
+        errors = []
+        if not 0 <= cls.PINNACLE_MIN_LIMIT < float("inf"):
+            errors.append("PINNACLE_MIN_LIMIT must be finite and non-negative")
+        try:
+            parse_sport_limits(cls.PINNACLE_MIN_LIMIT_BY_SPORT)
+        except ValueError as e:
+            errors.append(f"PINNACLE_MIN_LIMIT_BY_SPORT is invalid: {e}")
+        if not 0 <= cls.PINNACLE_LIMIT_RANK_WEIGHT <= 1:
+            errors.append("PINNACLE_LIMIT_RANK_WEIGHT must be between 0 and 1")
+        if not 0 <= cls.PINNACLE_MIN_NVP_MOVE < 1:
+            errors.append("PINNACLE_MIN_NVP_MOVE must be at least 0 and below 1")
+        return errors
+
+    @classmethod
     def _validate_betfair_odds(cls) -> List[str]:
         errors = []
         if not 0 <= cls.BETFAIR_ODDS_COMMISSION_RATE < 1:
@@ -582,6 +644,7 @@ class Config:
         if cls.SPORTSMELD_NO_MATCH_RETRY_SECONDS <= 0:
             errors.append("SPORTSMELD_NO_MATCH_RETRY_SECONDS must be positive")
         errors.extend(cls._validate_betfair_odds())
+        errors.extend(cls._validate_pinnacle_limits())
 
         if cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS <= 0:
             errors.append(

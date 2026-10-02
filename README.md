@@ -38,9 +38,41 @@ Queue a limit buy and reconcile exchange fills
 Exit on convergence, stop loss, lost edge, break-even, or timeout
 ```
 
-For example, if Pinnacle's vig-adjusted probability is 60% and the corresponding Kalshi YES ask is 52 cents, the edge to settlement is approximately 8%. Positions are sold at the bid within `MAX_HOLD_TIME_SECONDS` rather than held to settlement, so the bot also subtracts the current bid/ask spread: with a 51-cent bid the realizable edge is about 7%, and with a 47-cent bid it is only about 3%. The bot then subtracts estimated round-trip Kalshi fees and only considers the entry if the remaining edge passes `MIN_EDGE_THRESHOLD`.
+Positions are sold at the bid within `MAX_HOLD_TIME_SECONDS` rather than held to settlement, so the gap between Pinnacle's fair value and the Kalshi ask is not all profit. The bot buys at the ask and models the exit at the bid after Kalshi reprices, so it subtracts the current bid/ask spread and then estimated round-trip Kalshi fees. The entry is considered only if the remaining edge passes `MIN_EDGE_THRESHOLD`:
 
-Kalshi's taker fee for an order is `M × 0.07 × contracts × P × (1 − P)`, where M is the series' fee multiplier (1 for most markets). The bot reads each series' `fee_type` and `fee_multiplier` from Kalshi when it builds the market index, and applies any event-level override. `quadratic` series charge makers nothing, `quadratic_with_maker_fees` charges makers 0.25 of the taker rate, and `quadratic_with_combo_maker_fees` 0.5. Markets with `flat` fees are priced from a table the API does not expose, so they are not entered. If a series' fees cannot be read, its markets use the configured `KALSHI_FEE_COEFFICIENT`. Fees are rounded up per order to the account's balance precision (1¢, or $0.0001 for direct members; see [Kalshi fee rounding](https://docs.kalshi.com/getting_started/fee_rounding)). In the 7% example the exit is modelled at 59 cents, so a round trip costs about 3.4 cents per contract in a large order ($1.75 + $1.70 for 100 contracts) and 4 cents for a single contract (2 cents each way after rounding). About 3.5% of edge remains (3% for a single contract), so with the default 5% threshold this example is rejected. Near 50 cents an entry needs roughly 8.5 cents of realizable edge in a large order, or 9 cents for a single contract. The edge is first screened with the unrounded per-contract fee, then checked again with the rounded fees of the sized order, so small orders that the rounding makes unprofitable are rejected.
+```text
+realizable edge = fair probability − ask − (ask − bid)
+net edge        = realizable edge − entry fee − exit fee     (per contract)
+enter only if     net edge ≥ MIN_EDGE_THRESHOLD  and  ask − bid ≤ MAX_BID_ASK_SPREAD
+```
+
+Kalshi's taker fee for an order is `M × 0.07 × contracts × P × (1 − P)`, where M is the series' fee multiplier (1 for most markets). The bot reads each series' `fee_type` and `fee_multiplier` from Kalshi when it builds the market index, and applies any event-level override. `quadratic` series charge makers nothing, `quadratic_with_maker_fees` charges makers 0.25 of the taker rate, and `quadratic_with_combo_maker_fees` 0.5. Markets with `flat` fees are priced from a table the API does not expose, so they are not entered. If a series' fees cannot be read, its markets use the configured `KALSHI_FEE_COEFFICIENT`. Entries and exits are both priced as taker orders. Fees are rounded up per order to the account's balance precision (1¢, or $0.0001 for direct members; see [Kalshi fee rounding](https://docs.kalshi.com/getting_started/fee_rounding)). The fee peaks at 50 cents (1.75¢ per contract each way) and falls toward the extremes (0.63¢ at 10 or 90 cents).
+
+#### Worked example
+
+Three alerts, each for 100 contracts, with the defaults (`MIN_EDGE_THRESHOLD=0.05`, `MAX_BID_ASK_SPREAD=0.03`). The exit is modelled at the ask plus the realizable edge, and the exit fee is charged at that price. Figures come from the bot's own `FeeCalculator`.
+
+| | A: rejected, edge too small | B: accepted | C: rejected, spread too wide |
+| --- | ---: | ---: | ---: |
+| Pinnacle fair probability (vig removed) | 60% | 65% | 66% |
+| Kalshi YES bid / ask | 51¢ / 52¢ | 51¢ / 52¢ | 49¢ / 53¢ |
+| Gap to settlement (fair − ask) | 8¢ | 13¢ | 13¢ |
+| − spread | −1¢ | −1¢ | −4¢ |
+| = realizable edge | 7¢ | 12¢ | 9¢ |
+| Modelled exit price | 59¢ | 64¢ | 62¢ |
+| Entry fee, 100 contracts | $1.75 | $1.75 | $1.75 |
+| Exit fee, 100 contracts | $1.70 | $1.62 | $1.65 |
+| − fees per contract | −3.45¢ | −3.37¢ | −3.40¢ |
+| **Net edge per contract** | **3.55¢** | **8.63¢** | **5.60¢** |
+| Decision | Below 5¢ threshold | **Buy 52¢ limit** | Spread 4¢ > 3¢ cap |
+
+- **A** is a real 8-point mispricing, but the spread and fees consume more than half of it.
+- **B** clears the threshold by 3.6¢. The bot sends an IOC limit buy at 52¢. If Kalshi then reprices so that its mid reaches the 65% target and selling at the bid is net profitable, the position exits on convergence. At a 64¢ bid that is about +$8.63 on 100 contracts after both fees. Otherwise it exits on stop loss (bid 5¢ below the 51¢ entry bid), edge gone, break-even, or the 60-second timeout.
+- **C** passes the fee check but is refused by the spread cap. A 4¢ spread is paid in full, because the bot buys at the ask and must sell into the bid; a book that wide in-play usually means thin, nervous liquidity that will not absorb a fast exit.
+
+Fee rounding matters for small orders. A single contract pays 2¢ each way after rounding (4¢ round trip), so B nets 8¢ and A only 3¢. The edge is first screened with the unrounded per-contract fee, then checked again with the rounded fees of the sized order, so small orders that the rounding makes unprofitable are rejected.
+
+Near 50 cents an entry therefore needs about 8.5 cents of realizable edge (9 for a single contract). With the spread capped at 3 cents, that means Kalshi's ask must lag Pinnacle's fair value by roughly 9.5–11.5 cents. Away from 50 cents the fee hurdle is lower, but prices also move fewer cents per unit of news.
 
 The strategy is long-only and all new entries buy YES contracts at the ask, including three-outcome football events. NO buys are rejected during evaluation, queue validation, executor admission, and API submission. Exits sell held YES contracts at the bid. NO sells are also rejected, and NO positions or pending NO exits are not registered for exit monitoring. An alert still evaluates both mapped teams: YES-only entry does not restrict evaluation to the outcome whose odds dropped.
 
@@ -95,15 +127,29 @@ Queued entries are checked again by the executor and immediately before every HT
 
 Pinnodds freshness uses upstream `alerted` timestamps and `age_s` when supplied, preserving the oldest source time for cached outcomes. Old or invalid source alerts are rejected before updating the cache. Receipt time is recorded separately; missing source timestamps/ages are rejected rather than replaced by receipt time. SSE delivers filtered drop alerts, not every price movement. A recent alert is evidence of a recent signal, not proof that no later unreported change occurred.
 
-When `BETFAIR_ODDS_API_KEY` is configured, Pinnodds REST bootstrap and stale-signal refresh are disabled. Pinnodds SSE supplies the fresh signal; the Betfair WebSocket cache supplies independent price or suspension confirmation and winner-market structure. Missing or stale streamed signals still reject entry. The separate REST entry verification below runs even when a Betfair key is configured.
+When `BETFAIR_ODDS_API_KEY` is configured, Pinnodds REST bootstrap and stale-signal refresh are disabled. Pinnodds SSE supplies the fresh signal; the Betfair WebSocket cache supplies independent price or suspension confirmation and winner-market structure. Missing or stale streamed signals still reject entry. The separate REST entry verification below stays on in `observe` mode and is off by default only in `enforce` mode, unless `PINNODDS_REST_VERIFICATION_ENABLED` is set explicitly.
 
-Without a Betfair key, on the first full-game moneyline alert, the connected feed fetches a complete Pinnodds REST snapshot in the background (`/kit/v1/details`, which must report the live board). The snapshot supplies the two-way or three-way structure; SSE alerts do not need an `outcome_count` field. Subsequent two-way NVP alerts can infer the opponent's probability. Three-way books retain their draw requirement through side updates and price expiry, and unusable books trigger a fresh snapshot. REST data must pass board-health and event-identity checks. `X-Data-Age-Ms` describes the newest data on the board, not this event. REST snapshots retain `board_age_seconds` and `observation_received_at` for diagnostics, with unknown price-update times. They seed event structure but cannot dispatch a fresh signal or refresh cached price ages. Soccer NVP alerts can instead price one outcome directly without a snapshot. Two-way NVP alerts can supply a recent probability after bootstrap; three-way prices require source-time evidence for every outcome. Quiet books may therefore remain unavailable. Failed fetches leave the event uninitialized and retry on later alerts after a cooldown. Pinnodds REST access is also required when REST entry verification is enabled (the default).
+Without a Betfair key, on the first full-game moneyline alert, the connected feed fetches a complete Pinnodds REST snapshot in the background (`/kit/v1/details`, which must report the live board). The snapshot supplies the two-way or three-way structure; SSE alerts do not need an `outcome_count` field. Subsequent two-way NVP alerts can infer the opponent's probability. Three-way books retain their draw requirement through side updates and price expiry, and unusable books trigger a fresh snapshot. REST data must pass board-health and event-identity checks. `X-Data-Age-Ms` describes the newest data on the board, not this event. REST snapshots retain `board_age_seconds` and `observation_received_at` for diagnostics, with unknown price-update times. They seed event structure but cannot dispatch a fresh signal or refresh cached price ages. Soccer NVP alerts can instead price one outcome directly without a snapshot. Two-way NVP alerts can supply a recent probability after bootstrap; three-way prices require source-time evidence for every outcome. Quiet books may therefore remain unavailable. Failed fetches leave the event uninitialized and retry on later alerts after a cooldown. Pinnodds REST access is also required when REST entry verification is enabled (the default unless betfair-odds is in `enforce` mode).
 
 REST requests have no default pacing delay (`PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS=0`). Before buying, the bot validates the cached signal; if it is stale and no Betfair key is configured, it immediately fetches a snapshot and waits for verification. With a Betfair key, stale streamed signals are rejected immediately. A failed fetch gets one retry after `PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS` (default 0.05 seconds / 50 ms). A successful REST response alone cannot rescue an expired signal because it has no documented event-level price timestamp. Buying remains blocked until qualifying timestamped source data arrives. Pre-buy refreshes return to the original entry rather than dispatching duplicate strategy callbacks. HTTP 429 responses respect `Retry-After`; authentication failures retain their longer cooldown. Cached, usable events still receive the separate REST entry check when enabled. Network response time still contributes to execution latency. Fetching is bounded and deduplicated per event, and replay stays offline. Matching requests invalidated by an index refresh cannot cache a rejection from the obsolete request.
 
-`PINNODDS_REST_VERIFICATION_ENABLED=true` (default) requires a healthy `/kit/v1/details` observation in entry submission validation, including each retry after rate-limit waits. It does not dispatch a new signal or overwrite SSE caches. The original timestamped SSE signal must remain fresh. The lower of its fair probability and the REST-derived probability must still pass the sized fee-adjusted edge check against the current Kalshi book. Betfair enforcement remains independent.
+`PINNODDS_REST_VERIFICATION_ENABLED` defaults to `true`, except with `BETFAIR_ODDS_VERIFICATION_MODE=enforce`, where it defaults to `false`: enforce mode blocks every entry Betfair cannot confirm against a fresh price, from its local cache without a network request on the buy path. `observe` mode never blocks, so REST verification stays on there. An explicit `true` or `false` overrides the default. When enabled, it requires a healthy `/kit/v1/details` observation in entry submission validation, including each retry after rate-limit waits. It does not dispatch a new signal or overwrite SSE caches. The original timestamped SSE signal must remain fresh. The lower of its fair probability and the REST-derived probability must still pass the sized fee-adjusted edge check against the current Kalshi book. Betfair enforcement remains independent.
 
 `PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS=1.0` bounds the request including lock waits, and rejects board-age plus request duration above that budget. Missing markets, wrong identities, incomplete three-way prices, prematch data, unhealthy boards, throttling and timeouts reject entry without a verification retry. No successful REST result is reused for another validation. Observation time, request duration, board age and fair probability are attached to execution context; `source_updated_at` remains unknown. Board-age headers describe the newest board data and have coarse precision: this is snapshot confirmation, not proof of a per-price publication time. Replay never performs this network check. Set the flag to `false` to retain the previous streamed-signal-only submission behavior.
+
+### Pinnacle stake limit
+
+Each `/odds-drop` alert carries `limit`, Pinnacle's maximum stake on the alerted selection at the new price ([Pinnodds](https://pinnodds.com/blog/pinnacle-max-bet-limit-explained)). A drop on a market Pinnacle takes size on is stronger evidence than the same drop on a small-limit market. The bot records the limit as `pinnacle_limit` (with `pinnacle_limit_outcome` and the configured `pinnacle_min_limit`) on every captured strategy evaluation, and as `pinnacle_limit` in each latency signal's context. REST snapshot books have no alert and record `null`.
+
+`PINNACLE_MIN_LIMIT` (default `0`, disabled) rejects entries whose triggering alert's limit is below the minimum, with reason `pinnacle_limit_below_minimum`; while enabled, alerts without a usable limit are rejected as `pinnacle_limit_missing` rather than guessed. `PINNACLE_MIN_LIMIT_BY_SPORT` overrides the minimum per sport and accepts the same sport names as `SPORTS_TO_MONITOR`. The check runs at decision time on the alert that produced the signal. Limits are in the feed's units, and live limits are much lower than prematch ones, so choose thresholds from shadow-mode data rather than published prematch examples.
+
+The limit also orders selective execution. When several opportunities are queued, each is ranked by its `total_score` plus `PINNACLE_LIMIT_RANK_WEIGHT × limit / largest queued limit`, so the move Pinnacle backs with the most money gains the full bonus and an unknown limit gains none. Because limits are compared only with each other, no unit or scale is assumed. Admission is unchanged: an opportunity must still reach `MIN_OPPORTUNITY_SCORE` on `total_score` alone. With the default weight of `0.2`, a 0.75 score on the largest limit ranks ahead of a 0.80 score on a small one, but not ahead of a 0.96. Scored-opportunity captures include `pinnacle_limit`.
+
+### Pinnacle no-vig move
+
+A price can drop because Pinnacle widened its margin rather than changed its opinion; then the no-vig price (`nvp`) barely moves. Alerts give `nvp` only after the drop, so the bot remembers each event outcome's last no-vig probability (`1 / nvp`, for up to 10,000 outcomes) and records the signed change since the previous alert as `pinnacle_nvp_move`, on strategy evaluations and latency signals. Every alert updates this history, including alerts on games still awaiting a SportsMeld match.
+
+`PINNACLE_MIN_NVP_MOVE` (default `0`, disabled) rejects entries whose alerted outcome's no-vig probability rose by less than the minimum, including moves in the opposite direction, with reason `pinnacle_nvp_unmoved`. It skips only drops known to be margin changes: the first alert on an outcome has no earlier value to compare, records `null`, and is not blocked, because that first move is often the largest one. Re-processing the same alert, such as a retried cached alert, reports its original move. The move is measured against the previous alert on that outcome, which may be some time earlier because the stream only reports drops.
 
 See `src/matching/README.md` for the matching model and maintenance guidance.
 
@@ -300,6 +346,10 @@ Important settings:
 | `SPORTSMELD_REQUESTS_PER_SECOND` | `3` | Set to your plan's limit (Bettor 3, Scout 15) |
 | `SPORTSMELD_MAX_EVENTS_PER_SOURCE` | `50` | Set to your plan's limit (Bettor 50, Scout 500); larger slates are split across requests |
 | `SPORTSMELD_NO_MATCH_RETRY_SECONDS` | `3600` | How long an unmatched event waits before SportsMeld is asked again |
+| `PINNACLE_MIN_LIMIT` | `0` | Minimum Pinnacle max stake (the alert's `limit`) for an entry; `0` records limits without filtering |
+| `PINNACLE_MIN_LIMIT_BY_SPORT` | unset | Per-sport overrides such as `soccer:2000,tennis:500` |
+| `PINNACLE_LIMIT_RANK_WEIGHT` | `0.2` | Selective-execution ranking bonus for the largest queued Pinnacle limit; reorders only |
+| `PINNACLE_MIN_NVP_MOVE` | `0` | Minimum rise in the alerted outcome's no-vig probability since its previous alert; `0` records without filtering |
 | `MIN_EDGE_THRESHOLD` | `0.05` | Minimum edge per contract after round-trip fees for the sized order |
 | `KALSHI_FEE_PRECISION_DOLLARS` | `0.01` | Precision Kalshi rounds each order's fee up to; `0.0001` for direct members |
 | `BREAK_EVEN_MIN_HOLD_SECONDS` | `5.0` | How long a position is held before a break-even exit is allowed |
@@ -324,7 +374,7 @@ Important settings:
 | `MIN_DAILY_VOLUME` | `10000` | Minimum contracts traded on the market in the last 24 hours (Kalshi's `volume_24h_fp`) |
 | `MARKET_VOLUME_REFRESH_SECONDS` | `300` | How often each market's rolling 24h volume is re-read from Kalshi |
 | `MIN_ORDERBOOK_DEPTH` | `50` | Minimum required depth for ordinary entries and exits |
-| `MAX_BID_ASK_SPREAD` | `0.05` | Maximum accepted spread in dollars |
+| `MAX_BID_ASK_SPREAD` | `0.03` | Maximum accepted spread in dollars for entries and convergence/break-even exits; stop-loss, timeout and edge-gone exits ignore it |
 | `ORDERBOOK_STALENESS_SECONDS` | `2.0` | Maximum order-book age for normal trading |
 | `MARKET_STALENESS_BUFFER_SECONDS` | `300` | Do not enter shortly before a market closes |
 | `MAX_HOLD_TIME_SECONDS` | `60.0` | Force an exit attempt after this holding time |

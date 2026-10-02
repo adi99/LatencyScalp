@@ -2,7 +2,8 @@
 
 betfair-odds relays Betfair exchange prices, a second sharp price source.
 Before a buy, the matching betfair-odds event's no-vig probability for the
-same outcome must also show an edge over the Kalshi ask after the spread;
+same outcome must also show an edge over the Kalshi ask after the spread and
+estimated round-trip Kalshi fees;
 otherwise betfair-odds contradicts the signal.
 
 Every doubtful step returns an unverified result with a reason rather than a
@@ -17,15 +18,17 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import re
+import math
 import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 from .feed import LIVE_FEED
+from src.utils.liquidity_filter import FeeCalculator
 
 # Pinnodds sport ids (src/pinnacle/sports.py) to betfair-odds sport names.
 # Pinnodds sports betfair-odds does not cover (rugby, volleyball) have nothing
-# to verify against: they report unsupported_sport, which never blocks a trade.
+# to verify against: unsupported_sport blocks entries in enforce mode.
 BETFAIR_ODDS_SPORTS = {
     1: "soccer",
     2: "tennis",
@@ -52,15 +55,23 @@ class VerificationResult:
     pinnacle_prob: Optional[float] = None
     divergence: Optional[float] = None
     betfair_odds_edge: Optional[float] = None
+    betfair_odds_gross_edge: Optional[float] = None
+    kalshi_round_trip_fee_per_contract: Optional[float] = None
     feed_age_seconds: Optional[float] = None
+    quote_age_seconds: Optional[float] = None
+    observation_age_seconds: Optional[float] = None
+    commission_rate: Optional[float] = None
+    verification_kind: Optional[str] = None
+    suspension_reason: Optional[str] = None
+    suspension_age_seconds: Optional[float] = None
+    alert_suspension_gap_seconds: Optional[float] = None
 
     @property
     def contradicts(self) -> bool:
         """betfair-odds priced the same outcome and shows no edge over Kalshi.
 
-        Only this blocks an entry in enforce mode. Missing data (no event,
-        stale feed, suspension, thin book) does not: right after key events
-        Betfair is often suspended, which is exactly when the edge exists.
+        This classifies disagreement for reporting. Enforce mode requires
+        verified=True and also blocks missing or unusable data.
         """
         return self.reason == "betfair_odds_disagrees"
 
@@ -78,7 +89,51 @@ def clean_name(name: Any) -> str:
     return " ".join(token for token in text.split() if token not in _GENERIC_TOKENS)
 
 
-def name_similarity(left: Any, right: Any) -> float:
+def _name_identity(name: Any, entity_type: Optional[str] = None) -> Tuple[str, frozenset[str]]:
+    """Separate explicit squad qualifiers from the fuzzy-comparable name.
+
+    Missing qualifiers never imply equivalence. Keep age groups distinct;
+    recognize spelling variants without letting shared qualifiers boost the
+    similarity of otherwise unrelated teams. Sport context preserves player
+    initials while interpreting short team suffixes as squad qualifiers.
+    """
+    text = clean_name(name)
+    qualifiers: set[str] = set()
+
+    def age(match):
+        qualifiers.add("age:" + str(int(match.group(1))))
+        return " "
+
+    text = re.sub(r"\b(?:u|under)\s*(\d{1,2})\b", age, text)
+    patterns = (
+        ("women", r"\b(?:women(?:\s+s)?|womens|woman|ladies|female|wfc)\b"),
+        ("men", r"\b(?:men(?:\s+s)?|mens|male)\b"),
+        ("youth", r"\b(?:youth|junior|juniors)\b"),
+        ("academy", r"\bacademy\b"),
+        ("reserves", r"\b(?:reserve|reserves|res)\b"),
+        ("squad:2", r"\bii$"),
+        ("squad:3", r"\biii$"),
+    )
+    # Parenthesized W is a squad label; an unadorned W may be a player initial.
+    if re.search(r"\(\s*w\s*\)", str(name), re.IGNORECASE):
+        qualifiers.add("women")
+        text = re.sub(r"\bw\b", " ", text)
+    for qualifier, pattern in patterns:
+        if re.search(pattern, text):
+            qualifiers.add(qualifier)
+            text = re.sub(pattern, " ", text)
+    if entity_type != "player":
+        # In team names these suffixes identify a different squad. Without
+        # context, keep them distinct rather than assuming a player initial.
+        short = {"b": "squad:2", "c": "squad:3", "w": "women", "m": "men"}
+        words = text.split()
+        while words and words[-1] in short:
+            qualifiers.add(short[words.pop()])
+        text = " ".join(words)
+    return " ".join(text.split()), frozenset(qualifiers)
+
+
+def name_similarity(left: Any, right: Any, *, entity_type: Optional[str] = None) -> float:
     """Similarity of two team or player names in [0, 1].
 
     Tokens shared by both names say nothing on their own about which team
@@ -86,7 +141,10 @@ def name_similarity(left: Any, right: Any) -> float:
     an abbreviation ("LA" for "Los Angeles", "N" for "Novak") agrees, two
     different words ("United" and "City") do not.
     """
-    a, b = clean_name(left), clean_name(right)
+    a, qualifiers_a = _name_identity(left, entity_type)
+    b, qualifiers_b = _name_identity(right, entity_type)
+    if qualifiers_a != qualifiers_b:
+        return 0.0
     if not a or not b:
         return 0.0
     if a == b:
@@ -96,6 +154,8 @@ def name_similarity(left: Any, right: Any) -> float:
     rest_a = [word for word in words_a if word not in shared]
     rest_b = [word for word in words_b if word not in shared]
     if not rest_a or not rest_b:
+        if entity_type == "player" and all(len(word) == 1 for word in (rest_a or rest_b)):
+            return 0.0  # A bare surname cannot confirm a particular initial.
         return 0.9
     ratio = SequenceMatcher(None, a, b).ratio()
     if not shared:
@@ -133,15 +193,30 @@ class BetfairOddsVerifier:
     def __init__(
         self, feed: Any, *, min_edge: float = 0.0, min_liquidity: float = 20.0,
         max_spread: float = 0.03, start_tolerance_minutes: float = 30.0,
-        max_age_seconds: float = 45.0, clock=time.monotonic,
+        max_age_seconds: float = 45.0, max_quote_age_seconds: float = 5.0, commission_rate: float = 0.0, clock=time.monotonic,
+        suspension_confirmation: bool = True, suspension_window_seconds: float = 3.0,
+        wall_clock=time.time,
     ):
+        if not math.isfinite(commission_rate) or not 0 <= commission_rate < 1:
+            raise ValueError("commission_rate must be finite and in [0, 1)")
+        if not math.isfinite(suspension_window_seconds) or not 0 < suspension_window_seconds <= 30:
+            raise ValueError("suspension_window_seconds must be finite and in (0, 30]")
+        self.suspension_confirmation = suspension_confirmation
+        self.suspension_window_seconds = suspension_window_seconds
+        self.wall_clock = wall_clock
+        self.commission_rate = commission_rate
         self.feed = feed
         self.min_edge = min_edge
         self.min_liquidity = min_liquidity
         self.max_spread = max_spread
         self.start_tolerance_seconds = start_tolerance_minutes * 60
+        if not math.isfinite(max_quote_age_seconds) or max_quote_age_seconds <= 0:
+            raise ValueError("max_quote_age_seconds must be finite and positive")
         self.max_age_seconds = max_age_seconds
+        self.max_quote_age_seconds = max_quote_age_seconds
         self.clock = clock
+        self._default_fee_calculator = FeeCalculator()
+        # Last successful matches for statistics, never an authority for reuse.
         # Pinnodds event id -> (feed, betfair-odds event id, team1 is Pinnacle home).
         self._matches: Dict[str, Tuple[str, str, bool]] = {}
         self.outcomes: Dict[str, int] = {}
@@ -149,6 +224,7 @@ class BetfairOddsVerifier:
     # Matching -----------------------------------------------------------
 
     def _candidates(self, feed: str, sport: str, pinnacle: Dict[str, Any]):
+        entity_type = "player" if sport == "tennis" else "team"
         starts = _parse_time(pinnacle.get("starts"))
         for event_id, event in self.feed.events(feed).items():
             if event.get("sport") != sport:
@@ -158,23 +234,23 @@ class BetfairOddsVerifier:
                 continue
             if abs((opens - starts).total_seconds()) > self.start_tolerance_seconds:
                 continue
-            straight = min(name_similarity(pinnacle.get("home"), event.get("team1")),
-                           name_similarity(pinnacle.get("away"), event.get("team2")))
-            swapped = min(name_similarity(pinnacle.get("home"), event.get("team2")),
-                          name_similarity(pinnacle.get("away"), event.get("team1")))
+            straight = min(name_similarity(pinnacle.get("home"), event.get("team1"), entity_type=entity_type),
+                           name_similarity(pinnacle.get("away"), event.get("team2"), entity_type=entity_type))
+            swapped = min(name_similarity(pinnacle.get("home"), event.get("team2"), entity_type=entity_type),
+                          name_similarity(pinnacle.get("away"), event.get("team1"), entity_type=entity_type))
             score, home_is_team1 = max((straight, True), (swapped, False))
             if score >= _NAME_MATCH:
                 yield score, event_id, home_is_team1
 
     def match_event(self, pinnacle: Dict[str, Any]) -> Tuple[Optional[Tuple[str, str, bool]], str]:
         """Return ((feed, event id, home_is_team1), reason) for a Pinnodds event."""
+        key = str(pinnacle.get("id") or pinnacle.get("event_id") or "")
+        self._matches.pop(key, None)
         sport = BETFAIR_ODDS_SPORTS.get(pinnacle.get("sport_id"))
         if sport is None:
             return None, "unsupported_sport"
-        key = str(pinnacle.get("id") or pinnacle.get("event_id") or "")
-        cached = self._matches.get(key)
-        if cached and cached[1] in self.feed.events(cached[0]):
-            return cached, "matched"
+        # Re-evaluate the current board, including competing candidates. An ID
+        # surviving an update or reconnect does not establish event identity.
         # The strategy trades in-play only, so only the live feed is searched.
         candidates = sorted(self._candidates(LIVE_FEED, sport, pinnacle), reverse=True)
         if not candidates:
@@ -216,12 +292,12 @@ class BetfairOddsVerifier:
         return None
 
     @staticmethod
-    def _runner(rows: List[Dict[str, Any]], role: str, team_name: Any):
+    def _runner(rows: List[Dict[str, Any]], role: str, team_name: Any, *, entity_type: Optional[str] = None):
         if role == "draw":
             draws = [row for row in rows if is_draw(row.get("runner"))]
             return draws[0] if len(draws) == 1 else None
         scored = sorted(
-            ((name_similarity(team_name, row.get("runner")), index)
+            ((name_similarity(team_name, row.get("runner"), entity_type=entity_type), index)
              for index, row in enumerate(rows) if not is_draw(row.get("runner"))),
             reverse=True,
         )
@@ -232,18 +308,37 @@ class BetfairOddsVerifier:
         return rows[scored[0][1]]
 
     def _no_vig_probability(self, rows: List[Dict[str, Any]], runner: Dict[str, Any]):
-        """Normalized back/lay mid probability, or a rejection reason."""
+        """Normalize commission-adjusted back/lay break-even midpoints.
+
+        Quotes exclude commission. Model a standalone back/lay bet with
+        commission on winnings; actual commission is netted per market.
+        This is a probability estimate, not an exact recovery of fair odds.
+        """
         mids = {}
         for row in rows:
             back, lay = float(row.get("backOdds") or 0), float(row.get("layOdds") or 0)
-            if back <= 1 or lay <= 1 or lay < back:
+            if not math.isfinite(back) or not math.isfinite(lay) or back <= 1 or lay <= 1 or lay < back:
                 return None, "incomplete_book"
-            if float(row.get("backSize") or 0) < self.min_liquidity or \
-                    float(row.get("laySize") or 0) < self.min_liquidity:
+            sizes = []
+            for field in ("backSize", "laySize"):
+                value = row.get(field)
+                if isinstance(value, bool):
+                    return None, "invalid_liquidity"
+                try:
+                    size = float(value)
+                except (TypeError, ValueError, OverflowError):
+                    return None, "invalid_liquidity"
+                if not math.isfinite(size) or size < 0:
+                    return None, "invalid_liquidity"
+                sizes.append(size)
+            if any(size < self.min_liquidity for size in sizes):
                 return None, "thin_book"
             if 1 / back - 1 / lay > self.max_spread:
                 return None, "wide_book"
-            mids[id(row)] = (1 / back + 1 / lay) / 2
+            commission = self.commission_rate
+            back_probability = 1 / (1 + (back - 1) * (1 - commission))
+            lay_probability = (1 - commission) / (lay - commission)
+            mids[id(row)] = (back_probability + lay_probability) / 2
         return mids[id(runner)] / sum(mids.values()), "priced"
 
     # Verification -------------------------------------------------------
@@ -251,14 +346,72 @@ class BetfairOddsVerifier:
     def verify(
         self, pinnacle: Dict[str, Any], *, role: Optional[str], pinnacle_prob: float,
         ask_cents: int, bid_cents: Optional[int],
+        size: Optional[int] = None, ticker: Optional[str] = None,
+        fee_calculator=None,
     ) -> VerificationResult:
         result = self._verify(pinnacle, role=role, pinnacle_prob=pinnacle_prob,
-                              ask_cents=ask_cents, bid_cents=bid_cents)
+                              ask_cents=ask_cents, bid_cents=bid_cents,
+                              size=size, ticker=ticker, fee_calculator=fee_calculator)
         self.outcomes[result.reason] = self.outcomes.get(result.reason, 0) + 1
         return result
 
-    def _verify(self, pinnacle, *, role, pinnacle_prob, ask_cents, bid_cents):
-        base = {"pinnacle_prob": pinnacle_prob}
+    def _suspension_confirmation(self, pinnacle, event, market_id, role, base):
+        """Corroborate a recent incident, without pricing the suspended book."""
+        if not self.suspension_confirmation or event.get("inPlay") is not True or pinnacle.get("liveStatus") != 1:
+            return VerificationResult(False, "suspended", **base)
+        incident = event.get("_market_suspensions", {}).get(market_id)
+        drop = pinnacle.get("pinnodds_drop")
+        if not incident or not isinstance(drop, dict) or pinnacle.get("source") != "pinnodds_sse_drop":
+            return VerificationResult(False, "suspension_unpaired", **base)
+        reason = incident.get("reason")
+        if reason and any(word in str(reason).lower() for word in ("unavailable", "non in play", "non-in-play")):
+            return VerificationResult(False, "suspension_operational", **base)
+        side = str(drop.get("outcome", drop.get("side", ""))).lower()
+        if (side != role or isinstance(drop.get("period"), bool)
+                or drop.get("period", 0) not in (0, "0")):
+            return VerificationResult(False, "suspension_unpaired", **base)
+        try:
+            before = drop.get("from_price", drop.get("from"))
+            after = drop.get("to_price", drop.get("to"))
+            if isinstance(before, bool) or isinstance(after, bool) or not 1 < float(after) < float(before) < float("inf"):
+                raise ValueError("Not a price drop")
+            times = []
+            for field in ("source_updated_at", "alerted"):
+                if field in drop:
+                    raw = drop[field]
+                    if isinstance(raw, bool):
+                        raise ValueError("Invalid timestamp")
+                    stamp = float(raw)
+                    times.append(stamp / 1000 if stamp > 10_000_000_000 else stamp)
+            if "age_s" in drop:
+                raw_age = drop["age_s"]
+                age = float(raw_age)
+                if isinstance(raw_age, bool) or not math.isfinite(age) or age < 0:
+                    raise ValueError("Invalid age")
+                times.append(float(drop["received_at"]) - age)
+            if not times or any(not math.isfinite(stamp) or stamp <= 0 for stamp in times):
+                raise ValueError("Missing source time")
+            alert_time = min(times)
+            now = self.wall_clock()
+            if any(stamp > now for stamp in times):
+                raise ValueError("Future alert timestamp")
+            source_age = now - float(incident["published_at"])
+            receipt_age = self.feed.clock() - float(incident["observed_at"])
+            alert_age = now - alert_time
+            gap = abs(alert_time - float(incident["published_at"]))
+            ages = (source_age, receipt_age, alert_age, gap)
+            if any(not math.isfinite(age) or not 0 <= age <= self.suspension_window_seconds for age in ages):
+                return VerificationResult(False, "suspension_expired", **base)
+        except (TypeError, ValueError, KeyError, OverflowError):
+            return VerificationResult(False, "suspension_unpaired", **base)
+        return VerificationResult(True, "verified_suspension", **base,
+                                  verification_kind="incident", suspension_reason=reason,
+                                  suspension_age_seconds=max(source_age, receipt_age),
+                                  alert_suspension_gap_seconds=gap)
+
+    def _verify(self, pinnacle, *, role, pinnacle_prob, ask_cents, bid_cents,
+                size, ticker, fee_calculator):
+        base = {"pinnacle_prob": pinnacle_prob, "commission_rate": self.commission_rate}
         if role not in {"home", "away", "draw"}:
             return VerificationResult(False, "unknown_outcome", **base)
         match, reason = self.match_event(pinnacle)
@@ -274,16 +427,32 @@ class BetfairOddsVerifier:
         event = self.feed.events(feed).get(event_id)
         if event is None:
             return VerificationResult(False, "no_betfair_odds_event", **base)
-        if str(event.get("status") or "").upper() == "SUSPENDED":
-            return VerificationResult(False, "suspended", **base)
         outcome_count = int(pinnacle.get("outcome_count") or 2)
         market = self._comparable_market(event, outcome_count)
         if market is None:
             return VerificationResult(False, "no_comparable_market", **base)
         market_id, rows = market
         base.update(market_id=market_id, market_type=rows[0].get("marketType"))
+        if event.get("_unscoped_market_status"):
+            return VerificationResult(False, "market_status_unknown", **base)
+        status = event.get("_market_status", {}).get(market_id)
+        if status == "SUSPENDED":
+            if (not math.isfinite(pinnacle_prob) or not 0 < pinnacle_prob < 1):
+                return VerificationResult(False, "invalid_pinnacle_probability", **base)
+            if bid_cents is None or not 0 < bid_cents < ask_cents < 100:
+                return VerificationResult(False, "no_kalshi_quote", **base)
+            return self._suspension_confirmation(pinnacle, event, market_id, role, base)
+        if status is not None and status != "OPEN":
+            return VerificationResult(False, "market_not_open", **base)
+        base["observation_age_seconds"] = self.feed.observation_age_seconds(feed, event_id, rows)
+        quote_age = self.feed.quote_age_seconds(feed, event_id, rows)
+        if quote_age is not None:
+            base["quote_age_seconds"] = quote_age
+        if quote_age is None or not math.isfinite(quote_age) or quote_age < 0 or quote_age > self.max_quote_age_seconds:
+            return VerificationResult(False, "stale_quote", **base)
         team_name = pinnacle.get(role) if role != "draw" else None
-        runner = self._runner(rows, role, team_name)
+        runner = self._runner(rows, role, team_name,
+                              entity_type="player" if pinnacle.get("sport_id") == 2 else "team")
         if runner is None:
             return VerificationResult(False, "runner_not_found", **base)
         betfair_odds_prob, reason = self._no_vig_probability(rows, runner)
@@ -294,8 +463,19 @@ class BetfairOddsVerifier:
             return VerificationResult(False, "no_kalshi_quote", **base)
         # The same exit-adjusted edge the strategy uses, at betfair-odds' price.
         edge = betfair_odds_prob - ask_cents / 100 - (ask_cents - bid_cents) / 100
+        base["betfair_odds_gross_edge"] = edge
+        exit_price = min(99, max(1, round(ask_cents + edge * 100)))
+        calculator = fee_calculator if fee_calculator is not None else self._default_fee_calculator
+        net_edge = calculator.adjust_edge_for_fees(
+            edge=edge, price=ask_cents, size=size, side="yes",
+            exit_price=exit_price, ticker=ticker,
+        )
+        base["kalshi_round_trip_fee_per_contract"] = edge - net_edge
+        edge = net_edge
         base["betfair_odds_edge"] = edge
-        if edge < self.min_edge:
+        # Absolute tolerance only: 1e-12 dollars per contract absorbs binary
+        # arithmetic residue at break-even without a size-dependent allowance.
+        if edge < self.min_edge and not math.isclose(edge, self.min_edge, rel_tol=0.0, abs_tol=1e-12):
             return VerificationResult(False, "betfair_odds_disagrees", **base)
         return VerificationResult(True, "verified", **base)
 

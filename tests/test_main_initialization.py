@@ -108,3 +108,15 @@ def test_latency_bot_exits_on_invalid_configuration(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         main.LatencyBot()
     assert exc_info.value.code == 1
+
+
+@pytest.mark.parametrize("key,enabled", [("offline-betfair", False), (None, True)])
+def test_betfair_key_selects_pinnodds_rest_policy(monkeypatch, key, enabled):
+    _replace_components(monkeypatch)
+    monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
+    monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", key)
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "enforce" if key else "off")
+    bot = main.LatencyBot()
+    assert main.PinnoddsSSEClient.call_args.kwargs["rest_snapshots_enabled"] is enabled
+    assert main.PinnoddsSSEClient.call_args.kwargs["outcome_count_provider"] == bot._betfair_outcome_count

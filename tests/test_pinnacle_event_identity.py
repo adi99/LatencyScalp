@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+import time
 
 import pytest
 
@@ -33,6 +34,7 @@ def client(monkeypatch):
 
 def drop(side="home", **overrides):
     return {
+        "alerted": time.time(),
         "id": 1001, "sport_id": 2,
         "home": "New York Yankees", "away": "Boston Red Sox",
         "starts": "2026-09-03T17:00:00Z",

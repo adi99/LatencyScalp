@@ -140,7 +140,7 @@ async def test_session_subscribes_pongs_and_applies_frames_on_one_socket():
     session = asyncio.create_task(feed.stream_once())
     for _ in range(20):
         await asyncio.sleep(0)
-    assert feed.calls == [("wss://bf.test/stream", {"ping_interval": None})]
+    assert feed.calls == [("wss://bf.test/stream", {"ping_interval": None, "max_size": 8388608})]
     assert socket.sent == [
         {"action": "authenticate", "apiKey": "key"},
         {"action": "subscribe", "feeds": ["live"], "mode": "delta"},
@@ -219,3 +219,247 @@ async def test_start_close_and_stats():
     await feed.close()
     assert feed._task is None and feed.get_stats()["connected"] is False
     await feed.close()
+
+
+
+def test_quote_age_ignores_unrelated_events_and_partial_deltas():
+    feed = _feed()
+    feed._connected = True
+    feed.apply_frame({"type": "snapshot", "liveMap": {"E": _event(), "OTHER": _event()}})
+    rows = lambda: list(feed.events("live")["E"]["rows"].values())
+    assert feed.observation_age_seconds("live", "E", rows()) == 0
+    feed.clock.now += 600
+    feed.apply_frame({"type": "update", "changed": {"OTHER": _event()}})
+    assert feed.feed_age_seconds("live") == 0
+    assert feed.observation_age_seconds("live", "E", rows()) == 600
+    feed.apply_frame({"type": "delta", "events": {"E": {"rows": [_row(1, back=1.9)]}}})
+    assert feed.observation_age_seconds("live", "E", rows()) == 600
+    feed.apply_frame({"type": "delta", "events": {"E": {"status": "OPEN"}}})
+    assert feed.observation_age_seconds("live", "E", rows()) == 600
+    feed.apply_frame({"type": "delta", "events": {"E": {"rows": [_row(2, back=3.0)]}}})
+    assert feed.observation_age_seconds("live", "E", rows()) == 0
+    feed.clock.now += 7
+    feed.apply_frame({"type": "update", "changed": {"E": _event()}})
+    assert feed.observation_age_seconds("live", "E", rows()) == 0
+    feed.apply_frame({"type": "delta", "events": {"E": {"removedRows": ["1.1 1 0"]}}})
+    assert ("1.1", 1, 0.0) not in feed._quote_times["live"]["E"]
+    feed.apply_frame({"type": "update", "removed": ["E"]})
+    assert "E" not in feed._quote_times["live"]
+
+
+@pytest.mark.asyncio
+async def test_actual_heartbeat_does_not_refresh_runner_observations():
+    class AdvancingSocket(_Socket):
+        async def __anext__(self):
+            if self.frames and json.loads(self.frames[0]).get("type") == "ping":
+                feed.clock.now += 600
+            return await super().__anext__()
+    release = asyncio.Event()
+    socket = AdvancingSocket([{"type": "snapshot", "liveMap": {"E": _event()}},
+                              {"type": "ping"}], hold=release)
+    feed = _feed([socket])
+    session = asyncio.create_task(feed.stream_once())
+    try:
+        await asyncio.sleep(0)
+        rows = list(feed.events("live")["E"]["rows"].values())
+        assert feed.feed_age_seconds("live") == 0
+        assert feed.observation_age_seconds("live", "E", rows) == 600
+    finally:
+        release.set()
+        await session
+
+
+@pytest.mark.asyncio
+async def test_quote_observations_are_cleared_on_reconnect():
+    hold = asyncio.Event()
+    feed = _feed([_Socket([{"type": "snapshot", "liveMap": {"OLD": _event()}}]),
+                  _Socket([{"type": "snapshot", "liveMap": {"NEW": _event()}}], hold=hold)])
+    await feed.stream_once()
+    old_rows = list(feed.events("live")["OLD"]["rows"].values())
+    task = asyncio.create_task(feed.stream_once())
+    try:
+        await asyncio.sleep(0)
+        assert feed.observation_age_seconds("live", "OLD", old_rows) is None
+        assert "OLD" not in feed._quote_times["live"]
+    finally:
+        hold.set()
+        await task
+
+
+
+def test_chunked_snapshot_publishes_atomically_and_keeps_receipt_times():
+    feed = _feed()
+    feed._connected = True
+    feed.apply_frame({"type": "snapshot", "liveMap": {"OLD": _event()}})
+    old_board = feed.events("live")
+    feed.apply_frame({"type": "snapshot", "seq": 0, "final": False,
+                      "liveMap": {"A": _event()}})
+    assert feed.events("live") is old_board
+    assert feed.feed_age_seconds("live") is None
+    feed.clock.now += 3
+    feed.apply_frame({"type": "snapshot", "seq": 1, "final": True,
+                      "liveMap": {"B": _event()}})
+    assert set(feed.events("live")) == {"A", "B"}
+    assert feed.feed_age_seconds("live") == 0
+    assert feed.observation_age_seconds("live", "A", list(feed.events("live")["A"]["rows"].values())) == 3
+    assert feed.observation_age_seconds("live", "B", list(feed.events("live")["B"]["rows"].values())) == 0
+    assert not feed._pending_snapshots
+
+
+def test_single_snapshot_replaces_abandoned_chunks_and_removes_old_events():
+    feed = _feed()
+    feed._connected = True
+    feed.apply_frame({"type": "snapshot", "final": False, "liveMap": {"PARTIAL": _event()}})
+    assert feed.events("live") == {}
+    assert feed.feed_age_seconds("live") is None
+    feed.apply_frame({"type": "snapshot", "liveMap": {"COMPLETE": _event()}})
+    assert set(feed.events("live")) == {"COMPLETE"}
+    assert feed.feed_age_seconds("live") == 0
+
+
+@pytest.mark.asyncio
+async def test_disconnect_discards_partial_snapshot_before_next_connection():
+    hold = asyncio.Event()
+    feed = _feed([_Socket([{"type": "snapshot", "final": False, "liveMap": {"PARTIAL": _event()}}]),
+                  _Socket([{"type": "snapshot", "final": True, "liveMap": {"NEW": _event()}}], hold=hold)])
+    await feed.stream_once()
+    assert not feed._pending_snapshots
+    task = asyncio.create_task(feed.stream_once())
+    try:
+        await asyncio.sleep(0)
+        assert set(feed.events("live")) == {"NEW"}
+    finally:
+        hold.set()
+        await task
+
+
+@pytest.mark.parametrize("kind", ["update", "delta"])
+def test_interleaved_changes_during_snapshot_require_resync(kind):
+    feed = _feed()
+    feed.apply_frame({"type": "snapshot", "final": False, "liveMap": {}})
+    with pytest.raises(ConnectionError, match="before snapshot completion"):
+        feed.apply_frame({"type": kind})
+    assert feed.feed_age_seconds("live") is None
+
+
+def test_delta_head_replaces_identity_without_refreshing_rows():
+    feed = _feed()
+    feed._connected = True
+    feed.apply_frame({"type": "snapshot", "liveMap": {"E": _event(tournament="OLD")}})
+    feed.clock.now += 10
+    head = {"team1": "New A", "team2": "New B", "sport": "tennis", "openTimestamp": "2026-10-04T19:00:00Z"}
+    feed.apply_frame({"type": "delta", "events": {"E": {"head": head, "rows": []}}})
+    event = feed.events("live")["E"]
+    assert {key: value for key, value in event.items() if key not in {"rows", "_market_status"}} == head
+    assert len(event["rows"]) == 2
+    assert feed.observation_age_seconds("live", "E", list(event["rows"].values())) == 10
+
+
+def test_new_delta_resets_existing_rows_metadata_and_quote_times():
+    feed = _feed()
+    feed._connected = True
+    feed.apply_frame({"type": "snapshot", "liveMap": {"E": _event(status="SUSPENDED", tournament="OLD")}})
+    feed.clock.now += 10
+    feed.apply_frame({"type": "delta", "events": {"E": {
+        "new": True, "head": {"team1": "C", "team2": "D", "sport": "tennis"},
+        "rows": [_row(1, back=1.8)]}}})
+    event = feed.events("live")["E"]
+    assert event["team1"] == "C" and "status" not in event and "tournament" not in event
+    assert list(event["rows"]) == [("1.1", 1, 0.0)]
+    assert list(feed._quote_times["live"]["E"]) == [("1.1", 1, 0.0)]
+    assert feed.observation_age_seconds("live", "E", list(event["rows"].values())) == 0
+    feed.apply_frame({"type": "delta", "events": {"E": {"new": True, "rows": []}}})
+    assert feed.events("live")["E"] == {"rows": {}}
+    assert feed._quote_times["live"]["E"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit,payload_size,accepted", [
+    (8 * 1024 * 1024, 3 * 1024 * 1024, True),
+    (8 * 1024 * 1024, 9 * 1024 * 1024, False),
+    (1024 * 1024, 2 * 1024 * 1024, False),
+])
+async def test_real_websocket_enforces_bounded_message_size(limit, payload_size, accepted):
+    import websockets
+    async def server(socket):
+        await socket.recv()  # authenticate
+        await socket.recv()  # subscribe
+        await socket.send(json.dumps({"type": "snapshot", "liveMap": {}}))
+        await socket.send(json.dumps({"type": "update", "changed": {
+            "BIG": _event(tournament="x" * payload_size)}}))
+        await socket.wait_closed()
+    async with websockets.serve(server, "127.0.0.1", 0, compression=None) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        feed = BetfairOddsFeed(api_key="offline", ws_url=f"ws://127.0.0.1:{port}", max_message_bytes=limit)
+        task = asyncio.create_task(feed.stream_once())
+        try:
+            if accepted:
+                async def received():
+                    while "BIG" not in feed.events("live"):
+                        if task.done():
+                            await task
+                            pytest.fail("stream ended before the large update")
+                        await asyncio.sleep(.01)
+                await asyncio.wait_for(received(), 10)
+                assert feed.feed_age_seconds("live") is not None
+            else:
+                with pytest.raises(websockets.exceptions.ConnectionClosedError) as error:
+                    await asyncio.wait_for(task, 10)
+                assert error.value.sent.code == 1009
+                assert "BIG" not in feed.events("live")
+                assert feed.feed_age_seconds("live") is None
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("limit", [0, -1, None, True, 1.5, 67108865])
+def test_message_limit_cannot_be_unbounded(limit):
+    with pytest.raises(ValueError, match="max_message_bytes"):
+        _feed(max_message_bytes=limit)
+
+
+def test_full_retransmissions_and_resyncs_do_not_refresh_source_prices():
+    clock = _Clock()
+    feed = _feed(clock=clock, wall_clock=clock)
+    feed._connected = True
+    feed.apply_frame({"type": "snapshot", "liveMap": {"E": _event()}})
+    rows = lambda: list(feed.events("live")["E"]["rows"].values())
+    assert feed.observation_age_seconds("live", "E", rows()) == 0
+    assert feed.quote_age_seconds("live", "E", rows()) is None
+    changed = _event(markets=[_row(1, 1.9), _row(2, 2.9)], ts=99_000)
+    feed.apply_frame({"type": "update", "changed": {"E": changed}})
+    assert feed.quote_age_seconds("live", "E", rows()) == 1
+    clock.now += 600
+    feed.apply_frame({"type": "update", "changed": {"E": {**changed, "ts": clock() * 1000}}})
+    assert feed.quote_age_seconds("live", "E", rows()) == 601
+    assert feed.observation_age_seconds("live", "E", rows()) == 0
+    # A liquidity-only change and a null-ts resync are observations, not price changes.
+    changed["markets"][0]["backSize"] = 99
+    feed.apply_frame({"type": "update", "changed": {"E": {**changed, "ts": None}}})
+    assert feed.quote_age_seconds("live", "E", rows()) == 601
+    changed["markets"][0]["backOdds"] = 1.8
+    feed.apply_frame({"type": "update", "changed": {"E": {**changed, "ts": None}}})
+    assert feed.quote_age_seconds("live", "E", rows()) is None
+
+
+@pytest.mark.parametrize("timestamp", [None, True, "NaN", float("inf"), 101_000, -1])
+def test_missing_invalid_or_future_source_timestamp_never_becomes_fresh(timestamp):
+    clock = _Clock()
+    feed = _feed(clock=clock, wall_clock=clock)
+    feed._connected = True
+    feed.apply_frame({"type": "snapshot", "liveMap": {}})
+    feed.apply_frame({"type": "delta", "events": {"E": {
+        "new": True, "head": {"team1": "A"}, "rows": [_row(1)], "ts": timestamp}}})
+    rows = list(feed.events("live")["E"]["rows"].values())
+    assert feed.quote_age_seconds("live", "E", rows) is None
+
+
+def test_full_multimarket_timestamp_cannot_be_assigned_to_winner_prices():
+    clock = _Clock()
+    feed = _feed(clock=clock, wall_clock=clock)
+    feed._connected = True
+    feed.apply_frame({"type": "snapshot", "liveMap": {}})
+    feed.apply_frame({"type": "update", "changed": {"E": _event(
+        markets=[_row(1), _row(2, market="TOTAL")], ts=100_000)}})
+    assert feed.quote_age_seconds("live", "E", list(feed.events("live")["E"]["rows"].values())) is None

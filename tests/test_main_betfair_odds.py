@@ -14,9 +14,10 @@ PINNACLE = {"id": "event", "sport_id": 6, "home": "Yankees", "away": "Red Sox",
             "starts": "2026-10-02T23:05:00Z", "outcome_count": 2}
 VERIFIED = VerificationResult(True, "verified", feed="live", betfair_odds_prob=.66, betfair_odds_edge=.1)
 REJECTED = VerificationResult(False, "betfair_odds_disagrees", feed="live", betfair_odds_edge=-.02)
-# Unverified for lack of usable data; enforce must not block these.
+# Enforce rejects every unverified result.
 NO_DATA = [VerificationResult(False, reason) for reason in (
     "suspended", "stale_feed", "no_betfair_odds_event", "thin_book", "unsupported_sport",
+    "invalid_liquidity", "ambiguous_event", "stale_quote", "unknown_outcome", "no_kalshi_quote",
 )]
 
 
@@ -43,7 +44,8 @@ async def _evaluate(bot, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_check_is_skipped_when_verification_is_off():
+async def test_check_is_skipped_when_verification_is_off(monkeypatch):
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "off")
     bot = _bot()
     assert await bot._betfair_odds_check(PINNACLE, ticker="HOME", fair_prob=.7, ask=45,
                                     stage="decision") is None
@@ -57,7 +59,8 @@ async def test_check_reads_cache_records_result_and_reports_status(monkeypatch):
                                       stage="decision")
     assert result is VERIFIED
     bot.betfair_odds_verifier.verify.assert_called_once_with(
-        PINNACLE, role="home", pinnacle_prob=.7, ask_cents=45, bid_cents=40)
+        PINNACLE, role="home", pinnacle_prob=.7, ask_cents=45, bid_cents=40,
+        size=None, ticker="HOME", fee_calculator=bot.fee_calculator)
     event_type = bot.event_recorder.capture.await_args.args[0]
     payload = bot.event_recorder.capture.await_args.kwargs["payload"]
     assert event_type == "betfair_odds_verification"
@@ -76,6 +79,7 @@ async def test_observe_mode_records_disagreement_but_still_trades(monkeypatch):
     bot = _bot_with_verifier(REJECTED, "observe", monkeypatch)
     await _evaluate(bot, monkeypatch)
     bot.executor.execute_trade.assert_awaited_once()
+    assert bot.betfair_odds_verifier.verify.call_args.kwargs["size"] == 2
     context = bot.executor.execute_trade.await_args.kwargs["execution_context"]
     assert context["betfair_odds_verification"]["reason"] == "betfair_odds_disagrees"
 
@@ -117,6 +121,7 @@ async def test_submission_recheck_only_blocks_in_enforce(monkeypatch, mode, resu
     assert bot.betfair_odds_verifier.verify.called is checked
     if checked:
         assert bot.betfair_odds_verifier.verify.call_args.kwargs["ask_cents"] == 45
+        assert bot.betfair_odds_verifier.verify.call_args.kwargs["size"] == 2
 
 
 @pytest.mark.asyncio
@@ -142,14 +147,11 @@ def test_only_an_active_contradiction_counts():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result", NO_DATA, ids=lambda result: result.reason)
-async def test_enforce_lets_trades_through_when_betfair_odds_has_no_data(monkeypatch, result):
+async def test_enforce_blocks_when_betfair_odds_has_no_data(monkeypatch, result):
     bot = _bot_with_verifier(result, "enforce", monkeypatch)
     await _evaluate(bot, monkeypatch)
-    bot.executor.execute_trade.assert_awaited_once()
-    context = bot.executor.execute_trade.await_args.kwargs["execution_context"]
-    # Still recorded, so observe-style analysis keeps working under enforce.
-    assert context["betfair_odds_verification"]["reason"] == result.reason
-    assert await bot._validate_queued_entry(_queued(bot)) is None
+    bot.executor.execute_trade.assert_not_awaited()
+    assert await bot._validate_queued_entry(_queued(bot)) == result.reason
 
 
 @pytest.mark.asyncio
@@ -158,9 +160,9 @@ async def test_enforce_lets_trades_through_when_betfair_odds_has_no_data(monkeyp
     (14, "volleyball", "unsupported_sport"),
     (6, "KBO baseball, not listed on betfair-odds", "no_betfair_odds_event"),
 ])
-async def test_enforce_trades_sports_and_leagues_betfair_odds_does_not_cover(
+async def test_enforce_blocks_sports_and_leagues_betfair_odds_does_not_cover(
         monkeypatch, sport_id, league, reason):
-    """Real verifier and feed: nothing to verify against must never block."""
+    """Real verifier and feed: lack of confirmation blocks entry."""
     from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier
 
     feed = BetfairOddsFeed(api_key="offline-test", ws_url="wss://unused.invalid")
@@ -182,10 +184,95 @@ async def test_enforce_trades_sports_and_leagues_betfair_odds_does_not_cover(
         market_metadata={"event_ticker": "EVT"}, calculation={}, odds_data=pinnacle,
         team_code="H", outcome_count=2,
     )
-    bot.executor.execute_trade.assert_awaited_once()
-    context = bot.executor.execute_trade.await_args.kwargs["execution_context"]
-    assert context["betfair_odds_verification"]["reason"] == reason
+    bot.executor.execute_trade.assert_not_awaited()
 
     queued = _queued(bot)
     bot.pinnodds_feed.get_latest_pipeline_event = Mock(return_value=pinnacle)
-    assert await bot._validate_queued_entry(queued) is None
+    assert await bot._validate_queued_entry(queued) == reason
+
+
+@pytest.mark.asyncio
+async def test_enforce_blocks_missing_verifier_at_decision_and_submission(monkeypatch):
+    bot = _bot_with_verifier(VERIFIED, "enforce", monkeypatch)
+    bot.betfair_odds_verifier = None
+    await _evaluate(bot, monkeypatch)
+    bot.executor.execute_trade.assert_not_awaited()
+    assert await bot._validate_queued_entry(_queued(bot)) == "betfair_odds_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", NO_DATA, ids=lambda result: result.reason)
+async def test_observe_still_allows_unverified_data(monkeypatch, result):
+    bot = _bot_with_verifier(result, "observe", monkeypatch)
+    await _evaluate(bot, monkeypatch)
+    bot.executor.execute_trade.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_incident_confirmation_submits_without_opportunity_ranking(monkeypatch):
+    result = VerificationResult(True, "verified_suspension", verification_kind="incident")
+    bot = _bot_with_verifier(result, "enforce", monkeypatch)
+    bot.opportunity_scorer = Mock()
+    await _evaluate(bot, monkeypatch)
+    bot.executor.execute_trade.assert_awaited_once()
+    bot.opportunity_scorer.score_opportunity.assert_not_called()
+    context = bot.executor.execute_trade.await_args.kwargs["execution_context"]
+    assert context["betfair_odds_verification"]["verification_kind"] == "incident"
+    assert await bot._validate_queued_entry(_queued(bot)) is None
+    bot.betfair_odds_verifier.verify.return_value = VerificationResult(False, "suspension_expired")
+    assert await bot._validate_queued_entry(_queued(bot)) == "suspension_expired"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejection", ["stale_quote", "betfair_odds_disagrees", "thin_book"])
+async def test_second_feed_arrival_retries_only_a_pending_matching_drop(monkeypatch, rejection):
+    bot = _bot_with_verifier(VerificationResult(False, rejection), "enforce", monkeypatch)
+    drop = {**PINNACLE, "pinnodds_drop": {"outcome": "Home"}}
+    await bot._betfair_odds_check(drop, ticker="HOME", fair_prob=.7, ask=45, stage="decision")
+    assert bot._pending_betfair_alerts == {"event": True}
+    bot.betfair_odds_verifier.match_event = Mock(return_value=(("live", "BF", True), "matched"))
+    bot.betfair_odds_verifier._comparable_market = Mock(return_value=("WIN", []))
+    bot.betfair_odds_feed.events = Mock(return_value={"BF": {}})
+    bot.pinnodds_feed.get_latest_pipeline_event = Mock(return_value=drop)
+    bot.handle_odds_update = AsyncMock()
+    await bot._on_betfair_suspension("live", "BF", "TOTAL")
+    bot.handle_odds_update.assert_not_awaited()
+    await bot._on_betfair_suspension("live", "BF", "WIN")
+    bot.handle_odds_update.assert_awaited_once_with(drop)
+    assert bot._pending_betfair_alerts == {}
+    await bot._on_betfair_suspension("live", "BF", "WIN")
+    bot.handle_odds_update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_opposite_outcome_cannot_queue_retry_for_already_confirmed_drop(monkeypatch):
+    bot = _bot_with_verifier(VerificationResult(False, "suspension_unpaired"), "enforce", monkeypatch)
+    await bot._betfair_odds_check({**PINNACLE, "pinnodds_drop": {"outcome": "Away"}},
+        ticker="HOME", fair_prob=.7, ask=45, stage="decision")
+    assert not bot._pending_betfair_alerts
+
+
+@pytest.mark.asyncio
+async def test_betfair_key_prevents_pinnodds_refresh_at_submission(monkeypatch):
+    bot = _bot_with_verifier(VERIFIED, "enforce", monkeypatch)
+    queued = _queued(bot)
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", "offline-betfair")
+    bot.pinnodds_feed.get_latest_pipeline_event.return_value = None
+    assert await bot._validate_queued_entry(queued) == "stale_pinnacle_signal"
+    bot.pinnodds_feed.get_fresh_pipeline_event.assert_not_awaited()
+    bot.betfair_odds_verifier.verify.assert_not_called()
+
+
+def test_streamed_betfair_market_structure_requires_unique_ready_match(monkeypatch):
+    bot = _bot_with_verifier(VERIFIED, "enforce", monkeypatch)
+    bot.betfair_odds_verifier.match_event = Mock(return_value=(("live", "BF", True), "matched"))
+    bot.betfair_odds_feed.events = Mock(return_value={"BF": {}})
+    bot.betfair_odds_feed.feed_age_seconds = Mock(return_value=0)
+    bot.betfair_odds_feed.is_stale = Mock(return_value=False)
+    bot.betfair_odds_verifier._comparable_market = Mock(side_effect=lambda event, count: ("WIN", []) if count == 2 else None)
+    assert bot._betfair_outcome_count(PINNACLE) == 2
+    bot.betfair_odds_feed.feed_age_seconds.return_value = None
+    assert bot._betfair_outcome_count(PINNACLE) is None
+    bot.betfair_odds_feed.feed_age_seconds.return_value = 0
+    bot.betfair_odds_verifier._comparable_market.side_effect = lambda *_: ("WIN", [])
+    assert bot._betfair_outcome_count(PINNACLE) is None

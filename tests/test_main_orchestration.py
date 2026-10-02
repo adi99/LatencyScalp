@@ -12,6 +12,12 @@ from src.matching.market_index import StaleCloseTimeError
 from src.utils.circuit_breaker import CircuitBreakerOpenError
 
 
+@pytest.fixture(autouse=True)
+def independent_of_saved_betfair_mode(monkeypatch):
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "off")
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", None)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [None, "missing", "stale", "mapping", "book", "edge", "changed"])
 async def test_queued_entry_revalidates_current_signal_and_original_limit(failure):
@@ -164,6 +170,11 @@ def _bot():
         snapshot=Mock(return_value={"state": "TRADING"}),
     )
     bot.ledger = SimpleNamespace(initialize=AsyncMock(), close=AsyncMock())
+    bot.pinnodds_feed.verify_rest_event = AsyncMock(side_effect=lambda event, **_: {
+        **event, "source_updated_at": None, "observation_received_at": main.time.time(),
+        "observation_monotonic": main.time.monotonic(), "board_age_seconds": 0,
+        "request_duration_seconds": .01,
+    })
     return bot
 
 
@@ -171,7 +182,7 @@ def _bot():
 @pytest.mark.parametrize("refresh_result", [None, {"id": "event"}])
 async def test_prebuy_verifies_refreshed_signal_before_accepting_entry(refresh_result):
     bot = _bot()
-    bot.pinnodds_feed.get_latest_pipeline_event.side_effect = [None, refresh_result]
+    bot.pinnodds_feed.get_latest_pipeline_event.side_effect = [None, refresh_result, refresh_result]
     bot.pinnodds_feed.get_fresh_pipeline_event.return_value = refresh_result
     bot._validate_entry_orderbook = Mock(return_value=True)
     bot.orderbook_manager.get_best_bid = Mock(return_value=40)

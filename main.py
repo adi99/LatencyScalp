@@ -16,7 +16,7 @@ from config import Config
 from src.kalshi.async_client import KalshiAsyncClient
 from src.kalshi.websocket import KalshiOrderbookManager
 from src.pinnacle.sse import PinnoddsSSEClient
-from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier
+from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier, VerificationResult
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
 from src.matching.market_index import StaleCloseTimeError
 from src.strategy.position_manager import PositionManager
@@ -131,6 +131,8 @@ class LatencyBot:
             source_max_age_seconds=Config.PINNODDS_STALENESS_SECONDS,
             snapshot_min_interval_seconds=Config.PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS,
             snapshot_retry_delay_seconds=Config.PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS,
+            rest_snapshots_enabled=not bool(Config.BETFAIR_ODDS_API_KEY),
+            outcome_count_provider=self._betfair_outcome_count,
         )
         
         # betfair-odds (Betfair exchange) prices cross-check Pinnacle before entries.
@@ -140,6 +142,7 @@ class LatencyBot:
             self.betfair_odds_feed = BetfairOddsFeed(
                 api_key=Config.BETFAIR_ODDS_API_KEY, ws_url=Config.BETFAIR_ODDS_WS_URL,
                 mode=Config.BETFAIR_ODDS_WS_MODE,
+                max_message_bytes=Config.BETFAIR_ODDS_MAX_MESSAGE_BYTES,
             )
             self.betfair_odds_verifier = BetfairOddsVerifier(
                 self.betfair_odds_feed, min_edge=Config.BETFAIR_ODDS_MIN_EDGE,
@@ -147,7 +150,12 @@ class LatencyBot:
                 max_spread=Config.BETFAIR_ODDS_MAX_SPREAD,
                 start_tolerance_minutes=Config.BETFAIR_ODDS_START_TOLERANCE_MINUTES,
                 max_age_seconds=Config.BETFAIR_ODDS_MAX_AGE_SECONDS,
+                max_quote_age_seconds=Config.BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS,
+                commission_rate=Config.BETFAIR_ODDS_COMMISSION_RATE,
+                suspension_confirmation=Config.BETFAIR_ODDS_SUSPENSION_CONFIRMATION,
+                suspension_window_seconds=Config.BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS,
             )
+            self.betfair_odds_feed.on_suspension(self._on_betfair_suspension)
             logger.info("Odds sources: Pinnodds + betfair-odds (%s)", Config.BETFAIR_ODDS_VERIFICATION_MODE)
         else:
             logger.info("Odds sources: Pinnodds only (betfair-odds verification off)")
@@ -634,7 +642,7 @@ class LatencyBot:
 
             logger.info(
                 f"✅ Matched: {home_team} vs {away_team} → "
-                f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
+                f"{home_ticker} ({home_fair_prob}) / {away_ticker} ({away_fair_prob})"
             )
             
             # Check for staleness before trading (check both home and away)
@@ -689,7 +697,7 @@ class LatencyBot:
             
             logger.debug(
                 f"Matched: {home_team} vs {away_team} → "
-                f"{home_ticker} ({home_fair_prob:.2%}) / {away_ticker} ({away_fair_prob:.2%})"
+                f"{home_ticker} ({home_fair_prob}) / {away_ticker} ({away_fair_prob})"
             )
             
             # Get current Kalshi orderbook from WebSocket (ULTRA-LOW LATENCY).
@@ -926,6 +934,8 @@ class LatencyBot:
             outcome_count: Number of outcomes in the event (2 or 3), used to
                 group YES contracts for portfolio-risk netting
         """
+        if fair_prob is None:
+            return  # A side-specific NVP alert does not price the other outcomes.
         # Get market metadata from index (already loaded at startup, zero latency)
         market_metadata = self.mapping_pipeline.market_index.get_market_metadata(ticker)
         if not market_metadata:
@@ -1180,12 +1190,12 @@ class LatencyBot:
             odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
         )
         betfair_odds = await self._betfair_odds_check(
-            odds_data, ticker=ticker, fair_prob=fair_prob, ask=ask, stage="decision",
+            odds_data, ticker=ticker, fair_prob=fair_prob, ask=ask, stage="decision", size=size,
         )
         if betfair_odds is not None:
             risk_context["betfair_odds_verification"] = betfair_odds.as_dict()
-            # Enforce blocks only an active contradiction, never missing data.
-            if betfair_odds.contradicts and Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce":
+            # Enforce requires affirmative verification, including fresh quotes.
+            if not betfair_odds.verified and Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce":
                 await self._capture_strategy_evaluation(
                     {**evaluated, "betfair_odds": betfair_odds.as_dict()},
                     "rejected", betfair_odds.reason,
@@ -1214,8 +1224,9 @@ class LatencyBot:
             except Exception:
                 logger.exception('Could not register latency signal')
 
-        if not self.opportunity_scorer:
-            # OpportunityScorer disabled - execute directly
+        if (not self.opportunity_scorer or
+                (betfair_odds is not None and betfair_odds.reason == "verified_suspension")):
+            # Incident-confirmed latency entries submit without ranking delay.
             await self.executor.execute_trade(
                 ticker=ticker,
                 side=side,
@@ -1442,6 +1453,8 @@ class LatencyBot:
             max_age_seconds=max_age_seconds,
         )
         if not pinnacle_event:
+            if Config.BETFAIR_ODDS_API_KEY:
+                return None
             pinnacle_event = await self.pinnodds_feed.get_fresh_pipeline_event(
                 str(event_id), max_age_seconds=max_age_seconds,
             )
@@ -1474,6 +1487,8 @@ class LatencyBot:
             str(event_id), max_age_seconds=min(Config.OPPORTUNITY_TTL_SECONDS, Config.PINNODDS_STALENESS_SECONDS),
         )
         if not event:
+            if Config.BETFAIR_ODDS_API_KEY:
+                return "stale_pinnacle_signal"
             event = await self.pinnodds_feed.get_fresh_pipeline_event(
                 str(event_id), max_age_seconds=min(Config.OPPORTUNITY_TTL_SECONDS, Config.PINNODDS_STALENESS_SECONDS),
             )
@@ -1488,8 +1503,30 @@ class LatencyBot:
         )
         if latest_event != event:
             return "pinnacle_signal_changed"
-        if side == "no":
-            fair_prob = 1.0 - fair_prob
+        if Config.PINNODDS_REST_VERIFICATION_ENABLED and Config.OPERATING_MODE != "replay":
+            snapshot = await self.pinnodds_feed.verify_rest_event(
+                event, timeout_seconds=Config.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS,
+            )
+            if snapshot is None:
+                return "pinnodds_rest_unavailable"
+            rest_fair = await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(snapshot, ticker)
+            if rest_fair is None:
+                return "rest_mapping_invalidated"
+            if time.monotonic() - snapshot["observation_monotonic"] > Config.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS:
+                return "pinnodds_rest_expired"
+            if self.pinnodds_feed.get_latest_pipeline_event(
+                str(event_id), max_age_seconds=min(Config.OPPORTUNITY_TTL_SECONDS, Config.PINNODDS_STALENESS_SECONDS),
+            ) != event:
+                return "pinnacle_signal_changed"
+            context["pinnodds_rest_verification"] = {
+                "source_updated_at": None,
+                "observation_received_at": snapshot["observation_received_at"],
+                "board_age_seconds": snapshot["board_age_seconds"],
+                "request_duration_seconds": snapshot["request_duration_seconds"],
+                "fair_probability": rest_fair,
+            }
+            fair_prob = min(fair_prob, rest_fair)
+        # Only YES entries reach here, so fair_prob is already the contract's.
         tracker = getattr(self, 'latency_tracker', None)
         if tracker:
             tracker.refresh(context.get('latency_signal'), event, fair_prob)
@@ -1510,15 +1547,50 @@ class LatencyBot:
             return "entry_edge_expired"
         if Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce":
             betfair_odds = await self._betfair_odds_check(
-                event, ticker=ticker, fair_prob=fair_prob, ask=price, stage="submission",
+                event, ticker=ticker, fair_prob=fair_prob, ask=price, stage="submission", size=size,
             )
-            if betfair_odds is not None and betfair_odds.contradicts:
-                return betfair_odds.reason
+            if betfair_odds is None or not betfair_odds.verified:
+                return betfair_odds.reason if betfair_odds is not None else "betfair_odds_unavailable"
         return None
+
+    def _betfair_outcome_count(self, pinnacle_event: Dict[str, Any]) -> Optional[int]:
+        """Read winner-market structure from the complete Betfair WS cache."""
+        verifier = getattr(self, "betfair_odds_verifier", None)
+        if verifier is None:
+            return None
+        match, _ = verifier.match_event(pinnacle_event)
+        if match is None:
+            return None
+        feed, event_id, _ = match
+        if self.betfair_odds_feed.feed_age_seconds(feed) is None or self.betfair_odds_feed.is_stale(feed):
+            return None
+        event = self.betfair_odds_feed.events(feed).get(event_id, {})
+        counts = [count for count in (2, 3) if verifier._comparable_market(event, count) is not None]
+        return counts[0] if len(counts) == 1 else None
+
+    async def _on_betfair_suspension(self, feed: str, event_id: str, market_id: str):
+        """Retry a blocked fresh drop when Betfair is the second feed to arrive."""
+        if not self.running or Config.BETFAIR_ODDS_VERIFICATION_MODE != "enforce":
+            return
+        pending = getattr(self, "_pending_betfair_alerts", {})
+        for pinnacle_id in list(pending):
+            event = self.pinnodds_feed.get_latest_pipeline_event(
+                pinnacle_id, max_age_seconds=Config.BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS)
+            if not event:
+                pending.pop(pinnacle_id, None)
+                continue
+            match, _ = self.betfair_odds_verifier.match_event(event)
+            comparable = self.betfair_odds_verifier._comparable_market(
+                self.betfair_odds_feed.events(feed).get(event_id, {}),
+                int(event.get("outcome_count") or 2))
+            if (match is not None and match[:2] == (feed, event_id)
+                    and comparable is not None and comparable[0] == market_id):
+                pending.pop(pinnacle_id, None)
+                await self.handle_odds_update(event)
 
     async def _betfair_odds_check(
         self, pinnacle_event: Dict[str, Any] | None, *, ticker: str,
-        fair_prob: float, ask: int, stage: str,
+        fair_prob: float, ask: int, stage: str, size: int | None = None,
     ):
         """Verify a YES entry against betfair-odds' price and record the result.
 
@@ -1527,12 +1599,29 @@ class LatencyBot:
         """
         verifier = getattr(self, "betfair_odds_verifier", None)
         if verifier is None or not pinnacle_event:
+            if Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce":
+                return VerificationResult(False, "betfair_odds_unavailable")
             return None
         result = verifier.verify(
             pinnacle_event, role=self._ticker_pinnacle_role.get(ticker),
             pinnacle_prob=fair_prob, ask_cents=ask,
             bid_cents=self.orderbook_manager.get_best_bid(ticker, "yes"),
+            size=size, ticker=ticker, fee_calculator=self.fee_calculator,
         )
+        if stage == "decision" and Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce":
+            pending = getattr(self, "_pending_betfair_alerts", None)
+            if pending is None:
+                pending = self._pending_betfair_alerts = {}
+            event_id = str(pinnacle_event.get("id") or pinnacle_event.get("event_id"))
+            if result.verified:
+                pending.pop(event_id, None)
+            elif (result.reason in {"stale_quote", "suspended", "suspension_unpaired",
+                                     "betfair_odds_disagrees", "thin_book", "wide_book", "incomplete_book"}
+                  and str((pinnacle_event.get("pinnodds_drop") or {}).get("outcome", "")).lower()
+                  == self._ticker_pinnacle_role.get(ticker)):
+                pending[event_id] = True
+                if len(pending) > 1024:
+                    pending.pop(next(iter(pending)))
         recorder = getattr(self, "event_recorder", None)
         if recorder is not None:
             payload = {"stage": stage, "ticker": ticker,

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -11,14 +12,14 @@ from src.pinnacle.sse import PinnoddsSSEClient
 
 
 def drop(**overrides):
-    return {"id": 123, "sport_id": 7, "home": "A", "away": "B",
+    return {"alerted": time.time(), "id": 123, "sport_id": 7, "home": "A", "away": "B",
             "starts": "2026-10-02T12:00:00Z", "period": 0,
             "sect": "Moneyline", "outcome": "home", "to_price": 2.0,
             "nvp": 2.0, **overrides}
 
 
 def event(**overrides):
-    return {"event_id": 123, "sport_id": 7, "home": "A", "away": "B",
+    return {"source_updated_at": time.time(), "event_id": 123, "sport_id": 7, "home": "A", "away": "B",
             "starts": "2026-10-02T12:00:00Z", "event_type": "live",
             "periods": {"num_0": {"money_line": {"home": 2, "away": 4, "draw": 4}}},
             **overrides}
@@ -52,29 +53,28 @@ async def test_first_alert_fetches_three_way_snapshot_without_outcome_count(clie
     await client._process_sse_data(json.dumps(drop()))
     assert not calls
     await drain(client)
-    assert calls[0]["moneyline"] == {"home": 100, "away": 300, "draw": 300}
-    assert calls[0]["outcome_count"] == 3
+    assert calls == []
+    assert client._event_books["123"]["outcome_count"] == 3
     await client._process_sse_data(json.dumps(drop(to_price=2.2, nvp=2.2)))
     await drain(client)
-    assert client.session.get.await_count == 1
-    assert calls[-1]["moneyline"] == {"home": 120, "away": 300, "draw": 300}
+    assert calls == []  # Opponent/draw publication times remain unknown.
     url, = client.session.get.call_args.args
     assert url.endswith("/kit/v1/details")
     assert client.session.get.call_args.kwargs["params"] == {"event_id": "123"}
 
 
 @pytest.mark.asyncio
-async def test_snapshot_bootstrap_preserves_original_sse_receipt_identity(client):
+async def test_snapshot_bootstrap_keeps_observation_separate_from_source(client):
     calls = []
     client.on_odds_update(calls.append)
     await client._process_sse_data(json.dumps(drop()))
-    trigger = dict(client._snapshot_drops['123'])
     await drain(client)
-    cached = client.get_latest_pipeline_event('123', max_age_seconds=5)
-    for field in ('alert_id', 'received_at', 'alert_received_monotonic_ns'):
-        assert calls[0][field] == trigger[field]
-        assert cached[field] == trigger[field]
-    assert 'verification_received_at' in calls[0]
+    assert calls == []
+    book = client._event_books['123']
+    assert book['observation_received_at'] == 1000
+    assert book['source_updated_at'] is None
+    assert book['outcome_updated_at'] == {}
+    assert client.get_latest_pipeline_event('123', max_age_seconds=5) is None
 
 
 @pytest.mark.asyncio
@@ -153,14 +153,15 @@ async def test_429_honors_retry_after_globally(client):
 
 
 @pytest.mark.asyncio
-async def test_live_endpoint_and_headers_preserve_source_age(client):
+async def test_live_endpoint_and_headers_preserve_only_board_age(client):
     client.sse_url = "https://pinnodds.com/odds-drop"
     client.session.get.return_value = response(**{"X-Data-Board": "live", "X-Data-Age-Ms": "2000"})
     await client._process_sse_data(json.dumps(drop()))
     await drain(client)
     assert client.session.get.call_args.args[0].endswith("/kit/v1/details")
     assert client.get_latest_pipeline_event("123", max_age_seconds=1) is None
-    assert client.get_latest_pipeline_event("123", max_age_seconds=3)["source_updated_at"] == 998
+    assert client.get_latest_pipeline_event("123", max_age_seconds=3) is None
+    assert client._event_books["123"]["board_age_seconds"] == 2
 
 
 @pytest.mark.asyncio
@@ -208,8 +209,9 @@ async def test_transient_failure_retries_without_waiting_for_another_alert(clien
     await drain(client)
     assert len(timestamps) == 2
     assert .045 <= timestamps[1] - timestamps[0] < 1.5
-    assert client.callbacks[0].called
-    assert client.get_latest_pipeline_event("123", max_age_seconds=5) is not None
+    assert not client.callbacks[0].called
+    assert client._event_books["123"]["outcome_count"] == 3
+    assert client.get_latest_pipeline_event("123", max_age_seconds=5) is None
 
 
 @pytest.mark.asyncio
@@ -221,7 +223,7 @@ async def test_prebuy_refresh_waits_for_verification_and_never_replays_callbacks
     callback = Mock()
     client.on_odds_update(callback)
     fresh = await client.get_fresh_pipeline_event("123", max_age_seconds=5)
-    assert (fresh is not None) == recovers
+    assert fresh is None  # Even a successful REST retry has no event source time.
     assert client.session.get.await_count == 2
     callback.assert_not_called()  # Preflight returns to the original buy, without enqueueing a duplicate.
 
@@ -249,7 +251,8 @@ async def test_live_stream_is_the_default_and_alerts_are_in_play(client):
     assert client._build_sse_url().startswith("https://pinnodds.com/odds-drop?")
     await client._process_sse_data(json.dumps(drop()))
     await drain(client)
-    assert calls[0]["liveStatus"] == 1
+    assert calls == []
+    assert client._event_books["123"]["liveStatus"] == 1
 
 
 @pytest.mark.asyncio
@@ -281,3 +284,37 @@ def test_replayed_prematch_events_are_rejected_too(client):
                                                "received_at": 1000.0,
                                                "source_updated_at": 1000.0}) == []
     assert client.get_stats()["prematch_rejected"] == 1
+
+
+@pytest.mark.asyncio
+async def test_betfair_path_never_calls_rest_for_bootstrap_refresh_or_direct_fetch(client):
+    client.rest_snapshots_enabled = False
+    client._outcome_count_provider = lambda _: 2
+    calls = []
+    client.on_odds_update(calls.append)
+    await client._process_sse_data(json.dumps(drop(sport_id=3, nvp=2.5)))
+    await drain(client)
+    assert len(calls) == 1
+    assert calls[0]["moneyline"] == {"home": 150, "away": -150}
+    assert not client._bootstrap_snapshot(drop(), refresh=True)
+    assert await client._fetch_moneyline_snapshot("123") is None
+    assert await client._load_snapshot_attempt("123") is False
+    assert await client.get_fresh_pipeline_event("123", max_age_seconds=5) is not None
+    for side in client._event_books["123"]["outcome_updated_at"]:
+        client._event_books["123"]["outcome_updated_at"][side] = 990
+    assert await client.get_fresh_pipeline_event("123", max_age_seconds=5) is None
+    client.session.get.assert_not_awaited()
+    assert client.snapshot_requests == 0 and not client._snapshot_tasks
+
+
+@pytest.mark.asyncio
+async def test_betfair_path_with_missing_structure_stays_off_rest(client):
+    client.rest_snapshots_enabled = False
+    client._outcome_count_provider = lambda _: None
+    calls = []
+    client.on_odds_update(calls.append)
+    await client._process_sse_data(json.dumps(drop(sport_id=3)))
+    await drain(client)
+    assert calls == []
+    assert await client.get_fresh_pipeline_event("123", max_age_seconds=5) is None
+    client.session.get.assert_not_awaited()

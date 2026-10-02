@@ -20,6 +20,12 @@ class _Feed:
     def feed_age_seconds(self, feed):
         return self.age
 
+    def observation_age_seconds(self, feed, event_id, rows):
+        return self.age
+
+    def quote_age_seconds(self, feed, event_id, rows):
+        return self.age
+
     def is_stale(self, feed):
         return self.stale
 
@@ -81,7 +87,7 @@ def test_betfair_odds_confirming_the_edge_verifies():
     # No-vig mid: 0.6203 / (0.6203 + 0.3788) = 0.6209; minus ask 55 and spread 1.
     assert result.verified and result.reason == "verified"
     assert result.betfair_odds_prob == pytest.approx(0.6209, abs=1e-3)
-    assert result.betfair_odds_edge == pytest.approx(0.6209 - 0.56, abs=1e-3)
+    assert result.betfair_odds_edge == pytest.approx(0.6209 - 0.56 - 0.033978, abs=1e-3)
     assert result.divergence == pytest.approx(0.6209 - 0.62, abs=1e-3)
     assert result.as_dict()["betfair_odds_event_id"] == "E1"
     assert verifier.get_stats() == {"matched_events": 1, "outcomes": {"verified": 1}}
@@ -174,7 +180,7 @@ def test_ambiguous_events_and_runners_are_rejected():
     assert _verify(verifier, role="mystery").reason == "unknown_outcome"
 
 
-def test_only_the_live_feed_is_searched_and_matches_are_cached():
+def test_only_the_live_feed_is_searched_and_matches_are_revalidated():
     board = {"L": _event("New York Yankees", "Boston Red Sox", _two_way())}
     feed = _Feed({"live": board, "prematch": {"P": dict(board["L"])}})
     verifier = BetfairOddsVerifier(feed)
@@ -182,8 +188,9 @@ def test_only_the_live_feed_is_searched_and_matches_are_cached():
     assert _verify(verifier, live).feed == "live"
     assert _verify(BetfairOddsVerifier(_Feed({"prematch": {"P": dict(board["L"])}})),
                    live).reason == "no_betfair_odds_event"
-    board["L"]["team1"] = "renamed"  # cached match is reused while the event exists
-    assert _verify(verifier, live).verified
+    board["L"]["team1"] = "renamed"
+    assert _verify(verifier, live).reason == "no_betfair_odds_event"
+    assert verifier.get_stats()["matched_events"] == 0
     del board["L"]
     assert _verify(verifier, live).reason == "no_betfair_odds_event"
 
@@ -200,10 +207,10 @@ def test_stale_feeds_are_unverified(kwargs, reason):
 
 
 def test_suspended_event_missing_event_and_bad_kalshi_quote():
-    event = _event("New York Yankees", "Boston Red Sox", _two_way(), status="SUSPENDED")
+    event = _event("New York Yankees", "Boston Red Sox", _two_way(), _market_status={"1.1": "SUSPENDED"})
     verifier = _verifier({"live": {"E": event}})
     assert _verify(verifier).reason == "suspended"
-    event["status"] = "OPEN"
+    event["_market_status"]["1.1"] = "OPEN"
     assert _verify(verifier, bid=None).reason == "no_kalshi_quote"
     assert _verify(verifier, bid=56).reason == "no_kalshi_quote"
 
@@ -242,7 +249,388 @@ def test_negative_min_edge_tolerates_a_book_still_catching_up():
     board = {"live": {"E": _event("New York Yankees", "Boston Red Sox", _two_way())}}
     # betfair-odds 0.6209 vs ask 62 + 1c spread: edge -0.0091, slightly behind Kalshi.
     assert _verify(_verifier(board, min_edge=0.0), ask=62, bid=61).contradicts
-    lenient = _verify(_verifier(board, min_edge=-0.02), ask=62, bid=61)
-    assert lenient.verified and lenient.betfair_odds_edge == pytest.approx(-0.0091, abs=1e-3)
-    # A clear disagreement (edge about -0.05) still blocks.
+    lenient = _verify(_verifier(board, min_edge=-0.02), ask=59, bid=58)
+    assert lenient.verified and lenient.betfair_odds_edge == pytest.approx(-0.0127, abs=1e-3)
+    # A clear disagreement remains blocked after fees.
     assert _verify(_verifier(board, min_edge=-0.02), ask=65, bid=63).contradicts
+
+
+@pytest.mark.parametrize("rate", [0, .02, .05])
+@pytest.mark.parametrize("three_way", [False, True])
+def test_commission_adjusts_both_sides_and_normalizes(rate, three_way):
+    rows = _two_way()
+    if three_way:
+        rows.append(_row("1.1", "Draw", 3, 4.0, 4.1))
+    verifier = BetfairOddsVerifier(_Feed(), commission_rate=rate)
+    probabilities = [verifier._no_vig_probability(rows, row)[0] for row in rows]
+    mids = [(1 / (1 + (r["backOdds"] - 1) * (1 - rate))
+             + (1 - rate) / (r["layOdds"] - rate)) / 2 for r in rows]
+    assert probabilities == pytest.approx([p / sum(mids) for p in mids])
+    assert sum(probabilities) == pytest.approx(1)
+
+
+@pytest.mark.parametrize("rate", [-.01, 1, float("nan"), float("inf")])
+def test_invalid_commission_rejected(rate):
+    with pytest.raises(ValueError, match="commission_rate"):
+        BetfairOddsVerifier(_Feed(), commission_rate=rate)
+
+
+def test_positive_gross_edge_can_fail_after_fees_and_rounding():
+    verifier = _verifier({"live": {"E": _event("New York Yankees", "Boston Red Sox", _two_way())}})
+    result = verifier.verify(_pinnacle(), role="home", pinnacle_prob=.62,
+                             ask_cents=58, bid_cents=57, size=1)
+    assert result.betfair_odds_gross_edge > 0
+    assert result.kalshi_round_trip_fee_per_contract == pytest.approx(.04)
+    assert result.betfair_odds_edge < 0
+    assert result.contradicts
+
+
+@pytest.mark.parametrize("size", [1, 100])
+def test_market_fee_calculator_matches_pinnacle_entry_math(size):
+    from main import LatencyBot
+    from src.utils.liquidity_filter import FeeCalculator
+    verifier = _verifier({"live": {"E": _event("New York Yankees", "Boston Red Sox", _two_way())}})
+    from src.utils.fee_schedule import MarketFee
+    calculator = FeeCalculator(fee_precision=.0001,
+                               fee_lookup=lambda ticker: MarketFee("quadratic", 2) if ticker == "TEST" else None)
+    bot = LatencyBot.__new__(LatencyBot)
+    bot.fee_calculator = calculator
+    result = verifier.verify(_pinnacle(), role="home", pinnacle_prob=.62,
+                             ask_cents=55, bid_cents=54, size=size, ticker="TEST",
+                             fee_calculator=calculator)
+    gross, _, net = bot._fee_adjusted_exit_edge(
+        result.betfair_odds_prob, 55, 54, "yes", size=size, ticker="TEST")
+    assert result.betfair_odds_gross_edge == pytest.approx(gross)
+    assert result.betfair_odds_edge == pytest.approx(net)
+
+
+@pytest.mark.parametrize("left,right", [
+    ("Arsenal", "Arsenal Women"),
+    ("Arsenal", "Arsenal (W)"),
+    ("Arsenal", "Arsenal U21"),
+    ("Arsenal U19", "Arsenal U21"),
+    ("Arsenal", "Arsenal Youth"),
+    ("Arsenal", "Arsenal Reserves"),
+    ("Arsenal", "Arsenal II"),
+    ("Arsenal II", "Arsenal III"),
+    ("Arsenal", "Arsenal Academy"),
+    ("Arsenal Men", "Arsenal Women"),
+    ("Arsenal Women U21", "Arsenal Women U19"),
+    ("Arsenal Women U21", "Arsenal U21"),
+])
+def test_distinct_squad_qualifiers_never_match(left, right):
+    assert name_similarity(left, right) == 0
+    assert name_similarity(right, left) == 0
+
+
+@pytest.mark.parametrize("left,right", [
+    ("Arsenal Women's FC", "Arsenal Women"),
+    ("Arsenal Ladies", "Arsenal (W)"),
+    ("Arsenal WFC", "Arsenal Womens"),
+    ("Arsenal U-21", "Arsenal Under 21"),
+    ("Arsenal U 21", "Arsenal Under-21"),
+    ("Arsenal Reserve", "Arsenal Reserves"),
+    ("Arsenal Junior", "Arsenal Youth"),
+    ("NY Yankees U21", "New York Yankees Under 21"),
+    ("Williams W.", "Williams W"),
+])
+def test_equivalent_squad_spellings_and_initials_match(left, right):
+    assert name_similarity(left, right) >= .75
+    assert name_similarity(right, left) >= .75
+
+
+@pytest.mark.parametrize("suffix", [" Women", " U21", " Reserves"])
+@pytest.mark.parametrize("qualified_event", [True, False])
+def test_wrong_squad_cannot_supply_verification(suffix, qualified_event):
+    rows = _two_way()
+    for row in rows:
+        row["runner"] += suffix
+    event = _event("New York Yankees" + (suffix if qualified_event else ""),
+                   "Boston Red Sox" + (suffix if qualified_event else ""), rows)
+    verifier = _verifier({"live": {"WRONG_SQUAD": event}})
+    result = _verify(verifier)
+    assert not result.verified
+    assert result.betfair_odds_prob is None
+    assert result.reason == ("no_betfair_odds_event" if qualified_event else "runner_not_found")
+
+
+def test_matching_qualified_fixture_still_verifies():
+    rows = _two_way()
+    for row in rows:
+        row["runner"] += " Under-21"
+    event = _event("New York Yankees Under 21", "Boston Red Sox Under 21", rows)
+    verifier = _verifier({"live": {"YOUTH": event}})
+    result = _verify(verifier, _pinnacle(home="New York Yankees U21", away="Boston Red Sox U21"))
+    assert result.verified
+
+
+@pytest.mark.parametrize("field,value", [
+    ("team1", "Chicago Cubs"), ("team2", "Detroit Tigers"),
+    ("sport", "tennis"), ("openTimestamp", "2026-10-04T23:05:00Z"),
+])
+def test_previously_matched_event_identity_changes_are_rejected(field, value):
+    event = _event("New York Yankees", "Boston Red Sox", _two_way())
+    verifier = _verifier({"live": {"E": event}})
+    assert _verify(verifier).verified
+    event[field] = value
+    assert _verify(verifier).reason == "no_betfair_odds_event"
+    assert verifier.get_stats()["matched_events"] == 0
+
+
+@pytest.mark.parametrize("field,value", [
+    ("home", "Chicago Cubs"), ("away", "Detroit Tigers"),
+    ("sport_id", 2), ("starts", "2026-10-04T23:05:00Z"),
+])
+def test_same_pinnacle_id_with_changed_identity_is_revalidated(field, value):
+    verifier = _verifier({"live": {"E": _event("New York Yankees", "Boston Red Sox", _two_way())}})
+    assert _verify(verifier).verified
+    assert _verify(verifier, _pinnacle(**{field: value})).reason == "no_betfair_odds_event"
+
+
+def test_new_competing_candidate_invalidates_match_and_removal_recovers():
+    event = _event("New York Yankees", "Boston Red Sox", _two_way())
+    board = {"E": event}
+    verifier = _verifier({"live": board})
+    assert _verify(verifier).verified
+    board["COMPETITOR"] = dict(event)
+    assert _verify(verifier).reason == "ambiguous_event"
+    assert verifier.get_stats()["matched_events"] == 0
+    del board["E"]
+    result = _verify(verifier)
+    assert result.verified and result.betfair_odds_event_id == "COMPETITOR"
+
+
+@pytest.mark.parametrize("field", ["backSize", "laySize"])
+@pytest.mark.parametrize("value", [float("nan"), "NaN", float("inf"), "-Infinity",
+                                    -1, None, "", "invalid", True, [], {}])
+@pytest.mark.parametrize("runner_index", [0, 1])
+def test_invalid_liquidity_on_any_runner_is_unverified(field, value, runner_index):
+    rows = _two_way()
+    rows[runner_index][field] = value
+    verifier = _verifier({"live": {"E": _event("New York Yankees", "Boston Red Sox", rows)}})
+    result = _verify(verifier)
+    assert not result.verified and result.reason == "invalid_liquidity"
+    assert result.betfair_odds_prob is None
+
+
+@pytest.mark.parametrize("size,reason", [(0, "thin_book"), (19.99, "thin_book"),
+                                        (20, "verified"), ("20", "verified")])
+def test_valid_liquidity_still_respects_minimum(size, reason):
+    verifier = _verifier({"live": {"E": _event("New York Yankees", "Boston Red Sox", _two_way(size=size))}})
+    assert _verify(verifier).reason == reason
+
+
+@pytest.mark.asyncio
+async def test_reconnect_snapshot_with_reused_event_id_revalidates_match():
+    from tests.test_betfair_odds_feed import _feed, _Socket
+    import asyncio
+    def snapshot(changes):
+        event = _event("New York Yankees", "Boston Red Sox", _two_way())
+        event["markets"] = list(event.pop("rows").values())
+        event.update(changes)
+        return {"type": "snapshot", "liveMap": {"E": event}}
+    first_release, second_release = asyncio.Event(), asyncio.Event()
+    feed = _feed([_Socket([snapshot({})], first_release),
+                  _Socket([snapshot({"openTimestamp": "2026-10-04T23:05:00Z"})], second_release)])
+    verifier = BetfairOddsVerifier(feed)
+    for release, expected in [(first_release, "stale_quote"), (second_release, "no_betfair_odds_event")]:
+        task = asyncio.create_task(feed.stream_once())
+        try:
+            await asyncio.sleep(0)
+            assert _verify(verifier).reason == expected
+        finally:
+            release.set()
+            await task
+
+
+@pytest.mark.parametrize("quote_age", [None, 5.001, 600, float("nan"), float("inf"), -1])
+def test_unusable_quote_age_cannot_verify_even_with_live_socket(quote_age):
+    feed = _Feed({"live": {"E": _event("New York Yankees", "Boston Red Sox", _two_way())}})
+    feed.quote_age_seconds = lambda *_: quote_age
+    result = _verify(BetfairOddsVerifier(feed, max_quote_age_seconds=5))
+    assert result.reason == "stale_quote" and not result.verified
+
+
+def test_real_feed_verification_expires_and_recovers_after_all_runner_updates():
+    from src.betfair_odds.feed import BetfairOddsFeed
+    now = [100.0]
+    feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid", clock=lambda: now[0], wall_clock=lambda: now[0])
+    feed._connected = True
+    event = _event("New York Yankees", "Boston Red Sox", _two_way())
+    event["markets"] = list(event.pop("rows").values())
+    feed.apply_frame({"type": "snapshot", "liveMap": {"E": event}})
+    # A snapshot is only an observation. A timestamped price change is evidence.
+    for row in event["markets"]:
+        row["backOdds"] += .001
+    feed.apply_frame({"type": "delta", "events": {"E": {"rows": event["markets"], "ts": now[0] * 1000}}})
+    verifier = BetfairOddsVerifier(feed, max_quote_age_seconds=5)
+    now[0] += 5
+    assert _verify(verifier).verified
+    now[0] += .001
+    feed.apply_frame({"type": "update", "changed": {}})
+    expired = _verify(verifier)
+    assert expired.reason == "stale_quote"
+    assert expired.quote_age_seconds == pytest.approx(5.001)
+    event["markets"][0]["backOdds"] += .001
+    feed.apply_frame({"type": "delta", "events": {"E": {"rows": event["markets"][:1], "ts": now[0] * 1000}}})
+    assert _verify(verifier).reason == "stale_quote"
+    event["markets"][1]["backOdds"] += .001
+    feed.apply_frame({"type": "delta", "events": {"E": {"rows": event["markets"][1:], "ts": now[0] * 1000}}})
+    result = _verify(verifier)
+    assert result.verified and result.quote_age_seconds == 0
+
+
+@pytest.mark.parametrize("ask,bid,verified", [(46, 45, False), (44, 43, True)])
+def test_default_threshold_rejects_fee_adjusted_losses(ask, bid, verified):
+    rows = _two_way(home_back=2, home_lay=2.02, away_back=2, away_lay=2.02)
+    verifier = _verifier({"live": {"E": _event("New York Yankees", "Boston Red Sox", rows)}})
+    result = verifier.verify(_pinnacle(), role="home", pinnacle_prob=.6,
+                             ask_cents=ask, bid_cents=bid, size=1)
+    assert result.betfair_odds_gross_edge > 0
+    assert result.kalshi_round_trip_fee_per_contract == pytest.approx(.04)
+    assert result.verified is verified
+    assert (result.betfair_odds_edge >= 0) is verified
+
+
+
+def test_verifier_never_confirms_partial_snapshot_before_ambiguity_arrives():
+    from src.betfair_odds.feed import BetfairOddsFeed
+    feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid")
+    feed._connected = True
+    event = _event("New York Yankees", "Boston Red Sox", _two_way())
+    event["markets"] = list(event.pop("rows").values())
+    verifier = BetfairOddsVerifier(feed)
+    feed.apply_frame({"type": "snapshot", "seq": 0, "final": False, "liveMap": {"E1": event}})
+    assert not _verify(verifier).verified
+    feed.apply_frame({"type": "snapshot", "seq": 1, "final": True, "liveMap": {"E2": event}})
+    assert _verify(verifier).reason == "ambiguous_event"
+
+
+def test_new_delta_event_verifies_then_head_date_change_invalidates_match():
+    from src.betfair_odds.feed import BetfairOddsFeed
+    feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid")
+    feed._connected = True
+    feed.apply_frame({"type": "snapshot", "liveMap": {}})
+    head = _event("New York Yankees", "Boston Red Sox", _two_way())
+    rows = list(head.pop("rows").values())
+    feed.apply_frame({"type": "delta", "events": {"E": {"new": True, "head": head, "rows": rows, "ts": feed.wall_clock() * 1000}}})
+    verifier = BetfairOddsVerifier(feed)
+    assert _verify(verifier).verified
+    feed.apply_frame({"type": "delta", "events": {"E": {
+        "head": {**head, "openTimestamp": "2026-10-04T23:05:00Z"}, "rows": rows}}})
+    assert _verify(verifier).reason == "no_betfair_odds_event"
+
+
+@pytest.mark.parametrize("suffix", ["B", "C", "W", "M", "(B)", "(W)"])
+@pytest.mark.parametrize("context", [None, "team"])
+def test_short_team_suffixes_are_distinct(suffix, context):
+    assert name_similarity("Arsenal", "Arsenal " + suffix, entity_type=context) == 0
+    assert name_similarity("Arsenal " + suffix, "Arsenal", entity_type=context) == 0
+
+
+@pytest.mark.parametrize("left,right", [("Arsenal B", "Arsenal II"),
+    ("Arsenal W", "Arsenal Women"), ("Arsenal W U21", "Arsenal Women Under-21")])
+def test_short_and_long_team_qualifiers_agree(left, right):
+    assert name_similarity(left, right, entity_type="team") == 1
+
+
+@pytest.mark.parametrize("left,right", [("Ben Shelton", "Shelton B."),
+                                         ("Yibing Wu", "Wu Y.")])
+def test_tennis_initials_remain_valid(left, right):
+    assert name_similarity(left, right, entity_type="player") >= .75
+    assert name_similarity(right, left, entity_type="player") >= .75
+    assert name_similarity("Shelton", "Shelton B.", entity_type="player") == 0
+
+
+@pytest.mark.parametrize("suffix", [" B", " W"])
+@pytest.mark.parametrize("qualified_event", [True, False])
+def test_short_squad_suffix_cannot_verify_other_team(suffix, qualified_event):
+    rows = _two_way()
+    for row in rows:
+        row["runner"] += suffix
+    verifier = _verifier({"live": {"E": _event(
+        "New York Yankees" + (suffix if qualified_event else ""),
+        "Boston Red Sox" + (suffix if qualified_event else ""), rows)}})
+    result = _verify(verifier)
+    assert not result.verified
+    assert result.reason == ("no_betfair_odds_event" if qualified_event else "runner_not_found")
+
+
+def test_tennis_context_reaches_event_and_runner_matching():
+    rows = [_row("1.1", "Shelton B.", 1, 1.6, 1.62),
+            _row("1.1", "Paul T.", 2, 2.62, 2.66)]
+    event = _event("Shelton B.", "Paul T.", rows, sport="tennis")
+    verifier = _verifier({"live": {"E": event}})
+    assert _verify(verifier, _pinnacle(sport_id=2, home="Ben Shelton", away="Tommy Paul")).verified
+
+
+def test_exact_break_even_passes_with_real_rounded_fees():
+    rows = _two_way(home_back=2, home_lay=2.02, away_back=2, away_lay=2.02)
+    verifier = _verifier({"live": {"E": _event("New York Yankees", "Boston Red Sox", rows)}})
+    result = verifier.verify(_pinnacle(), role="home", pinnacle_prob=.6,
+                             ask_cents=45, bid_cents=44, size=1)
+    assert result.betfair_odds_prob == .5
+    assert result.kalshi_round_trip_fee_per_contract == .04
+    assert abs(result.betfair_odds_edge) < 1e-12
+    assert result.verified
+
+
+@pytest.mark.parametrize("threshold", [0, .05])
+@pytest.mark.parametrize("offset,allowed", [(-1e-14, True), (-1e-10, False), (-.0001, False), (0, True), (1e-10, True)])
+def test_threshold_tolerance_is_absolute_and_tightly_bounded(threshold, offset, allowed):
+    from types import SimpleNamespace
+    verifier = _verifier({"live": {"E": _event("New York Yankees", "Boston Red Sox", _two_way())}}, min_edge=threshold)
+    result = verifier.verify(_pinnacle(), role="home", pinnacle_prob=.62,
+        ask_cents=55, bid_cents=54, size=1,
+        fee_calculator=SimpleNamespace(adjust_edge_for_fees=lambda **_: threshold + offset))
+    assert result.verified is allowed
+
+
+@pytest.mark.parametrize("mode", ["delta", "full"])
+def test_market_status_isolated_and_preserved_through_other_updates(mode):
+    from src.betfair_odds.feed import BetfairOddsFeed
+    feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid")
+    feed._connected = True
+    rows = _two_way()
+    total = _row("TOTAL", "Over 8.5", 3, 2, 2.02, market_type="OVER_UNDER_85")
+    event = _event("New York Yankees", "Boston Red Sox", rows + [total])
+    event["markets"] = list(event.pop("rows").values())
+    feed.apply_frame({"type": "snapshot", "liveMap": {"E": event}})
+    for row in rows:
+        row["backOdds"] += .001
+    feed.apply_frame({"type": "delta", "events": {"E": {"rows": rows, "ts": feed.wall_clock() * 1000}}})
+    event["markets"] = rows + [total]
+    verifier = BetfairOddsVerifier(feed)
+    def update(changed, status):
+        if mode == "delta":
+            feed.apply_frame({"type": "delta", "events": {"E": {"rows": changed, "status": status}}})
+        else:
+            replacement = {_row_key(row): row for row in changed}
+            event["markets"] = [replacement.get(_row_key(row), row) for row in event["markets"]]
+            feed.apply_frame({"type": "update", "changed": {"E": {**event, "status": status}}})
+    # Status is scoped even when winner rows are still priced.
+    update([{**total, "backSize": 99}], "SUSPENDED")
+    assert _verify(verifier).verified
+    update([{**rows[0], "backSize": 98}], "SUSPENDED")
+    assert _verify(verifier).reason == "suspended"
+    update([{**total, "backSize": 97}], "OPEN")
+    assert _verify(verifier).reason == "suspended"
+    update([], None)  # resync must not clear the winner's suspension
+    assert _verify(verifier).reason == "suspended"
+    update([{**rows[0], "backSize": 96}], "OPEN")
+    assert _verify(verifier).verified
+    update([{**rows[0], "backSize": 95}], "CLOSED")
+    assert _verify(verifier).reason == "market_not_open"
+
+
+def test_unassignable_full_frame_status_does_not_guess_market():
+    from src.betfair_odds.feed import BetfairOddsFeed
+    feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid")
+    feed._connected = True
+    event = _event("New York Yankees", "Boston Red Sox", _two_way())
+    event["markets"] = list(event.pop("rows").values()) + [
+        _row("TOTAL", "Over", 3, 2, 2.02, market_type="OVER_UNDER_85")]
+    feed.apply_frame({"type": "snapshot", "liveMap": {"E": {**event, "status": "SUSPENDED"}}})
+    assert _verify(BetfairOddsVerifier(feed)).reason == "market_status_unknown"
+    feed.apply_frame({"type": "snapshot", "liveMap": {"E": event}})
+    assert _verify(BetfairOddsVerifier(feed)).reason == "stale_quote"

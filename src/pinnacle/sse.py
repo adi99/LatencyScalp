@@ -52,6 +52,8 @@ class PinnoddsSSEClient:
         source_max_age_seconds: float = 30.0,
         snapshot_min_interval_seconds: float = 0,
         snapshot_retry_delay_seconds: float = 0.05,
+        rest_snapshots_enabled: bool = True,
+        outcome_count_provider: Optional[Callable[[Dict[str, Any]], Optional[int]]] = None,
     ):
         """
         Initialize the Pinnodds streaming client.
@@ -73,6 +75,8 @@ class PinnoddsSSEClient:
         self.stale_source_count = 0
         self.prematch_rejected_count = 0
         self.disabled_reason: Optional[str] = None
+        self.rest_snapshots_enabled = rest_snapshots_enabled
+        self._outcome_count_provider = outcome_count_provider
         self._snapshot_min_interval_seconds = snapshot_min_interval_seconds
         if not math.isfinite(snapshot_min_interval_seconds) or snapshot_min_interval_seconds < 0:
             raise ValueError("snapshot_min_interval_seconds must be finite and nonnegative")
@@ -284,6 +288,16 @@ class PinnoddsSSEClient:
                     'received_at': received_at,
                     'alert_received_monotonic_ns': received_monotonic_ns}
 
+            # Soccer NVP describes this outcome directly; no opponent/draw
+            # reconstruction or REST wait is needed for the selected outcome.
+            if (canonical_sport_id(self._coerce_int(item.get("sport_id")), item) == self.SOCCER_SPORT_ID
+                    and self._coerce_decimal_odds(item.get("nvp")) is not None):
+                messages = self._adapt_to_pipeline_messages(item)
+                for message in messages:
+                    await self._dispatch_message(message)
+                if messages:
+                    continue
+
             # REST is available only on a connected feed, keeping replay offline.
             if self.session is not None and self.connected and self.running and "periods" not in item:
                 if self._bootstrap_snapshot(item):
@@ -305,7 +319,7 @@ class PinnoddsSSEClient:
 
     def _bootstrap_snapshot(self, drop: Dict[str, Any], *, refresh: bool = False) -> bool:
         """Schedule bounded, deduplicated REST work without blocking the stream."""
-        if "periods" in drop or not self._is_full_game_drop(drop):
+        if not self.rest_snapshots_enabled or "periods" in drop or not self._is_full_game_drop(drop):
             return False
         sport_id = canonical_sport_id(self._coerce_int(drop.get("sport_id")), drop)
         event_id = self._first_present(drop, "event_id", "id")
@@ -349,7 +363,7 @@ class PinnoddsSSEClient:
         fresh = self.get_latest_pipeline_event(key, max_age_seconds=max_age_seconds)
         if fresh is not None:
             return fresh
-        if self.session is None or not self.running or not self.connected:
+        if not self.rest_snapshots_enabled or self.session is None or not self.running or not self.connected:
             return None
         task = self._snapshot_tasks.get(key)
         if task is None:
@@ -386,6 +400,8 @@ class PinnoddsSSEClient:
             self._snapshot_drops.pop(key, None)
 
     async def _load_snapshot_attempt(self, key: str, *, dispatch: bool = True) -> bool:
+        if not self.rest_snapshots_enabled:
+            return False
         try:
             async with self._snapshot_lock:
                 await asyncio.sleep(max(0, self._snapshot_next_request_at - time.monotonic()))
@@ -414,24 +430,15 @@ class PinnoddsSSEClient:
             moneyline = period.get("money_line", period.get("moneyline", {}))
             if (adapted["outcome_count"] == 3 or "draw" in moneyline) and "draw" not in adapted["moneyline"]:
                 raise ValueError("Snapshot draw price is missing or invalid")
-            # Fetching observes the current complete book. Do not replay an
-            # older buffered drop over prices observed after that drop.
-            messages = self._adapt_to_pipeline_messages(snapshot)
-            if messages:
-                self._event_books[key]["_rest_snapshot"] = True
-                if latest.get('alert_id'):
-                    # A snapshot completes/verifies the triggering alert. Do
-                    # not relabel its REST receipt as a new SSE arrival.
-                    receipt = {field: latest.get(field) for field in (
-                        'alert_id', 'alert_received_monotonic_ns', 'received_at',
-                    )}
-                    for message in messages:
-                        message['verification_received_at'] = message.get('received_at')
-                        message.update(receipt)
-                    self._event_books[key].update(receipt)
-            if dispatch:
-                for message in messages:
-                    await self._dispatch_message(message)
+            # REST has board health, but no documented per-price publication time.
+            # Retain structural information for subsequent timestamped drop alerts;
+            # never dispatch a REST observation as a newly published moneyline.
+            adapted["source_updated_at"] = None
+            adapted["board_age_seconds"] = snapshot["board_age_seconds"]
+            adapted["observation_received_at"] = snapshot["received_at"]
+            self._replace_event_book(adapted)
+            self._event_books[key]["outcome_updated_at"] = {}
+            self._event_books[key]["_rest_snapshot"] = True
             self._snapshot_retry_at.pop(key, None)
             return True
         except asyncio.CancelledError:
@@ -442,7 +449,56 @@ class PinnoddsSSEClient:
             logger.warning("Pinnodds moneyline snapshot failed for event %s: %s", key, type(exc).__name__)
             return False
 
-    async def _fetch_moneyline_snapshot(self, key: str) -> Optional[Dict[str, Any]]:
+    async def verify_rest_event(self, signal: Dict[str, Any], *, timeout_seconds: float) -> Optional[Dict[str, Any]]:
+        """Observe current REST prices without refreshing SSE source-time evidence.
+
+        This explicit entry check remains available when Betfair disables bootstrap.
+        No result is cached or dispatched as a new odds alert.
+        """
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            return None
+        if self.session is None or not self.running or not self.connected:
+            return None
+        key = str(self._first_present(signal, "event_id", "id"))
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                async with self._snapshot_lock:
+                    if time.monotonic() < self._snapshot_next_request_at:
+                        return None
+                    self._snapshot_next_request_at = time.monotonic() + self._snapshot_min_interval_seconds
+                    snapshot = await self._fetch_moneyline_snapshot(key, verification=True)
+            if snapshot is None or not self.running or not self.connected:
+                return None
+            elapsed = time.monotonic() - started
+            if elapsed > timeout_seconds or snapshot["board_age_seconds"] + elapsed > timeout_seconds:
+                return None
+            if self._reject_prematch(snapshot):
+                return None
+            identity = self._game_identity(snapshot)
+            if identity != self._game_identity(signal):
+                return None
+            adapted = self._event_object_to_pipeline_message(snapshot)
+            if adapted is None or self._raw_identity_changed(signal, snapshot, adapted["sport_id"]):
+                return None
+            if (signal.get("outcome_count") == 3 or adapted["outcome_count"] == 3) and "draw" not in adapted["moneyline"]:
+                return None
+            return {**adapted, "source": "pinnodds_rest_verification",
+                    "source_updated_at": None,
+                    "observation_received_at": snapshot["received_at"],
+                    "observation_monotonic": time.monotonic(),
+                    "board_age_seconds": snapshot["board_age_seconds"],
+                    "request_duration_seconds": elapsed}
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.snapshot_failures += 1
+            logger.warning("Pinnodds REST verification unavailable for event %s", key)
+            return None
+
+    async def _fetch_moneyline_snapshot(self, key: str, *, verification: bool = False) -> Optional[Dict[str, Any]]:
+        if not self.rest_snapshots_enabled and not verification:
+            return None
         parsed = urlparse(self._build_sse_url())
         # The strategy trades in-play only: the live board's single-event view.
         url = urlunparse((parsed.scheme, parsed.netloc, "/kit/v1/details", "", "", ""))
@@ -483,7 +539,7 @@ class PinnoddsSSEClient:
                        and str(self._first_present(event, "event_id", "id")) == key]
             if len(matches) != 1 or matches[0].get("special") or matches[0].get("special_category"):
                 raise ValueError("Snapshot event missing, ambiguous or a special market")
-            return {**matches[0], "source_updated_at": observed_at - age_ms / 1000, "received_at": observed_at}
+            return {**matches[0], "source_updated_at": None, "board_age_seconds": age_ms / 1000, "received_at": observed_at}
         finally:
             response.release()
 
@@ -508,6 +564,21 @@ class PinnoddsSSEClient:
         # side-specific drop adapter, even if it also contains drop fields.
         if "periods" in data:
             return []
+
+        if not self.rest_snapshots_enabled and self._outcome_count_provider is not None:
+            event_id = str(self._first_present(data, "event_id", "id"))
+            sport_id = canonical_sport_id(self._coerce_int(data.get("sport_id")), data)
+            identity = {**data, "sport_id": sport_id,
+                        "starts": self._format_starts(self._first_present(data, "starts", "start_ts", "start_time"))}
+            count = self._outcome_count_provider(identity)
+            if count in (2, 3):
+                previous = self._event_books.get(event_id)
+                if previous is None or self._raw_identity_changed(previous, data, sport_id):
+                    self._event_books[event_id] = {"moneyline": {}, "outcome_updated_at": {},
+                        "sport_id": sport_id, "home": data.get("home"), "away": data.get("away"),
+                        "starts": identity["starts"], "outcome_count": count}
+                else:
+                    previous["outcome_count"] = count
 
         drop_event = self._drop_to_pipeline_message(data)
         if drop_event is not None:
@@ -538,7 +609,7 @@ class PinnoddsSSEClient:
                 candidates.append(received_at - age)
         except (TypeError, ValueError, OverflowError):
             return None
-        return min(candidates) if candidates else received_at
+        return min(candidates) if candidates else None
 
     def _event_object_to_pipeline_message(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Adapt a Pinnodds event object with periods.num_0.money_line."""
@@ -708,7 +779,8 @@ class PinnoddsSSEClient:
         key = str(message["event_id"])
         book = deepcopy(message)
         book["outcome_updated_at"] = {
-            side: message.get("source_updated_at", now) for side in book["moneyline"]
+            side: message["source_updated_at"] for side in book["moneyline"]
+            if message.get("source_updated_at") is not None
         }
         book["updated_at"] = now
         self._event_books[key] = book
@@ -733,7 +805,7 @@ class PinnoddsSSEClient:
             "source_updated_at": min((book.get("outcome_updated_at") or {}).values(), default=book.get("source_updated_at", time.time())),
             "received_at": book.get("received_at", book.get("updated_at")),
         }
-        for field in ("pinnodds_drop", "pinnodds_nvp_side", "pinnodds_event_type",
+        for field in ("pinnodds_drop", "pinnodds_nvp_side", "pinnodds_nvp_probability", "pinnodds_event_type",
                       "alert_id", "alert_received_monotonic_ns"):
             if field in book:
                 message[field] = deepcopy(book[field])
@@ -748,7 +820,9 @@ class PinnoddsSSEClient:
         max_age_seconds: float,
     ) -> Optional[Dict[str, Any]]:
         """
-        Return the latest coherent Pinnodds moneyline for an event if still fresh.
+        Return a coherent moneyline supported by recent source alerts.
+
+        Filtered SSE alerts cannot prove this is the latest exchange price.
 
         Used by selective execution revalidation to refresh fair probabilities
         without replaying the full odds callback hot path.
@@ -764,7 +838,9 @@ class PinnoddsSSEClient:
 
         updated_at = book.get("outcome_updated_at") or {}
         required_sides = ["home", "away"]
-        if book.get("sport_id") == self.SOCCER_SPORT_ID or book.get("outcome_count") == 3:
+        if book.get("pinnodds_nvp_probability") is not None:
+            required_sides = [book.get("pinnodds_nvp_side")]
+        elif book.get("sport_id") == self.SOCCER_SPORT_ID or book.get("outcome_count") == 3:
             required_sides.append("draw")
 
         side_timestamps = [updated_at.get(side) for side in required_sides]
@@ -796,7 +872,24 @@ class PinnoddsSSEClient:
         """
         if not self._is_full_game_drop(drop):
             return None
-        if sport_id == self.SOCCER_SPORT_ID or side == "draw":
+        if sport_id == self.SOCCER_SPORT_ID:
+            nvp = self._coerce_decimal_odds(drop.get("nvp"))
+            if nvp is None or side not in {"home", "away", "draw"}:
+                return None
+            return {
+                **self._game_identity(drop), "id": event_id, "event_id": event_id,
+                "sport_id": sport_id, "home": str(drop.get("home") or ""),
+                "away": str(drop.get("away") or ""),
+                "starts": self._format_starts(self._first_present(drop, "starts", "start_ts", "start_time")),
+                "period": 0, "liveStatus": 1, "source": "pinnodds_sse_drop",
+                "outcome_count": 3, "moneyline": {side: self._decimal_to_american(nvp)},
+                "pinnodds_nvp_side": side, "pinnodds_nvp_probability": 1 / nvp,
+                "pinnodds_drop": deepcopy(drop),
+                "source_updated_at": drop["source_updated_at"],
+                "received_at": drop.get("received_at", time.time()),
+                **{field: drop[field] for field in ("alert_id", "alert_received_monotonic_ns") if field in drop},
+            }
+        if side == "draw":
             return None
         previous = self._event_books.get(event_id)
         if previous is not None and self._raw_identity_changed(previous, drop, sport_id):
@@ -923,7 +1016,9 @@ class PinnoddsSSEClient:
 
         moneyline = book.get("moneyline") or {}
         required_sides = ["home", "away"]
-        if book.get("sport_id") == self.SOCCER_SPORT_ID or book.get("outcome_count") == 3:
+        if book.get("pinnodds_nvp_probability") is not None:
+            required_sides = [book.get("pinnodds_nvp_side")]
+        elif book.get("sport_id") == self.SOCCER_SPORT_ID or book.get("outcome_count") == 3:
             required_sides.append("draw")
 
         if any(side not in moneyline for side in required_sides):
@@ -1279,6 +1374,7 @@ class PinnoddsSSEClient:
             "stale_source_updates": self.stale_source_count,
             "prematch_rejected": self.prematch_rejected_count,
             "disabled_reason": self.disabled_reason,
+            "rest_snapshots_enabled": self.rest_snapshots_enabled,
             "snapshot_requests": self.snapshot_requests,
             "snapshot_failures": self.snapshot_failures,
             "pending_snapshots": len(self._snapshot_tasks),

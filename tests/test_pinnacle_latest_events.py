@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -22,6 +23,7 @@ def client(clock):
 
 def drop(side="home", price=2.5, **overrides):
     return {
+        "alerted": time.time(),
         "id": 1001,
         "sport_id": 3,
         "home": "Home team",
@@ -37,6 +39,7 @@ def drop(side="home", price=2.5, **overrides):
 
 def complete(**overrides):
     return {
+        "source_updated_at": time.time(),
         "event_id": 1001,
         "sport_id": 3,
         "home": "Home team",
@@ -243,13 +246,14 @@ async def test_ignored_updates_do_not_replace_or_refresh_last_valid_snapshot(cli
 
 
 @pytest.mark.asyncio
-async def test_soccer_raw_nvp_still_requires_three_observed_sides(client):
-    for side in ("home", "away"):
+async def test_soccer_nvp_prices_only_the_alerted_outcome(client):
+    for side in ("home", "away", "draw"):
         await client._process_sse_data(json.dumps(drop(side, sport_id=1, nvp=4.0)))
-        assert latest(client) is None
-    await client._process_sse_data(json.dumps(drop("draw", 3.5, sport_id=1, nvp=4.0)))
-    assert latest(client)["moneyline"] == {"home": 150, "away": 150, "draw": 250}
-    assert "pinnodds_nvp_side" not in latest(client)
+        message = latest(client)
+        assert message["moneyline"] == {side: 300}
+        assert message["pinnodds_nvp_side"] == side
+        assert message["pinnodds_nvp_probability"] == .25
+        assert message["outcome_count"] == 3
 
 
 @pytest.mark.asyncio

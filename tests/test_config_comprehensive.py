@@ -418,7 +418,7 @@ def test_kalshi_endpoints_follow_the_operating_mode():
 
 @pytest.mark.parametrize("requested,api_key,expected", [
     (None, None, "off"),
-    ("enforce", None, "off"),        # no key: Pinnodds only, whatever is requested
+    ("enforce", None, "enforce"),        # no key: Pinnodds only, whatever is requested
     ("observe", "   ", "off"),       # a blank key is no key
     (None, "real-key", "observe"),   # key present: both sources, observe by default
     ("observe", "real-key", "observe"),
@@ -436,3 +436,38 @@ def test_print_config_names_the_odds_sources(capsys):
     assert "Odds Sources: Pinnodds only\n" in capsys.readouterr().out
     _variant(BETFAIR_ODDS_VERIFICATION_MODE="enforce", BETFAIR_ODDS_API_KEY="k").print_config()
     assert "Odds Sources: Pinnodds + betfair-odds (enforce)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("rate", [-.01, 1, float("nan"), float("inf")])
+def test_betfair_commission_rate_invalid_even_when_disabled(rate):
+    errors = _variant(BETFAIR_ODDS_VERIFICATION_MODE="off",
+                      BETFAIR_ODDS_COMMISSION_RATE=rate)._validate_betfair_odds()
+    assert errors == ["BETFAIR_ODDS_COMMISSION_RATE must be between 0 (inclusive) and 1 (exclusive)"]
+
+
+@pytest.mark.parametrize("rate", [0, .02, .05])
+def test_betfair_commission_rate_valid(rate):
+    assert _variant(BETFAIR_ODDS_VERIFICATION_MODE="off",
+                    BETFAIR_ODDS_COMMISSION_RATE=rate)._validate_betfair_odds() == []
+
+
+@pytest.mark.parametrize("age", [0, -1, float("nan"), float("inf")])
+def test_quote_freshness_limit_must_be_finite_positive(age):
+    errors = _variant(BETFAIR_ODDS_VERIFICATION_MODE="enforce", OPERATING_MODE="shadow",
+                      BETFAIR_ODDS_API_KEY="real", BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS=age)._validate_betfair_odds()
+    assert "BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS must be finite and positive" in errors
+
+
+def test_explicit_enforce_without_credentials_fails_validation():
+    mode = config._betfair_odds_mode("enforce", None)
+    assert mode == "enforce"
+    errors = _variant(BETFAIR_ODDS_VERIFICATION_MODE=mode, OPERATING_MODE="shadow",
+                      BETFAIR_ODDS_API_KEY=None)._validate_betfair_odds()
+    assert "BETFAIR_ODDS_API_KEY is required when BETFAIR_ODDS_VERIFICATION_MODE is on" in errors
+
+
+@pytest.mark.parametrize("limit", [0, -1, 67108865])
+def test_betfair_message_limit_is_bounded(limit):
+    errors = _variant(BETFAIR_ODDS_VERIFICATION_MODE="observe", OPERATING_MODE="shadow",
+                      BETFAIR_ODDS_API_KEY="real", BETFAIR_ODDS_MAX_MESSAGE_BYTES=limit)._validate_betfair_odds()
+    assert "BETFAIR_ODDS_MAX_MESSAGE_BYTES must be between 1 and 67108864" in errors

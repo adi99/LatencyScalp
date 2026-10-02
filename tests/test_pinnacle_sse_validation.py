@@ -39,7 +39,7 @@ class FakeSSEContent:
 @pytest.mark.parametrize("source", [9400, float("nan"), float("inf"), 10010])
 def test_old_or_invalid_source_alert_cannot_update_cache(ws_client, monkeypatch, source):
     monkeypatch.setattr("src.pinnacle.sse.time.time", lambda: 10000)
-    event = {"id": 12345, "sport_id": 4, "home": "A", "away": "B",
+    event = {"alerted": 10000, "id": 12345, "sport_id": 4, "home": "A", "away": "B",
              "starts": "2026-05-12T02:00:00Z", "periods": {"num_0": {"money_line": {"home": 2, "away": 2}}}}
     assert ws_client._adapt_to_pipeline_messages(event)
     assert ws_client._adapt_to_pipeline_messages({**event, "alerted": source,
@@ -437,14 +437,14 @@ async def test_sse_drop_accumulates_moneyline_sides_before_dispatch(ws_client):
 
     await ws_client._process_sse_data(
         '[{"id": 1001, "sport_id": 3, "home": "Lakers", "away": "Warriors", '
-        '"starts": 1777624200, "sect": "Moneyline", "outcome": "Home", "to_price": 1.91}]'
+        '"age_s": 0, "starts": 1777624200, "sect": "Moneyline", "outcome": "Home", "to_price": 1.91}]'
     )
     assert calls == []
     assert ws_client.incomplete_drop_count == 1
 
     await ws_client._process_sse_data(
         '[{"id": 1001, "sport_id": 3, "home": "Lakers", "away": "Warriors", '
-        '"starts": 1777624200, "sect": "Moneyline", "outcome": "Away", "to_price": 2.05}]'
+        '"age_s": 0, "starts": 1777624200, "sect": "Moneyline", "outcome": "Away", "to_price": 2.05}]'
     )
     await asyncio.gather(*ws_client.active_tasks)
 
@@ -468,7 +468,7 @@ async def test_documented_sse_drop_with_nvp_dispatches_single_two_way_alert(ws_c
 
     ws_client._adapt_to_pipeline_messages({
         "event_id": 1629729400, "sport_id": 3,
-        "home": "Sunshine Coast Phoenix", "away": "Cairns Dolphins", "starts": 1777624200,
+        "home": "Sunshine Coast Phoenix", "away": "Cairns Dolphins", "age_s": 0, "starts": 1777624200,
         "periods": {"num_0": {"money_line": {"home": 2.86, "away": 1.54}}},
     })
 
@@ -478,7 +478,7 @@ async def test_documented_sse_drop_with_nvp_dispatches_single_two_way_alert(ws_c
         '"to_price": 2.7, "outcome": "Home", "period": 0, '
         '"sect": "Moneyline", "id": 1629729400, "sport": "Basketball", '
         '"interval": 25, "alerted": 1777625196, "sport_id": 3, '
-        '"nvp": 3.04, "starts": 1777624200}]'
+        '"nvp": 3.04, "age_s": 0, "starts": 1777624200}]'
     )
     await asyncio.gather(*ws_client.active_tasks)
 
@@ -506,7 +506,7 @@ async def test_sse_drop_rejects_incoherent_cached_moneyline_sides():
 
     await client._process_sse_data(
         '[{"id": 3003, "sport_id": 3, "home": "Lakers", "away": "Warriors", '
-        '"starts": "2026-05-20T01:00:00Z", "sect": "Moneyline", '
+        '"age_s": 0, "starts": "2026-05-20T01:00:00Z", "sect": "Moneyline", '
         '"outcome": "Home", "to_price": 1.91}]'
     )
     book = client._event_books["3003"]
@@ -514,7 +514,7 @@ async def test_sse_drop_rejects_incoherent_cached_moneyline_sides():
 
     await client._process_sse_data(
         '[{"id": 3003, "sport_id": 3, "home": "Lakers", "away": "Warriors", '
-        '"starts": "2026-05-20T01:00:00Z", "sect": "Moneyline", '
+        '"age_s": 0, "starts": "2026-05-20T01:00:00Z", "sect": "Moneyline", '
         '"outcome": "Away", "to_price": 2.05}]'
     )
     await asyncio.gather(*client.active_tasks)
@@ -560,14 +560,14 @@ async def test_soccer_drop_requires_draw_side(ws_client):
     for outcome, price in [("Home", 2.25), ("Away", 2.90)]:
         await ws_client._process_sse_data(
             f'[{{"id": 2002, "sport_id": 1, "home": "Arsenal", "away": "Chelsea", '
-            f'"starts": "2026-05-20T12:00:00Z", "sect": "Moneyline", '
+            f'"age_s": 0, "starts": "2026-05-20T12:00:00Z", "sect": "Moneyline", '
             f'"outcome": "{outcome}", "to_price": {price}}}]'
         )
     assert calls == []
 
     await ws_client._process_sse_data(
         '[{"id": 2002, "sport_id": 1, "home": "Arsenal", "away": "Chelsea", '
-        '"starts": "2026-05-20T12:00:00Z", "sect": "Moneyline", '
+        '"age_s": 0, "starts": "2026-05-20T12:00:00Z", "sect": "Moneyline", '
         '"outcome": "Draw", "to_price": 3.30}]'
     )
     await asyncio.gather(*ws_client.active_tasks)
@@ -698,3 +698,14 @@ def test_documented_event_object_is_adapted_to_pipeline_shape(ws_client, monkeyp
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_source_timestamp_never_falls_back_to_receipt(ws_client):
+    assert ws_client._source_timestamp({"last": 1000}, 1000) is None
+    assert ws_client._source_timestamp({"age_s": 3, "alerted": 999}, 1000) == 997
+    assert ws_client._adapt_to_pipeline_messages({
+        "id": 123, "sport_id": 3, "home": "A", "away": "B",
+        "starts": "2026-10-02T12:00:00Z", "period": 0,
+        "sect": "Moneyline", "outcome": "home", "to_price": 2.0,
+        "nvp": 2.0, "received_at": 1000}) == []
+    assert ws_client._event_books == {}

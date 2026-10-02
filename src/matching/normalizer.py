@@ -637,6 +637,26 @@ class PinnacleNormalizer:
     async def _process_odds(self, pinnacle_message: Dict, event_id) -> Optional[Dict]:
         """Extract, validate, and devig moneyline odds inline on the hot path."""
         moneyline = pinnacle_message.get("moneyline", {})
+        if (pinnacle_message.get("source") == "pinnodds_sse_drop"
+                and pinnacle_message.get("outcome_count") == 3
+                and pinnacle_message.get("pinnodds_nvp_probability") is not None):
+            side = pinnacle_message.get("pinnodds_nvp_side")
+            drop = pinnacle_message.get("pinnodds_drop") or {}
+            try:
+                nvp = float(drop.get("nvp"))
+                if isinstance(drop.get("nvp"), bool) or not 1 < nvp <= 1000 or side not in {"home", "away", "draw"}:
+                    return None
+                probability = 1 / nvp
+                if probability != pinnacle_message["pinnodds_nvp_probability"]:
+                    return None
+            except (TypeError, ValueError, OverflowError):
+                return None
+            # Do not invent the remaining probabilities or de-vig NVP again.
+            return {"home_odds": moneyline.get("home"), "away_odds": moneyline.get("away"),
+                    "draw_odds": moneyline.get("draw"), "is_three_way_market": True,
+                    "fair_home_prob": probability if side == "home" else None,
+                    "fair_away_prob": probability if side == "away" else None,
+                    "fair_draw_prob": probability if side == "draw" else None}
         home_odds = moneyline.get("home")
         away_odds = moneyline.get("away")
         draw_odds = moneyline.get("draw")

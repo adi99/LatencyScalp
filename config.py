@@ -31,10 +31,12 @@ def _secret_value(name: str, default: Optional[str] = None) -> Optional[str]:
 def _betfair_odds_mode(requested: Optional[str], api_key: Optional[str]) -> str:
     """Effective betfair-odds verification mode.
 
-    Without an API key the bot runs on Pinnodds alone, whatever mode is
-    requested. With a key, both sources are used in the requested mode
+    Explicit enforce is preserved so missing credentials fail validation.
+    Otherwise, without an API key the bot runs on Pinnodds alone. With a key, both sources are used in the requested mode
     (observe by default).
     """
+    if (requested or "").strip().lower() == "enforce":
+        return "enforce"
     if not (api_key or "").strip():
         return "off"
     return (requested or "observe").strip().lower()
@@ -146,6 +148,8 @@ class Config:
     PINNODDS_API_KEY = _secret_value("PINNODDS_API_KEY")
     PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS", "0"))
     PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS", "0.05"))
+    PINNODDS_REST_VERIFICATION_ENABLED = os.getenv("PINNODDS_REST_VERIFICATION_ENABLED", "true").lower() == "true"
+    PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS = float(os.getenv("PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS", "1.0"))
     # In-play only: the live drop stream (https://pinnodds.com/docs).
     PINNODDS_SSE_URL = os.getenv(
         "PINNODDS_SSE_URL",
@@ -173,7 +177,7 @@ class Config:
     # Docs: https://betfair-odds.com/docs
     BETFAIR_ODDS_API_KEY = (_secret_value("BETFAIR_ODDS_API_KEY") or "").strip() or None
     # off: disabled; observe: record every check, never block; enforce:
-    # block entries betfair-odds actively contradicts (no data never blocks).
+    # require affirmative verification with fresh quotes.
     # No API key always means off: Pinnodds only.
     BETFAIR_ODDS_VERIFICATION_MODE = _betfair_odds_mode(
         os.getenv("BETFAIR_ODDS_VERIFICATION_MODE"), BETFAIR_ODDS_API_KEY
@@ -183,15 +187,19 @@ class Config:
         "BETFAIR_ODDS_WS_URL", "wss://betfair-odds.com/betfair/live/v1/stream"
     ).rstrip("/")
     # full: updates carry whole events, team names included. delta: smaller
-    # frames, but events first seen in a delta cannot be matched until resent.
+    # frames with head/new fields providing event identity.
+    BETFAIR_ODDS_MAX_MESSAGE_BYTES = int(os.getenv("BETFAIR_ODDS_MAX_MESSAGE_BYTES", "8388608"))
     BETFAIR_ODDS_WS_MODE = os.getenv("BETFAIR_ODDS_WS_MODE", "full").strip().lower()
     # Books are trusted while the socket delivered a frame this recently. The
     # server pings every 30 s, and flags a feed stale on its own threshold.
+    BETFAIR_ODDS_SUSPENSION_CONFIRMATION = os.getenv("BETFAIR_ODDS_SUSPENSION_CONFIRMATION", "true").lower() == "true"
+    BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS = float(os.getenv("BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS", "3"))
+    BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS = float(os.getenv("BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS", "5"))
     BETFAIR_ODDS_MAX_AGE_SECONDS = float(os.getenv("BETFAIR_ODDS_MAX_AGE_SECONDS", "45"))
-    # betfair-odds' no-vig probability minus the Kalshi ask and spread must reach this.
-    # Slightly negative: a priced Betfair book that is still catching up with
-    # Pinnacle is tolerated; only a clear disagreement (below -2 pts) blocks.
-    BETFAIR_ODDS_MIN_EDGE = float(os.getenv("BETFAIR_ODDS_MIN_EDGE", "-0.02"))
+    # Quotes exclude commission; set the effective net-winnings rate explicitly.
+    BETFAIR_ODDS_COMMISSION_RATE = float(os.getenv("BETFAIR_ODDS_COMMISSION_RATE", "0"))
+    # Require at least break-even after spread and round-trip Kalshi fees by default.
+    BETFAIR_ODDS_MIN_EDGE = float(os.getenv("BETFAIR_ODDS_MIN_EDGE", "0"))
     # Minimum stake at both the best back and lay of every runner.
     BETFAIR_ODDS_MIN_LIQUIDITY = float(os.getenv("BETFAIR_ODDS_MIN_LIQUIDITY", "20"))
     # Maximum back/lay gap per runner, in probability points.
@@ -460,6 +468,8 @@ class Config:
     @classmethod
     def _validate_betfair_odds(cls) -> List[str]:
         errors = []
+        if not 0 <= cls.BETFAIR_ODDS_COMMISSION_RATE < 1:
+            errors.append("BETFAIR_ODDS_COMMISSION_RATE must be between 0 (inclusive) and 1 (exclusive)")
         if cls.BETFAIR_ODDS_VERIFICATION_MODE not in {"off", "observe", "enforce"}:
             return ["BETFAIR_ODDS_VERIFICATION_MODE must be off, observe, or enforce"]
         if cls.BETFAIR_ODDS_VERIFICATION_MODE == "off" or cls.OPERATING_MODE == "replay":
@@ -470,12 +480,18 @@ class Config:
             errors.append("BETFAIR_ODDS_API_KEY still contains an example placeholder")
         if urlparse(cls.BETFAIR_ODDS_WS_URL).scheme not in {"ws", "wss"}:
             errors.append("BETFAIR_ODDS_WS_URL must be a WS(S) URL")
+        if not 0 < cls.BETFAIR_ODDS_MAX_MESSAGE_BYTES <= 67108864:
+            errors.append("BETFAIR_ODDS_MAX_MESSAGE_BYTES must be between 1 and 67108864")
         if cls.BETFAIR_ODDS_WS_MODE not in {"full", "delta"}:
             errors.append("BETFAIR_ODDS_WS_MODE must be full or delta")
         for name in ("BETFAIR_ODDS_MAX_AGE_SECONDS", "BETFAIR_ODDS_MIN_LIQUIDITY",
                      "BETFAIR_ODDS_MAX_SPREAD", "BETFAIR_ODDS_START_TOLERANCE_MINUTES"):
             if getattr(cls, name) <= 0:
                 errors.append(f"{name} must be positive")
+        if not 0 < cls.BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS <= 30:
+            errors.append("BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS must be finite and in (0, 30]")
+        if not 0 < cls.BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS < float("inf"):
+            errors.append("BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS must be finite and positive")
         if not -1 < cls.BETFAIR_ODDS_MIN_EDGE < 1:
             errors.append("BETFAIR_ODDS_MIN_EDGE must be between -1 and 1")
         return errors
@@ -572,6 +588,9 @@ class Config:
                 "PINNODDS_DROP_BOOK_COHERENCE_SECONDS must be positive, "
                 f"got {cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS}"
             )
+
+        if not 0 < cls.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS < float("inf"):
+            errors.append("PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS must be finite and positive")
 
         # Trading parameters (probabilities and percentages: 0-1)
         if not 0 <= cls.MIN_EDGE_THRESHOLD <= 1:

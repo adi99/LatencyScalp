@@ -18,14 +18,15 @@ from src.kalshi.websocket import KalshiOrderbookManager
 from src.pinnacle.limits import pinnacle_stake_limit
 from src.pinnacle.nvp import NvpMoveTracker
 from src.pinnacle.sse import PinnoddsSSEClient
-from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier, VerificationResult
+from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier, VerificationResult, covers_sport
+from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
 from src.matching.market_index import StaleCloseTimeError
 from src.strategy.position_manager import PositionManager
 from src.strategy.executor import TradeExecutor
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.opportunity_scorer import OpportunityScorer
-from src.strategy.latency_tracker import LatencyTracker, alert_context, timestamp
+from src.strategy.latency_tracker import LatencyTracker, alert_context, ask_depth, timestamp
 from src.strategy.lifecycle import ExchangeLifecycleSupervisor
 from src.strategy.portfolio_risk import PortfolioRiskEngine, PortfolioRiskLimits
 from src.storage import DatabaseLeaderLease, LeaseUnavailable, TransactionalLedger
@@ -135,6 +136,11 @@ class LatencyBot:
             snapshot_retry_delay_seconds=Config.PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS,
             rest_snapshots_enabled=not bool(Config.BETFAIR_ODDS_API_KEY),
             outcome_count_provider=self._betfair_outcome_count,
+            # betfair-odds has no data for these sports, so their event
+            # structure keeps coming from Pinnodds REST snapshots.
+            rest_snapshot_sport_ids=[
+                sport_id for sport_id in PINNODDS_SPORTSMELD_SPORTS if not covers_sport(sport_id)
+            ],
         )
         
         # betfair-odds (Betfair exchange) prices cross-check Pinnacle before entries.
@@ -228,6 +234,7 @@ class LatencyBot:
             max_total_exposure=Config.EFFECTIVE_MAX_TOTAL_EXPOSURE,
             max_correlated_exposure=Config.EFFECTIVE_MAX_CORRELATED_EXPOSURE,
             portfolio_risk=self.portfolio_risk,
+            kelly_fraction=Config.KELLY_FRACTION,
         )
         
         # Initialize liquidity filter and fee calculator
@@ -518,6 +525,7 @@ class LatencyBot:
                             'bid': bid, 'ask': ask,
                             'bid_depth': self.orderbook_manager.get_depth(ticker, side, bid)
                             if bid is not None else 0,
+                            'ask_depth': ask_depth(self.orderbook_manager, ticker, side, ask),
                             'ready': self.orderbook_manager.is_ready(ticker),
                             'observed': context['handler_received'],
                         }
@@ -918,6 +926,31 @@ class LatencyBot:
             "pinnacle_min_nvp_move": Config.PINNACLE_MIN_NVP_MOVE,
         }
 
+    def _cap_size_to_liquidity(self, ticker: str, side: str, ask: int, size: int):
+        """Shrink a Kelly size to what the book can take in and let out.
+
+        Entry: an IOC buy at the ask can fill at most the contracts offered
+        there, and the entry guard would reject the whole trade for asking
+        more, so the size shrinks to the offered depth instead. The guard's
+        MIN_ORDERBOOK_DEPTH still applies as a market-quality floor.
+
+        Exit: stop-loss and timeout exits sell only the visible bid, so the
+        position is held to MAX_ENTRY_TO_BID_DEPTH_RATIO times the bid depth.
+
+        Returns (size, details) where details records the Kelly size, both
+        depths and which one bound the size, if any. Size never increases.
+        """
+        offered = int(ask_depth(self.orderbook_manager, ticker, side, ask))
+        bid = self.orderbook_manager.get_best_bid(ticker, side)
+        bid_depth = self.orderbook_manager.get_depth(ticker, side, bid) if bid is not None else 0
+        exit_capacity = math.floor(bid_depth * Config.MAX_ENTRY_TO_BID_DEPTH_RATIO)
+        capped = max(0, min(size, offered, exit_capacity))
+        limited_by = None
+        if capped < size:
+            limited_by = "ask_depth" if offered <= exit_capacity else "bid_depth"
+        return capped, {"kelly_size": size, "ask_depth": offered, "bid_depth": bid_depth,
+                        "size_limited_by": limited_by}
+
     @staticmethod
     def _is_two_outcome_assignment(team_assignments: Dict[str, Any]) -> bool:
         """Return True when NO on one side mirrors YES on the other side."""
@@ -1198,6 +1231,15 @@ class LatencyBot:
             )
             return
 
+        size, sizing = self._cap_size_to_liquidity(ticker, side, ask, size)
+        evaluated.update(sizing, size=size)
+        if size <= 0:
+            await self._capture_strategy_evaluation(
+                evaluated, "rejected", "no_executable_liquidity",
+            )
+            logger.info(f"{ticker} {side_name}: Skipped - no liquidity to enter or exit {sizing}")
+            return
+
         # Small orders pay proportionally more after per-order fee rounding.
         edge = self._edge_at_size(edge_raw, ask, size, side, exit_price, ticker=ticker)
         evaluated["edge_at_size"] = edge
@@ -1252,7 +1294,7 @@ class LatencyBot:
         if betfair_odds is not None:
             risk_context["betfair_odds_verification"] = betfair_odds.as_dict()
             # Enforce requires affirmative verification, including fresh quotes.
-            if not betfair_odds.verified and Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce":
+            if not betfair_odds.verified and self._betfair_enforced((odds_data or {}).get("sport_id")):
                 await self._capture_strategy_evaluation(
                     {**evaluated, "betfair_odds": betfair_odds.as_dict()},
                     "rejected", betfair_odds.reason,
@@ -1512,7 +1554,7 @@ class LatencyBot:
             max_age_seconds=max_age_seconds,
         )
         if not pinnacle_event:
-            if Config.BETFAIR_ODDS_API_KEY:
+            if not self._pinnodds_refresh_allowed((execution.get('risk_context') or {}).get('sport')):
                 return None
             pinnacle_event = await self.pinnodds_feed.get_fresh_pipeline_event(
                 str(event_id), max_age_seconds=max_age_seconds,
@@ -1546,7 +1588,7 @@ class LatencyBot:
             str(event_id), max_age_seconds=min(Config.OPPORTUNITY_TTL_SECONDS, Config.PINNODDS_STALENESS_SECONDS),
         )
         if not event:
-            if Config.BETFAIR_ODDS_API_KEY:
+            if not self._pinnodds_refresh_allowed(context.get("sport")):
                 return "stale_pinnacle_signal"
             event = await self.pinnodds_feed.get_fresh_pipeline_event(
                 str(event_id), max_age_seconds=min(Config.OPPORTUNITY_TTL_SECONDS, Config.PINNODDS_STALENESS_SECONDS),
@@ -1562,7 +1604,8 @@ class LatencyBot:
         )
         if latest_event != event:
             return "pinnacle_signal_changed"
-        if Config.PINNODDS_REST_VERIFICATION_ENABLED and Config.OPERATING_MODE != "replay":
+        if (Config.pinnodds_rest_verification_for(not self._betfair_uncovered_sport(event.get("sport_id")))
+                and Config.OPERATING_MODE != "replay"):
             snapshot = await self.pinnodds_feed.verify_rest_event(
                 event, timeout_seconds=Config.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS,
             )
@@ -1604,13 +1647,46 @@ class LatencyBot:
         )
         if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
             return "entry_edge_expired"
-        if Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce":
+        if self._betfair_enforced(event.get("sport_id")):
             betfair_odds = await self._betfair_odds_check(
                 event, ticker=ticker, fair_prob=fair_prob, ask=price, stage="submission", size=size,
             )
             if betfair_odds is None or not betfair_odds.verified:
                 return betfair_odds.reason if betfair_odds is not None else "betfair_odds_unavailable"
         return None
+
+    @staticmethod
+    def _betfair_uncovered_sport(sport: Any) -> bool:
+        """True only for a known Pinnodds sport id that betfair-odds does not carry.
+
+        An unknown or non-numeric sport is never treated as uncovered, so it
+        keeps betfair-odds enforcement.
+        """
+        if isinstance(sport, bool):
+            return False
+        try:
+            sport_id = int(sport)
+        except (TypeError, ValueError):
+            return False
+        return not covers_sport(sport_id)
+
+    @classmethod
+    def _betfair_enforced(cls, sport: Any) -> bool:
+        """Whether betfair-odds must confirm an entry in this sport.
+
+        Enforce mode applies only to sports betfair-odds carries. For the rest
+        (rugby, volleyball) there is nothing to confirm against; their checks
+        are still recorded but never block, and Pinnodds SSE plus REST
+        verification guard the entry instead.
+        """
+        return (Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce"
+                and not cls._betfair_uncovered_sport(sport))
+
+    @classmethod
+    def _pinnodds_refresh_allowed(cls, sport: Any) -> bool:
+        """Stale-signal REST refresh: always without betfair-odds, and with it
+        only for sports it does not carry (Pinnodds REST supplies their structure)."""
+        return not Config.BETFAIR_ODDS_API_KEY or cls._betfair_uncovered_sport(sport)
 
     def _betfair_outcome_count(self, pinnacle_event: Dict[str, Any]) -> Optional[int]:
         """Read winner-market structure from the complete Betfair WS cache."""
@@ -1738,6 +1814,7 @@ class LatencyBot:
             price=ask,
         )
         size = min(size, opportunity.size)
+        size, _sizing = self._cap_size_to_liquidity(ticker, side, ask, size)
         if size <= 0:
             return None
 

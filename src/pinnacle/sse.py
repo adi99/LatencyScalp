@@ -9,7 +9,7 @@ import time
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterable, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import aiohttp
@@ -54,6 +54,7 @@ class PinnoddsSSEClient:
         snapshot_retry_delay_seconds: float = 0.05,
         rest_snapshots_enabled: bool = True,
         outcome_count_provider: Optional[Callable[[Dict[str, Any]], Optional[int]]] = None,
+        rest_snapshot_sport_ids: Optional[Iterable[int]] = None,
     ):
         """
         Initialize the Pinnodds streaming client.
@@ -68,6 +69,10 @@ class PinnoddsSSEClient:
                 before a reconstructed moneyline is treated as unsafe
             event_state_ttl_seconds: Max age for per-event bookkeeping maps
             max_event_state_entries: Hard cap for per-event bookkeeping maps
+            rest_snapshots_enabled: Use Pinnodds REST snapshots for every sport
+            rest_snapshot_sport_ids: Sports that keep REST snapshots when
+                rest_snapshots_enabled is False, because outcome_count_provider
+                has no data for them (betfair-odds does not carry them)
         """
         self.sse_url = sse_url or "https://pinnodds.com/odds-drop"
         self.api_key = api_key
@@ -76,6 +81,7 @@ class PinnoddsSSEClient:
         self.prematch_rejected_count = 0
         self.disabled_reason: Optional[str] = None
         self.rest_snapshots_enabled = rest_snapshots_enabled
+        self.rest_snapshot_sport_ids = frozenset(rest_snapshot_sport_ids or ())
         self._outcome_count_provider = outcome_count_provider
         self._snapshot_min_interval_seconds = snapshot_min_interval_seconds
         if not math.isfinite(snapshot_min_interval_seconds) or snapshot_min_interval_seconds < 0:
@@ -317,11 +323,21 @@ class PinnoddsSSEClient:
             return True
         return False
 
+    def _rest_snapshots_for(self, sport_id: Any) -> bool:
+        """Whether Pinnodds REST snapshots supply event structure for this sport."""
+        return self.rest_snapshots_enabled or sport_id in self.rest_snapshot_sport_ids
+
+    def _event_sport_id(self, key: str) -> Any:
+        record = self._snapshot_drops.get(key) or self._event_books.get(key) or {}
+        return canonical_sport_id(self._coerce_int(record.get("sport_id")), record)
+
     def _bootstrap_snapshot(self, drop: Dict[str, Any], *, refresh: bool = False) -> bool:
         """Schedule bounded, deduplicated REST work without blocking the stream."""
-        if not self.rest_snapshots_enabled or "periods" in drop or not self._is_full_game_drop(drop):
+        if "periods" in drop or not self._is_full_game_drop(drop):
             return False
         sport_id = canonical_sport_id(self._coerce_int(drop.get("sport_id")), drop)
+        if not self._rest_snapshots_for(sport_id):
+            return False
         event_id = self._first_present(drop, "event_id", "id")
         if event_id is None or sport_id is None or (self._subscribed_sport_ids and sport_id not in self._subscribed_sport_ids):
             return False
@@ -363,7 +379,8 @@ class PinnoddsSSEClient:
         fresh = self.get_latest_pipeline_event(key, max_age_seconds=max_age_seconds)
         if fresh is not None:
             return fresh
-        if not self.rest_snapshots_enabled or self.session is None or not self.running or not self.connected:
+        if (not self._rest_snapshots_for(self._event_sport_id(key))
+                or self.session is None or not self.running or not self.connected):
             return None
         task = self._snapshot_tasks.get(key)
         if task is None:
@@ -400,7 +417,7 @@ class PinnoddsSSEClient:
             self._snapshot_drops.pop(key, None)
 
     async def _load_snapshot_attempt(self, key: str, *, dispatch: bool = True) -> bool:
-        if not self.rest_snapshots_enabled:
+        if not self._rest_snapshots_for(self._event_sport_id(key)):
             return False
         try:
             async with self._snapshot_lock:
@@ -497,7 +514,7 @@ class PinnoddsSSEClient:
             return None
 
     async def _fetch_moneyline_snapshot(self, key: str, *, verification: bool = False) -> Optional[Dict[str, Any]]:
-        if not self.rest_snapshots_enabled and not verification:
+        if not verification and not self._rest_snapshots_for(self._event_sport_id(key)):
             return None
         parsed = urlparse(self._build_sse_url())
         # The strategy trades in-play only: the live board's single-event view.
@@ -565,9 +582,9 @@ class PinnoddsSSEClient:
         if "periods" in data:
             return []
 
-        if not self.rest_snapshots_enabled and self._outcome_count_provider is not None:
+        sport_id = canonical_sport_id(self._coerce_int(data.get("sport_id")), data)
+        if self._outcome_count_provider is not None and not self._rest_snapshots_for(sport_id):
             event_id = str(self._first_present(data, "event_id", "id"))
-            sport_id = canonical_sport_id(self._coerce_int(data.get("sport_id")), data)
             identity = {**data, "sport_id": sport_id,
                         "starts": self._format_starts(self._first_present(data, "starts", "start_ts", "start_time"))}
             count = self._outcome_count_provider(identity)
@@ -1375,6 +1392,7 @@ class PinnoddsSSEClient:
             "prematch_rejected": self.prematch_rejected_count,
             "disabled_reason": self.disabled_reason,
             "rest_snapshots_enabled": self.rest_snapshots_enabled,
+            "rest_snapshot_sport_ids": sorted(self.rest_snapshot_sport_ids),
             "snapshot_requests": self.snapshot_requests,
             "snapshot_failures": self.snapshot_failures,
             "pending_snapshots": len(self._snapshot_tasks),

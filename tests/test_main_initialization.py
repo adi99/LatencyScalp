@@ -120,3 +120,5 @@ def test_betfair_key_selects_pinnodds_rest_policy(monkeypatch, key, enabled):
     bot = main.LatencyBot()
     assert main.PinnoddsSSEClient.call_args.kwargs["rest_snapshots_enabled"] is enabled
     assert main.PinnoddsSSEClient.call_args.kwargs["outcome_count_provider"] == bot._betfair_outcome_count
+    # Rugby (7) and volleyball (14) keep Pinnodds REST structure: betfair-odds has no data for them.
+    assert main.PinnoddsSSEClient.call_args.kwargs["rest_snapshot_sport_ids"] == [7, 14]

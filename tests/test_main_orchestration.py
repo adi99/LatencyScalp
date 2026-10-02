@@ -100,6 +100,8 @@ def _bot():
     bot.orderbook_manager = SimpleNamespace(
         is_ready=Mock(return_value=True),
         get_best_bid_ask=Mock(return_value=(40, 45)),
+        # Deep book: liquidity caps never bind unless a test sets them.
+        get_best_bid=Mock(return_value=40), get_depth=Mock(return_value=1000),
         get_orderbook_snapshot=Mock(return_value={"yes": [[40, 100]], "no": [[50, 100]]}),
         pending_resync={}, snapshot_received={"HOME": True}, sequence_gap_count=0,
     )

@@ -19,7 +19,7 @@ PINNACLE = {"id": "event", "sport_id": 6, "home": "Yankees", "away": "Red Sox",
             "starts": "2026-10-02T23:05:00Z", "outcome_count": 2,
             "received_at": 1000.0, "alert_received_monotonic_ns": 5}
 TIMING = {
-    "latency_ms": {"alert_to_decision": {"p50": 1.5, "p95": 4.0, "p99": None, "samples": 3}},
+    "latency_ms": {"receipt_to_decision": {"p50": 1.5, "p95": 4.0, "p99": None, "samples": 3}},
     "outcomes": {"shadow": 2},
     "dropped_events": 1,
     "persistence_failures": 0,
@@ -66,7 +66,10 @@ def test_alert_annotation_handles_missing_bid_and_telemetry_failures():
     bot.orderbook_manager.get_depth = Mock()
     books = bot._annotate_latency_alert(PINNACLE)["_latency_alert"]["receipt_books"]
     assert books["HOME:yes"]["bid_depth"] == 0
-    bot.orderbook_manager.get_depth.assert_not_called()
+    # No bid: bid depth is never looked up. The 45c ask is still read, as the
+    # opposite side's bids at 55c.
+    assert [c.args for c in bot.orderbook_manager.get_depth.call_args_list] == [
+        ("HOME", "no", 55), ("HOME", "yes", 55)]
 
     bot.latency_tracker.book_at.side_effect = RuntimeError("telemetry down")
     assert "_latency_alert" not in bot._annotate_latency_alert(PINNACLE)
@@ -174,9 +177,9 @@ async def test_status_exports_latency_metrics(monkeypatch):
     status = await bot._control_plane_status()
     metrics = status["metric_values"]
     assert status["latency_timing"] is TIMING
-    assert metrics["latency_scalp_alert_to_decision_p50_ms"] == 1.5
-    assert metrics["latency_scalp_alert_to_decision_p99_ms"] == 0  # empty: zero gauge
-    assert metrics["latency_scalp_alert_to_decision_samples"] == 3
+    assert metrics["latency_scalp_receipt_to_decision_p50_ms"] == 1.5
+    assert metrics["latency_scalp_receipt_to_decision_p99_ms"] == 0  # empty: zero gauge
+    assert metrics["latency_scalp_receipt_to_decision_samples"] == 3
     assert metrics["latency_scalp_timing_shadow_orders"] == 2
     assert metrics["latency_scalp_timing_dropped_events_total"] == 1
     assert metrics["latency_scalp_timing_persistence_failures_total"] == 0

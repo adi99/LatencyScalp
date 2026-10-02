@@ -37,6 +37,17 @@ def timestamp() -> dict:
     return {'wall_time': time.time(), 'monotonic_ns': time.monotonic_ns()}
 
 
+def ask_depth(books, ticker, side, ask):
+    """Contracts offered at ``ask`` for ``side``; 0 when there is no ask.
+
+    Kalshi lists only bids: the YES ask at A is the NO bid at 100 - A. This is
+    the same depth the entry guard requires before a buy.
+    """
+    if ask is None:
+        return 0
+    return books.get_depth(ticker, 'no' if side == 'yes' else 'yes', round(100 - ask, 2))
+
+
 def alert_context(odds: dict) -> dict:
     """Preserve feed receipt identity; missing/replayed clocks are explicit."""
     return {
@@ -47,6 +58,10 @@ def alert_context(odds: dict) -> dict:
             'source_updated_at': odds.get('source_updated_at'),
         }, sort_keys=True, default=str).encode()).hexdigest(),
         'source_updated_at': odds.get('source_updated_at'),
+        # The triggering drop's own source time. A cached book's
+        # source_updated_at is its oldest outcome, which may be an earlier alert.
+        'alert_source_updated_at': (odds['pinnodds_drop'].get('source_updated_at')
+                                    if isinstance(odds.get('pinnodds_drop'), dict) else None),
         # Pinnacle's max stake on the alerted selection; None when unknown.
         'pinnacle_limit': pinnacle_stake_limit(odds),
         # No-vig probability move since the previous alert on this outcome.
@@ -266,6 +281,7 @@ class LatencyTracker:
         if receipt_book and receipt_book.get('ready'):
             self._evaluate(signal_id, receipt_book['bid'], receipt_book['ask'],
                            {'baseline': True, 'boundary': receipt_book['observed'],
+                            'ask_depth': receipt_book.get('ask_depth'),
                             'bid_depth': receipt_book.get('bid_depth')})
         if start_ns and start_ns <= self.history_evicted_through_ns:
             self.invalidate(ticker, 'pre_decision_history_evicted')
@@ -277,10 +293,12 @@ class LatencyTracker:
                         break
                     sample_bid, sample_ask = sample['quotes'][side]
                     self._evaluate(signal_id, sample_bid, sample_ask,
-                                   {**sample['event'], 'bid_depth': sample['depths'][side]})
+                                   {**sample['event'], 'bid_depth': sample['depths'][side],
+                                    'ask_depth': sample['ask_depths'][side]})
         # Registration may already be past the target; record that explicitly.
         self._evaluate(signal_id, bid, ask, {'baseline': True,
-                                           'boundary': context['decision_completed']})
+                                           'boundary': context['decision_completed'],
+                                           'ask_depth': ask_depth(self.books, ticker, side, ask)})
         return deepcopy(context)
 
     @observational
@@ -300,6 +318,10 @@ class LatencyTracker:
         self.expire()
         signal_id = self.by_order.get(client_order_id)
         if signal_id is not None:
+            if stage == 'http_attempt_started' and signal_id in self.signals:
+                # From here our own fills also reduce depth at the ask, so a
+                # thinner ask can no longer be attributed to makers pulling size.
+                self.signals[signal_id]['submitted'] = True
             return self._emit(signal_id, stage, client_order_id=client_order_id, **details)
 
     @observational
@@ -343,7 +365,8 @@ class LatencyTracker:
                 return None
             bid, ask = sample['quotes'][side]
             return {'bid': bid, 'ask': ask, 'ready': True,
-                    'bid_depth': sample['depths'][side], 'observed': deepcopy(received),
+                    'bid_depth': sample['depths'][side], 'ask_depth': sample['ask_depths'][side],
+                    'observed': deepcopy(received),
                     'book_observed': deepcopy(sample['boundary']),
                     'observation_basis': 'sse_receipt',
                     'seq': sample['event'].get('seq'), 'sid': sample['event'].get('sid')}
@@ -380,9 +403,10 @@ class LatencyTracker:
             'message_type': update.get('type'),
         }
         quotes = {side: self.books.get_best_bid_ask(ticker, side) for side in ('yes', 'no')}
+        ask_depths = {side: ask_depth(self.books, ticker, side, ask) for side, (_bid, ask) in quotes.items()}
         depths = {side: self.books.get_depth(ticker, side, bid) if bid is not None else 0
                   for side, (bid, _ask) in quotes.items()}
-        self._remember({'ticker': ticker, 'version': version, 'boundary': event['boundary'],
+        self._remember({'ticker': ticker, 'version': version, 'boundary': event['boundary'], 'ask_depths': ask_depths,
                         'quotes': quotes, 'depths': depths, 'event': event})
         for signal_id in ids:
             state = self.signals[signal_id]
@@ -390,7 +414,9 @@ class LatencyTracker:
                 continue
             state['version'] = version
             bid, ask = quotes[state['context']['side']]
-            self._evaluate(signal_id, bid, ask, {**event, 'bid_depth': depths[state['context']['side']]})
+            side = state['context']['side']
+            self._evaluate(signal_id, bid, ask, {**event, 'bid_depth': depths[side],
+                                                 'ask_depth': ask_depths[side]})
 
     def _evaluate(self, signal_id, bid, ask, book_event):
         state = self.signals[signal_id]
@@ -412,9 +438,15 @@ class LatencyTracker:
                         exit_price=exit_price, ticker=context['ticker'])
         edge = self.fees.adjust_edge_for_fees(**fee_args)
         profit = self.fees.calculate_profit_after_fees(**fee_args)
+        # Size pulled at an unchanged price: the original ask still stands but
+        # offers fewer contracts than the order. Unknown depth never counts, and
+        # once our order is sent our own fills would also thin the ask.
+        offered = book_event.get('ask_depth')
         conditions = {
             'gap_closed': edge < self.min_edge or profit / size < self.min_profit,
             'converged': fair * 100 - (bid + ask) / 2 <= self.convergence_cents,
+            'depth_pulled': (not state.get('submitted') and offered is not None
+                             and ask == context['approved_entry_price_cents'] and offered < size),
         }
         for milestone, reached in conditions.items():
             if reached and milestone not in state['milestones']:

@@ -76,11 +76,11 @@ class ControlPlaneServer:
             }.items()
         }
         self.app = web.Application()
-        from src.strategy.latency_report import LATENCIES, OUTCOMES
+        from src.strategy.latency_report import CROSS_CLOCK, LATENCIES, OUTCOMES
         timing_metrics = {
-            f'latency_scalp_{stage}_{percentile}_ms': f'Local {stage} {percentile} in milliseconds'
+            f'latency_scalp_{stage}_{percentile}_ms': f'{stage} {percentile} in milliseconds ({"cross-clock" if stage in CROSS_CLOCK else "local"})'
             for stage in LATENCIES for percentile in ('p50', 'p95', 'p99')}
-        timing_metrics.update({f'latency_scalp_{stage}_samples': f'Local {stage} sample count'
+        timing_metrics.update({f'latency_scalp_{stage}_samples': f'{stage} sample count'
                                for stage in LATENCIES})
         timing_metrics.update({f'latency_scalp_timing_{outcome}_orders': f'Observed {outcome} orders'
                                for outcome in OUTCOMES})

@@ -212,9 +212,11 @@ class Config:
     BETFAIR_ODDS_VERIFICATION_MODE = _betfair_odds_mode(
         os.getenv("BETFAIR_ODDS_VERIFICATION_MODE"), BETFAIR_ODDS_API_KEY
     )
-    # Defaults to off only in betfair-odds enforce mode; see _rest_verification_enabled.
+    # Defaults to off only in betfair-odds enforce mode; see _rest_verification_enabled
+    # and pinnodds_rest_verification_for (sports betfair-odds does not carry).
+    PINNODDS_REST_VERIFICATION_REQUESTED = os.getenv("PINNODDS_REST_VERIFICATION_ENABLED")
     PINNODDS_REST_VERIFICATION_ENABLED = _rest_verification_enabled(
-        os.getenv("PINNODDS_REST_VERIFICATION_ENABLED"), BETFAIR_ODDS_VERIFICATION_MODE,
+        PINNODDS_REST_VERIFICATION_REQUESTED, BETFAIR_ODDS_VERIFICATION_MODE,
     )
     # In-play only: the live-only stream, the low-latency one (one socket per plan).
     BETFAIR_ODDS_WS_URL = os.getenv(
@@ -255,6 +257,12 @@ class Config:
     # Recommended: Start at 5-8% minimum edge, adjust based on results
     MIN_EDGE_THRESHOLD = float(os.getenv("MIN_EDGE_THRESHOLD", "0.05"))  # 5% minimum edge
     MAX_POSITION_SIZE = int(os.getenv("MAX_POSITION_SIZE", "100"))
+    # Fraction of full Kelly used to size entries (settlement Kelly; see
+    # PositionManager). Lower it for early live stages.
+    KELLY_FRACTION = float(os.getenv("KELLY_FRACTION", "0.25"))
+    # Largest entry relative to the contracts resting at the current bid, so
+    # stop-loss and timeout exits, which sell only the visible bid, can get out.
+    MAX_ENTRY_TO_BID_DEPTH_RATIO = float(os.getenv("MAX_ENTRY_TO_BID_DEPTH_RATIO", "1.0"))
     MAX_TOTAL_EXPOSURE = int(os.getenv("MAX_TOTAL_EXPOSURE", "1000"))
     # User-friendly aliases are resolved to Pinnodds dropping-odds sport_id values.
     SPORTS_TO_MONITOR = os.getenv("SPORTS_TO_MONITOR", DEFAULT_SPORTS_TO_MONITOR).split(",")
@@ -500,6 +508,20 @@ class Config:
     ORDERBOOK_STALENESS_SECONDS = float(os.getenv("ORDERBOOK_STALENESS_SECONDS", "2.0"))
     
     @classmethod
+    def pinnodds_rest_verification_for(cls, betfair_covers_sport: bool) -> bool:
+        """Whether an entry needs Pinnodds REST verification.
+
+        Enforce mode turns REST verification off by default because betfair-odds
+        confirms entries instead. For sports betfair-odds does not carry, it
+        cannot, so REST verification stays on for them unless explicitly
+        disabled. An explicit true/false applies to every sport.
+        """
+        explicit = (cls.PINNODDS_REST_VERIFICATION_REQUESTED or "").strip()
+        return cls.PINNODDS_REST_VERIFICATION_ENABLED or (
+            not explicit and cls.BETFAIR_ODDS_VERIFICATION_MODE == "enforce" and not betfair_covers_sport
+        )
+
+    @classmethod
     def pinnacle_min_limit(cls, sport_id) -> float:
         """Minimum Pinnacle limit for a Pinnodds sport id; 0 means no filter.
 
@@ -666,6 +688,12 @@ class Config:
         if cls.MAX_POSITION_SIZE <= 0:
             errors.append(f"MAX_POSITION_SIZE must be positive, got {cls.MAX_POSITION_SIZE}")
         
+        if not 0 < cls.KELLY_FRACTION <= 1:
+            errors.append(f"KELLY_FRACTION must be in (0, 1], got {cls.KELLY_FRACTION}")
+        if not 0 < cls.MAX_ENTRY_TO_BID_DEPTH_RATIO < float("inf"):
+            errors.append(
+                f"MAX_ENTRY_TO_BID_DEPTH_RATIO must be finite and positive, got {cls.MAX_ENTRY_TO_BID_DEPTH_RATIO}"
+            )
         if cls.MAX_TOTAL_EXPOSURE <= 0:
             errors.append(f"MAX_TOTAL_EXPOSURE must be positive, got {cls.MAX_TOTAL_EXPOSURE}")
         

@@ -10,8 +10,25 @@ import math
 
 OUTCOMES = ('filled_before_gap', 'filled_after_gap', 'mixed_partial_fills',
             'unfilled', 'uncertain', 'pending', 'rejected', 'shadow')
-LATENCIES = ('alert_to_decision', 'decision_to_http', 'queue_to_http',
-             'attempt_to_response', 'alert_to_first_fill', 'alert_to_final_fill', 'alert_to_gap_closed')
+# Local same-process durations use monotonic clocks and are precise.
+# CROSS_CLOCK durations subtract another host's wall clock from ours: they
+# include any clock offset, and negative results are counted as clock skew
+# rather than reported as latency.
+LATENCIES = ('receipt_to_decision', 'source_to_decision', 'decision_to_submit', 'queue_to_http',
+             'attempt_to_response', 'alert_to_first_fill', 'alert_to_final_fill', 'alert_to_gap_closed',
+             'alert_to_depth_pulled', 'exchange_fill_to_receipt', 'fill_to_confirmation')
+CROSS_CLOCK = ('source_to_decision', 'exchange_fill_to_receipt')
+CLOCK_BASIS = {
+    'receipt_to_decision': 'local monotonic: Pinnodds alert receipt -> trade decision',
+    'source_to_decision': ('Pinnodds source wall clock (alerted, whole seconds) -> local wall clock '
+                           'at decision; includes clock offset and up to 1 s of source rounding'),
+    'decision_to_submit': 'local monotonic: trade decision -> first order HTTP request sent',
+    'exchange_fill_to_receipt': ('Kalshi fill wall clock -> local wall clock at fill message receipt; '
+                                 'includes clock offset'),
+    'fill_to_confirmation': 'local monotonic: fill message receipt -> fill committed to the ledger',
+    'alert_to_depth_pulled': ('local monotonic: alert receipt -> original ask still quoted but offering '
+                              'fewer contracts than the order; observed only until the order is sent'),
+}
 
 
 def distribution(values):
@@ -30,6 +47,17 @@ def elapsed(start, end):
     return (b - a) / 1e6
 
 
+def wall_elapsed(start_seconds, end):
+    """Milliseconds between a wall-clock time in seconds and a local timestamp."""
+    try:
+        start, finish = float(start_seconds), float((end or {}).get('wall_time'))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(start) and math.isfinite(finish)) or start <= 0 or finish <= 0:
+        return None
+    return (finish - start) * 1000
+
+
 def build_latency_report(signals, events):
     """Reduce idempotently; event IDs and fill IDs prevent retry/replay counts."""
     contexts = {row['signal_id']: row.get('context', row) for row in signals}
@@ -44,15 +72,26 @@ def build_latency_report(signals, events):
             seen.add(event_id)
         grouped[event['signal_id']].append(event)
     samples = {name: [] for name in LATENCIES}
+    clock_skew = {name: 0 for name in CROSS_CLOCK}
     outcomes, fill_outcomes = Counter(), Counter()
     records, advantages = [], []
     submitted, filled_orders, confirmed_orders = 0, 0, 0
     filled_quantity, requested_quantity = 0, 0
     incomplete_signals = 0
+    depth_pulled_signals = 0
 
     def add(name, start, end):
         value = elapsed(start, end)
         if value is not None:
+            samples[name].append(value)
+
+    def add_cross_clock(name, start_seconds, end):
+        value = wall_elapsed(start_seconds, end)
+        if value is None:
+            return
+        if value < 0:
+            clock_skew[name] += 1
+        else:
             samples[name].append(value)
 
     for signal_id, context in contexts.items():
@@ -72,9 +111,18 @@ def build_latency_report(signals, events):
             if row.get('client_order_id'):
                 orders[row['client_order_id']].append(row)
         if origin_clock:
-            add('alert_to_decision', context.get('received'), context.get('decision_completed'))
+            add('receipt_to_decision', context.get('received'), context.get('decision_completed'))
+        source = context.get('alert_source_updated_at')
+        add_cross_clock('source_to_decision',
+                        source if source is not None else context.get('source_updated_at'),
+                        context.get('decision_completed'))
         if gap and same_clock(gap):
             add('alert_to_gap_closed', context.get('received'), gap.get('boundary'))
+        pulls = [row for row in rows if row['stage'] == 'depth_pulled']
+        pulled = min(pulls, key=lambda row: (row.get('boundary') or {}).get('monotonic_ns', 0)) if pulls else None
+        depth_pulled_signals += int(pulled is not None)
+        if pulled and same_clock(pulled):
+            add('alert_to_depth_pulled', context.get('received'), pulled.get('boundary'))
         for order_id, order_rows in orders.items():
             queue = next((r for r in order_rows if r['stage'] == 'order_queued'), None)
             intent = next((r for r in order_rows if r['stage'] == 'order_intent'), None)
@@ -91,6 +139,15 @@ def build_latency_report(signals, events):
                 if row['stage'] == 'fill_processed':
                     fills.setdefault(row['fill_id'], row)
             actual_fills = list(fills.values())
+            for fill in actual_fills:
+                add_cross_clock('exchange_fill_to_receipt', fill.get('exchange_timestamp'), fill.get('received'))
+            confirmations = {}
+            for row in order_rows:
+                if row['stage'] == 'fill_confirmed':
+                    confirmations.setdefault(row.get('fill_id'), row)
+            for row in confirmations.values():
+                if same_clock(row):
+                    add('fill_to_confirmation', row.get('received'), row['observed'])
             quantity = sum(row['quantity'] for row in actual_fills)
             admitted = queue or intent or {}
             requested = admitted.get('approved_quantity', context.get('intended_quantity', 0))
@@ -103,8 +160,15 @@ def build_latency_report(signals, events):
                          requested > 0 and quantity == requested)
             confirmed_orders += int(finalized)
             first_attempt = next((r for r in attempts if same_clock(r)), None)
+            # Was the size already gone before our order left? Tracking stops
+            # at submission, so no pull before it means none was observed.
+            depth_pulled_before_submit = None
+            if first_attempt and not incomplete:
+                depth_pulled_before_submit = bool(
+                    pulled and same_clock(pulled)
+                    and elapsed(pulled.get('boundary'), first_attempt['observed']) is not None)
             if first_attempt:
-                add('decision_to_http', context.get('decision_completed'), first_attempt['observed'])
+                add('decision_to_submit', context.get('decision_completed'), first_attempt['observed'])
                 if queue and same_clock(queue):
                     add('queue_to_http', queue['observed'], first_attempt['observed'])
             for attempt in attempts:
@@ -170,10 +234,12 @@ def build_latency_report(signals, events):
             records.append({'signal_id': signal_id, 'client_order_id': order_id,
                             'outcome': outcome, 'finalized': finalized,
                             'requested_quantity': requested, 'filled_quantity': quantity,
+                            'depth_pulled_before_submit': depth_pulled_before_submit,
                             'fills': classified})
     return {
         'basis': 'local_observation_ordering', 'signal_count': len(contexts),
         'incomplete_signals': incomplete_signals,
+        'depth_pulled_signals': depth_pulled_signals,
         'outcomes': {name: outcomes[name] for name in OUTCOMES},
         'fill_outcomes': dict(fill_outcomes), 'orders': records,
         'submitted_orders': submitted, 'filled_orders': filled_orders,
@@ -183,4 +249,6 @@ def build_latency_report(signals, events):
         'fair_minus_fill_cents': {'samples': len(advantages),
                                  'mean': sum(advantages) / len(advantages) if advantages else None},
         'latency_ms': {name: distribution(values) for name, values in samples.items()},
+        'clock_skew_samples': clock_skew,
+        'clock_basis': CLOCK_BASIS,
     }

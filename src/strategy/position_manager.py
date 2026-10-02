@@ -30,6 +30,7 @@ class PositionManager:
         max_correlated_exposure: float,
         portfolio_risk=None,
         kelly_bankroll: Optional[float] = None,
+        kelly_fraction: float = 0.25,
     ):
         """
         Initialize position manager.
@@ -40,6 +41,8 @@ class PositionManager:
             max_correlated_exposure: Maximum exposure to correlated events
             kelly_bankroll: Capital Kelly sizing is a fraction of; defaults to
                 max_total_exposure, the capital allotted to the strategy
+            kelly_fraction: Fraction of full Kelly used when a call does not
+                pass its own
         """
         self.max_position_size = max_position_size
         self.max_total_exposure = max_total_exposure
@@ -47,6 +50,7 @@ class PositionManager:
         self.kelly_bankroll = (
             max_total_exposure if kelly_bankroll is None else kelly_bankroll
         )
+        self.kelly_fraction = kelly_fraction
         self.portfolio_risk = portfolio_risk
         self.last_portfolio_rejection_reason: Optional[str] = None
         self._daily_pnl_day = self._utc_day()
@@ -234,12 +238,15 @@ class PositionManager:
         exposure_limited_size = int(available_capital / cost_per_contract)
         return max(0, min(size, exposure_limited_size))
     
+    def _kelly_fraction(self, requested: Optional[float]) -> float:
+        return getattr(self, 'kelly_fraction', 0.25) if requested is None else requested
+
     async def calculate_position_size(
         self,
         ticker: str,
         edge: float,
         price: int,
-        kelly_fraction: float = 0.25
+        kelly_fraction: Optional[float] = None
     ) -> int:
         """
         Calculate optimal position size (thread-safe with consistent locking).
@@ -253,7 +260,7 @@ class PositionManager:
             ticker: Market ticker
             edge: Edge as decimal
             price: Price in cents
-            kelly_fraction: Fraction of Kelly to use
+            kelly_fraction: Fraction of Kelly to use; defaults to the manager's
             
         Returns:
             Number of contracts to trade
@@ -265,7 +272,7 @@ class PositionManager:
                 ticker=ticker,
                 edge=edge,
                 price=price,
-                kelly_fraction=kelly_fraction
+                kelly_fraction=self._kelly_fraction(kelly_fraction)
             )
 
     async def reserve_pending_order(
@@ -280,7 +287,7 @@ class PositionManager:
         edge: float,
         max_pending_orders: Optional[int] = None,
         max_pending_notional: Optional[float] = None,
-        kelly_fraction: float = 0.25,
+        kelly_fraction: Optional[float] = None,
         risk_context: Optional[Dict[str, Any]] = None,
         hard_risk=None,
     ) -> int:
@@ -338,7 +345,7 @@ class PositionManager:
                     ticker=ticker,
                     edge=edge,
                     price=price,
-                    kelly_fraction=kelly_fraction,
+                    kelly_fraction=self._kelly_fraction(kelly_fraction),
                     requested_size=portfolio_size,
                 )
                 exposure = self._exposure(approved_size, price)

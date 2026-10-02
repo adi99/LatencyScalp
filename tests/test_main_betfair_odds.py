@@ -154,15 +154,57 @@ async def test_enforce_blocks_when_betfair_odds_has_no_data(monkeypatch, result)
     assert await bot._validate_queued_entry(_queued(bot)) == result.reason
 
 
+def _enforcing_bot_with_real_verifier(monkeypatch):
+    from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier
+
+    feed = BetfairOddsFeed(api_key="offline-test", ws_url="wss://unused.invalid")
+    feed._connected, feed._alive_at = True, feed.clock()
+    feed.apply_frame({"type": "snapshot", "feed": "live", "liveMap": {}})
+    bot = _bot()
+    bot.betfair_odds_feed = feed
+    bot.betfair_odds_verifier = BetfairOddsVerifier(feed)
+    bot._ticker_pinnacle_role = {"HOME": "home"}
+    bot.orderbook_manager.get_best_bid = Mock(return_value=40)
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "enforce")
+    monkeypatch.setattr("src.utils.liquidity_filter.check_market_liquidity_and_fees",
+                        lambda **_: (True, None))
+    return bot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sport_id", [7, 14], ids=["rugby", "volleyball"])
+async def test_enforce_does_not_block_sports_betfair_odds_does_not_carry(monkeypatch, sport_id):
+    """Nothing to confirm against: the check is recorded but never blocks."""
+    bot = _enforcing_bot_with_real_verifier(monkeypatch)
+    monkeypatch.setattr(main.Config, "PINNODDS_REST_VERIFICATION_ENABLED", False)
+    monkeypatch.setattr(main.Config, "PINNODDS_REST_VERIFICATION_REQUESTED", None)
+    pinnacle = {**PINNACLE, "sport_id": sport_id}
+    await bot._evaluate_side_entry(
+        ticker="HOME", side="yes", label="YES", fair_prob=.7, ask=45, edge=.2, edge_raw=.2,
+        exit_price=60, market={"ticker": "HOME", "volume_24h": 1}, orderbook={},
+        market_metadata={"event_ticker": "EVT"}, calculation={}, odds_data=pinnacle,
+        team_code="H", outcome_count=2,
+    )
+    bot.executor.execute_trade.assert_awaited_once()
+    context = bot.executor.execute_trade.await_args.kwargs["execution_context"]
+    assert context["betfair_odds_verification"]["reason"] == "unsupported_sport"
+
+    # At submission, Pinnodds REST verification replaces the betfair-odds check.
+    queued = _queued(bot)
+    queued["execution_context"]["sport"] = str(sport_id)
+    bot.pinnodds_feed.get_latest_pipeline_event = Mock(return_value=pinnacle)
+    bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value=None)
+    assert await bot._validate_queued_entry(queued) == "pinnodds_rest_unavailable"
+    bot.pinnodds_feed.verify_rest_event.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sport_id,league,reason", [
-    (7, "rugby", "unsupported_sport"),
-    (14, "volleyball", "unsupported_sport"),
     (6, "KBO baseball, not listed on betfair-odds", "no_betfair_odds_event"),
 ])
-async def test_enforce_blocks_sports_and_leagues_betfair_odds_does_not_cover(
+async def test_enforce_blocks_leagues_betfair_odds_does_not_cover(
         monkeypatch, sport_id, league, reason):
-    """Real verifier and feed: lack of confirmation blocks entry."""
+    """Real verifier and feed: a covered sport without confirmation is blocked."""
     from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier
 
     feed = BetfairOddsFeed(api_key="offline-test", ws_url="wss://unused.invalid")

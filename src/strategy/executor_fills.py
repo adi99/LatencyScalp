@@ -373,6 +373,12 @@ class FillProcessingMixin:
 
             # The database now owns this fill. Never restore its pre-commit
             # checkpoint because a downstream observer or cleanup failed.
+            # Built immediately after the commit, so its observed time is the
+            # moment the fill became durable (fill_to_confirmation).
+            confirmed_event = tracker.event_for_context(
+                context, metadata.get('client_order_id'), 'fill_confirmed',
+                fill_id=fill_key, received=update.get('_latency_received'),
+            ) if tracker else None
             self.processed_fill_ids.add(fill_key)
             self.unmatched_fill_ids.discard(fill_key)
             self._fill_effect_states.pop(fill_key, None)
@@ -380,7 +386,8 @@ class FillProcessingMixin:
                 self._committed_fill_work = {}
             self._committed_fill_work[fill_key] = {
                 'metadata': metadata, 'payload': payload, 'tracker': tracker,
-                'latency_event': latency_event, 'applied_size': applied_size,
+                'latency_event': latency_event, 'confirmed_event': confirmed_event,
+                'applied_size': applied_size,
                 'fill_price': fill_price, 'reported_fee': reported_fee,
                 'ticker': fill_ticker,
                 'timestamp': self._event_timestamp_seconds(payload) or time.time(),
@@ -412,6 +419,7 @@ class FillProcessingMixin:
                     )
                 elif step == 'latency' and work['tracker']:
                     work['tracker'].record_event(work['latency_event'])
+                    work['tracker'].record_event(work.get('confirmed_event'))
                 # Terminal cleanup persists runtime state and releases the
                 # reservation, so it must only run once the fill is durable.
                 elif step == 'terminal' and metadata.get('terminal_status'):

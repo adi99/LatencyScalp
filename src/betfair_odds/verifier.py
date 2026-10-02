@@ -28,7 +28,8 @@ from src.utils.liquidity_filter import FeeCalculator
 
 # Pinnodds sport ids (src/pinnacle/sports.py) to betfair-odds sport names.
 # Pinnodds sports betfair-odds does not cover (rugby, volleyball) have nothing
-# to verify against: unsupported_sport blocks entries in enforce mode.
+# to verify against: they return unsupported_sport, which is recorded but does
+# not block in enforce mode (see covers_sport and LatencyBot._betfair_enforced).
 BETFAIR_ODDS_SPORTS = {
     1: "soccer",
     2: "tennis",
@@ -37,6 +38,22 @@ BETFAIR_ODDS_SPORTS = {
     5: "american football",
     6: "baseball",
 }
+
+
+
+def covers_sport(sport_id: Any) -> bool:
+    """Whether betfair-odds carries this Pinnodds sport at all.
+
+    For sports it does not carry (rugby, volleyball) there is nothing to
+    confirm against, so enforce mode does not apply to them.
+    """
+    if isinstance(sport_id, bool):
+        return False
+    try:
+        return int(sport_id) in BETFAIR_ODDS_SPORTS
+    except (TypeError, ValueError):
+        return False
+
 
 # Tokens that say nothing about which team a name refers to.
 _GENERIC_TOKENS = {"fc", "cf", "sc", "ac", "afc", "club", "the", "de", "cd", "sk", "fk"}

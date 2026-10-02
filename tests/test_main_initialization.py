@@ -13,6 +13,8 @@ def _replace_components(monkeypatch):
         "KalshiOrderbookManager",
         "KalshiAsyncClient",
         "PinnoddsSSEClient",
+        "BetfairOddsFeed",
+        "BetfairOddsVerifier",
         "MarketMappingPipeline",
         "CircuitBreaker",
         "PositionManager",
@@ -47,9 +49,13 @@ def test_latency_bot_initializes_all_production_components(monkeypatch):
     monkeypatch.setattr(main.Config, "OPERATING_MODE", "live")
     monkeypatch.setattr(main.Config, "SUBMISSIONS_ENABLED", True)
     monkeypatch.setattr(main.Config, "WRITER_LEASE_KEY", "scope")
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "enforce")
 
     bot = main.LatencyBot()
 
+    assert bot.betfair_odds_feed is instances["BetfairOddsFeed"]
+    assert bot.betfair_odds_verifier is instances["BetfairOddsVerifier"]
+    assert main.BetfairOddsVerifier.call_args.args == (instances["BetfairOddsFeed"],)
     assert bot.writer_lease is instances["DatabaseLeaderLease"]
     assert bot.opportunity_scorer is instances["OpportunityScorer"]
     assert bot.control_plane is instances["ControlPlaneServer"]
@@ -73,9 +79,11 @@ def test_latency_bot_initializes_standby_without_optional_components(monkeypatch
     monkeypatch.setattr(main.Config, "CONTROL_PLANE_ENABLED", False)
     monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
     monkeypatch.setattr(main.Config, "OPERATING_MODE", "shadow")
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "off")
 
     bot = main.LatencyBot()
 
+    assert bot.betfair_odds_verifier is None and bot.betfair_odds_feed is None
     assert bot.writer_lease is None
     assert bot.opportunity_scorer is None
     assert bot.control_plane is None

@@ -134,3 +134,28 @@ async def test_disabled_recorder_and_idle_drain():
     recorder = _recorder(_SlowLedger(), enabled=False)
     assert await recorder.capture("a", source="x", payload={}) is False
     assert await recorder.drain() is True
+
+
+@pytest.mark.asyncio
+async def test_identical_normalized_copy_is_not_stored_twice(database_url):
+    from sqlalchemy import select
+    from src.storage.ledger import captured_events
+
+    ledger = TransactionalLedger(database_url)
+    await ledger.initialize()
+    now = datetime.now(timezone.utc)
+    base = {"capture_session_id": "s", "event_type": "t", "source": "x",
+            "config_version": "c", "code_commit_sha": "h", "wall_time": now}
+    book = {"seq": 1, "msg": {"yes": [[1, 2]]}}
+    await ledger.append_captured_events([
+        {**base, "event_id": "same", "payload": book, "normalized": dict(book), "monotonic_ns": 1},
+        {**base, "event_id": "implicit", "payload": book, "monotonic_ns": 2},
+        {**base, "event_id": "different", "payload": book, "normalized": {"seq": 1}, "monotonic_ns": 3},
+    ])
+    async with ledger.engine.connect() as connection:
+        stored = dict((await connection.execute(
+            select(captured_events.c.event_id, captured_events.c.normalized))).all())
+    assert stored == {"same": {}, "implicit": {}, "different": {"seq": 1}}
+    events = {e["event_id"]: e["normalized"] for e in await ledger.list_captured_events("s")}
+    assert events == {"same": book, "implicit": book, "different": {"seq": 1}}
+    await ledger.close()

@@ -18,11 +18,11 @@ def test_default_subscriptions_cover_all_eight_sports():
     (10, None, False), (15, "Handball", False),
 ])
 async def test_volleyball_sse_subscription_separates_mixed_sport_drops(sport_id, label, accepted):
-    client = PinnoddsSSEClient(sse_url="https://example.com/odds-drop-prematch", api_key="test")
+    client = PinnoddsSSEClient(sse_url="https://example.com/odds-drop", api_key="test")
     await client.subscribe(["VOLLEYBALL"])
     drop = {"id": 1, "sport_id": sport_id, "home": "Team A", "away": "Team B",
             "starts": 1790816400, "period": 0, "sect": "Moneyline", "outcome": "Home",
-            "to_price": 2.0, "nvp": 2.0, "is_live": False, "outcome_count": 2}
+            "to_price": 2.0, "nvp": 2.0, "is_live": True, "outcome_count": 2}
     if label:
         drop["sport"] = label
     client._adapt_to_pipeline_messages({**drop, "event_id": 1,

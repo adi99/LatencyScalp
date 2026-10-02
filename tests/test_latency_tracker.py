@@ -222,7 +222,7 @@ async def test_fill_receipt_and_exchange_time_are_separate_and_duplicates_ignore
 
 
 def test_sse_identity_and_monotonic_receipt_survive_cached_event():
-    feed = PinnoddsSSEClient('https://test.example/odds-drop-prematch', 'test')
+    feed = PinnoddsSSEClient('https://test.example/odds-drop', 'test')
     event = {'event_id': 1, 'sport_id': 4, 'home': 'A', 'away': 'B',
              'starts': '2026-10-02T00:00:00Z',
              'periods': {'num_0': {'money_line': {'home': 2, 'away': 2}}}}

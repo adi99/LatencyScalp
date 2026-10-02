@@ -538,8 +538,10 @@ class TransactionalLedger:
     async def append_captured_events(self, events: List[Dict[str, Any]]) -> int:
         """Append events in order in one transaction; return how many were new.
 
-        One commit per batch keeps capture ahead of the order-book stream;
-        a commit per event (synchronous=FULL) managed only ~20 events/s.
+        One commit and one bulk insert per batch keep capture ahead of the
+        order-book stream (a commit per event managed ~20 events/s). A
+        ``normalized`` copy identical to ``payload`` is stored empty, halving
+        the JSON written; ``list_captured_events`` restores it on read.
         """
         if not events:
             return 0
@@ -559,19 +561,22 @@ class TransactionalLedger:
                 if key in existing:
                     continue
                 existing.add(key)
+                payload = event.get("payload", {})
+                normalized = event.get("normalized", payload)
                 rows.append(dict(
                     capture_session_id=event["capture_session_id"],
                     event_id=event["event_id"], event_type=event["event_type"],
-                    source=event["source"], payload=json_safe(event.get("payload", {})),
-                    normalized=json_safe(event.get("normalized", {})),
+                    source=event["source"], payload=json_safe(payload),
+                    normalized={} if normalized == payload else json_safe(normalized),
                     config_version=event["config_version"],
                     code_commit_sha=event["code_commit_sha"],
                     wall_time=event["wall_time"], monotonic_ns=int(event["monotonic_ns"]),
                     fencing_token=self.fencing_token,
                 ))
-            # Row-by-row keeps the autoincrement sequence in observed order.
-            for row in rows:
-                await connection.execute(insert(captured_events).values(**row))
+            if rows:
+                # SQLite inserts in list order, keeping the autoincrement
+                # sequence in observed order.
+                await connection.execute(insert(captured_events), rows)
         return len(rows)
 
     async def list_captured_events(
@@ -584,7 +589,11 @@ class TransactionalLedger:
                     captured_events.c.sequence > after_sequence,
                 ).order_by(captured_events.c.sequence)
             )).mappings().all()
-        return [dict(row) for row in rows]
+        events = [dict(row) for row in rows]
+        for event in events:
+            if not event.get("normalized"):
+                event["normalized"] = event["payload"]
+        return events
 
     async def record_raw_message(self, event_id: str, event_type: str, payload: Dict[str, Any]) -> bool:
         """Persist an inbound message; return False when it already exists."""

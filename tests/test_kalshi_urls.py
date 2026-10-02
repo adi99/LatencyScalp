@@ -38,8 +38,15 @@ def isolate_project_dotenv(monkeypatch):
     import dotenv
 
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: None)
+    # config's import already loaded the local .env into os.environ; clear
+    # everything these tests derive defaults from.
     for key in (
+        "OPERATING_MODE",
+        "DEPLOYMENT_STAGE",
         "KALSHI_BASE_URL",
+        "KALSHI_WS_URL",
+        "KALSHI_DEMO_PRIVATE_KEY",
+        "KALSHI_DEMO_API_KEY_ID",
         "KALSHI_PROD_PRIVATE_KEY",
         "KALSHI_PROD_API_KEY_ID",
         "KALSHI_PROD_READ_ONLY_PRIVATE_KEY",
@@ -76,7 +83,7 @@ def test_pinnodds_sse_url_defaults_when_unset(monkeypatch):
 
     module = importlib.reload(config_module)
 
-    assert module.Config.PINNODDS_SSE_URL == "https://pinnodds.com/odds-drop-prematch"
+    assert module.Config.PINNODDS_SSE_URL == "https://pinnodds.com/odds-drop"
     assert module.Config.validate() == []
 
 

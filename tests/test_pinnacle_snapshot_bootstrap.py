@@ -19,14 +19,14 @@ def drop(**overrides):
 
 def event(**overrides):
     return {"event_id": 123, "sport_id": 7, "home": "A", "away": "B",
-            "starts": "2026-10-02T12:00:00Z", "event_type": "prematch",
+            "starts": "2026-10-02T12:00:00Z", "event_type": "live",
             "periods": {"num_0": {"money_line": {"home": 2, "away": 4, "draw": 4}}},
             **overrides}
 
 
 def response(payload=None, status=200, **headers):
     return SimpleNamespace(status=status, headers={"X-Data-Status": "fresh",
-        "X-Data-Age-Ms": "0", "X-Data-Board": "prematch", **headers},
+        "X-Data-Age-Ms": "0", "X-Data-Board": "live", **headers},
         json=AsyncMock(return_value={"events": [event()]} if payload is None else payload),
         release=Mock())
 
@@ -59,7 +59,7 @@ async def test_first_alert_fetches_three_way_snapshot_without_outcome_count(clie
     assert client.session.get.await_count == 1
     assert calls[-1]["moneyline"] == {"home": 120, "away": 300, "draw": 300}
     url, = client.session.get.call_args.args
-    assert url.endswith("/kit/v1/prematch/markets")
+    assert url.endswith("/kit/v1/details")
     assert client.session.get.call_args.kwargs["params"] == {"event_id": "123"}
 
 
@@ -240,3 +240,44 @@ async def test_prebuy_respects_server_backoff_without_blocking_entry(client):
     client._snapshot_next_request_at = __import__("time").monotonic() + 90
     assert await client.get_fresh_pipeline_event("123", max_age_seconds=5) is None
     client.session.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_live_stream_is_the_default_and_alerts_are_in_play(client):
+    calls = []
+    client.on_odds_update(calls.append)
+    assert client._build_sse_url().startswith("https://pinnodds.com/odds-drop?")
+    await client._process_sse_data(json.dumps(drop()))
+    await drain(client)
+    assert calls[0]["liveStatus"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    drop(is_live=False), drop(event_type="prematch"), event(event_type="prematch"),
+])
+async def test_prematch_events_are_never_used(client, payload):
+    calls = []
+    client.on_odds_update(calls.append)
+    await client._process_sse_data(json.dumps(payload))
+    await drain(client)
+    assert calls == [] and client.session.get.await_count == 0
+    assert client.get_stats()["prematch_rejected"] == 1
+
+
+@pytest.mark.asyncio
+async def test_snapshot_from_the_prematch_board_is_rejected(client):
+    client.session.get.return_value = response(**{"X-Data-Board": "prematch"})
+    calls = []
+    client.on_odds_update(calls.append)
+    await client._process_sse_data(json.dumps(drop()))
+    await drain(client)
+    # The first attempt and its single retry both refuse the prematch board.
+    assert calls == [] and client.snapshot_failures == 2
+
+
+def test_replayed_prematch_events_are_rejected_too(client):
+    assert client._adapt_to_pipeline_messages({**event(event_type="prematch"),
+                                               "received_at": 1000.0,
+                                               "source_updated_at": 1000.0}) == []
+    assert client.get_stats()["prematch_rejected"] == 1

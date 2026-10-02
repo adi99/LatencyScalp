@@ -18,7 +18,7 @@ from src.pinnacle.sse import PinnoddsSSEClient
 def ws_client():
     """Create an SSE client for testing."""
     return PinnoddsSSEClient(
-        sse_url="https://test.example.com/odds-drop-prematch",
+        sse_url="https://test.example.com/odds-drop",
         api_key="test_key"
     )
 
@@ -414,7 +414,7 @@ async def test_subscribe_stores_numeric_pinnodds_sport_ids(ws_client):
 
 
 def test_build_sse_url_uses_documented_endpoint_and_key(ws_client):
-    assert ws_client._build_sse_url() == "https://test.example.com/odds-drop-prematch?key=test_key"
+    assert ws_client._build_sse_url() == "https://test.example.com/odds-drop?key=test_key"
 
 
 def test_headers_use_documented_sse_auth_headers(ws_client):
@@ -492,7 +492,7 @@ async def test_documented_sse_drop_with_nvp_dispatches_single_two_way_alert(ws_c
 @pytest.mark.asyncio
 async def test_sse_drop_rejects_incoherent_cached_moneyline_sides():
     client = PinnoddsSSEClient(
-        sse_url="https://test.example.com/odds-drop-prematch",
+        sse_url="https://test.example.com/odds-drop",
         api_key="test_key",
         drop_book_coherence_seconds=1.0,
     )
@@ -525,7 +525,7 @@ async def test_sse_drop_rejects_incoherent_cached_moneyline_sides():
 
 def test_event_state_cleanup_removes_expired_per_event_maps():
     client = PinnoddsSSEClient(
-        sse_url="https://test.example.com/odds-drop-prematch",
+        sse_url="https://test.example.com/odds-drop",
         api_key="test_key",
         event_state_ttl_seconds=10.0,
     )
@@ -638,7 +638,7 @@ def test_get_latest_pipeline_event_rejects_one_stale_required_side(ws_client):
 
 def test_get_latest_pipeline_event_rejects_incoherent_book():
     client = PinnoddsSSEClient(
-        sse_url="https://test.example.com/odds-drop-prematch",
+        sse_url="https://test.example.com/odds-drop",
         api_key="test_key",
         drop_book_coherence_seconds=1.0,
     )
@@ -669,7 +669,7 @@ def test_documented_event_object_is_adapted_to_pipeline_shape(ws_client, monkeyp
             "home": "Cremonese",
             "away": "Lazio",
             "starts": "2026-05-04T16:30:00Z",
-            "event_type": "prematch",
+            "event_type": "live",
             "periods": {
                 "num_0": {
                     "money_line": {"home": 2.45, "draw": 3.30, "away": 2.90}
@@ -686,11 +686,11 @@ def test_documented_event_object_is_adapted_to_pipeline_shape(ws_client, monkeyp
         "away": "Lazio",
         "starts": "2026-05-04T16:30:00Z",
         "period": 0,
-        "liveStatus": 0,
+        "liveStatus": 1,
         "moneyline": {"home": 145, "away": 190, "draw": 230},
         "source": "pinnodds_sse_event",
         "outcome_count": 3,
-        "pinnodds_event_type": "prematch",
+        "pinnodds_event_type": "live",
         "source_updated_at": 1777625196.0,
         "received_at": 1777625196.0,
     }

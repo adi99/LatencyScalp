@@ -20,6 +20,15 @@ from .sports import canonical_sport_id, resolve_pinnodds_sports
 logger = get_logger(__name__)
 
 
+class PinnoddsAccessDenied(ConnectionError):
+    """Pinnodds refused the key or plan (HTTP 401/403); reconnecting cannot help."""
+
+    def __init__(self, status: int, code: str, body: str):
+        super().__init__(f"Pinnodds SSE returned HTTP {status}: {body[:500]}")
+        self.status = status
+        self.code = code
+
+
 class PinnoddsSSEClient:
     """Pinnodds SSE client."""
 
@@ -48,7 +57,7 @@ class PinnoddsSSEClient:
         Initialize the Pinnodds streaming client.
 
         Args:
-            sse_url: SSE URL, usually https://pinnodds.com/odds-drop-prematch
+            sse_url: Live SSE URL, https://pinnodds.com/odds-drop (in-play only)
             api_key: Pinnodds API key
             max_concurrent_tasks: Maximum queued callback tasks before dropping events
             max_concurrent_callbacks: Semaphore limit for callback execution
@@ -58,10 +67,12 @@ class PinnoddsSSEClient:
             event_state_ttl_seconds: Max age for per-event bookkeeping maps
             max_event_state_entries: Hard cap for per-event bookkeeping maps
         """
-        self.sse_url = sse_url or "https://pinnodds.com/odds-drop-prematch"
+        self.sse_url = sse_url or "https://pinnodds.com/odds-drop"
         self.api_key = api_key
         self._source_max_age_seconds = source_max_age_seconds
         self.stale_source_count = 0
+        self.prematch_rejected_count = 0
+        self.disabled_reason: Optional[str] = None
         self._snapshot_min_interval_seconds = snapshot_min_interval_seconds
         if not math.isfinite(snapshot_min_interval_seconds) or snapshot_min_interval_seconds < 0:
             raise ValueError("snapshot_min_interval_seconds must be finite and nonnegative")
@@ -138,7 +149,7 @@ class PinnoddsSSEClient:
         parsed = urlparse(self.sse_url)
         scheme = "https" if parsed.scheme in {"ws", "wss"} else parsed.scheme
         netloc = parsed.netloc
-        path = parsed.path or "/odds-drop-prematch"
+        path = parsed.path or "/odds-drop"
 
         query = dict(parse_qsl(parsed.query, keep_blank_values=True))
         if self.api_key and not any(key in query for key in ("key", "token")):
@@ -170,6 +181,12 @@ class PinnoddsSSEClient:
                 self.response = await self.session.get(url, headers=self._headers())
                 if self.response.status != 200:
                     body = await self.response.text()
+                    if self.response.status in (401, 403):
+                        try:
+                            code = str(json.loads(body).get("error") or "")
+                        except (ValueError, AttributeError):
+                            code = ""
+                        raise PinnoddsAccessDenied(self.response.status, code or "access_denied", body)
                     raise ConnectionError(
                         f"Pinnodds SSE returned HTTP {self.response.status}: {body[:500]}"
                     )
@@ -257,6 +274,9 @@ class PinnoddsSSEClient:
             if not self._validate_message(item):
                 logger.warning("Invalid Pinnodds message structure, skipping: %r", item)
                 continue
+            # Before any REST work: a prematch item must not trigger a snapshot.
+            if self._reject_prematch(item):
+                continue
 
             # Stamp before bootstrap queues REST work; all alerts in one SSE
             # frame share its receipt clocks but have distinct identities.
@@ -275,6 +295,13 @@ class PinnoddsSSEClient:
                 await self._dispatch_message(message)
             if not messages and self.session is not None and self.connected and self.running:
                 self._bootstrap_snapshot(item, refresh=True)
+
+    def _reject_prematch(self, data: Dict[str, Any]) -> bool:
+        """The strategy trades in-play only; count and drop anything prematch."""
+        if data.get("event_type") == "prematch" or data.get("is_live") is False:
+            self.prematch_rejected_count += 1
+            return True
+        return False
 
     def _bootstrap_snapshot(self, drop: Dict[str, Any], *, refresh: bool = False) -> bool:
         """Schedule bounded, deduplicated REST work without blocking the stream."""
@@ -417,9 +444,8 @@ class PinnoddsSSEClient:
 
     async def _fetch_moneyline_snapshot(self, key: str) -> Optional[Dict[str, Any]]:
         parsed = urlparse(self._build_sse_url())
-        prematch = "prematch" in parsed.path
-        path = "/kit/v1/prematch/markets" if prematch else "/kit/v1/details"
-        url = urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
+        # The strategy trades in-play only: the live board's single-event view.
+        url = urlunparse((parsed.scheme, parsed.netloc, "/kit/v1/details", "", "", ""))
         query = dict(parse_qsl(parsed.query))
         headers = {"Accept": "application/json"}
         api_key = self.api_key or query.get("key")
@@ -442,7 +468,7 @@ class PinnoddsSSEClient:
                         delay = 60
                 self._snapshot_next_request_at = max(self._snapshot_next_request_at, time.monotonic() + delay)
                 raise ValueError("Snapshot HTTP request rejected")
-            expected_board = "prematch" if prematch else "live"
+            expected_board = "live"
             age_ms = float(response.headers.get("X-Data-Age-Ms", "nan"))
             if (response.headers.get("X-Data-Status") != "fresh"
                     or response.headers.get("X-Data-Board") != expected_board
@@ -467,6 +493,8 @@ class PinnoddsSSEClient:
         source_updated_at = self._source_timestamp(data, received_at)
         if source_updated_at is None or not -5.0 <= received_at - source_updated_at <= self._source_max_age_seconds:
             self.stale_source_count += 1
+            return []
+        if self._reject_prematch(data):
             return []
         data = {**data, "source_updated_at": source_updated_at, "received_at": received_at,
                 "alert_id": data.get('alert_id') or str(uuid.uuid4()),
@@ -559,7 +587,7 @@ class PinnoddsSSEClient:
             "away": str(away),
             "starts": starts,
             "period": 0,
-            "liveStatus": self._live_status(data),
+            "liveStatus": 1,
             "moneyline": moneyline,
             "outcome_count": 3 if sport_id == self.SOCCER_SPORT_ID or "draw" in moneyline else 2,
             "source": "pinnodds_sse_event",
@@ -651,7 +679,7 @@ class PinnoddsSSEClient:
                 )
                 or book.get("starts"),
                 "period": 0,
-                "liveStatus": 1 if drop.get("is_live") is True else 0,
+                "liveStatus": 1,
                 "source": "pinnodds_sse_drop",
                 "pinnodds_drop": deepcopy(drop),
                 "updated_at": now,
@@ -699,7 +727,7 @@ class PinnoddsSSEClient:
             "away": book["away"],
             "starts": book["starts"],
             "period": book.get("period", 0),
-            "liveStatus": book.get("liveStatus", 0),
+            "liveStatus": 1,
             "moneyline": dict(book["moneyline"]),
             "source": book["source"],
             "source_updated_at": min((book.get("outcome_updated_at") or {}).values(), default=book.get("source_updated_at", time.time())),
@@ -812,7 +840,7 @@ class PinnoddsSSEClient:
             "away": str(away),
             "starts": starts,
             "period": 0,
-            "liveStatus": 1 if drop.get("is_live") is True else 0,
+            "liveStatus": 1,
             "moneyline": {
                 "home": self._decimal_to_american(home_decimal),
                 "away": self._decimal_to_american(away_decimal),
@@ -1057,6 +1085,18 @@ class PinnoddsSSEClient:
             try:
                 await self.connect()
                 await self.listen()
+            except PinnoddsAccessDenied as exc:
+                # A plan or key problem: retrying only hammers the API.
+                self.connected = False
+                self.disabled_reason = exc.code
+                logger.critical(
+                    "Pinnodds refused the live SSE stream (HTTP %s %s). %s No odds will "
+                    "arrive; the feed is stopped.", exc.status, exc.code,
+                    "The Pinnodds plan does not include SSE streaming; upgrade the plan."
+                    if exc.code == "plan_lacks_sse"
+                    else "Check PINNODDS_API_KEY and the Pinnodds plan.",
+                )
+                break
             except Exception as exc:
                 logger.error("Pinnodds SSE connection lost: %s", exc)
                 self.connected = False
@@ -1219,15 +1259,6 @@ class PinnoddsSSEClient:
 
         return text
 
-    @staticmethod
-    def _live_status(data: Dict[str, Any]) -> int:
-        if data.get("event_type") == "live" or data.get("is_live") is True:
-            return 1
-        live_status = data.get("liveStatus")
-        if live_status in (0, 1, 2):
-            return live_status
-        return 0
-
     def get_stats(self) -> Dict[str, Any]:
         """Get Pinnodds stream statistics."""
         active_count = len(self.active_tasks)
@@ -1246,6 +1277,8 @@ class PinnoddsSSEClient:
             "total_events": self.total_events_count,
             "stale_events_skipped": self.stale_events_skipped_count,
             "stale_source_updates": self.stale_source_count,
+            "prematch_rejected": self.prematch_rejected_count,
+            "disabled_reason": self.disabled_reason,
             "snapshot_requests": self.snapshot_requests,
             "snapshot_failures": self.snapshot_failures,
             "pending_snapshots": len(self._snapshot_tasks),

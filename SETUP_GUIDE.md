@@ -150,19 +150,19 @@ Open `.env` in your text editor and configure:
 # ============================================
 # KALSHI API CONFIGURATION
 # ============================================
-KALSHI_API_KEY_ID=your-key-id-here
-KALSHI_PRIVATE_KEY_PATH=./kalshi-private-key.pem
-
-# For testing, use demo environment:
-# KALSHI_BASE_URL=https://external-api.demo.kalshi.co/trade-api/v2
-# For production:
-KALSHI_BASE_URL=https://external-api.kalshi.com/trade-api/v2
+# OPERATING_MODE=demo uses the demo credentials and demo exchange;
+# shadow and live use the production credentials and production exchange.
+# Endpoints follow the mode automatically: leave KALSHI_BASE_URL unset.
+KALSHI_DEMO_API_KEY_ID=your-demo-key-id
+KALSHI_DEMO_PRIVATE_KEY=./kalshi-demo-private-key.pem
+KALSHI_PROD_API_KEY_ID=your-production-key-id
+KALSHI_PROD_PRIVATE_KEY=./kalshi-private-key.pem
 
 # ============================================
 # PINNODDS CONFIGURATION
 # ============================================
 PINNODDS_API_KEY=your-pinnodds-key-here
-PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
+PINNODDS_SSE_URL=https://pinnodds.com/odds-drop
 
 # ============================================
 # SPORTSMELD CONFIGURATION (event and team matching)
@@ -335,7 +335,7 @@ python main.py
 **Sample output:**
 ```
 2026-05-09 14:30:15 - INFO - Initializing Kalshi Latency Bot...
-2026-05-09 14:30:15 - INFO - Connected to Pinnodds SSE stream: /odds-drop-prematch
+2026-05-09 14:30:15 - INFO - Connected to Pinnodds SSE stream: /odds-drop
 2026-05-09 14:30:15 - INFO - Monitoring Pinnodds sport_ids: [3] (configured: ['basketball'])
 2026-05-09 14:30:16 - INFO - Loaded 127 sports markets from Kalshi
 2026-05-09 14:30:20 - INFO - Matched Pinnacle event 'Lakers vs Warriors' to Kalshi market 'NBA-LAKERS-WIN'
@@ -375,7 +375,7 @@ Start with minimal position sizes:
 ```bash
 # In .env:
 OPERATING_MODE=live
-PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
+PINNODDS_SSE_URL=https://pinnodds.com/odds-drop
 MAX_POSITION_SIZE=10
 MAX_TOTAL_EXPOSURE=100
 ```
@@ -445,8 +445,8 @@ Check your actual positions and orders:
 ls kalshi-private-key.pem  # macOS/Linux
 dir kalshi-private-key.pem  # Windows
 
-# Check path in .env
-KALSHI_PRIVATE_KEY_PATH=./kalshi-private-key.pem
+# Check the path in .env (KALSHI_DEMO_PRIVATE_KEY for demo mode)
+KALSHI_PROD_PRIVATE_KEY=./kalshi-private-key.pem
 ```
 
 ### Issue: "Connection refused" to Pinnodds

@@ -173,7 +173,7 @@ class SSEIntegrationTest:
         logger.info("")
         logger.info("To test with the real Pinnodds SSE stream:")
         logger.info("1. Add PINNODDS_API_KEY to .env")
-        logger.info("2. Set PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch")
+        logger.info("2. Set PINNODDS_SSE_URL=https://pinnodds.com/odds-drop")
         logger.info("3. Run: python main.py")
 
 

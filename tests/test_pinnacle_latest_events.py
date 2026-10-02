@@ -17,7 +17,7 @@ def clock(monkeypatch):
 
 @pytest.fixture
 def client(clock):
-    return PinnoddsSSEClient(sse_url="https://test.invalid/odds-drop-prematch")
+    return PinnoddsSSEClient(sse_url="https://test.invalid/odds-drop")
 
 
 def drop(side="home", price=2.5, **overrides):
@@ -42,7 +42,7 @@ def complete(**overrides):
         "home": "Home team",
         "away": "Away team",
         "starts": "2026-09-03T12:00:00Z",
-        "event_type": "prematch",
+        "event_type": "live",
         "periods": {"num_0": {"money_line": {"home": 1.5, "away": 3.0}}},
         **overrides,
     }

@@ -28,6 +28,18 @@ def _secret_value(name: str, default: Optional[str] = None) -> Optional[str]:
         return default
 
 
+def _betfair_odds_mode(requested: Optional[str], api_key: Optional[str]) -> str:
+    """Effective betfair-odds verification mode.
+
+    Without an API key the bot runs on Pinnodds alone, whatever mode is
+    requested. With a key, both sources are used in the requested mode
+    (observe by default).
+    """
+    if not (api_key or "").strip():
+        return "off"
+    return (requested or "observe").strip().lower()
+
+
 def _secret_file(name: str) -> Optional[str]:
     try:
         return _secret_resolver.file_reference(name)
@@ -134,9 +146,10 @@ class Config:
     PINNODDS_API_KEY = _secret_value("PINNODDS_API_KEY")
     PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS", "0"))
     PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS", "0.05"))
+    # In-play only: the live drop stream (https://pinnodds.com/docs).
     PINNODDS_SSE_URL = os.getenv(
         "PINNODDS_SSE_URL",
-        "https://pinnodds.com/odds-drop-prematch",
+        "https://pinnodds.com/odds-drop",
     ).rstrip("/")
     PINNODDS_DROP_BOOK_COHERENCE_SECONDS = float(
         os.getenv("PINNODDS_DROP_BOOK_COHERENCE_SECONDS", "10")
@@ -155,6 +168,35 @@ class Config:
     SPORTSMELD_TIMEOUT_SECONDS = float(os.getenv("SPORTSMELD_TIMEOUT_SECONDS", "10"))
     SPORTSMELD_BATCH_INTERVAL_SECONDS = float(os.getenv("SPORTSMELD_BATCH_INTERVAL_SECONDS", "1"))
     SPORTSMELD_NO_MATCH_RETRY_SECONDS = float(os.getenv("SPORTSMELD_NO_MATCH_RETRY_SECONDS", "3600"))
+
+    # betfair-odds exchange cross-check of Pinnacle prices before entries.
+    # Docs: https://betfair-odds.com/docs
+    BETFAIR_ODDS_API_KEY = (_secret_value("BETFAIR_ODDS_API_KEY") or "").strip() or None
+    # off: disabled; observe: record every check, never block; enforce:
+    # block entries betfair-odds actively contradicts (no data never blocks).
+    # No API key always means off: Pinnodds only.
+    BETFAIR_ODDS_VERIFICATION_MODE = _betfair_odds_mode(
+        os.getenv("BETFAIR_ODDS_VERIFICATION_MODE"), BETFAIR_ODDS_API_KEY
+    )
+    # In-play only: the live-only stream, the low-latency one (one socket per plan).
+    BETFAIR_ODDS_WS_URL = os.getenv(
+        "BETFAIR_ODDS_WS_URL", "wss://betfair-odds.com/betfair/live/v1/stream"
+    ).rstrip("/")
+    # full: updates carry whole events, team names included. delta: smaller
+    # frames, but events first seen in a delta cannot be matched until resent.
+    BETFAIR_ODDS_WS_MODE = os.getenv("BETFAIR_ODDS_WS_MODE", "full").strip().lower()
+    # Books are trusted while the socket delivered a frame this recently. The
+    # server pings every 30 s, and flags a feed stale on its own threshold.
+    BETFAIR_ODDS_MAX_AGE_SECONDS = float(os.getenv("BETFAIR_ODDS_MAX_AGE_SECONDS", "45"))
+    # betfair-odds' no-vig probability minus the Kalshi ask and spread must reach this.
+    # Slightly negative: a priced Betfair book that is still catching up with
+    # Pinnacle is tolerated; only a clear disagreement (below -2 pts) blocks.
+    BETFAIR_ODDS_MIN_EDGE = float(os.getenv("BETFAIR_ODDS_MIN_EDGE", "-0.02"))
+    # Minimum stake at both the best back and lay of every runner.
+    BETFAIR_ODDS_MIN_LIQUIDITY = float(os.getenv("BETFAIR_ODDS_MIN_LIQUIDITY", "20"))
+    # Maximum back/lay gap per runner, in probability points.
+    BETFAIR_ODDS_MAX_SPREAD = float(os.getenv("BETFAIR_ODDS_MAX_SPREAD", "0.03"))
+    BETFAIR_ODDS_START_TOLERANCE_MINUTES = float(os.getenv("BETFAIR_ODDS_START_TOLERANCE_MINUTES", "30"))
 
     # Pinnodds feed circuit breaker
     # Maximum concurrent callback tasks before dropping events to prevent memory exhaustion
@@ -416,6 +458,29 @@ class Config:
     ORDERBOOK_STALENESS_SECONDS = float(os.getenv("ORDERBOOK_STALENESS_SECONDS", "2.0"))
     
     @classmethod
+    def _validate_betfair_odds(cls) -> List[str]:
+        errors = []
+        if cls.BETFAIR_ODDS_VERIFICATION_MODE not in {"off", "observe", "enforce"}:
+            return ["BETFAIR_ODDS_VERIFICATION_MODE must be off, observe, or enforce"]
+        if cls.BETFAIR_ODDS_VERIFICATION_MODE == "off" or cls.OPERATING_MODE == "replay":
+            return errors
+        if not cls.BETFAIR_ODDS_API_KEY:
+            errors.append("BETFAIR_ODDS_API_KEY is required when BETFAIR_ODDS_VERIFICATION_MODE is on")
+        elif _looks_like_placeholder(cls.BETFAIR_ODDS_API_KEY):
+            errors.append("BETFAIR_ODDS_API_KEY still contains an example placeholder")
+        if urlparse(cls.BETFAIR_ODDS_WS_URL).scheme not in {"ws", "wss"}:
+            errors.append("BETFAIR_ODDS_WS_URL must be a WS(S) URL")
+        if cls.BETFAIR_ODDS_WS_MODE not in {"full", "delta"}:
+            errors.append("BETFAIR_ODDS_WS_MODE must be full or delta")
+        for name in ("BETFAIR_ODDS_MAX_AGE_SECONDS", "BETFAIR_ODDS_MIN_LIQUIDITY",
+                     "BETFAIR_ODDS_MAX_SPREAD", "BETFAIR_ODDS_START_TOLERANCE_MINUTES"):
+            if getattr(cls, name) <= 0:
+                errors.append(f"{name} must be positive")
+        if not -1 < cls.BETFAIR_ODDS_MIN_EDGE < 1:
+            errors.append("BETFAIR_ODDS_MIN_EDGE must be between -1 and 1")
+        return errors
+
+    @classmethod
     def validate(cls) -> List[str]:
         """
         Validate configuration and return list of errors.
@@ -479,6 +544,8 @@ class Config:
         parsed_pinnodds_url = urlparse(cls.PINNODDS_SSE_URL)
         if parsed_pinnodds_url.scheme not in {"http", "https"} or not parsed_pinnodds_url.netloc:
             errors.append("PINNODDS_SSE_URL must be an HTTP(S) SSE endpoint")
+        elif parsed_pinnodds_url.path != "/odds-drop":
+            errors.append("PINNODDS_SSE_URL must be the live /odds-drop stream; prematch is not traded")
 
         if cls.OPERATING_MODE != "replay" and not cls.SPORTSMELD_API_KEY:
             errors.append("SPORTSMELD_API_KEY is required")
@@ -498,6 +565,7 @@ class Config:
             errors.append("SPORTSMELD_BATCH_INTERVAL_SECONDS must be non-negative")
         if cls.SPORTSMELD_NO_MATCH_RETRY_SECONDS <= 0:
             errors.append("SPORTSMELD_NO_MATCH_RETRY_SECONDS must be positive")
+        errors.extend(cls._validate_betfair_odds())
 
         if cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS <= 0:
             errors.append(
@@ -673,10 +741,17 @@ class Config:
             errors.append("CONTROL_PLANE_TOKEN still contains an example placeholder")
         if cls.SUBMISSIONS_ENABLED and not cls.CONTROL_PLANE_ENABLED:
             errors.append("Live trading requires CONTROL_PLANE_ENABLED=true")
-        if cls.OPERATING_MODE == "demo" and "demo" not in cls.KALSHI_BASE_URL.lower():
+        # Demo trades on Kalshi's demo exchange; shadow and live watch the real
+        # market. REST and WebSocket must be on the same environment.
+        rest_is_demo = "demo" in cls.KALSHI_BASE_URL.lower()
+        if cls.OPERATING_MODE == "demo" and not rest_is_demo:
             errors.append("Demo mode requires the Kalshi demo REST environment")
-        if cls.OPERATING_MODE == "live" and "demo" in cls.KALSHI_BASE_URL.lower():
-            errors.append("Live mode cannot use the Kalshi demo REST environment")
+        if cls.OPERATING_MODE in {"live", "shadow"} and rest_is_demo:
+            errors.append(
+                f"{cls.OPERATING_MODE.title()} mode cannot use the Kalshi demo REST environment"
+            )
+        if cls.OPERATING_MODE != "replay" and rest_is_demo != ("demo" in cls.KALSHI_WS_URL.lower()):
+            errors.append("KALSHI_WS_URL must use the same Kalshi environment as KALSHI_BASE_URL")
         stage_modes = {
             "replay": "replay", "shadow": "shadow", "demo": "demo",
             "tiny_production": "live", "production": "live",
@@ -860,6 +935,11 @@ class Config:
         print(f"Kalshi WebSocket URL: {cls.KALSHI_WS_URL}")
         print(f"Pinnodds Credentials Loaded: {bool(cls.PINNODDS_API_KEY)}")
         print(f"SportsMeld Credentials Loaded: {bool(cls.SPORTSMELD_API_KEY)}")
+        if cls.BETFAIR_ODDS_VERIFICATION_MODE == "off":
+            sources = "Pinnodds only" + ("" if cls.BETFAIR_ODDS_API_KEY else " (no BETFAIR_ODDS_API_KEY)")
+        else:
+            sources = f"Pinnodds + betfair-odds ({cls.BETFAIR_ODDS_VERIFICATION_MODE})"
+        print(f"Odds Sources: {sources}")
         print("Pinnodds Transport: SSE")
         print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")
         print(f"Min Edge Threshold: {cls.MIN_EDGE_THRESHOLD * 100}%")

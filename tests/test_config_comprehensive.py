@@ -1,4 +1,5 @@
 from collections import namedtuple
+import pytest
 from pathlib import Path
 
 import config
@@ -339,3 +340,99 @@ def test_print_config_redacts_secrets(capsys):
     assert "abcdefgh" not in output
     assert "12345678" not in output
     assert "private.pem" not in output
+
+
+def test_betfair_odds_verification_settings_are_validated():
+    assert _variant(BETFAIR_ODDS_VERIFICATION_MODE="off")._validate_betfair_odds() == []
+    assert _variant(BETFAIR_ODDS_VERIFICATION_MODE="sometimes")._validate_betfair_odds() == [
+        "BETFAIR_ODDS_VERIFICATION_MODE must be off, observe, or enforce"
+    ]
+    assert _variant(BETFAIR_ODDS_VERIFICATION_MODE="enforce", OPERATING_MODE="replay",
+                    BETFAIR_ODDS_API_KEY=None)._validate_betfair_odds() == []
+
+    valid = dict(
+        BETFAIR_ODDS_VERIFICATION_MODE="observe", OPERATING_MODE="shadow",
+        BETFAIR_ODDS_API_KEY="real",
+        BETFAIR_ODDS_WS_URL="wss://betfair-odds.com/betfair/live/v1/stream",
+        BETFAIR_ODDS_WS_MODE="full",
+        BETFAIR_ODDS_MAX_AGE_SECONDS=45, BETFAIR_ODDS_MIN_LIQUIDITY=20,
+        BETFAIR_ODDS_MAX_SPREAD=0.03, BETFAIR_ODDS_START_TOLERANCE_MINUTES=30,
+        BETFAIR_ODDS_MIN_EDGE=0,
+    )
+    assert _variant(**valid)._validate_betfair_odds() == []
+    assert _variant(**{**valid, "BETFAIR_ODDS_API_KEY": None})._validate_betfair_odds() == [
+        "BETFAIR_ODDS_API_KEY is required when BETFAIR_ODDS_VERIFICATION_MODE is on"
+    ]
+    assert _variant(**{**valid, "BETFAIR_ODDS_API_KEY": "YOUR_KEY"})._validate_betfair_odds() == [
+        "BETFAIR_ODDS_API_KEY still contains an example placeholder"
+    ]
+    invalid = _variant(**{
+        **valid, "BETFAIR_ODDS_WS_URL": "https://x", "BETFAIR_ODDS_WS_MODE": "chunky", "BETFAIR_ODDS_MAX_AGE_SECONDS": 0,
+        "BETFAIR_ODDS_MIN_LIQUIDITY": 0, "BETFAIR_ODDS_MAX_SPREAD": 0,
+        "BETFAIR_ODDS_START_TOLERANCE_MINUTES": 0, "BETFAIR_ODDS_MIN_EDGE": 1,
+    })._validate_betfair_odds()
+    assert invalid == [
+        "BETFAIR_ODDS_WS_URL must be a WS(S) URL",
+        "BETFAIR_ODDS_WS_MODE must be full or delta",
+        "BETFAIR_ODDS_MAX_AGE_SECONDS must be positive",
+        "BETFAIR_ODDS_MIN_LIQUIDITY must be positive",
+        "BETFAIR_ODDS_MAX_SPREAD must be positive",
+        "BETFAIR_ODDS_START_TOLERANCE_MINUTES must be positive",
+        "BETFAIR_ODDS_MIN_EDGE must be between -1 and 1",
+    ]
+
+
+def test_pinnodds_url_must_be_the_live_stream():
+    message = "PINNODDS_SSE_URL must be the live /odds-drop stream; prematch is not traded"
+    assert message in _variant(PINNODDS_SSE_URL="https://pinnodds.com/odds-drop-prematch").validate()
+    assert message not in _variant(PINNODDS_SSE_URL="https://pinnodds.com/odds-drop").validate()
+
+
+def test_kalshi_endpoints_follow_the_operating_mode():
+    demo_rest = "https://external-api.demo.kalshi.co/trade-api/v2"
+    demo_ws = "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
+    prod_rest = "https://external-api.kalshi.com/trade-api/v2"
+    prod_ws = "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
+    assert config._derive_kalshi_ws_url(demo_rest) == demo_ws
+    assert config._derive_kalshi_ws_url(prod_rest) == prod_ws
+
+    def endpoint_errors(mode, rest, ws):
+        return [error for error in _variant(
+            OPERATING_MODE=mode, KALSHI_BASE_URL=rest, KALSHI_WS_URL=ws,
+        ).validate() if "Kalshi" in error and ("environment" in error)]
+
+    assert endpoint_errors("demo", demo_rest, demo_ws) == []
+    assert endpoint_errors("shadow", prod_rest, prod_ws) == []
+    assert endpoint_errors("live", prod_rest, prod_ws) == []
+    assert endpoint_errors("shadow", demo_rest, demo_ws) == [
+        "Shadow mode cannot use the Kalshi demo REST environment"]
+    assert endpoint_errors("live", demo_rest, demo_ws) == [
+        "Live mode cannot use the Kalshi demo REST environment"]
+    assert endpoint_errors("demo", prod_rest, prod_ws) == [
+        "Demo mode requires the Kalshi demo REST environment"]
+    mixed = "KALSHI_WS_URL must use the same Kalshi environment as KALSHI_BASE_URL"
+    assert endpoint_errors("shadow", prod_rest, demo_ws) == [mixed]
+    assert endpoint_errors("demo", demo_rest, prod_ws) == [mixed]
+    assert endpoint_errors("replay", prod_rest, demo_ws) == []
+
+
+@pytest.mark.parametrize("requested,api_key,expected", [
+    (None, None, "off"),
+    ("enforce", None, "off"),        # no key: Pinnodds only, whatever is requested
+    ("observe", "   ", "off"),       # a blank key is no key
+    (None, "real-key", "observe"),   # key present: both sources, observe by default
+    ("observe", "real-key", "observe"),
+    (" Enforce ", "real-key", "enforce"),
+    ("off", "real-key", "off"),      # explicit off still wins with a key
+])
+def test_betfair_odds_runs_only_with_an_api_key(requested, api_key, expected):
+    assert config._betfair_odds_mode(requested, api_key) == expected
+
+
+def test_print_config_names_the_odds_sources(capsys):
+    _variant(BETFAIR_ODDS_VERIFICATION_MODE="off", BETFAIR_ODDS_API_KEY=None).print_config()
+    assert "Odds Sources: Pinnodds only (no BETFAIR_ODDS_API_KEY)" in capsys.readouterr().out
+    _variant(BETFAIR_ODDS_VERIFICATION_MODE="off", BETFAIR_ODDS_API_KEY="k").print_config()
+    assert "Odds Sources: Pinnodds only\n" in capsys.readouterr().out
+    _variant(BETFAIR_ODDS_VERIFICATION_MODE="enforce", BETFAIR_ODDS_API_KEY="k").print_config()
+    assert "Odds Sources: Pinnodds + betfair-odds (enforce)" in capsys.readouterr().out

@@ -7,14 +7,14 @@
 Add to `.env` file:
 
 ```bash
-# Kalshi API
-KALSHI_API_KEY_ID=your_key_id
-KALSHI_PRIVATE_KEY_PATH=./kalshi-private-key.pem
-KALSHI_BASE_URL=https://external-api.kalshi.com/trade-api/v2
+# Kalshi API (shadow/live use production; demo uses KALSHI_DEMO_* and the
+# demo exchange). Endpoints follow OPERATING_MODE: leave KALSHI_BASE_URL unset.
+KALSHI_PROD_API_KEY_ID=your_key_id
+KALSHI_PROD_PRIVATE_KEY=./kalshi-private-key.pem
 
 # Pinnodds SSE feed
 PINNODDS_API_KEY=your_api_key
-PINNODDS_SSE_URL=https://pinnodds.com/odds-drop-prematch
+PINNODDS_SSE_URL=https://pinnodds.com/odds-drop
 
 # SportsMeld matching API
 SPORTSMELD_API_KEY=your_sportsmeld_key
@@ -89,7 +89,7 @@ python main.py
 [INFO] Started cache cleanup background task
 [INFO] Started exit monitor for position management
 [INFO] Monitoring sports via Pinnodds SSE: ['basketball', 'football', 'baseball']
-[INFO] Connected to Pinnodds SSE stream: /odds-drop-prematch
+[INFO] Connected to Pinnodds SSE stream: /odds-drop
 [INFO] Monitoring Pinnodds sport_ids: [3, 5, 6] (configured: ['basketball', 'football', 'baseball'])
 ```
 

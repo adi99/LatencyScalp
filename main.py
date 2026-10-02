@@ -16,6 +16,7 @@ from config import Config
 from src.kalshi.async_client import KalshiAsyncClient
 from src.kalshi.websocket import KalshiOrderbookManager
 from src.pinnacle.sse import PinnoddsSSEClient
+from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
 from src.matching.market_index import StaleCloseTimeError
 from src.strategy.position_manager import PositionManager
@@ -46,6 +47,7 @@ class LatencyBot:
             Config.KALSHI_PRIVATE_KEY_PATH,
             Config.PINNODDS_API_KEY,
             Config.SPORTSMELD_API_KEY,
+            Config.BETFAIR_ODDS_API_KEY,
             Config.CONTROL_PLANE_TOKEN,
             Config.LEDGER_DATABASE_URL,
         )
@@ -131,6 +133,25 @@ class LatencyBot:
             snapshot_retry_delay_seconds=Config.PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS,
         )
         
+        # betfair-odds (Betfair exchange) prices cross-check Pinnacle before entries.
+        self.betfair_odds_feed = None
+        self.betfair_odds_verifier = None
+        if Config.BETFAIR_ODDS_VERIFICATION_MODE != "off" and Config.OPERATING_MODE != "replay":
+            self.betfair_odds_feed = BetfairOddsFeed(
+                api_key=Config.BETFAIR_ODDS_API_KEY, ws_url=Config.BETFAIR_ODDS_WS_URL,
+                mode=Config.BETFAIR_ODDS_WS_MODE,
+            )
+            self.betfair_odds_verifier = BetfairOddsVerifier(
+                self.betfair_odds_feed, min_edge=Config.BETFAIR_ODDS_MIN_EDGE,
+                min_liquidity=Config.BETFAIR_ODDS_MIN_LIQUIDITY,
+                max_spread=Config.BETFAIR_ODDS_MAX_SPREAD,
+                start_tolerance_minutes=Config.BETFAIR_ODDS_START_TOLERANCE_MINUTES,
+                max_age_seconds=Config.BETFAIR_ODDS_MAX_AGE_SECONDS,
+            )
+            logger.info("Odds sources: Pinnodds + betfair-odds (%s)", Config.BETFAIR_ODDS_VERIFICATION_MODE)
+        else:
+            logger.info("Odds sources: Pinnodds only (betfair-odds verification off)")
+
         # Initialize market mapping pipeline (Kalshi index, normalizer, SportsMeld)
         mapping_config = PipelineConfig(
             devig_method=Config.DEVIG_METHOD,
@@ -259,6 +280,8 @@ class LatencyBot:
         # Pinnacle event behind each mapped Kalshi ticker, so exits can follow
         # the live fair value instead of the one seen at entry.
         self._ticker_pinnacle_event: Dict[str, str] = {}
+        # Which Pinnacle outcome (home/away/draw) each ticker pays out on.
+        self._ticker_pinnacle_role: Dict[str, str] = {}
         self.exit_monitor.set_fair_value_provider(self._live_fair_value)
         # The client's book-maintenance callback is registered first, so exit
         # checks see the applied snapshot/delta rather than the previous book.
@@ -605,6 +628,9 @@ class LatencyBot:
             if pinnacle_event_id:
                 for team_data in team_assignments.values():
                     self._ticker_pinnacle_event[team_data['ticker']] = pinnacle_event_id
+            for team_data in team_assignments.values():
+                if team_data.get('pinnacle_role'):
+                    self._ticker_pinnacle_role[team_data['ticker']] = team_data['pinnacle_role']
 
             logger.info(
                 f"✅ Matched: {home_team} vs {away_team} → "
@@ -1153,6 +1179,19 @@ class LatencyBot:
             ticker=ticker, side=side, market_metadata=market_metadata,
             odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
         )
+        betfair_odds = await self._betfair_odds_check(
+            odds_data, ticker=ticker, fair_prob=fair_prob, ask=ask, stage="decision",
+        )
+        if betfair_odds is not None:
+            risk_context["betfair_odds_verification"] = betfair_odds.as_dict()
+            # Enforce blocks only an active contradiction, never missing data.
+            if betfair_odds.contradicts and Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce":
+                await self._capture_strategy_evaluation(
+                    {**evaluated, "betfair_odds": betfair_odds.as_dict()},
+                    "rejected", betfair_odds.reason,
+                )
+                logger.info(f"{ticker} {side_name}: Skipped - betfair-odds {betfair_odds.reason}")
+                return
         # Calculate expected value
         expected_value = self.fee_calculator.calculate_profit_after_fees(
             edge=edge_raw,
@@ -1469,7 +1508,39 @@ class LatencyBot:
         )
         if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
             return "entry_edge_expired"
+        if Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce":
+            betfair_odds = await self._betfair_odds_check(
+                event, ticker=ticker, fair_prob=fair_prob, ask=price, stage="submission",
+            )
+            if betfair_odds is not None and betfair_odds.contradicts:
+                return betfair_odds.reason
         return None
+
+    async def _betfair_odds_check(
+        self, pinnacle_event: Dict[str, Any] | None, *, ticker: str,
+        fair_prob: float, ask: int, stage: str,
+    ):
+        """Verify a YES entry against betfair-odds' price and record the result.
+
+        Reads only the local betfair-odds cache, so it adds no network wait.
+        Returns None when verification is off.
+        """
+        verifier = getattr(self, "betfair_odds_verifier", None)
+        if verifier is None or not pinnacle_event:
+            return None
+        result = verifier.verify(
+            pinnacle_event, role=self._ticker_pinnacle_role.get(ticker),
+            pinnacle_prob=fair_prob, ask_cents=ask,
+            bid_cents=self.orderbook_manager.get_best_bid(ticker, "yes"),
+        )
+        recorder = getattr(self, "event_recorder", None)
+        if recorder is not None:
+            payload = {"stage": stage, "ticker": ticker,
+                       "mode": Config.BETFAIR_ODDS_VERIFICATION_MODE,
+                       "verified": result.verified, **result.as_dict()}
+            await recorder.capture("betfair_odds_verification", source="betfair_odds",
+                                   payload=payload, normalized=payload)
+        return result
 
     async def _revalidate_selective_opportunity(self, opportunity) -> Optional[Dict[str, Any]]:
         """
@@ -1658,6 +1729,7 @@ class LatencyBot:
                 for ticker in list(self._ticker_pinnacle_event):
                     if not market_index.get_market_metadata(ticker):
                         del self._ticker_pinnacle_event[ticker]
+                        self._ticker_pinnacle_role.pop(ticker, None)
 
                 # Log cache statistics
                 market_stats = self.kalshi_client.market_cache.get_stats()
@@ -2071,9 +2143,17 @@ class LatencyBot:
             "latency_timing": latency_timing,
             "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "books_synchronized": books_synchronized},
             "reconciliation": reconciliation,
+            "betfair_odds": self._betfair_odds_status(),
             "alerts": alerts,
             "metric_values": metric_values,
         }
+
+    def _betfair_odds_status(self) -> Dict[str, Any]:
+        verifier = getattr(self, "betfair_odds_verifier", None)
+        if verifier is None:
+            return {"mode": "off"}
+        return {"mode": Config.BETFAIR_ODDS_VERIFICATION_MODE,
+                "feed": self.betfair_odds_feed.get_stats(), **verifier.get_stats()}
     
     async def run(self):
         """Run the bot."""
@@ -2144,6 +2224,9 @@ class LatencyBot:
                 await self.exit_monitor.start()
                 logger.info("Started exit monitor for position management")
             
+            if getattr(self, "betfair_odds_feed", None):
+                await self.betfair_odds_feed.start()
+
             # Register Pinnacle odds update handler
             self.pinnodds_feed.on_odds_update(self.handle_odds_update)
             
@@ -2261,6 +2344,8 @@ class LatencyBot:
         # Close clients
         await self.kalshi_client.close()
         await self.pinnodds_feed.close()
+        if getattr(self, "betfair_odds_feed", None):
+            await self.betfair_odds_feed.close()
         control_plane = getattr(self, "control_plane", None)
         if control_plane and getattr(self, "_control_plane_started", False):
             await control_plane.stop()

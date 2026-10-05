@@ -343,6 +343,46 @@ class PositionExitMonitor:
                     self.pending_exit_orders.pop(key, None)
                     logger.warning(f"Cleared pending exit for {ticker}; exit order failed before fill")
 
+    def _release_orphaned_pending_exit(self, position_key: str, pending: Any) -> bool:
+        """Release a stale pending exit that no executor or reservation tracks.
+
+        Normally the executor clears a pending exit on fill, rejection or
+        cancellation. If that notification is lost, the block would stop
+        every later stop-loss and timeout check on the position. An order
+        still known anywhere is left alone: reconciliation owns it, and
+        clearing it could double-sell.
+        """
+        client_order_id, created_at = pending if isinstance(pending, tuple) else (pending, None)
+        stale_after = getattr(self.config, "PENDING_EXIT_STALE_SECONDS", 15.0)
+        if created_at is None or time.time() - created_at < stale_after:
+            return False
+        registries = [
+            registry for registry in (
+                getattr(self.executor, "pending_client_order_ids", None),
+                getattr(self.executor, "trade_metadata", None),
+                getattr(self.position_manager, "pending_orders", None),
+            )
+            if isinstance(registry, dict)
+        ]
+        if not registries:
+            return False  # Cannot prove the order is gone.
+        if any(client_order_id in registry for registry in registries):
+            warned = self.__dict__.setdefault("_stale_pending_exit_warned", set())
+            if (position_key, client_order_id) not in warned:
+                warned.add((position_key, client_order_id))
+                logger.warning(
+                    "Exit %s for %s pending %.0fs; awaiting reconciliation",
+                    client_order_id, position_key, time.time() - created_at,
+                )
+            return False
+        self.pending_exit_orders.pop(position_key, None)
+        logger.error(
+            "Released orphaned pending exit %s for %s after %.0fs; no component "
+            "tracks it, resuming exit checks",
+            client_order_id, position_key, time.time() - created_at,
+        )
+        return True
+
     def mark_position_closed(self, ticker: str, reason: str, side: Optional[str] = None):
         """Mark a position as closed after the executor receives a sell fill."""
         self.exits_executed += 1
@@ -441,7 +481,10 @@ class PositionExitMonitor:
                     # Age is not evidence that an order cannot still fill.
                     # Reconciliation/explicit cleanup owns releasing this block,
                     # including terminal orders whose fills are not accounted yet.
+                    # Only an old exit that nothing tracks any more is released.
                     pending = self.pending_exit_orders.get(position_key)
+                    if pending and self._release_orphaned_pending_exit(position_key, pending):
+                        pending = None
                     if pending:
                         if logger.isEnabledFor(logging.DEBUG):
                             logger.debug(f"Position {ticker} has pending exit order")
@@ -614,8 +657,12 @@ class PositionExitMonitor:
         if not stale_price_fallback and distance_from_target <= self.config.CONVERGENCE_THRESHOLD_CENTS:
             # Exit estimates are conservative: selling into the bid is taker-like
             # unless a later fill explicitly confirms the order rested first.
+            # The entry fee is already paid whether or not the position is
+            # sold, so it must not keep a converged position open with no
+            # upside left; only the exit fee depends on this decision.
             net_profit = self._calculate_net_profit(
                 entry_price, current_price, size, side, is_maker=False, ticker=ticker,
+                include_entry_fee=False,
             )
             
             if net_profit >= self.config.MIN_NET_PROFIT_DOLLARS:
@@ -809,6 +856,7 @@ class PositionExitMonitor:
         side: str,
         is_maker: bool = False,
         ticker: Optional[str] = None,
+        include_entry_fee: bool = True,
     ) -> float:
         """
         Calculate net profit after round-trip fees.
@@ -819,6 +867,8 @@ class PositionExitMonitor:
             size: Number of contracts
             side: "yes" or "no"
             is_maker: True if orders are maker (limit), False if taker (market)
+            include_entry_fee: False to judge only what selling now changes,
+                treating the already-paid entry fee as sunk
             
         Returns:
             Net profit in dollars
@@ -832,7 +882,10 @@ class PositionExitMonitor:
         
         # Calculate round-trip fees (entry + exit). Use taker fees for estimates;
         # live fill accounting can switch to maker only when Kalshi reports it.
-        entry_fee = self._calculate_kalshi_fee(entry_price, size, is_maker=is_maker, ticker=ticker)
+        entry_fee = (
+            self._calculate_kalshi_fee(entry_price, size, is_maker=is_maker, ticker=ticker)
+            if include_entry_fee else 0.0
+        )
         exit_fee = self._calculate_kalshi_fee(exit_price, size, is_maker=is_maker, ticker=ticker)
         total_fees = entry_fee + exit_fee
         

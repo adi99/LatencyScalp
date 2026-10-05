@@ -10,7 +10,8 @@ from src.utils.logger import redact_secrets, register_secrets
 
 def main():
     lock = ProcessLock(ROOT / 'data' / 'engine.lock')
-    if not lock.acquire():
+    # Retry briefly: a supervisor status probe may hold the lock momentarily.
+    if not lock.acquire(timeout=2.0):
         lock.close()
         raise SystemExit(2)
     state = {'instance': os.environ['LATENCYSCALP_PROCESS_INSTANCE'], 'pid': os.getpid(),

@@ -22,6 +22,23 @@ class Supervisor:
         self.preferences = preferences or Preferences()
         self.launcher = launcher or self.launch
         self.child = None
+        self.child_instance = None
+
+    @property
+    def stderr_path(self):
+        return self.root / 'data' / 'engine-stderr.log'
+
+    def stderr_tail(self, lines=40, max_chars=4000):
+        """Redacted end of the managed engine's stderr, or None when empty."""
+        try:
+            text = self.stderr_path.read_text(encoding='utf8', errors='replace')
+        except OSError:
+            return None
+        tail = '\n'.join(text.strip().splitlines()[-lines:])[-max_chars:]
+        if not tail:
+            return None
+        from src.utils.logger import redact_secrets
+        return redact_secrets(tail)
 
     async def engine(self, path='/status', method='GET'):
         async with ClientSession(timeout=ClientTimeout(total=10 if method == 'POST' else 2)) as client:
@@ -42,6 +59,8 @@ class Supervisor:
                 code = self.child.poll()
                 if isinstance(code, int):
                     data['exit_code'] = code
+                if not data.get('error_details'):
+                    data['error_details'] = self.stderr_tail()
         return {**{k: data.get(k) for k in ('instance', 'pid', 'mode', 'exit_code', 'started_at', 'ended_at', 'startup_errors', 'shutdown_reason', 'error_details')},
                 'state': data.get('state', 'unknown') if not held else 'running', 'lock_held': held}
 
@@ -85,8 +104,15 @@ class Supervisor:
         env['KALSHI_WS_URL'] = 'wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2' if demo else 'wss://external-api-ws.kalshi.com/trade-api/ws/v2'
         if command['mode'] != 'live' or env.get('DEPLOYMENT_STAGE') not in ('tiny_production', 'production'):
             env['DEPLOYMENT_STAGE'] = 'production' if command['mode'] == 'live' else command['mode']
+        # Keep stderr (tracebacks, interpreter and import errors) so a crash
+        # before the runner writes its report can still be diagnosed. Engine
+        # logging goes to stdout and its own handlers, so this file stays small.
+        self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            os.replace(self.stderr_path, self.stderr_path.with_suffix('.previous.log'))
+        stderr = self.stderr_path.open('wb')
         kwargs = {'cwd': str(self.root), 'env': env, 'stdin': subprocess.DEVNULL,
-                  'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'close_fds': True}
+                  'stdout': subprocess.DEVNULL, 'stderr': stderr, 'close_fds': True}
         if os.name == 'nt':
             kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         else:
@@ -94,9 +120,12 @@ class Supervisor:
         # Fixed argv; no request may supply paths, environment variables or shell text.
         try:
             self.child = subprocess.Popen([sys.executable, '-m', 'src.dashboard.runner'], **kwargs)
+            self.child_instance = command['id']
         except OSError as exc:
             from src.utils.logger import redact_secrets
             raise RuntimeError('Could not launch engine: ' + redact_secrets(str(exc))[:1500]) from None
+        finally:
+            stderr.close()  # The child holds its own handle.
 
     async def dispatch(self, command):
         self.journal.update(command['id'], 'running', 'Checking engine state')
@@ -145,6 +174,13 @@ class Supervisor:
                 errors = process.get('startup_errors') or []
                 message = process.get('shutdown_reason') or ('Startup configuration: ' + '; '.join(errors) if errors else 'Engine exited during startup; inspect local engine logs')
                 self.journal.update(command['id'], 'failed', message[:2500])
+            elif (self.child is not None and self.child_instance == command['instance']
+                  and process['instance'] != command['instance'] and self.child.poll() is not None):
+                # Exited before the runner could write any report (e.g. import error).
+                tail = self.stderr_tail()
+                message = f'Engine exited with code {self.child.returncode} before reporting startup'
+                self.journal.update(command['id'], 'failed',
+                                    (message + (': ' + tail if tail else '; no error output was captured'))[:2500])
             elif age > 60:
                 self.journal.update(command['id'], 'needs_attention', 'Startup was not confirmed; process may still be initializing. No automatic restart.')
         elif command['action'] in ('shutdown', 'emergency_exit'):
@@ -215,6 +251,11 @@ def create_supervisor_app(supervisor):
 
 def main():
     load_dotenv(ROOT / '.env')
+    # Engine stderr shown in Operations is redacted with the same values the
+    # runner registers.
+    from src.utils.logger import register_secrets
+    register_secrets(*(value for key, value in os.environ.items()
+                       if any(word in key.upper() for word in ('TOKEN', 'SECRET', 'PASSWORD', 'API_KEY', 'PRIVATE_KEY'))))
     token = os.getenv('CONTROL_PLANE_TOKEN', '')
     if not token:
         raise SystemExit('Set CONTROL_PLANE_TOKEN before starting the supervisor')

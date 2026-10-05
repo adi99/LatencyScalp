@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import time
 import uuid
 
 
@@ -16,7 +17,21 @@ class ProcessLock:
             self.handle.flush()
         self.held = False
 
-    def acquire(self):
+    def acquire(self, timeout=0.0, interval=0.05):
+        """Take the lock, retrying for up to ``timeout`` seconds.
+
+        ``locked()`` probes briefly take the lock themselves, so a process
+        starting at that instant must retry instead of mistaking the probe
+        for a running owner.
+        """
+        deadline = time.monotonic() + timeout
+        while not self._try_acquire():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(interval)
+        return True
+
+    def _try_acquire(self):
         self.handle.seek(0)
         try:
             if os.name == 'nt':

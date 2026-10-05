@@ -313,6 +313,9 @@ class Config:
     MAX_HOLD_TIME_SECONDS = float(os.getenv("MAX_HOLD_TIME_SECONDS", "60.0"))  # Maximum hold time before forced exit
     # Break-even exits wait longer than other profit taking so convergence has a chance first
     BREAK_EVEN_MIN_HOLD_SECONDS = float(os.getenv("BREAK_EVEN_MIN_HOLD_SECONDS", "5.0"))
+    # A pending exit older than this that no component still tracks is
+    # released so the position's stop-loss and timeout checks resume.
+    PENDING_EXIT_STALE_SECONDS = float(os.getenv("PENDING_EXIT_STALE_SECONDS", "15.0"))
     
     # Exit Conditions
     # Target: Exit when Kalshi price converges to within X cents of Pinnacle fair value
@@ -752,6 +755,10 @@ class Config:
                 f"MAX_HOLD_TIME_SECONDS ({cls.MAX_HOLD_TIME_SECONDS})"
             )
         
+        if cls.PENDING_EXIT_STALE_SECONDS <= 0:
+            errors.append(
+                f"PENDING_EXIT_STALE_SECONDS must be positive, got {cls.PENDING_EXIT_STALE_SECONDS}"
+            )
         if cls.BREAK_EVEN_MIN_HOLD_SECONDS < 0:
             errors.append(
                 f"BREAK_EVEN_MIN_HOLD_SECONDS must be non-negative, got {cls.BREAK_EVEN_MIN_HOLD_SECONDS}"

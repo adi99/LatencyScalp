@@ -212,18 +212,23 @@ class PositionManager:
             return 0
 
         price_probability = price / 100.0
-        # For a binary contract costing p with fair probability q, the Kelly
-        # fraction of bankroll spent on premium is (q - p) / (1 - p).
-        # ``edge`` is that probability difference net of round-trip fees per
-        # contract, which slightly undersizes relative to exact fee-aware
-        # Kelly and never oversizes.
+        # For a binary contract costing p that settles with probability q,
+        # settlement Kelly stakes (q - p) / (1 - p) of bankroll on premium.
         #
-        # This is settlement Kelly: it assumes the whole premium can be lost.
-        # Positions are scalped and normally exit near MAX_LOSS_CENTS at worst,
-        # but a score or injury can gap the price through the stop, so the full
-        # premium is the real worst case. Kelly for the capped scalp would need
-        # a measured win rate and average win/loss, which the bot does not
-        # track; settlement Kelly is kept as the conservative bound.
+        # ``edge`` is not q - p. Callers pass the scalp edge: fair value minus
+        # the ask, minus the spread paid on exit, minus estimated round-trip
+        # fees per contract (main.py's exit-adjusted edge; admission passes
+        # the edge after fee rounding at the order's size). It is smaller
+        # than q - p, so this formula only borrows the settlement
+        # Kelly shape; it is not the Kelly optimum for either the scalp or
+        # holding to settlement.
+        #
+        # The (1 - p) denominator prices the worst case as losing the whole
+        # premium. Scalps normally exit near MAX_LOSS_CENTS, but a score or
+        # injury can gap the price through the stop. Kelly for the capped
+        # scalp would need a measured win rate and average win/loss, which
+        # the bot does not track. Combined with ``kelly_fraction`` this
+        # sizing is a heuristic bound, not a derived optimum.
         kelly = (edge / (1.0 - price_probability)) * kelly_fraction
         cost_per_contract = price / 100
         # Kelly sizes against the strategy's bankroll. Remaining capacity is

@@ -111,11 +111,11 @@ class VigRemover:
         """
         Remove vig using power method.
         
-        This method assumes vig is distributed proportionally to probability.
-        Better for favorites vs underdogs.
-        
-        Formula: fair_prob = prob^n / sum(prob^n)
-        where n is calculated to make sum = 1.0
+        Raising every probability to the same power takes relatively more
+        margin from longshots than from favourites (the favourite-longshot
+        bias), unlike the multiplicative method's equal proportional cut.
+
+        Formula: fair_prob = prob^n, where n solves sum(prob^n) = 1.0
         
         Args:
             probabilities: List of implied probabilities (with vig)
@@ -125,18 +125,11 @@ class VigRemover:
             List of fair probabilities (without vig)
         """
         if n is None:
-            # Calculate n iteratively
-            n = 1.0
-            for _ in range(100):  # Max 100 iterations
-                total = sum(p ** n for p in probabilities)
-                if abs(total - 1.0) < 0.0001:
-                    break
-                # Adjust n
-                if total > 1.0:
-                    n += 0.01
-                else:
-                    n -= 0.01
-        
+            if not probabilities or any(not 0 < p < 1 for p in probabilities):
+                logger.warning("Power devig needs probabilities in (0, 1); using multiplicative")
+                return self.remove_vig_multiplicative(probabilities)
+            n = self._solve_power_exponent(probabilities)
+
         # Apply power method
         powered = [p ** n for p in probabilities]
         total = sum(powered)
@@ -147,6 +140,33 @@ class VigRemover:
         fair_probs = [p / total for p in powered]
         return fair_probs
     
+    @staticmethod
+    def _solve_power_exponent(probabilities: List[float], tolerance: float = 1e-12) -> float:
+        """Exponent k with sum(p ** k) == 1, by bisection.
+
+        For probabilities in (0, 1), sum(p ** k) falls strictly from len(p)
+        at k = 0 towards 0, so exactly one k solves it: k > 1 for a book with
+        a margin and k < 1 for one below 1. Bisection always converges,
+        unlike a fixed step search, which could stop far from the root.
+        """
+        def excess(k: float) -> float:
+            return sum(p ** k for p in probabilities) - 1.0
+
+        low, high = 0.0, 1.0
+        while excess(high) > 0:
+            low, high = high, high * 2
+            if high > 1e6:
+                raise ValueError(f"Power devig did not bracket a root for {probabilities}")
+        for _ in range(200):
+            middle = (low + high) / 2
+            if excess(middle) > 0:
+                low = middle
+            else:
+                high = middle
+            if high - low < tolerance:
+                break
+        return (low + high) / 2
+
     def remove_vig_additive(
         self,
         probabilities: List[float]

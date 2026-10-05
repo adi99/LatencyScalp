@@ -14,9 +14,19 @@ from pathlib import Path
 from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
 from src.storage.sqlite import sqlite_database_path
+from src.utils.logger import get_logger
 from .queries import LedgerReader
 
 ROOT = Path(__file__).resolve().parents[2]
+logger = get_logger(__name__)
+SECURITY_HEADERS = {
+    'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
+}
+# A wrong token is answered slowly; the right one never waits or is locked out.
+FAILED_LOGIN_DELAY_SECONDS = 0.5
+FAILED_LOGIN_LIMIT = 10
+MIN_DASHBOARD_TOKEN_LENGTH = 16
 
 
 def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_token='', demo=False, interval=2, preferences=None,
@@ -42,6 +52,20 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
 
     @web.middleware
     async def security(request, handler):
+        # Error responses are raised, not returned, so they get the same
+        # headers here; otherwise a 401/403/404 would ship without CSP.
+        try:
+            response = await guarded(request, handler)
+        except web.HTTPException as exc:
+            exc.headers.update(SECURITY_HEADERS)
+            raise
+        except Exception:
+            logger.exception('Unhandled dashboard error on %s %s', request.method, request.path)
+            raise web.HTTPInternalServerError(headers=SECURITY_HEADERS) from None
+        response.headers.update(SECURITY_HEADERS)
+        return response
+
+    async def guarded(request, handler):
         if request.host.split(':')[0] not in ('localhost', '127.0.0.1'):
             raise web.HTTPForbidden()
         if not origin_ok(request):
@@ -66,24 +90,31 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
             await asyncio.to_thread(journal.audit, request['actor'], action, 'requested')
         try:
             response = await handler(request)
+        except web.HTTPException as exc:
+            # A raised 4xx is an ordinary rejection (bad input, conflict),
+            # not an unconfirmed failure.
+            if action:
+                await asyncio.to_thread(journal.audit, request['actor'], action, outcome(exc.status))
+            raise
         except Exception:
             if action:
                 await asyncio.to_thread(journal.audit, request['actor'], action, 'failed_or_unconfirmed')
             raise
         if action:
             revision = (await asyncio.to_thread(preferences.read))['revision'] if action == 'settings.save' or action.startswith('connection.') else None
-            await asyncio.to_thread(journal.audit, request['actor'], action, 'accepted' if response.status < 400 else 'rejected', revision)
-        response.headers.update({'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
-            'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"})
+            await asyncio.to_thread(journal.audit, request['actor'], action, outcome(response.status), revision)
         return response
+
+    def outcome(status):
+        return 'accepted' if status < 400 else 'rejected' if status < 500 else 'failed_or_unconfirmed'
     app.middlewares.append(security)
     failed_logins = []
 
     async def login(request):
-        now = time.monotonic()
-        failed_logins[:] = [t for t in failed_logins if t > now - 60]
-        if len(failed_logins) >= 10:
-            raise web.HTTPTooManyRequests()
+        # The correct token is checked first so that a flood of bad guesses
+        # from any local process can never lock the operator out. Guessing is
+        # bounded by the token's strength (enforced at startup) and slowed by
+        # the per-failure delay; past the limit failures report 429.
         try:
             body = await request.json()
         except (ValueError, TypeError):
@@ -92,8 +123,14 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
             raise web.HTTPBadRequest()
         supplied = body.get('token', '')
         if not isinstance(supplied, str) or not hmac.compare_digest(supplied.encode(), token.encode()):
+            now = time.monotonic()
+            failed_logins[:] = [t for t in failed_logins[-1000:] if t > now - 60]
             failed_logins.append(now)
+            await asyncio.sleep(FAILED_LOGIN_DELAY_SECONDS)
+            if len(failed_logins) > FAILED_LOGIN_LIMIT:
+                raise web.HTTPTooManyRequests(text='Too many failed logins; the correct token still works')
             raise web.HTTPUnauthorized()
+        now = time.monotonic()
         for key in list(sessions):
             if sessions[key] <= now:
                 del sessions[key]
@@ -249,7 +286,11 @@ def main():
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--demo', action='store_true', help='Use clearly labelled synthetic data, no bot or ledger access')
     args = parser.parse_args()
-    token = 'demo' if args.demo else os.getenv('DASHBOARD_TOKEN') or secrets.token_urlsafe(24)
+    configured = os.getenv('DASHBOARD_TOKEN')
+    if configured and not args.demo and len(configured) < MIN_DASHBOARD_TOKEN_LENGTH:
+        raise SystemExit(f'DASHBOARD_TOKEN must be at least {MIN_DASHBOARD_TOKEN_LENGTH} characters; '
+                         'remove it to have a random token generated')
+    token = 'demo' if args.demo else configured or secrets.token_urlsafe(24)
     if not os.getenv('DASHBOARD_TOKEN') or args.demo:
         print('Dashboard access token:', token)
     path = Path(sqlite_database_path(os.getenv('LEDGER_DATABASE_URL', 'sqlite+aiosqlite:///./data/ledger.db')))

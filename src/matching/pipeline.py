@@ -49,6 +49,8 @@ class PipelineConfig:
 
     # Normalization settings
     devig_method: str = "multiplicative"
+    min_overround: float = 0.98
+    max_overround: float = 1.10
 
     # SportsMeld API
     sportsmeld_api_key: str = ""
@@ -119,6 +121,8 @@ class MarketMappingPipeline:
         self.normalizer = PinnacleNormalizer(
             devig_method=self.config.devig_method,
             sport_mappings=dict(PINNODDS_SPORTSMELD_SPORTS),
+            min_overround=self.config.min_overround,
+            max_overround=self.config.max_overround,
         )
 
         # Stage 3: SportsMeld matcher

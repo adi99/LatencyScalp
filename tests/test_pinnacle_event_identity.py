@@ -63,7 +63,8 @@ async def feed(client, kind, **overrides):
     payload = {
         "full": lambda: complete(**overrides),
         "nvp": lambda: drop(nvp=4.0, **overrides),
-        "raw": lambda: [drop(**overrides), drop("away", **overrides)],
+        # A coherent two-way book: 2.5 / 1.65 implies ~1.006 in total.
+        "raw": lambda: [drop(**overrides), drop("away", **{"to_price": 1.65, **overrides})],
     }[kind]()
     await client._process_sse_data(json.dumps(payload))
 

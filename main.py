@@ -174,6 +174,8 @@ class LatencyBot:
         # Initialize market mapping pipeline (Kalshi index, normalizer, SportsMeld)
         mapping_config = PipelineConfig(
             devig_method=Config.DEVIG_METHOD,
+            min_overround=Config.MIN_PINNACLE_OVERROUND,
+            max_overround=Config.MAX_PINNACLE_OVERROUND,
             sportsmeld_api_key=Config.SPORTSMELD_API_KEY,
             sportsmeld_base_url=Config.SPORTSMELD_BASE_URL,
             sportsmeld_requests_per_second=Config.SPORTSMELD_REQUESTS_PER_SECOND,

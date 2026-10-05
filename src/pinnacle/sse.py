@@ -1316,20 +1316,15 @@ class PinnoddsSSEClient:
 
     @classmethod
     def _coerce_to_american(cls, value: Any) -> Optional[int]:
-        if value is None:
-            return None
-        try:
-            odds = float(value)
-        except (TypeError, ValueError):
-            return None
+        """Convert a Pinnodds price, which is always decimal, to American odds.
 
-        if 0 <= odds <= 1.0:
+        The format is never guessed from magnitude: a longshot at decimal
+        101.0 is a ~1% outcome, not American +101 (decimal 2.01).
+        """
+        odds = cls._coerce_decimal_odds(value)
+        if odds is None or isinstance(value, bool) or not math.isfinite(odds):
             return None
-
-        if 1.0 < odds <= 100.0:
-            return cls._decimal_to_american(odds)
-
-        return int(round(odds))
+        return cls._decimal_to_american(odds)
 
     @staticmethod
     def _coerce_decimal_odds(value: Any) -> Optional[float]:

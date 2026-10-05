@@ -447,16 +447,23 @@ class PositionExitMonitor:
                             logger.debug(f"Position {ticker} has pending exit order")
                         continue
                     
-                    # Check exit conditions
-                    exit_condition = await self._check_exit_conditions(position)
-                    
-                    if exit_condition.should_exit:
-                        # Execute exit
-                        await self._execute_exit(position, exit_condition)
-                    elif exit_condition.reason in ("exit_liquidity_unavailable", "exit_liquidity_empty"):
-                        logger.warning(
-                            "Urgent exit deferred for %s %s (%s): %s",
-                            ticker, position['side'], exit_condition.reason, exit_condition.details,
+                    # A failure on one position must not stop the stop-loss
+                    # and timeout checks of every other position.
+                    try:
+                        exit_condition = await self._check_exit_conditions(position)
+
+                        if exit_condition.should_exit:
+                            await self._execute_exit(position, exit_condition)
+                        elif exit_condition.reason in ("exit_liquidity_unavailable", "exit_liquidity_empty"):
+                            logger.warning(
+                                "Urgent exit deferred for %s %s (%s): %s",
+                                ticker, position['side'], exit_condition.reason, exit_condition.details,
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.error(
+                            f"Exit check failed for {position_key}: {e}", exc_info=True,
                         )
                 
                 await self._wait_for_next_check()

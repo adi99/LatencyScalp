@@ -89,6 +89,8 @@ class PinnacleNormalizer:
         devig_method: str = "multiplicative",
         filter_live_events: bool = False,
         sport_mappings: Optional[Dict[int, str]] = None,
+        min_overround: float = 0.98,
+        max_overround: float = 1.10,
     ):
         """
         Initialize normalizer.
@@ -101,6 +103,12 @@ class PinnacleNormalizer:
             sport_mappings: Pinnodds sport_id -> SportsMeld sport name.
                            If None, uses PINNODDS_SPORTSMELD_SPORTS. Events of a
                            sport that is not listed are filtered out.
+            min_overround: Lowest accepted sum of raw implied probabilities.
+                          Slightly below 1 tolerates no-vig books rebuilt
+                          from rounded American odds.
+            max_overround: Highest accepted sum. Books above it are corrupt
+                          or mix stale and fresh sides, and de-vigging them
+                          would produce confident but wrong probabilities.
 
         Examples:
             >>> normalizer = PinnacleNormalizer(devig_method="power")
@@ -109,7 +117,9 @@ class PinnacleNormalizer:
         self.vig_remover = VigRemover(method=devig_method)
         self.filter_live_events = filter_live_events
         self.devig_method = devig_method
-        
+        self.min_overround = min_overround
+        self.max_overround = max_overround
+
         self.sport_mappings = (
             dict(sport_mappings)
             if sport_mappings is not None
@@ -172,6 +182,7 @@ class PinnacleNormalizer:
             "odds_conversion_failed": 0,
             "vig_removal_failed": 0,
             "probability_sum_invalid": 0,
+            "overround_out_of_range": 0,
             "probability_normalized": 0,
             
             # Timestamp errors
@@ -709,6 +720,19 @@ class PinnacleNormalizer:
         elif home_decimal is None or away_decimal is None:
             await self._increment_stat("invalid_odds")
             await self._increment_filtering_metric("odds_between_minus100_and_plus100")
+            return None
+
+        # De-vigging always rescales to a sum of 1, so a corrupt or incoherent
+        # book is only detectable from the raw implied probabilities.
+        decimals = [home_decimal, away_decimal] + ([draw_decimal] if is_three_way else [])
+        overround = sum(1.0 / d for d in decimals)
+        if not (self.min_overround <= overround <= self.max_overround):
+            await self._increment_stat("invalid_odds")
+            await self._increment_filtering_metric("overround_out_of_range")
+            logger.warning(
+                f"Event {event_id} rejected: implied probability sum {overround:.4f} "
+                f"outside [{self.min_overround}, {self.max_overround}] (odds {decimals})"
+            )
             return None
 
         try:

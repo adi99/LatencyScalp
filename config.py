@@ -283,6 +283,10 @@ class Config:
     
     # Vig Removal (CRITICAL: Pinnacle odds include vig)
     DEVIG_METHOD = os.getenv("DEVIG_METHOD", "multiplicative")  # multiplicative, power, additive
+    # Accepted range for the sum of raw implied probabilities of a Pinnacle book.
+    # Books outside it are rejected before de-vigging (which would hide them).
+    MIN_PINNACLE_OVERROUND = float(os.getenv("MIN_PINNACLE_OVERROUND", "0.98"))
+    MAX_PINNACLE_OVERROUND = float(os.getenv("MAX_PINNACLE_OVERROUND", "1.10"))
     
     # Opportunity Scoring (selective execution due to rate limits)
     MIN_OPPORTUNITY_SCORE = float(os.getenv("MIN_OPPORTUNITY_SCORE", "0.6"))  # Minimum score to execute (0-1)
@@ -1034,6 +1038,11 @@ class Config:
         valid_devig_methods = ["multiplicative", "power", "additive"]
         if cls.DEVIG_METHOD not in valid_devig_methods:
             errors.append(f"DEVIG_METHOD must be one of {valid_devig_methods}, got {cls.DEVIG_METHOD}")
+        if not 0 < cls.MIN_PINNACLE_OVERROUND <= 1.0 <= cls.MAX_PINNACLE_OVERROUND:
+            errors.append(
+                "Pinnacle overround bounds must satisfy "
+                "0 < MIN_PINNACLE_OVERROUND <= 1.0 <= MAX_PINNACLE_OVERROUND"
+            )
         
         # Sports list (must not be empty)
         if not cls.SPORTS_TO_MONITOR:

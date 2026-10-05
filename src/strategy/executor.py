@@ -130,9 +130,13 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # Metrics tracking
         self.metrics_tracker = MetricsTracker(metrics_file=metrics_file)
         
-        # Order queue buffer (prevents WebSocket blocking)
+        # Order queue buffer (prevents WebSocket blocking). Exits have their
+        # own queue and worker so a stop-loss never waits behind entry
+        # validation (which can include a REST verification) or entry HTTP.
         self.order_queue = asyncio.Queue(maxsize=max_queue_size)
+        self.exit_queue = asyncio.Queue(maxsize=max_queue_size)
         self.order_worker_task = None
+        self.exit_worker_task = None
         self.cleanup_task = None
         self.reconciliation_task = None
         self.quality_monitor_task = None
@@ -429,6 +433,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
         self.running = True
         self.order_worker_task = asyncio.create_task(self._order_worker_loop())
+        if getattr(self, 'exit_queue', None) is not None:
+            self.exit_worker_task = asyncio.create_task(self._order_worker_loop(self.exit_queue))
         self.cleanup_task = asyncio.create_task(self._cleanup_expired_orders_loop())
 
         if self.submissions_enabled:
@@ -670,7 +676,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             )
         
         # Reject before anything is persisted when the order cannot be queued.
-        order_queue = getattr(self, 'order_queue', None)
+        order_queue = self._queue_for(action)
         if order_queue is not None and order_queue.full():
             self._record_order_rejection()
             logger.error(
@@ -743,20 +749,20 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         
         # Put order in queue (non-blocking for WebSocket handler)
         try:
-            self.order_queue.put_nowait(order_request)
+            order_queue.put_nowait(order_request)
             tracker = getattr(self, 'latency_tracker', None)
             if tracker and action == 'buy':
                 tracker.bind_order(risk_context.get('latency_signal'), client_order_id,
                                    quantity=size, price=price)
             # Only log queue size if it's getting full (>50% capacity)
-            if logger.isEnabledFor(logging.DEBUG) and self.order_queue.qsize() > self.order_queue.maxsize // 2:
-                logger.debug(f"Order queued: {client_order_id} (queue size: {self.order_queue.qsize()})")
+            if logger.isEnabledFor(logging.DEBUG) and order_queue.qsize() > order_queue.maxsize // 2:
+                logger.debug(f"Order queued: {client_order_id} (queue size: {order_queue.qsize()})")
             return client_order_id
         except asyncio.QueueFull:
             # Another task filled the queue while this order was being saved.
             self._record_order_rejection()
             logger.error(
-                f"Order queue full ({self.order_queue.maxsize} orders)! "
+                f"Order queue full ({order_queue.maxsize} orders)! "
                 f"Cannot queue order {client_order_id}. "
                 f"This indicates the bot is overwhelmed with opportunities."
             )
@@ -955,26 +961,38 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 order_rows,
             )
 
-    async def _order_worker_loop(self):
+    def _queue_for(self, action: str) -> Optional[asyncio.Queue]:
+        """Exits use the dedicated exit queue when the executor has one."""
+        if action == 'sell' and getattr(self, 'exit_queue', None) is not None:
+            return self.exit_queue
+        return getattr(self, 'order_queue', None)
+
+    def _order_queues(self) -> List[asyncio.Queue]:
+        return [q for q in (getattr(self, 'order_queue', None), getattr(self, 'exit_queue', None))
+                if q is not None]
+
+    async def _order_worker_loop(self, queue: Optional[asyncio.Queue] = None):
         """
-        Background worker that processes orders from the queue.
+        Background worker that processes orders from one queue.
         
         This runs in a separate task and makes HTTP calls without blocking
         the WebSocket message handler. Ensures low-latency WebSocket processing.
+        One worker serves entries and another serves exits.
         
         Handles cleanup of pending orders on crash to prevent stale IDs.
         """
+        queue = self.order_queue if queue is None else queue
         logger.info("Started order worker loop")
         
-        while self.running or not self.order_queue.empty():
+        while self.running or not queue.empty():
             order_request = None
             order_done = False
             try:
                 # Get order from queue (blocks until available)
                 if self.running:
-                    order_request = await self.order_queue.get()
+                    order_request = await queue.get()
                 else:
-                    order_request = self.order_queue.get_nowait()
+                    order_request = queue.get_nowait()
                 
                 try:
                     # Recheck here as well as at admission: shutdown can begin
@@ -989,14 +1007,14 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 finally:
                     # Always acknowledge a consumed queue item so shutdown join()
                     # cannot hang behind a failed HTTP/order-processing path.
-                    self.order_queue.task_done()
+                    queue.task_done()
                     order_done = True
             
             except asyncio.QueueEmpty:
                 break
             except asyncio.CancelledError:
                 if order_request is not None and not order_done:
-                    self.order_queue.task_done()
+                    queue.task_done()
                 logger.info("Order worker loop cancelled")
                 # Clean up any pending orders that were in flight
                 async with self.pending_lock:
@@ -1593,14 +1611,18 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         """
         self.block_new_entries()
         await self._discard_queued_entries()
-        worker = getattr(self, 'order_worker_task', None)
-        if not self.order_queue.empty() and (worker is None or worker.done()):
-            # A stopped/missing worker must still be able to execute queued exits.
-            self.running = True
-            self.order_worker_task = asyncio.create_task(self._order_worker_loop())
+        for queue, name in ((getattr(self, 'order_queue', None), 'order_worker_task'),
+                            (getattr(self, 'exit_queue', None), 'exit_worker_task')):
+            worker = getattr(self, name, None)
+            if queue is not None and not queue.empty() and (worker is None or worker.done()):
+                # A stopped/missing worker must still be able to execute queued exits.
+                self.running = True
+                setattr(self, name, asyncio.create_task(self._order_worker_loop(queue)))
         try:
             # Timeout cancels only the join waiter, never the submitting worker.
-            await asyncio.wait_for(self.order_queue.join(), timeout=timeout)
+            await asyncio.wait_for(
+                asyncio.gather(*(queue.join() for queue in self._order_queues())), timeout=timeout,
+            )
         except asyncio.TimeoutError:
             return await self._shutdown_risk_report(busy=True)
 
@@ -1646,7 +1668,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self._stopped = True
         self.running = False
         for name in (
-            'order_worker_task', 'cleanup_task', 'batch_task',
+            'order_worker_task', 'exit_worker_task', 'cleanup_task', 'batch_task',
             'reconciliation_task', 'quality_monitor_task',
         ):
             task = getattr(self, name, None)

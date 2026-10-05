@@ -11,6 +11,7 @@ from src.dashboard.operations import Journal
 from src.dashboard.server import create_app
 from src.utils.vig_removal import VigRemover
 from tests.test_dashboard import reader  # noqa: F401  (fixture)
+from tests.dashboard_session import login
 
 
 TOKEN = "correct-dashboard-token"
@@ -39,7 +40,7 @@ async def test_failed_login_flood_cannot_lock_out_the_correct_token(reader, monk
         assert statuses[:server.FAILED_LOGIN_LIMIT] == [401] * server.FAILED_LOGIN_LIMIT
         assert set(statuses[server.FAILED_LOGIN_LIMIT:]) == {429}
 
-        response = await client.post("/api/session", json={"token": TOKEN})
+        response = await login(client, TOKEN)
         assert response.status == 200
         assert (await client.get("/api/snapshot")).status == 200
 
@@ -49,10 +50,10 @@ async def test_wrong_token_is_answered_slowly_and_right_one_is_not(reader, monke
     monkeypatch.setattr(server, "FAILED_LOGIN_DELAY_SECONDS", 0.2)
     async with TestClient(TestServer(_app(reader))) as client:
         started = time.monotonic()
-        assert (await client.post("/api/session", json={"token": "wrong"})).status == 401
+        assert (await login(client, "wrong")).status == 401
         assert time.monotonic() - started >= 0.2
         started = time.monotonic()
-        assert (await client.post("/api/session", json={"token": TOKEN})).status == 200
+        assert (await login(client, TOKEN)).status == 200
         assert time.monotonic() - started < 0.2
 
 
@@ -97,7 +98,7 @@ async def test_error_responses_have_security_headers(reader):
         _assert_security_headers(crashed)
         assert "unexpected" not in await crashed.text()
 
-        ok = await client.post("/api/session", json={"token": TOKEN})
+        ok = await login(client, TOKEN)
         assert ok.status == 200
         _assert_security_headers(ok)
 

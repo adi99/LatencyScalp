@@ -22,6 +22,9 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `KALSHI_FEE_PRECISION_DOLLARS` | `0.01` | Precision Kalshi rounds each order's fee up to; `0.0001` for direct members |
 | `BREAK_EVEN_MIN_HOLD_SECONDS` | `5.0` | How long a position is held before a break-even exit is allowed |
 | `PENDING_EXIT_STALE_SECONDS` | `15.0` | Release a pending exit this old when no component still tracks its order, so exit checks resume |
+| `MAKER_EXITS_ENABLED` | `false` | Convergence and break-even exits first rest a post-only sell at the ask instead of selling at the bid (see [STRATEGY.md](STRATEGY.md#maker-exits)) |
+| `MAKER_EXIT_TIMEOUT_SECONDS` | `5` | Seconds (1–30) before Kalshi expires a resting maker exit; the remainder then sells at the bid |
+| `PINNODDS_SSE_URL` | `https://pinnodds.com/odds-drop` | Live drop stream; streams drops of 5% or more (Pinnodds default). Append `?min_drop=N` (floor 1) to change the threshold |
 | `MAX_POSITION_SIZE` | `100` | Maximum contracts associated with one market |
 | `KELLY_FRACTION` | `0.25` | Fraction of full settlement Kelly used to size entries |
 | `MAX_ENTRY_TO_BID_DEPTH_RATIO` | `1.0` | Largest entry relative to the contracts resting at the current bid |

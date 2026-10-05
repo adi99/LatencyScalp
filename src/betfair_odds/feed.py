@@ -52,7 +52,7 @@ def _parse_removed_row(text: str) -> Optional[RowKey]:
 
 class BetfairOddsFeed:
     def __init__(
-        self, *, api_key: str, ws_url: str, mode: str = "full",
+        self, *, api_key: str, ws_url: str, mode: str = "delta",
         max_message_bytes: int = 8 * 1024 * 1024,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,

@@ -12,6 +12,7 @@ from sqlalchemy import insert
 from src.storage.ledger import TransactionalLedger, orders, fills, trade_records, position_cost_lots, daily_accounting
 from src.dashboard.queries import LedgerReader
 from src.dashboard.server import create_app
+from tests.dashboard_session import login
 
 
 @pytest_asyncio.fixture
@@ -80,12 +81,12 @@ async def test_http_authentication_stream_and_offline_history(reader):
     app=create_app(reader,'test-token',control_url='http://127.0.0.1:1',interval=.05)
     async with TestClient(TestServer(app)) as client:
         assert (await client.get('/api/snapshot')).status==401
-        assert (await client.post('/api/session',json={'token':'wrong'})).status==401
+        assert (await login(client, 'wrong')).status==401
         assert (await client.post('/api/session',json={'token':'test-token'},headers={'Origin':'https://wrong.example'})).status==403
-        login=await client.post('/api/session',json={'token':'test-token'})
-        assert login.status==200
-        assert login.cookies['monitor_session']['httponly']
-        assert login.cookies['monitor_session']['samesite']=='Strict'
+        session=await login(client, 'test-token')
+        assert session.status==200
+        assert session.cookies['monitor_session']['httponly']
+        assert session.cookies['monitor_session']['samesite']=='Strict'
         assert (await client.get('/api/orders?limit=999')).status==400
         response=await client.get('/api/trades')
         assert (await response.json())['total']==2

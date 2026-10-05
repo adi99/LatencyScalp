@@ -324,6 +324,9 @@ class LatencyBot:
         if self.latency_tracker:
             self.kalshi_client.on_orderbook_update(self.latency_tracker.on_orderbook_update)
             self.kalshi_client.stream_ws.on_disconnect(self.latency_tracker.on_disconnect)
+            # Public trades show when someone else takes the target ask first.
+            self.kalshi_client.stream_ws.trade_stream = True
+            self.kalshi_client.on_trade(self.latency_tracker.on_trade)
 
         self.kill_switch = KillSwitchManager(
             KillSwitchConfig(

@@ -320,11 +320,6 @@ main {
   margin-bottom: 20px;
   color: #526853;
 }
-.notice.demo {
-  background: #eef3f6;
-  border-color: #dbe6ed;
-  color: #536f82;
-}
 .notice.warning {
   background: #fbf2e6;
   border-color: #efdfc3;
@@ -1294,4 +1289,89 @@ dd {
   .analytics-filters {
     grid-template-columns: 1fr;
   }
+}
+
+.rate-bar {
+  display: block;
+  width: 100%;
+  max-width: 160px;
+  height: 6px;
+  margin-bottom: 6px;
+  border-radius: 3px;
+  background: #e7eee9;
+  overflow: hidden;
+}
+.rate-bar > span {
+  display: block;
+  height: 100%;
+  background: #b7645a;
+}
+.order-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.order-badge.beaten {
+  background: #f6e3df;
+  color: #8e4a41;
+}
+.order-badge.clear {
+  background: #e1efe7;
+  color: #2b6650;
+}
+.order-badge.none {
+  background: #eef1ef;
+  color: #6b7f73;
+}
+
+.modal-backdrop.centered {
+  justify-content: center;
+  align-items: center;
+  padding: 16px;
+}
+.confirm-modal {
+  background: white;
+  width: 440px;
+  max-width: 100%;
+  padding: 24px 26px 20px;
+  border-radius: 10px;
+  border-top: 4px solid #b7645a;
+  box-shadow: 0 20px 60px #17372530;
+}
+.confirm-modal h2 {
+  margin: 0 0 12px;
+}
+.confirm-modal p,
+.confirm-modal li {
+  line-height: 1.6;
+}
+.confirm-modal ul {
+  padding-left: 18px;
+  margin: 8px 0 18px;
+}
+.confirm-modal .product-actions {
+  justify-content: flex-end;
+}
+.setting-source {
+  display: block;
+  margin-top: 4px;
+  color: #60736a;
+  font-size: 12px;
+  font-weight: 400;
+}
+.link-button {
+  display: inline;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.link-button:hover {
+  background: none;
 }

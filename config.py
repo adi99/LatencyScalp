@@ -178,7 +178,8 @@ class Config:
     PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS", "0"))
     PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS", "0.05"))
     PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS = float(os.getenv("PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS", "1.0"))
-    # In-play only: the live drop stream (https://pinnodds.com/docs).
+    # In-play only: the live drop stream (https://pinnodds.com/docs). Without
+    # ?min_drop=N the server streams drops of 5% or more (its default).
     PINNODDS_SSE_URL = os.getenv(
         "PINNODDS_SSE_URL",
         "https://pinnodds.com/odds-drop",
@@ -239,7 +240,7 @@ class Config:
     # full: updates carry whole events, team names included. delta: smaller
     # frames with head/new fields providing event identity.
     BETFAIR_ODDS_MAX_MESSAGE_BYTES = int(os.getenv("BETFAIR_ODDS_MAX_MESSAGE_BYTES", "8388608"))
-    BETFAIR_ODDS_WS_MODE = os.getenv("BETFAIR_ODDS_WS_MODE", "full").strip().lower()
+    BETFAIR_ODDS_WS_MODE = os.getenv("BETFAIR_ODDS_WS_MODE", "delta").strip().lower()
     # Books are trusted while the socket delivered a frame this recently. The
     # server pings every 30 s, and flags a feed stale on its own threshold.
     BETFAIR_ODDS_SUSPENSION_CONFIRMATION = os.getenv("BETFAIR_ODDS_SUSPENSION_CONFIRMATION", "true").lower() == "true"
@@ -249,7 +250,7 @@ class Config:
     # Quotes exclude commission; set the effective net-winnings rate explicitly.
     BETFAIR_ODDS_COMMISSION_RATE = float(os.getenv("BETFAIR_ODDS_COMMISSION_RATE", "0"))
     # Require at least break-even after spread and round-trip Kalshi fees by default.
-    BETFAIR_ODDS_MIN_EDGE = float(os.getenv("BETFAIR_ODDS_MIN_EDGE", "0"))
+    BETFAIR_ODDS_MIN_EDGE = float(os.getenv("BETFAIR_ODDS_MIN_EDGE", "0.02"))
     # Minimum stake at both the best back and lay of every runner.
     BETFAIR_ODDS_MIN_LIQUIDITY = float(os.getenv("BETFAIR_ODDS_MIN_LIQUIDITY", "20"))
     # Maximum back/lay gap per runner, in probability points.
@@ -327,6 +328,14 @@ class Config:
     # Edge gone: exit when the live Pinnacle fair value leaves no more than this
     # many cents of upside over selling at the current bid now
     EDGE_GONE_EXIT_CENTS = float(os.getenv("EDGE_GONE_EXIT_CENTS", "0"))
+
+    # Maker exits: convergence and break-even exits first rest a post-only sell
+    # at the ask (one tick inside when the spread allows) instead of selling
+    # into the bid. Kalshi expires it after MAKER_EXIT_TIMEOUT_SECONDS; the bot
+    # then sells the remainder at the bid. Stop-loss, timeout, edge-gone and
+    # operator exits stay immediate and cancel a resting maker exit first.
+    MAKER_EXITS_ENABLED = os.getenv("MAKER_EXITS_ENABLED", "false").lower() == "true"
+    MAKER_EXIT_TIMEOUT_SECONDS = int(os.getenv("MAKER_EXIT_TIMEOUT_SECONDS", "5"))
     
     # Minimum profit after fees to consider exit
     MIN_NET_PROFIT_DOLLARS = float(os.getenv("MIN_NET_PROFIT_DOLLARS", "0.25"))  # Minimum $0.25 profit after fees
@@ -762,6 +771,10 @@ class Config:
         if cls.BREAK_EVEN_MIN_HOLD_SECONDS < 0:
             errors.append(
                 f"BREAK_EVEN_MIN_HOLD_SECONDS must be non-negative, got {cls.BREAK_EVEN_MIN_HOLD_SECONDS}"
+            )
+        if not 1 <= cls.MAKER_EXIT_TIMEOUT_SECONDS <= 30:
+            errors.append(
+                f"MAKER_EXIT_TIMEOUT_SECONDS must be between 1 and 30, got {cls.MAKER_EXIT_TIMEOUT_SECONDS}"
             )
 
         if cls.OPPORTUNITY_TTL_SECONDS <= 0:

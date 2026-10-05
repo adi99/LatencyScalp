@@ -1,4 +1,5 @@
 """Launch local services without starting a trading engine."""
+from contextlib import suppress
 import os
 import secrets
 import subprocess
@@ -21,13 +22,23 @@ def main():
                 vault.set_password('latencyscalp-local-admin', name, value)
             os.environ[name] = value
     if not locked(ROOT / 'data' / 'supervisor.lock'):
+        # Keep the supervisor's output so a crash can be diagnosed; the previous
+        # run's log is kept alongside.
+        log = ROOT / 'data' / 'supervisor.log'
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            os.replace(log, log.with_suffix('.previous.log'))
+        output = log.open('wb')
         kwargs = {'cwd': str(ROOT), 'env': dict(os.environ), 'stdin': subprocess.DEVNULL,
-                  'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'close_fds': True}
+                  'stdout': output, 'stderr': subprocess.STDOUT, 'close_fds': True}
         if os.name == 'nt':
             kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs['start_new_session'] = True
-        subprocess.Popen([sys.executable, '-m', 'src.dashboard.supervisor'], **kwargs)
+        try:
+            subprocess.Popen([sys.executable, '-m', 'src.dashboard.supervisor'], **kwargs)
+        finally:
+            output.close()  # The child holds its own handle.
     print('Dashboard access token:', os.environ['DASHBOARD_TOKEN'])
     print('Open http://127.0.0.1:8080. The trading engine starts only from Operations.')
     from .server import main as dashboard

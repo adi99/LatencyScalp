@@ -58,7 +58,6 @@ export type Page<T> = {
 export type Snapshot = {
   sequence: number;
   observed_at: number;
-  demo: boolean;
   ledger_available: boolean;
   engine_online: boolean;
   process_instance?: string;

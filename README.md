@@ -60,7 +60,9 @@ npm run build --prefix dashboard    #   the release ZIP already contains the bui
 .\scripts\start-local.ps1          # starts the supervisor and dashboard, prints the login token
 ```
 
-Open http://127.0.0.1:8080 and enter the printed token. To explore the UI with synthetic data and no exchange access, run `python -m src.dashboard --demo --port 8081` and log in with token `demo`.
+Open http://127.0.0.1:8080 and enter the printed token.
+
+To run the dashboard by itself, use the virtual environment's Python: `.\.venv\Scripts\python.exe -m src.dashboard`. Plain `python` works only after activating the environment (`.\.venv\Scripts\Activate.ps1`). Running it with the system Python fails with `ModuleNotFoundError: No module named 'aiohttp'` because the dependencies are installed only in `.venv`.
 
 ### What you can do
 
@@ -71,17 +73,17 @@ Open http://127.0.0.1:8080 and enter the printed token. To explore the UI with s
 | **Orders** | Every recorded order with limit, requested and filled size, fees, status and mode; searchable and paginated. |
 | **Trade history** | One row per executed sell fill, including partial exits and their realized P&L. |
 | **Connections** | Save and test Pinnodds, SportsMeld, Betfair and Kalshi (demo and production) credentials. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. |
-| **Settings** | Sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. |
-| **Operations** | Start the engine in shadow, demo or live mode (live requires typing `START LIVE`), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. |
-| **Analytics** | Performance by date, sport and mode, CSV export, execution-timing percentiles and verification outcomes. |
+| **Settings** | Sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. Only values you change are saved; everything else follows `.env`, and each saved value can be reset to `.env`. |
+| **Operations** | Start the engine in shadow, demo or live mode (live asks for confirmation in a dialog), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. |
+| **Analytics** | Performance by date, sport and mode, CSV export, execution-timing percentiles, competition (how often someone else bought the target ask before our order, and how that affects fills) and verification outcomes. |
 
 **Things to know**
 
 - Saved settings and credentials apply on the next engine start. The engine then starts with entries paused and needs an explicit **Resume** once feeds, books and reconciliation are ready.
 - **Pause** stops new entries; exits and reconciliation keep running.
 - **Safe shutdown** resolves open orders and positions before stopping. **Emergency exit** sells at available bids first; it cannot guarantee fills.
-- A `DASHBOARD_TOKEN` you set yourself must be at least 16 characters. Wrong tokens are slowed and rate-limited, but the correct token always works.
-- If the engine crashes on startup, Operations shows the end of `data/engine-stderr.log`.
+- A `DASHBOARD_TOKEN` you set yourself must be at least 16 characters and hard to guess (roughly 80 bits; a long random value). The correct token always works, so a flood of guesses cannot lock you out; the token's strength is what stops guessing. Without one, the launcher generates and keeps a random token.
+- If the engine crashes on startup, Operations shows the end of `data/engine-stderr.log`. The supervisor's own output is in `data/supervisor.log`.
 
 See [dashboard/README.md](dashboard/README.md) for setup, accounting rules and APIs, and [dashboard/OPERATIONS.md](dashboard/OPERATIONS.md) for the release package, command guarantees and backups.
 
@@ -134,6 +136,7 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | `MAX_DAILY_LOSS` | `500` | Stop new entries after this UTC-day loss |
 | `MAX_HOLD_TIME_SECONDS` | `60` | Sell after this long |
 | `MAX_LOSS_CENTS` | `5` | Stop-loss distance per contract |
+| `MAKER_EXITS_ENABLED` | `false` | Rest a post-only sell at the ask for convergence and break-even exits before falling back to the bid |
 | `MAX_PINNACLE_OVERROUND` | `1.10` | Reject Pinnacle books whose implied probabilities sum higher |
 | `BETFAIR_ODDS_VERIFICATION_MODE` | `observe` with a key | `off`, `observe` or `enforce` Betfair cross-checks |
 | `SPORTS_TO_MONITOR` | all eight | Soccer, tennis, basketball, ice hockey, American football, baseball, rugby, volleyball |

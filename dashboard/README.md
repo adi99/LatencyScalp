@@ -5,10 +5,9 @@ It monitors the ledger, stores local configuration and credentials, and proxies 
 operator requests to an independent local supervisor. Operations supports explicit engine
 start, pause/resume, safe shutdown and emergency exit. See [deployment and operations](OPERATIONS.md)
 for the milestone 3 release workflow, command guarantees, backups and milestone 4 analytics.
-Connections and Settings send pause/resume directly to the authenticated engine, with
+Settings' pause/resume go through the supervisor's command queue, like Operations, with
 inline results. Active positions offers individual Exit requests with confirmation and
-position identity checks. Use `scripts/start-local.ps1` for the real account dashboard;
-`--demo` always uses synthetic data and cannot place real orders.
+position identity checks. Use `scripts/start-local.ps1` to start the dashboard and supervisor.
 Ledger access remains read-only; no schema migration is performed.
 
 ## Run with your ledger
@@ -24,8 +23,12 @@ npm run build --prefix dashboard
 Open http://127.0.0.1:8080 and enter the access token printed by the server.
 Optionally set `DASHBOARD_TOKEN` in your environment or `.env` to retain the token
 across service restarts. This is a dashboard token, not an exchange API key.
-The browser uses an HttpOnly, same-site session cookie valid for eight hours.
-Credentials are never stored in browser local storage.
+A session is an HttpOnly, same-site cookie plus a session key that the page stores in this
+origin's local storage and sends as the `X-Dashboard-Key` header (or, for the WebSocket,
+as a `key.` subprotocol). Browsers send cookies to every port on 127.0.0.1, so another
+local web app could receive the cookie, but it cannot read this origin's storage; neither
+half works alone. Sessions last eight hours. The access token and exchange credentials
+are never stored in the browser.
 
 The server reads `LEDGER_DATABASE_URL` and `CONTROL_PLANE_PORT` from `.env`.
 It opens SQLite with `mode=ro` and `query_only=ON` in a separate thread.
@@ -39,15 +42,6 @@ just to enable the dashboard; use its normal shutdown/recovery procedure.
 Only localhost requests are accepted. Remote hosting and multi-user access are not
 part of this release. Use one ledger per account/environment; historical records
 without a mode are explicitly labelled `unknown`, never relabelled as the current mode.
-
-## Synthetic preview
-
-```powershell
-.\.venv\Scripts\python.exe -m src.dashboard --demo --port 8081
-```
-
-Open http://127.0.0.1:8081 with token `demo`. The blue preview banner identifies
-synthetic data. This mode never reads the ledger or connects to the engine or exchanges.
 
 ## Included views
 
@@ -83,7 +77,7 @@ the mode filter applies to the selected position/order/trade list.
 
 ```powershell
 # In separate terminals:
-.\.venv\Scripts\python.exe -m src.dashboard --demo
+.\.venv\Scripts\python.exe -m src.dashboard
 npm run dev --prefix dashboard
 
 # Frontend typecheck and production build:
@@ -107,7 +101,9 @@ Session endpoints: `POST /api/session` with `{ "token": "..." }` and
 ## Milestone 2: local operation
 
 Connections and Settings are available after login. The original single-operator token
-login is retained, with eight-hour HttpOnly sessions, logout and login throttling.
+login is retained, with eight-hour two-part sessions (see above), logout and a delay on
+failed logins. The correct token always works, so a configured DASHBOARD_TOKEN must be
+strong (about 80 bits); weak tokens are refused at startup.
 Set a stable DASHBOARD_TOKEN to retain your login credential across dashboard restarts.
 Both the dashboard and engine must use the same CONTROL_PLANE_TOKEN and port. The engine
 must have CONTROL_PLANE_ENABLED=true. An offline engine does not prevent configuration
@@ -130,8 +126,10 @@ or history access. Engine start/stop and process supervision are provided by mil
   the explicit pair so startup checks can reject it rather than switch accounts.
   Primary mode skips exchange order-group checks/triggers but retains entry blocking,
   risk limits, reconciliation, and explicit cancellation of the selected account's orders.
-  Production uses `KALSHI_SUBACCOUNT` / `KALSHI_ORDER_GROUP_ID`; demo uses separate
-  `KALSHI_DEMO_SUBACCOUNT` / `KALSHI_DEMO_ORDER_GROUP_ID` settings, mapped at engine startup.
+  Production uses `KALSHI_SUBACCOUNT` / `KALSHI_ORDER_GROUP_ID`. Demo always uses the
+  primary account (0) without an order group; production routing is never applied to it.
+  Older saved demo routing values are ignored. Settings shows the minimum net edge as a
+  percentage (5 = 5%) and stores it as a fraction (`MIN_EDGE_THRESHOLD=0.05`).
   Group verification supports exchange shard zero, matching the engine's controls.
 - **Tests:** bounded, explicitly requested provider requests; they never place an order.
   Kalshi reads balance, Pinnodds reads live markets and `/panel/api/me` SSE entitlement,
@@ -160,14 +158,17 @@ or history access. Engine start/stop and process supervision are provided by mil
   Already accepted orders can still fill. Resume requires the loaded revision to match,
   current feed/book/reconciliation readiness, and no execution-quality suspension.
   It never overrides an exit-only halt. The UI reports the engine's actual response.
-- **Preview:** --demo keeps settings and pause state only in memory, with no keyring writes
-  or external connection tests. Restarting the preview resets these changes.
 
 New APIs (authenticated and same-origin): GET/PUT /api/settings,
-PUT /api/connections/{name}, POST /api/connections/{name}/test,
-POST /api/control/pause and POST /api/control/resume (legacy compatibility).
-Operations uses durable `POST /api/commands` requests through the supervisor;
-Connections/Settings use direct controls and individual exits use `POST /api/positions/exit`.
+PUT/DELETE /api/connections/{name}, POST /api/connections/{name}/test,
+POST /api/control/pause and POST /api/control/resume. Operations submits durable
+`POST /api/commands` requests to the supervisor; the control routes submit the same
+commands and wait up to 15 seconds for the result. Individual exits use
+`POST /api/positions/exit`, which goes to the engine directly.
+`PUT /api/settings` takes `values` (only the changed settings) and `reset` (names
+to remove so they follow the environment again). A saved value that no longer
+validates is reported in `invalid_overrides`; the engine refuses to start until it
+is replaced or reset.
 Credentials inherited from existing environment/file
 configuration are labelled as having no dashboard override, not as missing from the engine.
 
@@ -181,5 +182,6 @@ Configuration and operator regression tests:
 
 Operations shows process status, durable command history and a paginated operator audit.
 Analytics provides UTC date, sport and operating-mode filters, recorded exit-fill performance,
-CSV export, execution timing percentiles and captured verification outcomes. Missing historical
+CSV export, execution timing percentiles, competition (who traded the target ask before us)
+and captured verification outcomes. Missing historical
 accounting or timing stays unavailable. See [OPERATIONS.md](OPERATIONS.md) for scope and limits.

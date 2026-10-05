@@ -104,7 +104,13 @@ Open positions are checked immediately after Kalshi WebSocket order-book snapsho
 4. Break-even/profit-taking: a small qualifying profit, after both entry and exit fees, exists after `BREAK_EVEN_MIN_HOLD_SECONDS`.
 5. Edge gone: the live Pinnacle fair value, minus the current spread, is no more than `EDGE_GONE_EXIT_CENTS` above the current bid, so holding has no remaining upside. This catches Pinnacle reversals without waiting for the stop loss, sells only the quantity available at the bid, and does not wait for the minimum hold. Convergence and break-even take precedence when they also apply.
 
-The target follows the latest fresh Pinnacle price for the event on every check. When no fresh price is available, the last known target is kept.
+The target follows the latest fresh Pinnacle price for the event on every check. When no fresh price is available, the last known target is kept. Pinnodds streams only drops of 5% or more by default ([docs](https://pinnodds.com/docs)), so smaller moves do not refresh the target. Appending `?min_drop=N` to `PINNODDS_SSE_URL` (floor 1) streams smaller drops too, at the cost of more alerts and possibly more REST snapshot requests.
+
+### Maker exits
+
+With `MAKER_EXITS_ENABLED=true`, convergence and break-even exits first rest a post-only sell instead of selling into the bid. The price is one cent inside the ask when that stays above the bid, otherwise the ask itself, so the order never crosses. Selling there saves the spread, and series whose `fee_type` is `quadratic` charge makers no fee (`quadratic_with_maker_fees` charges a quarter of the taker rate). The order carries a Kalshi `expiration_time` of `MAKER_EXIT_TIMEOUT_SECONDS` (default 5), so the exchange cancels it even if the bot stops; the bot also cancels it two seconds after that if no terminal update arrived. A maker exit is tried once per position: after it expires or is cancelled, any remaining contracts exit at the bid on the next check.
+
+A resting maker exit never suspends risk checks. Every check still evaluates stop loss, timeout, edge gone and operator exits; if one applies, the maker order is cancelled and the position sells at the bid once Kalshi confirms the cancellation. A maker order is submitted once, never retried: a 4xx response (for example, a price the book has since crossed) is a definitive rejection and releases the position at once, while a network error leaves the order uncertain for reconciliation like any other. Resting maker exits are excluded from the queue fill-rate execution-quality check, since they are designed to expire unfilled. The dry-run simulator fills them immediately, which overstates how often they fill; measure fill rates in demo before enabling them live.
 
 Stop-loss and timeout exits may sell only the quantity available at the visible bid. Missing liquidity is reported and retried; it is never counted as a completed exit.
 

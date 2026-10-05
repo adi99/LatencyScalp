@@ -307,9 +307,12 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         interval = self._quality_engine().config.queue_poll_interval_seconds
         while self.running:
             try:
+                # Maker exits are optional and expire by design; their queue
+                # outcomes must not read as degraded entry execution.
                 active = [
                     metadata for metadata in self.trade_metadata.values()
                     if metadata.get("order_id") and not metadata.get("terminal_status")
+                    and not metadata.get("post_only")
                 ]
                 if active:
                     tickers = sorted({str(row["ticker"]) for row in active})
@@ -466,6 +469,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         close_reason: Optional[str] = None,
         sizing_edge: Optional[float] = None,
         execution_context: Optional[Dict[str, Any]] = None,
+        post_only: bool = False,
+        expiration_ts: Optional[int] = None,
     ) -> Optional[str]:
         """
         Execute a trade with UUID4 client_order_id to prevent duplicate fills.
@@ -495,6 +500,10 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             sizing_edge: Raw fair-probability minus market-probability edge used
                 exclusively for Kelly sizing. Required for buy orders.
             execution_context: Optional sport and event start-time metadata
+            post_only: Maker exit: rest a post-only sell instead of taking
+                liquidity immediately. Sells only.
+            expiration_ts: Unix seconds at which Kalshi expires a post-only
+                order; required with post_only.
             
         Returns:
             client_order_id if queued successfully, None if duplicate or queue full
@@ -514,6 +523,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return None
         if action == "buy" and sizing_edge is None:
             raise ValueError("sizing_edge is required for buy orders")
+        if post_only and (action != "sell" or expiration_ts is None):
+            raise ValueError("post_only orders must be expiring sells")
 
         # Portfolio admission uses the same immutable context that is persisted
         # with the order and later copied onto fills/positions. The entry fee
@@ -713,6 +724,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                     'exit_monitor': exit_monitor,
                     'close_reason': close_reason,
                     'execution_context': risk_context,
+                    'post_only': post_only,
+                    'expiration_ts': expiration_ts,
                     'filled_size': 0,
                     'fees_paid': 0.0
                 }
@@ -745,6 +758,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             'exit_monitor': exit_monitor,
             'close_reason': close_reason,
             'execution_context': risk_context,
+            'post_only': post_only,
+            'expiration_ts': expiration_ts,
         }
         
         # Put order in queue (non-blocking for WebSocket handler)
@@ -770,6 +785,26 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 client_order_id, "queue-rejected", "order_queue_full", order_request,
             )
             return None
+
+    async def cancel_resting_order(self, client_order_id: str) -> bool:
+        """Request cancellation of a resting (maker) order; True once requested.
+
+        The exchange's terminal update then releases the order through the
+        normal path, which also clears the exit monitor's pending exit. An
+        order without an exchange ID cannot be cancelled yet; an uncertain
+        submission is looked up so a rejected one stops blocking the position.
+        """
+        metadata = self.trade_metadata.get(client_order_id)
+        if not metadata or metadata.get('terminal_status'):
+            return False
+        if metadata.get('cancel_requested'):
+            return True
+        if not metadata.get('order_id'):
+            if metadata.get('submission_uncertain'):
+                await self._resolve_unknown_submission(client_order_id, metadata)
+            return False
+        await self._cancel_timed_out_order(client_order_id, metadata)
+        return bool(metadata.get('cancel_requested'))
 
     async def _abandon_admitted_order(
         self,
@@ -1124,6 +1159,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         pinnacle_price = order_request['pinnacle_price']
         client_order_id = order_request['client_order_id']
         exit_monitor = order_request.get('exit_monitor')
+        post_only = bool(order_request.get('post_only'))
         
         logger.info(
             f"{'[SIMULATED] ' if not self.submissions_enabled else ''}Processing order: "
@@ -1167,7 +1203,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                     'outcome_side': self._expected_canonical_direction(side, action)[0],
                     'book_side': self._expected_canonical_direction(side, action)[1],
                     'count_fp': f"{size:.2f}",
-                    'is_taker': True,
+                    'is_taker': not post_only,
                     'fee_cost': "0.00",
                     f"{side}_price_dollars": f"{price / 100:.4f}",
                     'ts_ms': int(time.time() * 1000)
@@ -1180,8 +1216,12 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 self.pending_client_order_ids.pop(client_order_id, None)
             return
         
-        # If using batch mode, queue the order
-        if self.use_batch and not getattr(self, '_entries_blocked', False) and not getattr(self, '_operator_paused', False):
+        # If using batch mode, queue the order. Resting maker exits need their
+        # own time-in-force and expiry, so they are always submitted directly.
+        if (
+            self.use_batch and not post_only
+            and not getattr(self, '_entries_blocked', False) and not getattr(self, '_operator_paused', False)
+        ):
             order_params = {
                 'ticker': ticker,
                 'side': side,
@@ -1261,7 +1301,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 yes_price=price if side == "yes" else None,
                 no_price=price if side == "no" else None,
                 client_order_id=client_order_id,
-                time_in_force=self.LATENCY_TIME_IN_FORCE
+                # Maker exits rest until Kalshi expires them at expiration_ts.
+                time_in_force="good_till_canceled" if post_only else self.LATENCY_TIME_IN_FORCE,
+                **({'post_only': True, 'expiration_ts': order_request['expiration_ts']} if post_only else {}),
             )
             
             order_payload = self._order_response_payload(order_response)

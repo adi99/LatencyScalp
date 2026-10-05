@@ -53,8 +53,10 @@ failed trading process. Engine crashes require inspection and an explicit start.
 
 1. Configure Connections and Settings. Other advanced engine settings remain in
    `.env` (copy `.env.example` if needed). Credentials never go into the release ZIP.
-2. Open Operations and select shadow, demo or live. Live start requires the exact
-   text `START LIVE`. All starts use a writer instance with entries paused.
+2. Open Operations and select shadow, demo or live. A live start opens a confirmation
+   dialog; only **Start production** sends the request (the supervisor still rejects a
+   live start without its `START LIVE` confirmation field, which the dialog supplies).
+   All starts use a writer instance with entries paused.
    Existing engine configuration validation, account restrictions and writer leases
    still apply. The selected mode chooses the matching standard REST and WebSocket
    endpoints and deployment stage. Existing production/tiny-production staging and
@@ -84,9 +86,11 @@ port prevents another supervised start, even when readiness is unavailable.
 Audit history identifies the local session, action, time, outcome and saved
 configuration revision. It excludes credentials, request bodies and raw provider
 responses. The operator database is an operational record, not a tamper-proof log
-against an administrator with filesystem access. Old direct pause/resume API routes
-remain compatible and are audited. Connections and Settings use these direct engine
-controls so pause/resume also work without a supervisor; Operations uses durable commands.
+against an administrator with filesystem access. Audit rows older than 365 days, and
+rows beyond the newest 100,000, are pruned. Pause and resume from Settings are
+submitted as supervisor commands, so they need the supervisor and share the
+one-operation-at-a-time rule with Operations. An emergency exit supersedes any
+operation in progress; the superseded command is marked as needing attention.
 
 ## Production setup and individual exits
 
@@ -99,14 +103,13 @@ Failed imports do not replace the active credential reference. Replaced files ar
 because an already running engine may still use them. Include these files in secure backups;
 they are excluded from source releases. Saved credentials apply on the next engine restart.
 
-Run `scripts/start-local.ps1` for the real dashboard and supervisor. `--demo` is an
-isolated synthetic preview and can never operate a production account.
+Run `scripts/start-local.ps1` for the dashboard and supervisor.
 In Connections, save Kalshi **production**, Pinnodds and SportsMeld credentials (and
 Betfair if required). In Settings, choose `keyring` for UI-stored credentials or `file`
 for mounted secrets. Optionally set both a dedicated Kalshi subaccount (1–63) and its
 existing order group. If either is missing, trading uses primary account 0 without a
 group. Reconciliation and emergency cancellation then cover the primary account.
-In Operations, Production is selected initially and requires `START LIVE` confirmation.
+In Operations, Production is selected initially and asks for confirmation in a dialog before starting.
 The engine starts paused. Startup configuration failures appear in command history;
 Resume still requires reconciliation, feeds, books and risk checks to be ready.
 
@@ -145,6 +148,14 @@ offset; negative/skewed observations are counted separately. Reduction is bounde
 1,000 matching signals and 50,000 evidence events, without cutting a selected signal's
 evidence. Narrow filters if a limit is reached. Signal date refers to signal receipt;
 the report can include later lifecycle evidence for that signal.
+
+Competition uses the same bounded evidence. It counts signals where a public Kalshi trade
+bought the same contract at or below the entry limit before our order was sent
+(`competing_trade`), the time from alert receipt to that trade, our fill rate on orders
+sent after such a trade versus orders sent with none, a per-sport breakdown, and the 20
+most recent competing trades. Orders that were never sent or have incomplete evidence are
+left out of the fill comparison, not counted as clear. Timing across process restarts is
+shown as unavailable. It is measurement only and never feeds trading decisions.
 
 Verification counts are recorded checks, not distinct trades. They distinguish
 provider, stage, verification mode, operating mode, result and reason. New Betfair

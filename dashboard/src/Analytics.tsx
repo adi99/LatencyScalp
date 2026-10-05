@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { apiFetch } from "./session";
 type Totals = {
   exit_fills: number;
   accounted_fills: number;
@@ -7,12 +8,49 @@ type Totals = {
   exit_fees: string;
   win_rate: number | null;
 };
+type Distribution = {
+  samples: number;
+  p50: number | null;
+  p95: number | null;
+  p99: number | null;
+};
+type FillComparison = {
+  orders: number;
+  filled: number;
+  fill_rate: number | null;
+};
+type Competition = {
+  signal_count: number;
+  competing_trade_signals: number;
+  competing_trade_rate: number | null;
+  depth_pulled_signals: number;
+  alert_to_competing_trade_ms: Distribution;
+  beaten: FillComparison;
+  clear: FillComparison;
+  by_sport: {
+    sport: string;
+    signals: number;
+    competed: number;
+    rate: number;
+    after_alert_ms: Distribution;
+  }[];
+  recent: {
+    signal_id: string;
+    time: number | null;
+    ticker: string | null;
+    sport: string;
+    price_cents: number | null;
+    quantity: number | null;
+    limit_cents: number | null;
+    after_alert_ms: number | null;
+    before_our_order: boolean | null;
+  }[];
+};
 type Report = {
   summary: Totals;
   by_sport: (Totals & { sport: string; mode: string })[];
   daily: (Totals & { date: string })[];
   generated_at: string;
-  demo?: boolean;
   latency_note?: string;
   verification_note?: string;
   latency: null | {
@@ -31,6 +69,7 @@ type Report = {
     clock_basis: Record<string, string>;
     clock_skew_samples: Record<string, number>;
   };
+  competition: null | Competition;
   verification:
     | null
     | {
@@ -51,6 +90,158 @@ const money = (value: string | null) =>
         currency: "USD",
       }).format(Number(value));
 const human = (value: string) => value.replaceAll("_", " ");
+const percent = (value: number | null) =>
+  value == null ? "—" : (value * 100).toFixed(1) + "%";
+const ms = (value: number | null) =>
+  value == null ? "—" : Math.round(value).toLocaleString() + " ms";
+const ordered = (value: boolean | null) =>
+  value == null ? "No order sent" : value ? "Before ours" : "After ours";
+
+function CompetitionSection({ data }: { data: Competition }) {
+  const timing = data.alert_to_competing_trade_ms;
+  const gap =
+    data.beaten.fill_rate != null && data.clear.fill_rate != null
+      ? data.clear.fill_rate - data.beaten.fill_rate
+      : null;
+  return (
+    <>
+      <div className="stats-grid">
+        <section className="stat-card">
+          <div>Signals where someone traded first</div>
+          <strong>{percent(data.competing_trade_rate)}</strong>
+          <small>
+            {data.competing_trade_signals} of {data.signal_count} signals ·{" "}
+            {data.depth_pulled_signals} also saw ask size pulled
+          </small>
+        </section>
+        <section className="stat-card">
+          <div>Time to the competing trade</div>
+          <strong>{ms(timing.p50)}</strong>
+          <small>
+            Median after alert receipt · p95 {ms(timing.p95)} ·{" "}
+            {timing.samples} samples
+          </small>
+        </section>
+        <section className="stat-card">
+          <div>Our fill rate when beaten</div>
+          <strong>{percent(data.beaten.fill_rate)}</strong>
+          <small>
+            {data.beaten.filled} of {data.beaten.orders} orders sent after a
+            competing trade filled
+          </small>
+        </section>
+        <section className="stat-card">
+          <div>Our fill rate when clear</div>
+          <strong>{percent(data.clear.fill_rate)}</strong>
+          <small>
+            {data.clear.filled} of {data.clear.orders} orders
+            {gap != null && gap > 0
+              ? " · " + (gap * 100).toFixed(1) + " points better than when beaten"
+              : ""}
+          </small>
+        </section>
+      </div>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              {[
+                "Sport",
+                "Signals",
+                "Someone traded first",
+                "Median time",
+                "p95",
+              ].map((h) => (
+                <th key={h}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {data.by_sport.map((r) => (
+              <tr key={r.sport}>
+                <td>{human(r.sport)}</td>
+                <td>{r.signals}</td>
+                <td>
+                  <span
+                    className="rate-bar"
+                    role="img"
+                    aria-label={percent(r.rate) + " of signals"}
+                  >
+                    <span style={{ width: Math.min(100, r.rate * 100) + "%" }} />
+                  </span>
+                  {percent(r.rate)}
+                  <small>
+                    {r.competed} of {r.signals}
+                  </small>
+                </td>
+                <td>{ms(r.after_alert_ms.p50)}</td>
+                <td>{ms(r.after_alert_ms.p95)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <h3>Recent competing trades</h3>
+      {data.recent.length ? (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                {[
+                  "Time",
+                  "Market",
+                  "Their trade",
+                  "Our limit",
+                  "After alert",
+                  "Relative to our order",
+                ].map((h) => (
+                  <th key={h}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {data.recent.map((r) => (
+                <tr key={r.signal_id}>
+                  <td>
+                    {r.time == null
+                      ? "—"
+                      : new Date(r.time * 1000).toLocaleString()}
+                  </td>
+                  <td>
+                    {r.ticker || "Unknown"}
+                    <small>{human(r.sport)}</small>
+                  </td>
+                  <td>
+                    {r.quantity ?? "—"} @{" "}
+                    {r.price_cents == null ? "—" : r.price_cents + "¢"}
+                  </td>
+                  <td>{r.limit_cents == null ? "—" : r.limit_cents + "¢"}</td>
+                  <td>{ms(r.after_alert_ms)}</td>
+                  <td>
+                    <span
+                      className={
+                        "order-badge " +
+                        (r.before_our_order == null
+                          ? "none"
+                          : r.before_our_order
+                            ? "beaten"
+                            : "clear")
+                      }
+                    >
+                      {ordered(r.before_our_order)}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p>No competing trades were observed for these signals.</p>
+      )}
+    </>
+  );
+}
 const date = (days: number) =>
   new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
 
@@ -74,7 +265,7 @@ export function Analytics() {
     setBusy(true);
     setReport(null);
     setError("");
-    fetch("/api/analytics?" + query)
+    apiFetch("/api/analytics?" + query)
       .then(async (r) => {
         if (!r.ok) throw Error(await r.text());
         return r.json();
@@ -96,7 +287,7 @@ export function Analytics() {
     setBusy(true);
     setError("");
     try {
-      const r = await fetch("/api/exports/trades.csv?" + query);
+      const r = await apiFetch("/api/exports/trades.csv?" + query);
       if (!r.ok) throw Error(await r.text());
       const url = URL.createObjectURL(await r.blob());
       const a = document.createElement("a");
@@ -372,6 +563,25 @@ export function Analytics() {
             )}
           </section>
           <section className="product-card">
+            <h2>Competition</h2>
+            <p>
+              Public Kalshi trades that bought the same contract at or below our
+              entry limit after a Pinnacle alert, before our order was sent:
+              someone else acted on the same mispricing first. Watched from the
+              decision until submission; measurement only, never a trading
+              input. Fill comparisons use only sent orders with complete
+              evidence.
+            </p>
+            {report.competition ? (
+              <CompetitionSection data={report.competition} />
+            ) : (
+              <p>
+                {report.latency_note ||
+                  "No persisted competition evidence matches. The engine records it while latency tracking runs."}
+              </p>
+            )}
+          </section>
+          <section className="product-card">
             <h2>Verification outcomes</h2>
             <p>
               Recorded checks, not unique trades. A signal may be checked at
@@ -423,8 +633,7 @@ export function Analytics() {
           </section>
           <p className="product-help">
             Snapshot generated {new Date(report.generated_at).toLocaleString()}.
-            Export uses the applied filters.{" "}
-            {report.demo ? "Synthetic preview data." : ""}
+            Export uses the applied filters.
           </p>
         </>
       )}

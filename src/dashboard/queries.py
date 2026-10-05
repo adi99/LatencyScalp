@@ -86,6 +86,8 @@ class LedgerReader:
     def snapshot(self):
         with closing(self.connect()) as db:
             positions = []
+            exiting = {tuple(r) for r in db.execute(
+                "SELECT DISTINCT ticker, side FROM capital_reservations WHERE action='sell'")}
             for row in db.execute('SELECT * FROM position_cost_lots WHERE size > 0 ORDER BY updated_at DESC'):
                 d = obj(row['details'])
                 risk = d.get('risk_context') or {}
@@ -95,9 +97,7 @@ class LedgerReader:
                     'entry_fees': d.get('remaining_entry_fees'), 'entry_time': d.get('entry_time'),
                     'target': d.get('pinnacle_target_price'), 'sport': risk.get('sport', 'Unknown'),
                     'mode': risk.get('operating_mode', 'unknown'), 'bid': None, 'unrealized_pnl': None,
-                    'quote_status': 'Unavailable', 'pending_exit': bool(db.execute(
-                        "SELECT 1 FROM capital_reservations WHERE ticker=? AND side=? AND action='sell' LIMIT 1",
-                        (row['ticker'], row['side'])).fetchone())})
+                    'quote_status': 'Unavailable', 'pending_exit': (row['ticker'], row['side']) in exiting})
             count, exposure = db.execute('SELECT count(*), coalesce(sum(cost_cents),0) FROM position_cost_lots WHERE size>0').fetchone()
             day = datetime.now(timezone.utc).date().isoformat()
             accounting = db.execute('SELECT * FROM daily_accounting WHERE accounting_day=?', (day,)).fetchone()

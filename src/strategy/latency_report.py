@@ -16,7 +16,8 @@ OUTCOMES = ('filled_before_gap', 'filled_after_gap', 'mixed_partial_fills',
 # rather than reported as latency.
 LATENCIES = ('receipt_to_decision', 'source_to_decision', 'decision_to_submit', 'queue_to_http',
              'attempt_to_response', 'alert_to_first_fill', 'alert_to_final_fill', 'alert_to_gap_closed',
-             'alert_to_depth_pulled', 'exchange_fill_to_receipt', 'fill_to_confirmation')
+             'alert_to_depth_pulled', 'alert_to_competing_trade', 'exchange_fill_to_receipt',
+             'fill_to_confirmation')
 CROSS_CLOCK = ('source_to_decision', 'exchange_fill_to_receipt')
 CLOCK_BASIS = {
     'receipt_to_decision': 'local monotonic: Pinnodds alert receipt -> trade decision',
@@ -28,6 +29,9 @@ CLOCK_BASIS = {
     'fill_to_confirmation': 'local monotonic: fill message receipt -> fill committed to the ledger',
     'alert_to_depth_pulled': ('local monotonic: alert receipt -> original ask still quoted but offering '
                               'fewer contracts than the order; observed only until the order is sent'),
+    'alert_to_competing_trade': ('local monotonic: alert receipt -> first public trade buying the same '
+                                 'contract at or below the approved entry price; observed from the '
+                                 'decision until the order is sent'),
 }
 
 
@@ -79,6 +83,7 @@ def build_latency_report(signals, events):
     filled_quantity, requested_quantity = 0, 0
     incomplete_signals = 0
     depth_pulled_signals = 0
+    competing_trade_signals = 0
 
     def add(name, start, end):
         value = elapsed(start, end)
@@ -123,6 +128,12 @@ def build_latency_report(signals, events):
         depth_pulled_signals += int(pulled is not None)
         if pulled and same_clock(pulled):
             add('alert_to_depth_pulled', context.get('received'), pulled.get('boundary'))
+        competing = [row for row in rows if row['stage'] == 'competing_trade']
+        competed = (min(competing, key=lambda row: (row.get('boundary') or {}).get('monotonic_ns', 0))
+                    if competing else None)
+        competing_trade_signals += int(competed is not None)
+        if competed and same_clock(competed):
+            add('alert_to_competing_trade', context.get('received'), competed.get('boundary'))
         for order_id, order_rows in orders.items():
             queue = next((r for r in order_rows if r['stage'] == 'order_queued'), None)
             intent = next((r for r in order_rows if r['stage'] == 'order_intent'), None)
@@ -162,11 +173,14 @@ def build_latency_report(signals, events):
             first_attempt = next((r for r in attempts if same_clock(r)), None)
             # Was the size already gone before our order left? Tracking stops
             # at submission, so no pull before it means none was observed.
-            depth_pulled_before_submit = None
+            depth_pulled_before_submit = competing_trade_before_submit = None
             if first_attempt and not incomplete:
                 depth_pulled_before_submit = bool(
                     pulled and same_clock(pulled)
                     and elapsed(pulled.get('boundary'), first_attempt['observed']) is not None)
+                competing_trade_before_submit = bool(
+                    competed and same_clock(competed)
+                    and elapsed(competed.get('boundary'), first_attempt['observed']) is not None)
             if first_attempt:
                 add('decision_to_submit', context.get('decision_completed'), first_attempt['observed'])
                 if queue and same_clock(queue):
@@ -235,11 +249,13 @@ def build_latency_report(signals, events):
                             'outcome': outcome, 'finalized': finalized,
                             'requested_quantity': requested, 'filled_quantity': quantity,
                             'depth_pulled_before_submit': depth_pulled_before_submit,
+                            'competing_trade_before_submit': competing_trade_before_submit,
                             'fills': classified})
     return {
         'basis': 'local_observation_ordering', 'signal_count': len(contexts),
         'incomplete_signals': incomplete_signals,
         'depth_pulled_signals': depth_pulled_signals,
+        'competing_trade_signals': competing_trade_signals,
         'outcomes': {name: outcomes[name] for name in OUTCOMES},
         'fill_outcomes': dict(fill_outcomes), 'orders': records,
         'submitted_orders': submitted, 'filled_orders': filled_orders,

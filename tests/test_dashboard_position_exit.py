@@ -9,6 +9,7 @@ from src.dashboard.server import create_app
 from src.dashboard.preferences import Preferences, validate
 from src.utils.health_check import ControlPlaneServer
 from tests.test_emergency_exits import setup
+from tests.dashboard_session import login
 
 
 def bot_and_request(monkeypatch):
@@ -85,32 +86,15 @@ async def test_authenticated_dashboard_exit_reaches_engine_without_supervisor(mo
                        preferences=Preferences(tmp_path/'settings.json'),supervisor_url='http://127.0.0.1:1')
         async with TestClient(TestServer(app)) as client:
             assert (await client.post('/api/positions/exit',json=request)).status==401
-            await client.post('/api/session',json={'token':'login'})
+            await login(client, 'login')
             assert (await client.post('/api/positions/exit',json=request,headers={'Origin':'https://other.example'})).status==403
             assert (await client.post('/api/positions/exit',json=request)).status==200
             assert (await client.post('/api/positions/exit',json=request)).status==200
             assert (await client.post('/api/positions/exit',json={**request,'price':100})).status==400
-            assert (await client.post('/api/control/pause')).status==200
+            # Pause/resume need the supervisor; position exits do not.
+            assert (await client.post('/api/control/pause')).status==503
             audit=await (await client.get('/api/activity')).json()
             assert any(r['action']=='position.exit' and r['outcome']=='accepted' for r in audit['items'])
-
-
-@pytest.mark.asyncio
-async def test_demo_exit_removes_only_target_position():
-    async with TestClient(TestServer(create_app(None,'demo',demo=True,interval=.05))) as client:
-        await client.post('/api/session',json={'token':'demo'})
-        ws=await client.ws_connect('/api/stream')
-        snapshot=await ws.receive_json()
-        position=snapshot['positions'][0]
-        data={'id':str(uuid.uuid4()),'ticker':position['ticker'],'side':position['side'],'mode':'demo',
-              'instance':snapshot['process_instance'],'position_token':position['exit_token']}
-        assert (await client.post('/api/positions/exit',json=data)).status==200
-        for _ in range(10):
-            snapshot=await ws.receive_json()
-            if snapshot['positions_total']==3:break
-        assert snapshot['positions_total']==3
-        assert position['id'] not in {p['id'] for p in snapshot['positions']}
-        await ws.close()
 
 
 def test_production_start_uses_production_endpoint_pair_and_keeps_risk_limits(tmp_path,monkeypatch):

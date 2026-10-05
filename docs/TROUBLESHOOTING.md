@@ -29,6 +29,13 @@ The bot intentionally has no REST fallback entry path. It waits for a valid WebS
 
 Inspect preceding errors for invalid feed messages, mapping failures, Kalshi connectivity problems, or an unhealthy market index. The breaker attempts recovery after its configured timeout.
 
+## Dashboard says the supervisor is unavailable
+
+The launcher writes the supervisor's output to `data/supervisor.log`, and the previous run's
+to `data/supervisor.previous.log`. A crash, such as port 9091 already being in use, appears
+there. To restart it, stop the dashboard and run `scripts/start-local.ps1` again; a running
+engine is not affected.
+
 ## Engine started from the dashboard exits immediately
 
 The supervisor keeps the managed engine's error output in `data/engine-stderr.log`, and the

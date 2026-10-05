@@ -130,7 +130,7 @@ class Supervisor:
     async def dispatch(self, command):
         self.journal.update(command['id'], 'running', 'Checking engine state')
         status = await self.status()
-        if command['action'] in ('start', 'resume') and command['revision'] != self.preferences.read()['revision']:
+        if command['action'] in ('start', 'resume') and command['revision'] != self.preferences.revision():
             raise RuntimeError('Saved configuration changed; reload before issuing this command')
         if command['action'] == 'start':
             if status['control_port_occupied'] or status['process']['lock_held']:

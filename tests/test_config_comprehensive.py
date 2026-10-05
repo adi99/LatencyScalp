@@ -386,6 +386,14 @@ def test_pinnodds_url_must_be_the_live_stream():
     message = "PINNODDS_SSE_URL must be the live /odds-drop stream; prematch is not traded"
     assert message in _variant(PINNODDS_SSE_URL="https://pinnodds.com/odds-drop-prematch").validate()
     assert message not in _variant(PINNODDS_SSE_URL="https://pinnodds.com/odds-drop").validate()
+    assert message not in _variant(PINNODDS_SSE_URL="https://pinnodds.com/odds-drop?min_drop=2").validate()
+
+
+@pytest.mark.parametrize("timeout,valid", [(0, False), (1, True), (30, True), (31, False)])
+def test_maker_exit_timeout_is_bounded(timeout, valid):
+    errors = _variant(MAKER_EXIT_TIMEOUT_SECONDS=timeout).validate()
+    message = f"MAKER_EXIT_TIMEOUT_SECONDS must be between 1 and 30, got {timeout}"
+    assert (message not in errors) is valid
 
 
 def test_kalshi_endpoints_follow_the_operating_mode():

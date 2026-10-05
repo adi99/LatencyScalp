@@ -82,11 +82,10 @@ async def probe(name, values):
             response.release()
 
 
-def register_product(app, *, control_url, control_token, demo=False, preferences=None, demo_state=None):
-    store = preferences or Preferences(demo=demo)
+def register_product(app, *, control_url, control_token, preferences=None):
+    store = preferences or Preferences()
     lock = asyncio.Lock()
     last_probe = {}
-    demo_state = demo_state if demo_state is not None else {'mode': 'active', 'online': True}
 
     async def engine(path='/status', method='GET', payload=None):
         if not control_token:
@@ -115,18 +114,18 @@ def register_product(app, *, control_url, control_token, demo=False, preferences
     async def read(request):
         try:
             data = await asyncio.to_thread(store.public)
-            status = {'dashboard_revision': '', 'trading_mode': demo_state['mode'], 'operating_mode': 'demo', 'not_ready_reasons': []} if demo else await engine()
-            data.update(engine_online=bool(demo_state['online']) if demo else True, applied_revision=status.get('dashboard_revision'),
+            status = await engine()
+            data.update(engine_online=True, applied_revision=status.get('dashboard_revision'),
                         trading_mode=status.get('trading_mode'), operating_mode=status.get('operating_mode', 'unknown'), reasons=status.get('not_ready_reasons', []))
         except web.HTTPException as exc:
             data.update(engine_online=False, applied_revision=None, trading_mode='offline', reasons=[exc.text])
-        return web.json_response({**data, 'demo': demo})
+        return web.json_response(data)
 
     async def save(request):
         data = await body(request)
         async with lock:
             try:
-                await asyncio.to_thread(store.save, data.get('values'), data.get('revision'))
+                await asyncio.to_thread(store.save, data.get('values'), data.get('revision'), data.get('reset', []))
             except ValueError as exc:
                 raise web.HTTPBadRequest(text=str(exc)) from None
             except Exception:
@@ -145,7 +144,9 @@ def register_product(app, *, control_url, control_token, demo=False, preferences
                 raise web.HTTPBadRequest(text=str(exc)) from None
             except Exception:
                 raise web.HTTPServiceUnavailable(text='Credential store unavailable; credentials were not activated') from None
-            if name.startswith('kalshi_'):
+            if name == 'kalshi_demo':
+                message = 'Saved securely. Demo uses the primary account (0) without an order group. Applies after engine restart.'
+            elif name.startswith('kalshi_'):
                 from .kalshi_setup import discover_account, account_fields
                 from src.utils.account_routing import account_routing
                 try:
@@ -166,12 +167,21 @@ def register_product(app, *, control_url, control_token, demo=False, preferences
                     message = 'Credentials saved; account setup incomplete. Could not discover and save Kalshi account settings. Check access and network, then save the connection again.'
         return web.json_response({'saved': True, 'message': message})
 
+    async def remove_credential(request):
+        data = await body(request)
+        async with lock:
+            try:
+                await asyncio.to_thread(store.remove_credential, request.match_info['name'], data.get('revision'))
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc)) from None
+            except Exception:
+                raise web.HTTPServiceUnavailable(text='Credential store unavailable; the credential was not removed') from None
+        return web.json_response({'removed': True, 'message': 'Removed. After the next engine restart, .env or file credentials apply.'})
+
     async def test(request):
         name = request.match_info['name']
         if name not in CONNECTIONS:
             raise web.HTTPNotFound()
-        if demo:
-            return web.json_response({'ok': False, 'message': 'Connection testing is disabled in preview mode.'})
         if time.monotonic() - last_probe.get(name, -100) < 10:
             raise web.HTTPTooManyRequests(text='Wait ten seconds before testing again')
         last_probe[name] = time.monotonic()
@@ -185,20 +195,6 @@ def register_product(app, *, control_url, control_token, demo=False, preferences
         except Exception:
             return web.json_response({'ok': False, 'message': 'Connection test failed. Check credentials, key file and network.'})
 
-    async def action(request):
-        name = request.match_info['action']
-        async with lock:
-            if demo:
-                demo_state['mode'] = 'paused' if name == 'pause' else 'active'
-                return web.json_response({'mode': demo_state['mode'], 'demo': True})
-            if name == 'resume':
-                status = await engine()
-                data = await asyncio.to_thread(store.read)
-                if data['revision'] != status.get('dashboard_revision'):
-                    raise web.HTTPConflict(text='Saved changes are pending. Restart the engine before resuming.')
-            result = await engine('/' + name, 'POST')
-        return web.json_response(result)
-
     async def exit_position(request):
         data = await body(request)
         from uuid import UUID
@@ -210,21 +206,11 @@ def register_product(app, *, control_url, control_token, demo=False, preferences
                 raise ValueError()
         except (ValueError, TypeError):
             raise web.HTTPBadRequest(text='Invalid position exit request') from None
-        if demo:
-            if data['mode'] != 'demo' or data['instance'] != 'preview' or not demo_state['online']:
-                raise web.HTTPConflict(text='Preview state changed. Refresh the position.')
-            from .demo import demo_snapshot
-            key = data['ticker'] + ':' + data['side']
-            if not any(p['id'] == key for p in demo_snapshot()['positions']):
-                raise web.HTTPConflict(text='Unknown preview position')
-            demo_state.setdefault('exited', set()).add(key)
-            return web.json_response({'state': 'accepted', 'message': 'Simulated exit completed. No exchange was contacted.'})
         return web.json_response(await engine('/exit_position', 'POST', data))
 
     app.router.add_get('/api/settings', read)
     app.router.add_put('/api/settings', save)
     app.router.add_put('/api/connections/{name}', credential)
+    app.router.add_delete('/api/connections/{name}', remove_credential)
     app.router.add_post('/api/connections/{name}/test', test)
-    app.router.add_post('/api/control/{action:pause|resume}', action)
     app.router.add_post('/api/positions/exit', exit_position)
-    return lambda: demo_state['mode']

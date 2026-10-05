@@ -256,7 +256,14 @@ class KalshiAsyncClient:
             write,
             len(endpoint_costs),
         )
-    
+        if str(limits.get("usage_tier") or "").lower() == "basic":
+            # https://docs.kalshi.com/api-reference/account/upgrade-account-api-usage-level
+            logger.warning(
+                "Kalshi API tier is Basic: lower write budget and no subaccounts. "
+                "Advanced is granted on request (POST /account/api_usage_level/upgrade) "
+                "once 1 of your last 100 orders was placed via the API."
+            )
+
     async def connect(self):
         """
         Establish persistent connection to Kalshi.
@@ -810,7 +817,8 @@ class KalshiAsyncClient:
         no_price: Optional[int] = None,
         expiration_ts: Optional[int] = None,
         client_order_id: Optional[str] = None,
-        time_in_force: Optional[str] = None
+        time_in_force: Optional[str] = None,
+        post_only: bool = False,
     ) -> Dict[str, Any]:
         """
         Create an order using Kalshi API V2.
@@ -837,6 +845,10 @@ class KalshiAsyncClient:
             client_order_id: Optional client order ID (UUID4 generated if not provided)
             time_in_force: Optional Kalshi time-in-force override. Use
                 "immediate_or_cancel" for latency orders that must not rest.
+            post_only: Rest only; never take liquidity. Used for maker exits,
+                which are submitted once: a 4xx response is a definitive
+                rejection (no order exists) and is returned as not_submitted
+                rather than retried into a moving book.
             
         Returns:
             Order response from V2 API, or a blocked-submission error.
@@ -905,7 +917,7 @@ class KalshiAsyncClient:
             time_in_force=time_in_force,
             self_trade_prevention_type="taker_at_cross",  # Cancel taker on self-trade
             expiration_time=expiration_ts,  # V2 uses expiration_time not expiration_ts
-            post_only=False,
+            post_only=post_only,
             reduce_only=False,
             cancel_order_on_pause=True,  # Cancel if trading paused
             subaccount=getattr(self, "subaccount", 0),
@@ -958,6 +970,13 @@ class KalshiAsyncClient:
                 if tracker:
                     tracker.stage(client_order_id, 'http_attempt_failed',
                                   attempt=attempt_number, error_type=type(exc).__name__)
+                status = getattr(exc, 'status', None)
+                if (post_only and isinstance(status, int) and 400 <= status < 500
+                        and status != 408):
+                    # Single attempt, so the exchange answered this request
+                    # itself: no order was created (e.g. it would have crossed).
+                    return {'error': f'order_rejected_{status}: {getattr(exc, "body", None) or exc}',
+                            'not_submitted': True, 'rejected': True}
                 raise
             if tracker:
                 tracker.stage(client_order_id, 'http_response_received', attempt=attempt_number)
@@ -971,7 +990,9 @@ class KalshiAsyncClient:
                 method="POST",
                 path="/portfolio/events/orders",
                 priority=True,
-                max_retries=5,
+                # A resting maker exit is optional: never retry it into a moving
+                # book. The bot falls back to an immediate exit instead.
+                max_retries=0 if post_only else 5,
                 initial_delay=2.0,
                 max_delay=120.0,
             )

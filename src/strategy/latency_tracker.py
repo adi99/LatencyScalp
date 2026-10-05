@@ -420,6 +420,46 @@ class LatencyTracker:
             self._evaluate(signal_id, bid, ask, {**event, 'bid_depth': depths[side],
                                                  'ask_depth': ask_depths[side]})
 
+    @observational
+    def on_trade(self, update):
+        """Record the first public trade that takes our target ask before we do.
+
+        https://docs.kalshi.com/websockets/public-trades
+        A taker buying the signal's contract at or below the approved entry
+        price consumed liquidity the order wanted: someone else acted on the
+        same mispricing first. Like depth_pulled, observation stops once our
+        order is sent, since our own fills would also print as trades.
+        Measurement only; it never changes a trading decision.
+        """
+        if update.get('type') != 'trade':
+            return
+        msg = update.get('msg') if isinstance(update.get('msg'), dict) else update
+        ids = tuple(self.by_ticker.get(msg.get('market_ticker'), ()))
+        if not ids or msg.get('is_block_trade'):
+            return
+        taker_side = msg.get('taker_outcome_side') or msg.get('taker_side')
+        try:
+            quantity = float(msg['count_fp'])
+            yes_price = float(msg['yes_price_dollars']) * 100
+        except (KeyError, TypeError, ValueError):
+            return
+        for signal_id in ids:
+            state = self.signals[signal_id]
+            context = state['context']
+            if (state['uncertain'] or state.get('submitted') or taker_side != context['side']
+                    or 'competing_trade' in state['milestones']):
+                continue
+            price = yes_price if context['side'] == 'yes' else 100 - yes_price
+            if price > context['approved_entry_price_cents'] + 1e-9:
+                continue
+            observed = timestamp()
+            state['milestones']['competing_trade'] = observed
+            event = self._emit(signal_id, 'competing_trade', boundary=observed,
+                               trade_id=msg.get('trade_id'), price_cents=round(price, 4),
+                               quantity=quantity, exchange_ts_ms=msg.get('ts_ms'),
+                               sending_ts_ms=update.get('sending_ts_ms'))
+            state['milestone_events']['competing_trade'] = deepcopy(event)
+
     def _evaluate(self, signal_id, bid, ask, book_event):
         state = self.signals[signal_id]
         context = state['context']

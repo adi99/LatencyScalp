@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef } from "react";
+import { apiFetch, clearSessionKey, setSessionKey, streamProtocols } from "./session";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
@@ -344,7 +345,7 @@ function App() {
     setExitMessage("Requesting exit…");
     try {
       const { position, id, instance, mode } = exitRequest;
-      const response = await fetch("/api/positions/exit", {
+      const response = await apiFetch("/api/positions/exit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -379,7 +380,7 @@ function App() {
     }
   };
   useEffect(() => {
-    fetch("/api/snapshot")
+    apiFetch("/api/snapshot")
       .then(async (r) => {
         if (r.ok) {
           receive(await r.json());
@@ -401,6 +402,7 @@ function App() {
       setConnection("Connecting");
       ws = new WebSocket(
         `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/api/stream`,
+        streamProtocols(),
       );
       ws.onopen = () => {
         seq.current = 0;
@@ -416,7 +418,7 @@ function App() {
       ws.onclose = () => {
         if (!stopped) {
           setConnection("Reconnecting");
-          fetch("/api/snapshot")
+          apiFetch("/api/snapshot")
             .then((r) => {
               if (r.status === 401) setAuth(false);
             })
@@ -442,7 +444,7 @@ function App() {
     if (!auth || !["Orders", "Trade history"].includes(tab)) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      fetch(
+      apiFetch(
         `/api/${tab === "Orders" ? "orders" : "trades"}?limit=25&offset=${offset}&search=${encodeURIComponent(search)}&mode=${mode}`,
         { signal: controller.signal },
       )
@@ -483,7 +485,7 @@ function App() {
     e.preventDefault();
     setError("");
     try {
-      const r = await fetch("/api/session", {
+      const r = await apiFetch("/api/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token }),
@@ -494,6 +496,7 @@ function App() {
             ? "Too many attempts. Wait one minute."
             : "Access token not recognized.",
         );
+      setSessionKey((await r.json()).key);
       setToken("");
       seq.current = 0;
       setAuth(true);
@@ -629,7 +632,8 @@ function App() {
           </div>
           <button
             onClick={async () => {
-              await fetch("/api/session", { method: "DELETE" });
+              await apiFetch("/api/session", { method: "DELETE" });
+              clearSessionKey();
               setAuth(false);
               setSnapshot(null);
             }}
@@ -662,13 +666,6 @@ function App() {
           </div>
         </header>
         <div className="content">
-          {s?.demo && (
-            <div className="notice demo">
-              <Radio size={15} />
-              <strong>Preview data</strong> Synthetic activity only. No exchange
-              or trading account is connected.
-            </div>
-          )}
           {!fresh && (
             <div className="notice">
               <Clock3 size={16} />
@@ -1070,11 +1067,9 @@ function App() {
               {num(exitRequest.position.quantity)} contracts
             </p>
             <p>
-              {s?.demo
-                ? "Synthetic preview only."
-                : exitRequest.mode === "live"
-                  ? "Production account — this submits real sell orders."
-                  : "Kalshi demo account."}{" "}
+              {exitRequest.mode === "live"
+                ? "Production account — this submits real sell orders."
+                : "Kalshi demo account."}{" "}
               Request an exit at available bids. Partial fills remain monitored;
               the final price and completion time are not guaranteed.
             </p>

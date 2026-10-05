@@ -13,8 +13,7 @@ SPORTS = list(PINNODDS_SPORTSMELD_SPORTS.values())
 # label, default, minimum, maximum, integer
 FIELDS = {
     'KALSHI_SUBACCOUNT': ('Kalshi subaccount (0 = primary; 1–63 requires group ID)', 0, 0, 63, True),
-    'KALSHI_DEMO_SUBACCOUNT': ('Kalshi demo subaccount (0 = primary; 1–63 requires group ID)', 0, 0, 63, True),
-    'MIN_EDGE_THRESHOLD': ('Minimum net edge (probability)', .05, 0, 1, False),
+    'MIN_EDGE_THRESHOLD': ('Minimum net edge (%)', .05, 0, 1, False),
     'MAX_POSITION_SIZE': ('Maximum position (contracts)', 100, 1, 100000, True),
     'MAX_TOTAL_EXPOSURE': ('Total exposure limit ($)', 1000, 1, 1000000, True),
     'MAX_DAILY_LOSS': ('Daily loss limit ($)', 500, .01, 1000000, False),
@@ -24,6 +23,11 @@ FIELDS = {
     'MAX_LOSS_CENTS': ('Stop loss (cents)', 5, 1, 99, True),
     'PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS': ('REST verification timeout (seconds)', 1, .1, 30, False),
 }
+# Stored as fractions, shown and entered as percentages in the UI.
+PERCENT_FIELDS = {'MIN_EDGE_THRESHOLD'}
+# Demo always trades the primary account without an order group; older
+# settings files may still carry these and are read without them.
+RETIRED_FIELDS = ('KALSHI_DEMO_SUBACCOUNT', 'KALSHI_DEMO_ORDER_GROUP_ID')
 CONNECTIONS = {
     'pinnodds': ['PINNODDS_API_KEY'],
     'sportsmeld': ['SPORTSMELD_API_KEY'],
@@ -38,12 +42,15 @@ CHOICES = {
 }
 
 
+SETTING_NAMES = set(FIELDS) | set(CHOICES) | {'SPORTS_TO_MONITOR', 'KALSHI_ORDER_GROUP_ID'}
+
+
 def validate(values):
-    if not isinstance(values, dict) or set(values) - (set(FIELDS) | set(CHOICES) | {'SPORTS_TO_MONITOR', 'KALSHI_ORDER_GROUP_ID', 'KALSHI_DEMO_ORDER_GROUP_ID'}):
+    if not isinstance(values, dict) or set(values) - SETTING_NAMES:
         raise ValueError('Unknown settings')
     result = {}
     for name, value in values.items():
-        if name in ('KALSHI_ORDER_GROUP_ID', 'KALSHI_DEMO_ORDER_GROUP_ID'):
+        if name == 'KALSHI_ORDER_GROUP_ID':
             if not isinstance(value, str) or len(value) > 128 or any(not (c.isalnum() or c in '-_') for c in value):
                 raise ValueError('Enter a valid existing Kalshi order group ID')
             result[name] = value
@@ -64,32 +71,47 @@ def validate(values):
 
 
 class Preferences:
-    def __init__(self, path=PATH, *, vault=None, demo=False):
+    def __init__(self, path=PATH, *, vault=None):
         self.path = Path(path)
         self.vault = vault
-        self.demo = demo
         self.memory = {'revision': '', 'values': {}, 'credentials': {}}
 
+    def _load(self):
+        data = json.loads(self.path.read_text()) if self.path.exists() else self.memory
+        return {**data, 'values': {k: v for k, v in data['values'].items() if k not in RETIRED_FIELDS}}
+
     def read(self):
-        data = self.memory if self.demo else (json.loads(self.path.read_text()) if self.path.exists() else self.memory)
+        """Strict: an invalid saved value fails here, so the engine never starts with it."""
+        data = self._load()
         validate(data['values'])
         return data
 
+    def revision(self):
+        return self._load()['revision']
+
+    @staticmethod
+    def split(values):
+        """Separate valid saved values from names that no longer validate."""
+        valid, invalid = {}, []
+        for name, value in values.items():
+            try:
+                valid.update(validate({name: value}))
+            except ValueError:
+                invalid.append(name)
+        return valid, sorted(invalid)
+
     def write(self, data):
         data = {**data, 'revision': uuid.uuid4().hex}
-        if self.demo:
-            self.memory = data
-        else:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_suffix('.' + uuid.uuid4().hex + '.tmp')
-            try:
-                with temporary.open('x', encoding='utf-8') as handle:
-                    json.dump(data, handle)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temporary, self.path)
-            finally:
-                temporary.unlink(missing_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix('.' + uuid.uuid4().hex + '.tmp')
+        try:
+            with temporary.open('x', encoding='utf-8') as handle:
+                json.dump(data, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
         return data
 
     def keyring(self):
@@ -102,11 +124,24 @@ class Preferences:
             raise RuntimeError('A supported operating-system credential store is required')
         return keyring
 
-    def save(self, values, revision):
-        data = self.read()
+    def save(self, values, revision, reset=()):
+        """Store only the supplied overrides; names in ``reset`` fall back to the environment."""
+        data = self._load()
         if revision != data['revision']:
             raise ValueError('Settings changed in another session. Reload first.')
-        data = {**data, 'values': {**data['values'], **validate(values)}}
+        if not isinstance(reset, (list, tuple)) or any(not isinstance(k, str) or k not in SETTING_NAMES for k in reset):
+            raise ValueError('Unknown settings')
+        values = validate(values)
+        if set(values) & set(reset):
+            raise ValueError('A setting cannot be both changed and reset')
+        kept, invalid = self.split(data['values'])
+        # An invalid saved value can be fixed by replacing or resetting it,
+        # but is never carried forward silently.
+        unresolved = set(invalid) - set(reset) - set(values)
+        if unresolved:
+            raise ValueError('Replace or reset invalid saved settings: ' + ', '.join(sorted(unresolved)))
+        kept = {k: v for k, v in kept.items() if k not in reset}
+        data = {**data, 'values': {**kept, **values}}
         hold = data['values'].get('MAX_HOLD_TIME_SECONDS', float(os.getenv('MAX_HOLD_TIME_SECONDS', '60')))
         if hold <= float(os.getenv('MIN_HOLD_TIME_SECONDS', '2')):
             raise ValueError('Maximum hold must exceed MIN_HOLD_TIME_SECONDS')
@@ -122,11 +157,9 @@ class Preferences:
         return json.loads(raw)
 
     def save_credential(self, name, values, revision, private_key_pem=None):
-        data = self.read()
+        data = self._load()
         if revision != data['revision']:
             raise ValueError('Settings changed in another session. Reload first.')
-        if self.demo:
-            raise ValueError('Credential storage is disabled in preview mode')
         imported = private_key_pem is not None
         key_field = next((f for f in CONNECTIONS.get(name, []) if f.endswith('PRIVATE_KEY')), None)
         expected = set(CONNECTIONS.get(name, [])) - ({key_field} if imported else set())
@@ -135,6 +168,7 @@ class Preferences:
         if any(not isinstance(v, str) or not v.strip() or len(v) > 4096 or '\n' in v or '\r' in v for v in values.values()):
             raise ValueError('Credential fields must be nonempty single-line values')
         values = {k: v.strip() for k, v in values.items()}
+        previous = data['credentials'].get(name)
         for field, value in values.items():
             if field.endswith('PRIVATE_KEY'):
                 from src.utils.secrets import SecretResolver
@@ -161,24 +195,64 @@ class Preferences:
                 values[key_field] = str(managed_path)
             vault.set_password(SERVICE, reference, json.dumps(values))
             saved_in_vault = True
-            return self.write({**data, 'credentials': {**data['credentials'], name: reference}})
+            result = self.write({**data, 'credentials': {**data['credentials'], name: reference}})
         except Exception:
             if managed_path:
                 managed_path.unlink(missing_ok=True)
             if saved_in_vault:
                 vault.delete_password(SERVICE, reference)
             raise
+        # A running engine loaded its credentials at startup, so the replaced
+        # secret is no longer needed. Key files are kept; see OPERATIONS.md.
+        if previous:
+            self._forget(vault, previous)
+        return result
+
+    def remove_credential(self, name, revision):
+        data = self._load()
+        if revision != data['revision']:
+            raise ValueError('Settings changed in another session. Reload first.')
+        if name not in CONNECTIONS:
+            raise ValueError('Unknown connection')
+        previous = data['credentials'].get(name)
+        if not previous:
+            raise ValueError('No saved credential for this connection')
+        result = self.write({**data, 'credentials': {k: v for k, v in data['credentials'].items() if k != name}})
+        self._forget(self.keyring(), previous)
+        return result
+
+    @staticmethod
+    def _forget(vault, reference):
+        try:
+            vault.delete_password(SERVICE, reference)
+        except Exception:
+            # Already absent, or the store refused; the reference is unlinked either way.
+            pass
 
     def public(self):
-        data = self.read()
-        defaults = {k: float(os.getenv(k, spec[1])) for k, spec in FIELDS.items()}
-        defaults.update({k: os.getenv(k, spec[1]) for k, spec in CHOICES.items()})
+        # Lenient, unlike read(): the page must load so a bad value can be fixed.
+        data = self._load()
+        saved, invalid = self.split(data['values'])
+        defaults, environment_errors = {}, []
+        for name, spec in FIELDS.items():
+            try:
+                defaults[name] = float(os.getenv(name, spec[1]))
+            except ValueError:
+                defaults[name] = float(spec[1])
+                environment_errors.append(name)
+        for name, spec in CHOICES.items():
+            defaults[name] = os.getenv(name, spec[1])
+            if defaults[name] not in spec[2]:
+                defaults[name] = spec[1]
+                environment_errors.append(name)
         defaults['SPORTS_TO_MONITOR'] = os.getenv('SPORTS_TO_MONITOR', ','.join(SPORTS)).split(',')
         defaults['KALSHI_ORDER_GROUP_ID'] = os.getenv('KALSHI_ORDER_GROUP_ID', '')
-        defaults['KALSHI_DEMO_ORDER_GROUP_ID'] = os.getenv('KALSHI_DEMO_ORDER_GROUP_ID', '')
-        return {**data, 'values': {**defaults, **data['values']},
+        return {**data, 'values': {**defaults, **saved},
+                'environment_values': defaults, 'overrides': sorted(data['values']),
+                'invalid_overrides': invalid, 'environment_errors': sorted(environment_errors),
                 'credentials': {k: bool(data['credentials'].get(k)) for k in CONNECTIONS},
-                'fields': {k: {'label': v[0], 'min': v[2], 'max': v[3], 'integer': v[4]} for k, v in FIELDS.items()},
+                'fields': {k: {'label': v[0], 'min': v[2], 'max': v[3], 'integer': v[4],
+                               'percent': k in PERCENT_FIELDS} for k, v in FIELDS.items()},
                 'choices': {k: {'label': v[0], 'options': v[2]} for k, v in CHOICES.items()},
                 'sports': SPORTS, 'connections': CONNECTIONS}
 
@@ -186,17 +260,26 @@ class Preferences:
 def load_startup_preferences():
     """Load before Config class construction; retain an immutable applied revision."""
     store = Preferences()
-    data = store.read()
+    for attempt in range(2):
+        data = store.read()
+        try:
+            credentials = {}
+            for name in data['credentials']:
+                credentials.update(store.credential(name, data=data) or {})
+            break
+        except RuntimeError:
+            # Replacing a credential deletes the old secret. If that happened
+            # between the two reads, the next read sees the new reference.
+            if attempt:
+                raise
     for name, value in data['values'].items():
         os.environ[name] = ','.join(value) if isinstance(value, list) else str(value)
     if os.getenv('OPERATING_MODE') == 'demo' and (
-        'KALSHI_DEMO_SUBACCOUNT' in data['values']
-        or 'KALSHI_DEMO_ORDER_GROUP_ID' in data['values']
+        'KALSHI_SUBACCOUNT' in data['values']
+        or 'KALSHI_ORDER_GROUP_ID' in data['values']
         or any(name.startswith('kalshi_') for name in data['credentials'])
     ):
-        os.environ['KALSHI_SUBACCOUNT'] = str(data['values'].get('KALSHI_DEMO_SUBACCOUNT', 0))
-        os.environ['KALSHI_ORDER_GROUP_ID'] = data['values'].get('KALSHI_DEMO_ORDER_GROUP_ID', '')
-    credentials = {}
-    for name in data['credentials']:
-        credentials.update(store.credential(name, data=data) or {})
+        # Production routing never applies to the demo account.
+        os.environ['KALSHI_SUBACCOUNT'] = '0'
+        os.environ['KALSHI_ORDER_GROUP_ID'] = ''
     return data['revision'], credentials

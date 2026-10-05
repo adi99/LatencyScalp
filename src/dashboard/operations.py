@@ -1,6 +1,6 @@
 """Durable operator journal, separate from the trading ledger."""
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 from pathlib import Path
@@ -8,6 +8,10 @@ from uuid import UUID, uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTIONS = {'start', 'pause', 'resume', 'shutdown', 'emergency_exit'}
+# Audit history is bounded by age and size; commands are few and kept.
+AUDIT_RETENTION_DAYS = 365
+AUDIT_MAX_ROWS = 100000
+PRUNE_EVERY = 1000
 
 
 def now():
@@ -31,11 +35,21 @@ class Journal:
               id INTEGER PRIMARY KEY, time TEXT NOT NULL, actor TEXT NOT NULL,
               action TEXT NOT NULL, outcome TEXT NOT NULL, revision TEXT, command_id TEXT);''')
             db.commit()
+        self.writes = 0
+        self.prune()
 
     def connect(self):
         db = sqlite3.connect(self.memory_uri or self.path, timeout=3, uri=bool(self.memory_uri))
         db.row_factory = sqlite3.Row
         return db
+
+    def prune(self):
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=AUDIT_RETENTION_DAYS)).isoformat()
+        with closing(self.connect()) as db:
+            db.execute('DELETE FROM audit WHERE time < ?', (cutoff,))
+            db.execute('DELETE FROM audit WHERE id <= (SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?)',
+                       (AUDIT_MAX_ROWS,))
+            db.commit()
 
     def audit(self, actor, action, outcome, revision=None, command_id=None):
         # Callers supply fixed action/outcome codes; no request bodies or provider errors.
@@ -43,6 +57,9 @@ class Journal:
             db.execute('INSERT INTO audit(time,actor,action,outcome,revision,command_id) VALUES(?,?,?,?,?,?)',
                        (now(), actor, action, outcome, revision, command_id))
             db.commit()
+        self.writes += 1
+        if self.writes % PRUNE_EVERY == 0:
+            self.prune()
 
     def submit(self, command, actor):
         if not isinstance(command, dict) or set(command) != {'id', 'action', 'mode', 'revision'}:
@@ -59,14 +76,15 @@ class Journal:
                     raise ValueError('Command ID is already used for another request')
                 return dict(old)
             # Serialize intent: a second command cannot race start or undo shutdown.
-            active = db.execute("SELECT * FROM commands WHERE state IN ('requested','running')").fetchone()
+            # Emergency exit is the exception: it supersedes any other operation.
+            active = db.execute("SELECT * FROM commands WHERE state IN ('requested','running')").fetchall()
             if active:
-                if command['action'] == 'emergency_exit' and active['action'] == 'shutdown':
-                    db.execute("UPDATE commands SET state='needs_attention',message='Escalated to emergency exit',updated_at=? WHERE id=?", (now(), active['id']))
-                    db.execute('INSERT INTO audit(time,actor,action,outcome,revision,command_id) VALUES(?,?,?,?,?,?)',
-                               (now(), actor, 'shutdown', 'escalated', active['revision'], active['id']))
-                else:
+                if command['action'] != 'emergency_exit' or any(row['action'] == 'emergency_exit' for row in active):
                     raise ValueError('An operation is already in progress')
+                for row in active:
+                    db.execute("UPDATE commands SET state='needs_attention',message='Superseded by emergency exit',updated_at=? WHERE id=?", (now(), row['id']))
+                    db.execute('INSERT INTO audit(time,actor,action,outcome,revision,command_id) VALUES(?,?,?,?,?,?)',
+                               (now(), actor, row['action'], 'escalated', row['revision'], row['id']))
             stamp = now()
             db.execute('INSERT INTO commands VALUES(?,?,?,?,?,?,?,?,?,NULL)',
                 (command['id'], command['action'], actor, command['mode'], command['revision'], 'requested', 'Queued', stamp, stamp))

@@ -106,6 +106,8 @@ class KalshiWebSocket:
         # Subscriptions tracking
         self.subscribed_tickers = set()
         self.channel_sids: Dict[str, int] = {}  # Maps channel name to subscription ID
+        # Also follow public trades on orderbook markets (latency telemetry).
+        self.trade_stream = False
         
         self.request_id = 1000
 
@@ -220,6 +222,24 @@ class KalshiWebSocket:
         await self.websocket.send(json.dumps(subscribe_msg))
         self.subscribed_tickers.update(tickers)
         logger.info(f"Subscribed to orderbook_delta for {len(tickers)} markets")
+        if getattr(self, "trade_stream", False):
+            await self._subscribe_trades(tickers)
+
+    async def _subscribe_trades(self, tickers: List[str]):
+        """Follow public trades on the same markets as the orderbook.
+
+        https://docs.kalshi.com/websockets/public-trades
+        """
+        trade_sid = self.channel_sids.get("trade")
+        if trade_sid:
+            params = {"sids": [trade_sid], "market_tickers": tickers, "action": "add_markets"}
+            command = "update_subscription"
+        else:
+            params = {"channels": ["trade"], "market_tickers": tickers}
+            command = "subscribe"
+        await self.websocket.send(json.dumps({
+            "id": self._get_request_id(), "cmd": command, "params": params,
+        }))
 
     async def request_orderbook_snapshot(self, tickers: List[str], sid: Optional[int] = None):
         """
@@ -326,6 +346,12 @@ class KalshiWebSocket:
         
         await self.websocket.send(json.dumps(unsubscribe_msg))
         self.subscribed_tickers.discard(ticker)
+        trade_sid = self.channel_sids.get("trade")
+        if trade_sid:
+            await self.websocket.send(json.dumps({
+                "id": self._get_request_id(), "cmd": "update_subscription",
+                "params": {"sids": [trade_sid], "market_tickers": [ticker], "action": "delete_markets"},
+            }))
         logger.debug(f"Unsubscribed from: {ticker}")
     
     async def listen(self):

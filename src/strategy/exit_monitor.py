@@ -18,19 +18,30 @@ from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# Risk-reducing exits never wait behind a resting maker exit: they cancel it
+# and then sell at the bid.
+URGENT_EXIT_REASONS = frozenset({
+    "stop_loss", "timeout", "edge_gone", "operator_exit", "operator_emergency",
+})
+# Extra wait past the exchange-side expiry before the bot cancels a maker
+# exit itself (e.g. if the expiry's terminal update was lost).
+MAKER_EXIT_CANCEL_GRACE_SECONDS = 2.0
+
 
 class ExitCondition:
     """Exit condition result."""
     
     def __init__(
         self, should_exit: bool, exit_price: Optional[int], reason: str,
-        details: str = "", exit_size: Optional[int] = None,
+        details: str = "", exit_size: Optional[int] = None, maker: bool = False,
     ):
         self.should_exit = should_exit
         self.exit_price = exit_price
         self.reason = reason
         self.details = details
         self.exit_size = exit_size
+        # Rest a post-only sell at exit_price instead of selling at the bid.
+        self.maker = maker
 
 
 class PositionExitMonitor:
@@ -82,6 +93,8 @@ class PositionExitMonitor:
         # when the fill closes the position.
         # Format: {position_key: (client_order_id, timestamp)}
         self.pending_exit_orders: Dict[str, Tuple[str, float]] = {}
+        # Pending exits that are resting maker orders: {position_key: client_order_id}
+        self.maker_exit_orders: Dict[str, str] = {}
         self.operator_exit_positions = set()
 
         # Async (ticker, side) -> live fair probability of that contract, or
@@ -316,6 +329,7 @@ class PositionExitMonitor:
         for key in keys:
             self.position_targets.pop(key, None)
             self.pending_exit_orders.pop(key, None)
+            getattr(self, 'maker_exit_orders', {}).pop(key, None)
             getattr(self, 'operator_exit_positions', set()).discard(key)
         logger.debug(f"Unregistered position: {ticker}")
 
@@ -341,7 +355,12 @@ class PositionExitMonitor:
                 existing_order_id = existing[0] if isinstance(existing, tuple) else existing
                 if client_order_id is None or existing_order_id == client_order_id:
                     self.pending_exit_orders.pop(key, None)
-                    logger.warning(f"Cleared pending exit for {ticker}; exit order failed before fill")
+                    makers = getattr(self, 'maker_exit_orders', {})
+                    if makers.pop(key, None) == existing_order_id:
+                        # Expected after an expired or cancelled maker exit.
+                        logger.info(f"Maker exit for {ticker} ended; immediate exits resume")
+                    else:
+                        logger.warning(f"Cleared pending exit for {ticker}; exit order failed before fill")
 
     def _release_orphaned_pending_exit(self, position_key: str, pending: Any) -> bool:
         """Release a stale pending exit that no executor or reservation tracks.
@@ -486,7 +505,17 @@ class PositionExitMonitor:
                     if pending and self._release_orphaned_pending_exit(position_key, pending):
                         pending = None
                     if pending:
-                        if logger.isEnabledFor(logging.DEBUG):
+                        if self._is_maker_exit(position_key, pending):
+                            # A resting maker exit must not suspend the stop.
+                            try:
+                                await self._supervise_maker_exit(position, position_key, pending)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as e:
+                                logger.error(
+                                    f"Maker exit supervision failed for {position_key}: {e}", exc_info=True,
+                                )
+                        elif logger.isEnabledFor(logging.DEBUG):
                             logger.debug(f"Position {ticker} has pending exit order")
                         continue
                     
@@ -518,6 +547,57 @@ class PositionExitMonitor:
                 logger.error(f"Error in exit monitoring loop: {e}", exc_info=True)
                 await asyncio.sleep(1.0)  # Back off on error
     
+    def _is_maker_exit(self, position_key: str, pending: Any) -> bool:
+        client_order_id = pending[0] if isinstance(pending, tuple) else pending
+        return getattr(self, 'maker_exit_orders', {}).get(position_key) == client_order_id
+
+    async def _supervise_maker_exit(
+        self, position: Dict[str, Any], position_key: str, pending: Any,
+    ) -> None:
+        """Cancel a resting maker exit once an urgent exit applies or it is overdue.
+
+        Cancellation only clears the way: the terminal update releases the
+        pending exit, and the next pass sells the remainder at the bid.
+        """
+        client_order_id, created_at = pending if isinstance(pending, tuple) else (pending, None)
+        condition = await self._check_exit_conditions(position)
+        urgent = condition.should_exit and condition.reason in URGENT_EXIT_REASONS
+        overdue = created_at is not None and time.time() - created_at > (
+            getattr(self.config, "MAKER_EXIT_TIMEOUT_SECONDS", 5) + MAKER_EXIT_CANCEL_GRACE_SECONDS
+        )
+        if not (urgent or overdue):
+            return
+        cancel = getattr(self.executor, "cancel_resting_order", None)
+        if cancel is None:
+            return
+        if await cancel(client_order_id):
+            logger.info(
+                "Cancelling maker exit %s for %s: %s", client_order_id, position_key,
+                condition.reason if urgent else "past expiry",
+            )
+
+    def _maker_exit(
+        self, target_info: Dict[str, Any], bid: int, ask: Optional[int],
+        reason: str, details: str,
+    ) -> Optional[ExitCondition]:
+        """Post-only sell at the ask (one tick inside when the spread allows).
+
+        Tried once per position; after it expires or is cancelled, later
+        profit-taking exits sell at the bid. A price above the bid always
+        nets more than selling into it, so the taker-based profit check that
+        admitted the exit still holds.
+        """
+        if not getattr(self.config, "MAKER_EXITS_ENABLED", False) or ask is None:
+            return None
+        if target_info.get('maker_exit_attempted'):
+            return None
+        price = ask - 1 if ask - 1 > bid else ask
+        return ExitCondition(
+            True, price, reason,
+            f"{details}; resting post-only sell at {price}¢ (bid={bid}¢ ask={ask}¢)",
+            maker=True,
+        )
+
     async def _check_exit_conditions(self, position: Dict[str, Any]) -> ExitCondition:
         """
         Check if position should be exited.
@@ -666,12 +746,14 @@ class PositionExitMonitor:
             )
             
             if net_profit >= self.config.MIN_NET_PROFIT_DOLLARS:
-                return ExitCondition(
-                    True, current_price, "convergence",
+                details = (
                     f"Converged to target: bid={current_price}¢ mid={market_price}¢ "
                     f"target={target_price}¢ (distance={distance_from_target}¢, "
                     f"profit=${net_profit:.2f})"
                 )
+                return self._maker_exit(
+                    target_info, current_bid, current_ask, "convergence", details,
+                ) or ExitCondition(True, current_price, "convergence", details)
             else:
                 logger.debug(
                     f"{ticker}: Converged but profit ${net_profit:.2f} < minimum "
@@ -693,10 +775,10 @@ class PositionExitMonitor:
             )
             
             if net_profit >= self.config.MIN_NET_PROFIT_DOLLARS and price_change >= 1:
-                return ExitCondition(
-                    True, current_price, "break_even",
-                    f"Break even exit: profit=${net_profit:.2f} after {hold_time:.1f}s"
-                )
+                details = f"Break even exit: profit=${net_profit:.2f} after {hold_time:.1f}s"
+                return self._maker_exit(
+                    target_info, current_bid, current_ask, "break_even", details,
+                ) or ExitCondition(True, current_price, "break_even", details)
         
         if edge_gone:
             return edge_gone
@@ -973,10 +1055,17 @@ class PositionExitMonitor:
             size = min(size, exit_condition.exit_size)
         if size <= 0:
             return
+        maker = bool(getattr(exit_condition, 'maker', False))
+        position_key = self._position_key(ticker, side)
+        if maker:
+            target_info = self.position_targets.get(position_key)
+            if target_info is not None:
+                # One attempt per position, even if this submission fails.
+                target_info['maker_exit_attempted'] = True
         
         logger.info(
             f"EXITING POSITION: {ticker} {side} {size} contracts @ {exit_price}¢ "
-            f"(entry={entry_price}¢, reason={reason})"
+            f"(entry={entry_price}¢, reason={reason}{', maker' if maker else ''})"
         )
         logger.info(f"Exit details: {exit_condition.details}")
         
@@ -992,14 +1081,22 @@ class PositionExitMonitor:
                 pinnacle_price=0.0,
                 kalshi_price=exit_price / 100.0,
                 exit_monitor=self,
-                close_reason=reason
+                close_reason=reason,
+                **({
+                    'post_only': True,
+                    'expiration_ts': math.ceil(
+                        time.time() + getattr(self.config, "MAKER_EXIT_TIMEOUT_SECONDS", 5)
+                    ),
+                } if maker else {}),
             )
             
             if order_id:
-                self.pending_exit_orders[self._position_key(ticker, side)] = (
+                self.pending_exit_orders[position_key] = (
                     order_id,
                     time.time()
                 )
+                if maker:
+                    self.maker_exit_orders[position_key] = order_id
                 logger.info(
                     f"Exit order submitted for {ticker}; position will close only after fill "
                     f"(client_order_id={order_id})"

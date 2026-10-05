@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { apiFetch } from "./session";
 
 type Command = {
   id: string;
@@ -18,7 +19,7 @@ type Status = {
   orders: number | null;
   commands: Command[];
   reasons: string[];
-  demo?: boolean;
+  revision?: string | null;
   process?: { state: string; exit_code?: number | null; ended_at?: string;
     shutdown_reason?: string; error_details?: string; startup_errors?: string[] };
   shutdown_requested?: boolean;
@@ -48,15 +49,26 @@ export function Operations() {
     [audit, setAudit] = useState<Audit[]>([]);
   const [offset, setOffset] = useState(0),
     [total, setTotal] = useState(0),
-    [mode, setMode] = useState("live");
-  const [confirmation, setConfirmation] = useState(""),
+    [mode, setMode] = useState("shadow");
+  const [confirmLive, setConfirmLive] = useState(false),
     [message, setMessage] = useState("");
+  const cancelLive = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!confirmLive) return;
+    // Focus the safe choice; Escape cancels.
+    cancelLive.current?.focus();
+    const close = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setConfirmLive(false);
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [confirmLive]);
   const [busy, setBusy] = useState(false),
     [retry, setRetry] = useState<Request | null>(null);
   async function load() {
     const [stateResponse, auditResponse] = await Promise.all([
-      fetch("/api/operations"),
-      fetch(`/api/activity?offset=${offset}`),
+      apiFetch("/api/operations"),
+      apiFetch(`/api/activity?offset=${offset}`),
     ]);
     if (!stateResponse.ok || !auditResponse.ok)
       throw Error("Operation history is unavailable. Check your session.");
@@ -65,7 +77,6 @@ export function Operations() {
     setStatus(state);
     setAudit(history.items);
     setTotal(history.total);
-    if (state.demo) setMode("demo");
   }
   useEffect(() => {
     let alive = true;
@@ -88,7 +99,7 @@ export function Operations() {
     setRetry(request);
     setMessage("Sending command…");
     try {
-      const response = await fetch("/api/commands", {
+      const response = await apiFetch("/api/commands", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(request),
@@ -99,7 +110,6 @@ export function Operations() {
         `Command ${command.id}: ${human(command.state)}. Follow its status below.`,
       );
       setRetry(null);
-      setConfirmation("");
       await load();
     } catch (e) {
       setMessage(
@@ -127,15 +137,25 @@ export function Operations() {
       return;
     setBusy(true);
     try {
-      const response = await fetch("/api/settings");
-      if (!response.ok) throw Error("Cannot read configuration revision");
-      const settings = await response.json();
+      // Only start and resume are checked against the saved configuration.
+      // Other commands record the engine's loaded revision, so an emergency
+      // exit never waits on reading settings.
+      let revision = status?.revision ?? "";
+      if (action === "start" || action === "resume") {
+        const response = await apiFetch("/api/settings");
+        if (!response.ok) throw Error("Cannot read configuration revision");
+        revision = (await response.json()).revision;
+      }
       await send({
         id: crypto.randomUUID(),
         action,
         mode: action === "start" ? mode : status?.mode || "unknown",
-        revision: settings.revision,
-        ...(action === "start" && mode === "live" ? { confirmation } : {}),
+        revision,
+        // Sent only after the operator confirms the production dialog; the
+        // supervisor still refuses a live start without it.
+        ...(action === "start" && mode === "live"
+          ? { confirmation: "START LIVE" }
+          : {}),
       });
     } catch (e) {
       setMessage((e as Error).message);
@@ -206,7 +226,7 @@ export function Operations() {
             Mode for next start
             <select
               value={mode}
-              disabled={!!status?.demo || busy}
+              disabled={busy}
               onChange={(e) => setMode(e.target.value)}
             >
               {["shadow", "demo", "live"].map((m) => (
@@ -220,16 +240,6 @@ export function Operations() {
               ))}
             </select>
           </label>
-          {mode === "live" && (
-            <label>
-              Type START LIVE to confirm real-money mode
-              <input
-                value={confirmation}
-                onChange={(e) => setConfirmation(e.target.value)}
-                autoComplete="off"
-              />
-            </label>
-          )}
         </div>
         <div className="product-actions">
           <button
@@ -239,10 +249,11 @@ export function Operations() {
               !!retry ||
               !status?.supervisor_online ||
               !!status?.engine_online ||
-              !!active ||
-              (mode === "live" && confirmation !== "START LIVE")
+              !!active
             }
-            onClick={() => issue("start")}
+            onClick={() =>
+              mode === "live" ? setConfirmLive(true) : issue("start")
+            }
           >
             Start engine paused
           </button>
@@ -266,7 +277,7 @@ export function Operations() {
           </button>
           <button
             className="danger-button"
-            disabled={busy || !!retry || !status?.engine_online}
+            disabled={busy || !status?.engine_online}
             onClick={() => issue("emergency_exit")}
           >
             Emergency exit & shutdown
@@ -292,6 +303,50 @@ export function Operations() {
         )}
         {message && <p role="status">{message}</p>}
       </section>
+      {confirmLive && (
+        <div
+          className="modal-backdrop centered"
+          onClick={() => setConfirmLive(false)}
+        >
+          <section
+            className="confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="live-title"
+            aria-describedby="live-description"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="live-title">Start production with real money?</h2>
+            <div id="live-description">
+              <p>
+                The engine will connect to your <strong>Kalshi production
+                account</strong>. Orders placed after you resume use real money
+                and can lose it.
+              </p>
+              <ul>
+                <li>It starts with new entries paused.</li>
+                <li>Trading begins only when you press Resume entries.</li>
+                <li>Saved settings and credentials apply to this start.</li>
+              </ul>
+            </div>
+            <div className="product-actions">
+              <button ref={cancelLive} onClick={() => setConfirmLive(false)}>
+                Cancel
+              </button>
+              <button
+                className="danger-button"
+                disabled={busy}
+                onClick={() => {
+                  setConfirmLive(false);
+                  issue("start");
+                }}
+              >
+                Start production
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       <section className="product-card">
         <h2>Command history</h2>
         <p>

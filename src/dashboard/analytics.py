@@ -7,7 +7,7 @@ from decimal import Decimal
 import io
 import json
 from .queries import obj, iso
-from src.strategy.latency_report import build_latency_report
+from src.strategy.latency_report import build_latency_report, distribution, elapsed
 
 LIMIT = 50000
 MODES = ('all', 'unknown', 'shadow', 'demo', 'live', 'replay')
@@ -89,11 +89,87 @@ def exits(db, f):
     return result
 
 
+def competition(signals, events, reduced, recent_limit=20):
+    """Who took the target ask before our order: public-trade evidence.
+
+    Built from the latency tracker's competing_trade milestones. Signal
+    rates count every signal (incomplete evidence can only undercount); the
+    fill comparison uses only sent orders with complete evidence.
+    """
+    contexts = {row['signal_id']: row['context'] for row in signals}
+    first = {}
+    for event in events:
+        if event.get('stage') != 'competing_trade' or event.get('signal_id') not in contexts:
+            continue
+        ns = (event.get('boundary') or {}).get('monotonic_ns', 0)
+        held = first.get(event['signal_id'])
+        if held is None or ns < (held.get('boundary') or {}).get('monotonic_ns', 0):
+            first[event['signal_id']] = event
+
+    def after_alert_ms(signal_id):
+        context, event = contexts[signal_id], first[signal_id]
+        if event.get('clock_session_id') != context.get('clock_session_id'):
+            return None
+        return elapsed(context.get('received'), event.get('boundary'))
+
+    orders = defaultdict(list)
+    for order in reduced['orders']:
+        orders[order['signal_id']].append(order)
+
+    def fill_rates(beaten):
+        rows = [o for o in reduced['orders'] if o['competing_trade_before_submit'] is beaten]
+        filled = sum(1 for o in rows if o['filled_quantity'] > 0)
+        return {'orders': len(rows), 'filled': filled, 'fill_rate': filled / len(rows) if rows else None}
+
+    by_sport = defaultdict(lambda: {'signals': 0, 'competed': 0, 'delays': []})
+    for signal_id, context in contexts.items():
+        row = by_sport[str(context.get('sport') or 'Unknown')]
+        row['signals'] += 1
+        if signal_id in first:
+            row['competed'] += 1
+            delay = after_alert_ms(signal_id)
+            if delay is not None:
+                row['delays'].append(delay)
+
+    recent = []
+    for signal_id, event in first.items():
+        context = contexts[signal_id]
+        sent = [o['competing_trade_before_submit'] for o in orders[signal_id]
+                if o['competing_trade_before_submit'] is not None]
+        recent.append({
+            'signal_id': signal_id,
+            'time': (event.get('boundary') or {}).get('wall_time'),
+            'ticker': context.get('ticker'), 'sport': context.get('sport') or 'Unknown',
+            'price_cents': event.get('price_cents'), 'quantity': event.get('quantity'),
+            'limit_cents': context.get('approved_entry_price_cents'),
+            'after_alert_ms': after_alert_ms(signal_id),
+            # True: someone traded before our order; False: our order went first;
+            # None: no order was sent (shadow, rejected) or evidence is incomplete.
+            'before_our_order': any(sent) if sent else None,
+        })
+    recent.sort(key=lambda r: r['time'] or 0, reverse=True)
+    signal_count = reduced['signal_count']
+    return {
+        'signal_count': signal_count,
+        'competing_trade_signals': reduced['competing_trade_signals'],
+        'competing_trade_rate': reduced['competing_trade_signals'] / signal_count if signal_count else None,
+        'depth_pulled_signals': reduced['depth_pulled_signals'],
+        'alert_to_competing_trade_ms': reduced['latency_ms']['alert_to_competing_trade'],
+        'beaten': fill_rates(True), 'clear': fill_rates(False),
+        'by_sport': [{'sport': sport, 'signals': row['signals'], 'competed': row['competed'],
+                      'rate': row['competed'] / row['signals'],
+                      'after_alert_ms': distribution(row['delays'])}
+                     for sport, row in sorted(by_sport.items())],
+        'recent': recent[:recent_limit],
+    }
+
+
 def report(reader, f):
     with closing(reader.connect()) as db:
         result = summarize(exits(db, f))
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        result.update(filters=f, generated_at=datetime.now(timezone.utc).isoformat(), latency=None, verification=None)
+        result.update(filters=f, generated_at=datetime.now(timezone.utc).isoformat(), latency=None,
+                      verification=None, competition=None)
         if {'latency_signals', 'latency_observations'} <= tables:
             where, args = clause(f, 'created_at', "json_extract(context,'$.mode')", "json_extract(context,'$.sport')")
             signals = db.execute(f'SELECT * FROM latency_signals WHERE {where} ORDER BY created_at DESC LIMIT 1001', args).fetchall()
@@ -106,9 +182,11 @@ def report(reader, f):
                 if len(observations) > LIMIT:
                     result['latency_note'] = 'Timing evidence exceeds 50,000 events. Narrow filters; incomplete samples are not reduced.'
                 else:
-                    reduced = build_latency_report([{'signal_id': r['signal_id'], 'context': obj(r['context'])} for r in signals],
-                                                   [obj(r['details']) for r in observations])
+                    contexts = [{'signal_id': r['signal_id'], 'context': obj(r['context'])} for r in signals]
+                    events = [obj(r['details']) for r in observations]
+                    reduced = build_latency_report(contexts, events)
                     result['latency'] = {k: reduced[k] for k in ('signal_count', 'incomplete_signals', 'latency_ms', 'outcomes', 'clock_basis', 'clock_skew_samples')}
+                    result['competition'] = competition(contexts, events, reduced)
         if 'captured_events' in tables:
             where, args = clause(f, 'wall_time', "json_extract(normalized,'$.operating_mode')", "json_extract(normalized,'$.sport')")
             rows = db.execute(f"SELECT event_type, normalized FROM captured_events WHERE event_type IN ('betfair_odds_verification','pinnodds_rest_verification') AND {where} ORDER BY sequence LIMIT ?", [*args, LIMIT + 1]).fetchall()

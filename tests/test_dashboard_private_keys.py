@@ -11,6 +11,7 @@ from src.dashboard.preferences import Preferences
 from src.dashboard.private_keys import validate_pem
 from src.dashboard.server import create_app
 from tests.test_dashboard_product import Vault
+from tests.dashboard_session import login
 
 
 @pytest.fixture(scope='module')
@@ -57,10 +58,9 @@ def test_vault_failure_removes_new_file(tmp_path,pem):
     assert not store.path.exists()
 
 
-def test_stale_revision_and_preview_never_write_keys(tmp_path,pem):
-    for demo,revision in ((False,'stale'),(True,'')):
-        store=Preferences(tmp_path/'settings.json',vault=Vault(),demo=demo)
-        with pytest.raises(ValueError):store.save_credential('kalshi_demo',{'KALSHI_DEMO_API_KEY_ID':'test'},revision,pem)
+def test_stale_revision_never_writes_keys(tmp_path,pem):
+    store=Preferences(tmp_path/'settings.json',vault=Vault())
+    with pytest.raises(ValueError):store.save_credential('kalshi_demo',{'KALSHI_DEMO_API_KEY_ID':'test'},'stale',pem)
     assert not (tmp_path/'private-keys').exists()
 
 
@@ -84,7 +84,7 @@ async def test_import_api_auth_redaction_and_startup_path_compatibility(tmp_path
     body={'revision':saved['revision'],'values':{'KALSHI_PROD_API_KEY_ID':'test'},'private_key_pem':pem}
     async with TestClient(TestServer(create_app(None,'login',preferences=store))) as client:
         assert (await client.put('/api/connections/kalshi_production',json=body)).status==401
-        await client.post('/api/session',json={'token':'login'})
+        await login(client, 'login')
         assert (await client.put('/api/connections/kalshi_production',json=body,headers={'Origin':'https://other.example'})).status==403
         response=await client.put('/api/connections/kalshi_production',json=body)
         assert response.status==200
@@ -106,11 +106,10 @@ async def test_discovery_failure_preserves_explicit_routing(tmp_path,pem,monkeyp
     discover = AsyncMock(side_effect=TimeoutError())
     monkeypatch.setattr('src.dashboard.kalshi_setup.discover_account', discover)
     store=Preferences(tmp_path/'settings.json',vault=Vault())
-    previous=store.save({'KALSHI_SUBACCOUNT': 1, 'KALSHI_ORDER_GROUP_ID': 'old-prod',
-                         'KALSHI_DEMO_SUBACCOUNT': 2, 'KALSHI_DEMO_ORDER_GROUP_ID': 'keep-demo'}, '')
+    previous=store.save({'KALSHI_SUBACCOUNT': 1, 'KALSHI_ORDER_GROUP_ID': 'old-prod'}, '')
     body={'revision':previous['revision'],'values':{'KALSHI_PROD_API_KEY_ID':'replacement'},'private_key_pem':pem}
     async with TestClient(TestServer(create_app(None,'login',preferences=store))) as client:
-        await client.post('/api/session',json={'token':'login'})
+        await login(client, 'login')
         response=await client.put('/api/connections/kalshi_production',json=body)
         assert response.status==200
         result=await response.json()
@@ -118,8 +117,24 @@ async def test_discovery_failure_preserves_explicit_routing(tmp_path,pem,monkeyp
         assert store.credential('kalshi_production')['KALSHI_PROD_API_KEY_ID']=='replacement'
         values=store.read()['values']
         assert values['KALSHI_SUBACCOUNT']==1 and values['KALSHI_ORDER_GROUP_ID']=='old-prod'
-        assert values['KALSHI_DEMO_SUBACCOUNT']==2 and values['KALSHI_DEMO_ORDER_GROUP_ID']=='keep-demo'
         assert discover.call_args.args[2]['KALSHI_ORDER_GROUP_ID']=='old-prod'
         stale=await client.put('/api/connections/kalshi_production',json=body)
         assert stale.status==400
         assert discover.await_count==1
+
+
+@pytest.mark.asyncio
+async def test_demo_credentials_use_primary_account_without_discovery(tmp_path,pem,monkeypatch):
+    from unittest.mock import AsyncMock
+    discover = AsyncMock()
+    monkeypatch.setattr('src.dashboard.kalshi_setup.discover_account', discover)
+    store=Preferences(tmp_path/'settings.json',vault=Vault())
+    previous=store.save({'KALSHI_SUBACCOUNT': 2, 'KALSHI_ORDER_GROUP_ID': 'prod'}, '')
+    body={'revision':previous['revision'],'values':{'KALSHI_DEMO_API_KEY_ID':'demo-key'},'private_key_pem':pem}
+    async with TestClient(TestServer(create_app(None,'login',preferences=store))) as client:
+        await login(client, 'login')
+        result=await (await client.put('/api/connections/kalshi_demo',json=body)).json()
+    assert result['saved'] and 'Demo uses the primary account (0)' in result['message']
+    discover.assert_not_awaited()
+    values=store.read()['values']
+    assert values['KALSHI_SUBACCOUNT']==2 and values['KALSHI_ORDER_GROUP_ID']=='prod'

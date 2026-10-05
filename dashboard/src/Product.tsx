@@ -1,13 +1,17 @@
 import React, { useEffect, useState } from "react";
+import { apiFetch } from "./session";
 
 type Settings = {
   revision: string;
   applied_revision: string | null;
-  demo: boolean;
   values: Record<string, number | string | string[]>;
+  environment_values: Record<string, number | string | string[]>;
+  overrides: string[];
+  invalid_overrides: string[];
+  environment_errors: string[];
   fields: Record<
     string,
-    { label: string; min: number; max: number; integer: boolean }
+    { label: string; min: number; max: number; integer: boolean; percent?: boolean }
   >;
   choices: Record<string, { label: string; options: string[] }>;
   sports: string[];
@@ -20,7 +24,7 @@ type Settings = {
 };
 const title = (v: string) => v.replaceAll("_", " ");
 async function api(path: string, method = "GET", body?: unknown) {
-  const response = await fetch(path, {
+  const response = await apiFetch(path, {
     method,
     headers: { "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -41,14 +45,12 @@ function Connection({
   fields,
   saved,
   revision,
-  demo,
   reload,
 }: {
   name: string;
   fields: string[];
   saved: boolean;
   revision: string;
-  demo: boolean;
   reload: () => Promise<void>;
 }) {
   const [values, setValues] = useState<Record<string, string>>({});
@@ -114,7 +116,7 @@ function Connection({
             <label>
               Private key input
               <select
-                disabled={demo || busy}
+                disabled={busy}
                 value={keyMode}
                 onChange={(e) => {
                   setKeyMode(e.target.value);
@@ -141,7 +143,7 @@ function Connection({
                   type="file"
                   accept=".pem,.key,.txt"
                   required
-                  disabled={demo || busy}
+                  disabled={busy}
                   onChange={(e) => {
                     const file = e.target.files?.[0] || null;
                     setKeyFile(file);
@@ -159,7 +161,7 @@ function Connection({
                 <textarea
                   rows={7}
                   required
-                  disabled={demo || busy}
+                  disabled={busy}
                   autoComplete="off"
                   spellCheck={false}
                   maxLength={16384}
@@ -175,7 +177,7 @@ function Connection({
                   type="text"
                   autoComplete="off"
                   required
-                  disabled={demo || busy}
+                  disabled={busy}
                   value={values[field] || ""}
                   onChange={(e) =>
                     setValues({ ...values, [field]: e.target.value })
@@ -187,9 +189,10 @@ function Connection({
               Use an unencrypted RSA key (2048 bits or larger). Uploaded or
               pasted keys are saved locally as protected .pem files and linked
               to this {name === "kalshi_production" ? "production" : "demo"}{" "}
-              connection.
-              By default the bot uses the primary account without an order group.
-              To use a dedicated account, provide both its number and group ID in Settings.
+              connection.{" "}
+              {name === "kalshi_production"
+                ? "By default the bot uses the primary account without an order group. To use a dedicated account, provide both its number and group ID in Settings."
+                : "Demo always uses the primary account without an order group."}
             </p>
           </div>
         ) : (
@@ -204,7 +207,7 @@ function Connection({
               autoComplete="new-password"
               required
               value={values[field] || ""}
-              disabled={demo || busy}
+              disabled={busy}
               placeholder={
                 saved ? "Enter replacement value" : "Enter credential"
               }
@@ -216,12 +219,12 @@ function Connection({
         ),
       )}
       <div className="product-actions">
-        <button className="primary" disabled={busy || demo}>
+        <button className="primary" disabled={busy}>
           Save connection
         </button>
         <button
           type="button"
-          disabled={busy || !(saved || savedHere) || demo}
+          disabled={busy || !(saved || savedHere)}
           onClick={async () => {
             setBusy(true);
             setMessage("Testing saved credentials…");
@@ -237,6 +240,33 @@ function Connection({
         >
           Test saved connection
         </button>
+        <button
+          type="button"
+          disabled={busy || !saved}
+          onClick={async () => {
+            if (
+              !window.confirm(
+                `Remove the saved ${title(name)} credential from the OS store? The engine keeps its current credentials until restart.`,
+              )
+            )
+              return;
+            setBusy(true);
+            try {
+              const result = await api(`/api/connections/${name}`, "DELETE", {
+                revision,
+              });
+              setSavedHere(false);
+              await reload();
+              setMessage(result.message);
+            } catch (e) {
+              setMessage((e as Error).message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          Remove
+        </button>
       </div>
       <p className="product-help">
         Testing uses the last saved credentials. Save any edits before testing.
@@ -250,6 +280,8 @@ function Connection({
 export function Product({ page }: { page: string }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [values, setValues] = useState<Settings["values"]>({});
+  // Overrides to drop on save, so those settings follow .env again.
+  const [reset, setReset] = useState<string[]>([]);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -258,6 +290,7 @@ export function Product({ page }: { page: string }) {
     const result = await api("/api/settings");
     setSettings(result);
     setValues(result.values);
+    setReset([]);
     setDirty(false);
   }
   useEffect(() => {
@@ -305,6 +338,41 @@ export function Product({ page }: { page: string }) {
       </div>
     );
   const pending = settings.revision !== settings.applied_revision;
+  const update = (key: string, value: number | string | string[]) => {
+    setValues({ ...values, [key]: value });
+    setReset(reset.filter((k) => k !== key));
+    setDirty(true);
+  };
+  const resetButton = (key: string) => (
+    <button
+      type="button"
+      className="link-button"
+      onClick={() => {
+        setValues({ ...values, [key]: settings.environment_values[key] });
+        setReset([...reset, key]);
+        setDirty(true);
+      }}
+    >
+      Use .env value
+    </button>
+  );
+  const source = (key: string) =>
+    settings.invalid_overrides.includes(key) &&
+    !reset.includes(key) &&
+    JSON.stringify(values[key]) === JSON.stringify(settings.values[key]) ? (
+      <span className="setting-source negative" role="alert">
+        The saved value is no longer valid. Enter a new value, or{" "}
+        {resetButton(key)}
+      </span>
+    ) : settings.overrides.includes(key) && !reset.includes(key) ? (
+      <span className="setting-source">
+        Saved in dashboard · {resetButton(key)}
+      </span>
+    ) : (
+      <span className="setting-source">
+        {reset.includes(key) ? "Will use .env value" : "From .env"}
+      </span>
+    );
   async function action(name: string) {
     setBusy(true);
     setControlMessage(
@@ -313,7 +381,8 @@ export function Product({ page }: { page: string }) {
         : "Checking readiness and resuming…",
     );
     try {
-      await api(`/api/control/${name}`, "POST");
+      // Sent through the supervisor's command queue, like Operations.
+      const result = await api(`/api/control/${name}`, "POST");
       const current = await api("/api/settings");
       setSettings((previous) =>
         previous
@@ -328,7 +397,9 @@ export function Product({ page }: { page: string }) {
           : current,
       );
       setControlMessage(
-        `Engine confirmed: ${title(current.trading_mode)}.${settings!.demo ? " Simulated preview only." : ""}`,
+        result.state === "completed"
+          ? `Engine confirmed: ${title(current.trading_mode)}.`
+          : result.message,
       );
     } catch (e) {
       setControlMessage((e as Error).message);
@@ -359,9 +430,7 @@ export function Product({ page }: { page: string }) {
           </button>
           <button
             className="primary"
-            disabled={
-              busy || !settings.engine_online || (pending && !settings.demo)
-            }
+            disabled={busy || !settings.engine_online || pending}
             onClick={() => action("resume")}
           >
             Resume entries
@@ -378,7 +447,7 @@ export function Product({ page }: { page: string }) {
             launcher. Pause and Resume require a running engine.
           </p>
         )}
-        {pending && !settings.demo && (
+        {pending && (
           <p>
             Saved changes need an engine restart before Resume is available.
           </p>
@@ -388,15 +457,20 @@ export function Product({ page }: { page: string }) {
         )}
       </section>
       <div className="notice">
-        {settings.demo
-          ? "Preview only. Settings are temporary; credentials and external connection tests are disabled."
-          : pending
-            ? "Saved configuration is pending engine restart, or the engine is offline. Resume requires the saved revision to be loaded."
-            : "The running engine has loaded the saved configuration."}
+        {pending
+          ? "Saved configuration is pending engine restart, or the engine is offline. Resume requires the saved revision to be loaded."
+          : "The running engine has loaded the saved configuration."}
       </div>
       {message && (
         <div className="notice" role="status">
           {message}
+        </div>
+      )}
+      {page !== "Connections" && !!settings.environment_errors.length && (
+        <div className="notice warning" role="alert">
+          These .env values are not valid, so their defaults are shown:{" "}
+          {settings.environment_errors.join(", ")}. Fix them in .env; the
+          engine refuses to start with invalid values.
         </div>
       )}
       {page === "Connections" ? (
@@ -419,7 +493,6 @@ export function Product({ page }: { page: string }) {
                 fields={fields}
                 saved={settings.credentials[name]}
                 revision={settings.revision}
-                demo={settings.demo}
                 reload={load}
               />
             ))}
@@ -432,8 +505,18 @@ export function Product({ page }: { page: string }) {
             setBusy(true);
             setMessage("");
             try {
+              // Send only edited values; untouched settings keep following .env.
+              const changed = Object.fromEntries(
+                Object.entries(values).filter(
+                  ([key, value]) =>
+                    !reset.includes(key) &&
+                    JSON.stringify(value) !==
+                      JSON.stringify(settings.values[key]),
+                ),
+              );
               await api("/api/settings", "PUT", {
-                values,
+                values: changed,
+                reset,
                 revision: settings.revision,
               });
               await load();
@@ -453,6 +536,7 @@ export function Product({ page }: { page: string }) {
               Choose the sports to monitor after restart. Saving does not change
               management of existing positions.
             </p>
+            <p>{source("SPORTS_TO_MONITOR")}</p>
             <div className="sport-options">
               {settings.sports.map((sport) => (
                 <label key={sport}>
@@ -463,13 +547,12 @@ export function Product({ page }: { page: string }) {
                     ).includes(sport)}
                     onChange={(e) => {
                       const sports = values.SPORTS_TO_MONITOR as string[];
-                      setValues({
-                        ...values,
-                        SPORTS_TO_MONITOR: e.target.checked
+                      update(
+                        "SPORTS_TO_MONITOR",
+                        e.target.checked
                           ? [...sports, sport]
                           : sports.filter((s) => s !== sport),
-                      });
-                      setDirty(true);
+                      );
                     }}
                   />
                   {title(sport)}
@@ -492,21 +575,27 @@ export function Product({ page }: { page: string }) {
                   <input
                     type="number"
                     required
-                    min={field.min}
-                    max={field.max}
+                    min={field.percent ? field.min * 100 : field.min}
+                    max={field.percent ? field.max * 100 : field.max}
                     step={field.integer ? 1 : "any"}
-                    value={values[key] as number}
-                    onChange={(e) => {
-                      setValues({
-                        ...values,
-                        [key]:
-                          e.target.value === ""
-                            ? ("" as unknown as number)
+                    value={
+                      field.percent && values[key] !== ""
+                        ? Number(((values[key] as number) * 100).toFixed(4))
+                        : (values[key] as number)
+                    }
+                    onChange={(e) =>
+                      // Percent fields are stored as fractions (5% -> 0.05).
+                      update(
+                        key,
+                        e.target.value === ""
+                          ? ("" as unknown as number)
+                          : field.percent
+                            ? Number(e.target.value) / 100
                             : Number(e.target.value),
-                      });
-                      setDirty(true);
-                    }}
+                      )
+                    }
                   />
+                  {source(key)}
                 </label>
               ))}
             </div>
@@ -519,7 +608,7 @@ export function Product({ page }: { page: string }) {
               UI-stored credentials (or file for mounted secrets). Provide both a
               subaccount number (1–63) and order group ID to use dedicated routing.
               If either is missing, the bot uses primary account 0 without an order group.
-              Production and demo settings are separate. Primary-account reconciliation
+              Demo always uses the primary account without an order group. Primary-account reconciliation
               and emergency cancellation cover that account's positions and resting orders.
               Then start Production in Operations. Starts remain paused
               until Resume passes readiness checks.
@@ -529,25 +618,11 @@ export function Product({ page }: { page: string }) {
               <input
                 value={String(values.KALSHI_ORDER_GROUP_ID || "")}
                 maxLength={128}
-                onChange={(e) => {
-                  setValues({
-                    ...values,
-                    KALSHI_ORDER_GROUP_ID: e.target.value.trim(),
-                  });
-                  setDirty(true);
-                }}
+                onChange={(e) =>
+                  update("KALSHI_ORDER_GROUP_ID", e.target.value.trim())
+                }
               />
-            </label>
-            <label>
-              Kalshi demo order group ID
-              <input
-                value={String(values.KALSHI_DEMO_ORDER_GROUP_ID || "")}
-                maxLength={128}
-                onChange={(e) => {
-                  setValues({ ...values, KALSHI_DEMO_ORDER_GROUP_ID: e.target.value.trim() });
-                  setDirty(true);
-                }}
-              />
+              {source("KALSHI_ORDER_GROUP_ID")}
             </label>
             <p>
               Enforce requires Betfair confirmation for supported sports.
@@ -561,10 +636,7 @@ export function Product({ page }: { page: string }) {
                   {choice.label}
                   <select
                     value={values[key] as string}
-                    onChange={(e) => {
-                      setValues({ ...values, [key]: e.target.value });
-                      setDirty(true);
-                    }}
+                    onChange={(e) => update(key, e.target.value)}
                   >
                     {choice.options.map((option) => (
                       <option key={option} value={option}>
@@ -578,6 +650,7 @@ export function Product({ page }: { page: string }) {
                       </option>
                     ))}
                   </select>
+                  {source(key)}
                 </label>
               ))}
             </div>

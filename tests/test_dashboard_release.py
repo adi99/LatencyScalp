@@ -17,6 +17,7 @@ from src.dashboard.supervisor import Supervisor, create_supervisor_app
 from src.dashboard.server import create_app
 from src.dashboard import analytics
 from tests.test_dashboard import reader
+from tests.dashboard_session import login
 
 
 def command(action='start', **changes):
@@ -60,6 +61,21 @@ def test_emergency_can_escalate_a_running_safe_shutdown(tmp_path):
     emergency = journal.submit(command('emergency_exit'), 'session:test')
     assert journal.get(shutdown['id'])['state'] == 'needs_attention'
     assert emergency['state'] == 'requested'
+
+
+@pytest.mark.parametrize('action', ['start', 'pause', 'resume'])
+def test_emergency_supersedes_any_operation_but_not_another_emergency(tmp_path, action):
+    journal = Journal(tmp_path/'operator.db')
+    other = journal.submit(command(action), 'session:test')
+    journal.update(other['id'], 'running', 'In flight')
+    with pytest.raises(ValueError):
+        journal.submit(command('shutdown'), 'session:test')
+    emergency = journal.submit(command('emergency_exit'), 'session:test')
+    assert emergency['state'] == 'requested'
+    assert journal.get(other['id'])['state'] == 'needs_attention'
+    assert journal.get(other['id'])['message'] == 'Superseded by emergency exit'
+    with pytest.raises(ValueError):
+        journal.submit(command('emergency_exit'), 'session:test')
 
 
 def test_os_lock_is_not_a_pid_file(tmp_path):
@@ -193,24 +209,15 @@ def test_csv_formula_injection_and_filter_validation():
 
 
 @pytest.mark.asyncio
-async def test_audit_and_analytics_endpoints_are_authenticated_and_demo_is_isolated(tmp_path):
+async def test_audit_and_analytics_endpoints_are_authenticated_and_secrets_are_not_recorded(tmp_path):
     journal=Journal(tmp_path/'operator.db')
-    prefs=Preferences(tmp_path/'settings.json',demo=True)
-    async with TestClient(TestServer(create_app(None,'login',demo=True,journal=journal,preferences=prefs))) as client:
-        assert (await client.get('/api/analytics')).status==401
-        await client.post('/api/session',json={'token':'login'})
+    prefs=Preferences(tmp_path/'settings.json')
+    async with TestClient(TestServer(create_app(None,'login',journal=journal,preferences=prefs))) as client:
+        for path in ('/api/analytics','/api/activity','/api/exports/trades.csv','/api/operations'):
+            assert (await client.get(path)).status==401
+        await login(client, 'login')
         assert (await client.post('/api/commands',json=command(mode='demo'),headers={'Origin':'https://evil.example'})).status==403
-        item=command('pause',mode='demo')
-        assert (await client.post('/api/commands',json=item)).status==202
-        assert (await client.post('/api/commands',json=item)).status==202
-        result=await (await client.get('/api/operations')).json()
-        assert result['trading_mode']=='paused'
-        assert len(result['commands'])==1
-        assert (await client.get('/api/analytics?mode=demo')).status==200
-        csv=await client.get('/api/exports/trades.csv?mode=demo')
-        assert 'attachment' in csv.headers['Content-Disposition']
-        assert 'net_pnl' in await csv.text()
-        await client.put('/api/connections/pinnodds',json={'revision':'','values':{'PINNODDS_API_KEY':'never-record-this'}})
+        await client.put('/api/connections/pinnodds',json={'revision':'stale','values':{'PINNODDS_API_KEY':'never-record-this'}})
         activity=await (await client.get('/api/activity')).text()
         assert 'never-record-this' not in activity and 'login' in activity
         assert not prefs.path.exists()

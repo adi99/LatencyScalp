@@ -75,17 +75,39 @@ async def test_api_error_is_redacted(monkeypatch):
         await discover_account('kalshi_production', {'KALSHI_PROD_API_KEY_ID': 'secret', 'KALSHI_PROD_PRIVATE_KEY': 'secret'}, {})
 
 
-@pytest.mark.parametrize('mode,expected', [('live', ('2','prod')), ('demo', ('1','demo'))])
+@pytest.mark.parametrize('mode,expected', [('live', ('2','prod')), ('demo', ('0',''))])
 def test_startup_routes_separate_environments(tmp_path, monkeypatch, mode, expected):
+    # Production routing never leaks into demo, which uses the primary account.
     store = Preferences(tmp_path / 'settings.json')
-    store.save({'KALSHI_SUBACCOUNT': 2, 'KALSHI_ORDER_GROUP_ID': 'prod',
-                'KALSHI_DEMO_SUBACCOUNT': 1, 'KALSHI_DEMO_ORDER_GROUP_ID': 'demo'}, '')
+    store.save({'KALSHI_SUBACCOUNT': 2, 'KALSHI_ORDER_GROUP_ID': 'prod'}, '')
     monkeypatch.setattr('src.dashboard.preferences.Preferences', lambda: store)
     monkeypatch.setenv('OPERATING_MODE', mode)
     monkeypatch.setenv('KALSHI_SUBACCOUNT', '0')
     monkeypatch.setenv('KALSHI_ORDER_GROUP_ID', '')
-    monkeypatch.setenv('KALSHI_DEMO_SUBACCOUNT', '0')
-    monkeypatch.setenv('KALSHI_DEMO_ORDER_GROUP_ID', '')
     load_startup_preferences()
     import os
     assert (os.environ['KALSHI_SUBACCOUNT'], os.environ['KALSHI_ORDER_GROUP_ID']) == expected
+
+
+def test_retired_demo_routing_fields_are_dropped_from_old_settings(tmp_path):
+    import json
+    path = tmp_path / 'settings.json'
+    path.write_text(json.dumps({'revision': 'r1', 'credentials': {}, 'values': {
+        'KALSHI_SUBACCOUNT': 3, 'KALSHI_DEMO_SUBACCOUNT': 1, 'KALSHI_DEMO_ORDER_GROUP_ID': 'old-demo'}}))
+    store = Preferences(path)
+    assert store.read()['values'] == {'KALSHI_SUBACCOUNT': 3}
+    public = store.public()
+    assert 'KALSHI_DEMO_SUBACCOUNT' not in public['fields']
+    assert 'KALSHI_DEMO_ORDER_GROUP_ID' not in public['values']
+    with pytest.raises(ValueError, match='Unknown settings'):
+        store.save({'KALSHI_DEMO_ORDER_GROUP_ID': 'demo'}, 'r1')
+    saved = store.save({'KALSHI_SUBACCOUNT': 4}, 'r1')
+    assert json.loads(path.read_text())['values'] == {'KALSHI_SUBACCOUNT': 4} and saved['revision'] != 'r1'
+
+
+def test_minimum_edge_is_flagged_for_percent_entry(tmp_path):
+    fields = Preferences(tmp_path / 'settings.json').public()['fields']
+    assert fields['MIN_EDGE_THRESHOLD']['percent'] is True
+    assert fields['MIN_EDGE_THRESHOLD']['label'] == 'Minimum net edge (%)'
+    assert (fields['MIN_EDGE_THRESHOLD']['min'], fields['MIN_EDGE_THRESHOLD']['max']) == (0, 1)
+    assert fields['MAX_POSITION_SIZE']['percent'] is False

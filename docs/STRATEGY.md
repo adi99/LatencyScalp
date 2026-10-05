@@ -1,0 +1,111 @@
+# Strategy
+
+How LatencyScalp prices, matches, enters and exits trades. See the [README](../README.md) for an overview.
+
+## Edge and fees
+Positions are sold at the bid within `MAX_HOLD_TIME_SECONDS` rather than held to settlement, so the gap between Pinnacle's fair value and the Kalshi ask is not all profit. The bot buys at the ask and models the exit at the bid after Kalshi reprices, so it subtracts the current bid/ask spread and then estimated round-trip Kalshi fees. The entry is considered only if the remaining edge passes `MIN_EDGE_THRESHOLD`:
+
+```text
+realizable edge = fair probability − ask − (ask − bid)
+net edge        = realizable edge − entry fee − exit fee     (per contract)
+enter only if     net edge ≥ MIN_EDGE_THRESHOLD  and  ask − bid ≤ MAX_BID_ASK_SPREAD
+```
+
+Kalshi's taker fee for an order is `M × 0.07 × contracts × P × (1 − P)`, where M is the series' fee multiplier (1 for most markets). The bot reads each series' `fee_type` and `fee_multiplier` from Kalshi when it builds the market index, and applies any event-level override. `quadratic` series charge makers nothing, `quadratic_with_maker_fees` charges makers 0.25 of the taker rate, and `quadratic_with_combo_maker_fees` 0.5. Markets with `flat` fees are priced from a table the API does not expose, so they are not entered. If a series' fees cannot be read, its markets use the configured `KALSHI_FEE_COEFFICIENT`. Entries and exits are both priced as taker orders. Fees are rounded up per order to the account's balance precision (1¢, or $0.0001 for direct members; see [Kalshi fee rounding](https://docs.kalshi.com/getting_started/fee_rounding)). The fee peaks at 50 cents (1.75¢ per contract each way) and falls toward the extremes (0.63¢ at 10 or 90 cents).
+
+### Worked example
+
+Three alerts, each for 100 contracts, with the defaults (`MIN_EDGE_THRESHOLD=0.05`, `MAX_BID_ASK_SPREAD=0.03`). The exit is modelled at the ask plus the realizable edge, and the exit fee is charged at that price. Figures come from the bot's own `FeeCalculator`.
+
+| | A: rejected, edge too small | B: accepted | C: rejected, spread too wide |
+| --- | ---: | ---: | ---: |
+| Pinnacle fair probability (vig removed) | 60% | 65% | 66% |
+| Kalshi YES bid / ask | 51¢ / 52¢ | 51¢ / 52¢ | 49¢ / 53¢ |
+| Gap to settlement (fair − ask) | 8¢ | 13¢ | 13¢ |
+| − spread | −1¢ | −1¢ | −4¢ |
+| = realizable edge | 7¢ | 12¢ | 9¢ |
+| Modelled exit price | 59¢ | 64¢ | 62¢ |
+| Entry fee, 100 contracts | $1.75 | $1.75 | $1.75 |
+| Exit fee, 100 contracts | $1.70 | $1.62 | $1.65 |
+| − fees per contract | −3.45¢ | −3.37¢ | −3.40¢ |
+| **Net edge per contract** | **3.55¢** | **8.63¢** | **5.60¢** |
+| Decision | Below 5¢ threshold | **Buy 52¢ limit** | Spread 4¢ > 3¢ cap |
+
+- **A** is a real 8-point mispricing, but the spread and fees consume more than half of it.
+- **B** clears the threshold by 3.6¢. The bot sends an IOC limit buy at 52¢. If Kalshi then reprices so that its mid reaches the 65% target and selling at the bid clears `MIN_NET_PROFIT_DOLLARS` after the exit fee, the position exits on convergence. At a 64¢ bid that is about +$8.63 on 100 contracts after both fees. Otherwise it exits on stop loss (bid 5¢ below the 51¢ entry bid), edge gone, break-even, or the 60-second timeout.
+- **C** passes the fee check but is refused by the spread cap. A 4¢ spread is paid in full, because the bot buys at the ask and must sell into the bid; a book that wide in-play usually means thin, nervous liquidity that will not absorb a fast exit.
+
+Fee rounding matters for small orders. A single contract pays 2¢ each way after rounding (4¢ round trip), so B nets 8¢ and A only 3¢. The edge is first screened with the unrounded per-contract fee, then checked again with the rounded fees of the sized order, so small orders that the rounding makes unprofitable are rejected.
+
+Near 50 cents an entry therefore needs about 8.5 cents of realizable edge (9 for a single contract). With the spread capped at 3 cents, that means Kalshi's ask must lag Pinnacle's fair value by roughly 9.5–11.5 cents. Away from 50 cents the fee hurdle is lower, but prices also move fewer cents per unit of news.
+
+The strategy is long-only and all new entries buy YES contracts at the ask, including three-outcome football events. NO buys are rejected during evaluation, queue validation, executor admission, and API submission. Exits sell held YES contracts at the bid. NO sells are also rejected, and NO positions or pending NO exits are not registered for exit monitoring. An alert still evaluates both mapped teams: YES-only entry does not restrict evaluation to the outcome whose odds dropped.
+
+## Market-mapping pipeline
+
+Pinnodds and Kalshi name the same game differently: Pinnodds says "San Diego Padres" where Kalshi says "San Diego". Matching is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API.
+
+The mapping pipeline performs three stages:
+
+1. Build an in-memory index of open Kalshi head-to-head markets, grouped into one fixture per game.
+2. Validate and normalize the Pinnodds event, convert its start time, check that the book is coherent, and remove vig.
+3. Ask SportsMeld which Kalshi game the event is, then which Kalshi outcome each team is.
+
+Pinnodds prices are decimal odds, including longshots above 100 (decimal `101.0` is about a 1% outcome). They are never interpreted as American odds based on their size. Before removing vig, the bot adds up the book's raw implied probabilities and rejects books outside `MIN_PINNACLE_OVERROUND`–`MAX_PINNACLE_OVERROUND` (default 0.98–1.10) with the filtering reason `overround_out_of_range`. This check has to happen first: vig removal rescales every book to sum to 1, which would hide a corrupt book or one that mixes a stale side with a fresh one. Normal Pinnacle books sum to roughly 1.02–1.06. If small in-play markets you want to trade run higher, raise the upper bound after checking the counter in shadow mode.
+
+SportsMeld is a remote, rate-limited service, so it is never called while an odds update is being processed. The first update for a new game is queued and skipped. A background task batches queued events, asks SportsMeld, and stores the ticker mapping; later updates for that game use the stored mapping and rebuild probabilities from the fresh odds. Every doubtful answer is rejected rather than guessed: no match, more than one candidate game, a same-day doubleheader that start times cannot separate, or a team that does not resolve to exactly one distinct outcome.
+
+Only game-winner series are matched (Kalshi spread, total, prop, and futures markets cannot be priced from a moneyline). Pinnodds sports SportsMeld does not support (MMA, boxing, golf, esports) are filtered out.
+
+Queued entries are checked again by the executor and immediately before every HTTP submission attempt, after rate-limit waits. An entry must still have its original intent and capital reservation, fit within `OPPORTUNITY_TTL_SECONDS`, and pass current signal, mapping, order-book, and fee-adjusted edge checks at its original limit price. Rejected unsent entries release their reservations; an uncertain earlier HTTP attempt stays available for reconciliation. Exit orders bypass these entry checks.
+
+Pinnodds freshness uses upstream `alerted` timestamps and `age_s` when supplied, preserving the oldest source time for cached outcomes. Old or invalid source alerts are rejected before updating the cache. Receipt time is recorded separately; missing source timestamps/ages are rejected rather than replaced by receipt time. SSE delivers filtered drop alerts, not every price movement. A recent alert is evidence of a recent signal, not proof that no later unreported change occurred.
+
+## Pinnacle stake limit
+
+Each `/odds-drop` alert carries `limit`, Pinnacle's maximum stake on the alerted selection at the new price ([Pinnodds](https://pinnodds.com/blog/pinnacle-max-bet-limit-explained)). A drop on a market Pinnacle takes size on is stronger evidence than the same drop on a small-limit market. The bot records the limit as `pinnacle_limit` (with `pinnacle_limit_outcome` and the configured `pinnacle_min_limit`) on every captured strategy evaluation, and as `pinnacle_limit` in each latency signal's context. REST snapshot books have no alert and record `null`.
+
+`PINNACLE_MIN_LIMIT` (default `0`, disabled) rejects entries whose triggering alert's limit is below the minimum, with reason `pinnacle_limit_below_minimum`; while enabled, alerts without a usable limit are rejected as `pinnacle_limit_missing` rather than guessed. `PINNACLE_MIN_LIMIT_BY_SPORT` overrides the minimum per sport and accepts the same sport names as `SPORTS_TO_MONITOR`. The check runs at decision time on the alert that produced the signal. Limits are in the feed's units, and live limits are much lower than prematch ones, so choose thresholds from shadow-mode data rather than published prematch examples.
+
+The limit also orders selective execution. When several opportunities are queued, each is ranked by its `total_score` plus `PINNACLE_LIMIT_RANK_WEIGHT × limit / largest queued limit`, so the move Pinnacle backs with the most money gains the full bonus and an unknown limit gains none. Because limits are compared only with each other, no unit or scale is assumed. Admission is unchanged: an opportunity must still reach `MIN_OPPORTUNITY_SCORE` on `total_score` alone. With the default weight of `0.2`, a 0.75 score on the largest limit ranks ahead of a 0.80 score on a small one, but not ahead of a 0.96. Scored-opportunity captures include `pinnacle_limit`.
+
+## Pinnacle no-vig move
+
+A price can drop because Pinnacle widened its margin rather than changed its opinion; then the no-vig price (`nvp`) barely moves. Alerts give `nvp` only after the drop, so the bot remembers each event outcome's last no-vig probability (`1 / nvp`, for up to 10,000 outcomes) and records the signed change since the previous alert as `pinnacle_nvp_move`, on strategy evaluations and latency signals. Every alert updates this history, including alerts on games still awaiting a SportsMeld match.
+
+`PINNACLE_MIN_NVP_MOVE` (default `0`, disabled) rejects entries whose alerted outcome's no-vig probability rose by less than the minimum, including moves in the opposite direction, with reason `pinnacle_nvp_unmoved`. It skips only drops known to be margin changes: the first alert on an outcome has no earlier value to compare, records `null`, and is not blocked, because that first move is often the largest one. Re-processing the same alert, such as a retried cached alert, reports its original move. The move is measured against the previous alert on that outcome, which may be some time earlier because the stream only reports drops.
+
+See `src/matching/README.md` for the matching model and maintenance guidance.
+
+## Entry path
+
+Before an entry is queued, the bot requires:
+
+- A SportsMeld-verified match, resolved before the update is evaluated.
+- Trusted close-time metadata and enough time before market close.
+- A ready, structured, and sufficiently fresh WebSocket order book. A book is fresh while it changes or while later orderbook messages keep arriving on the same connection within `ORDERBOOK_STALENESS_SECONDS`, so a market that has not yet reacted to Pinnacle is still tradable. Books from a lost connection age out and ignore deltas until the new connection resends a snapshot.
+- An exit-adjusted edge (fair value minus ask minus the current spread) above `MIN_EDGE_THRESHOLD` after estimated fees.
+- Acceptable volume, depth, and bid/ask spread.
+- Positive expected profit after fees.
+- Available per-position, total, and correlated exposure capacity.
+- A passing opportunity score when selective execution is enabled.
+
+The Kelly size then shrinks to the book's liquidity rather than being rejected for it: to the contracts offered at the ask, which is the most an IOC buy can fill, and to `MAX_ENTRY_TO_BID_DEPTH_RATIO` times the contracts at the bid, since stop-loss and timeout exits sell only the visible bid. The edge is checked again at the smaller size, where per-order fee rounding is worse, and `MIN_ORDERBOOK_DEPTH` still applies as a market-quality floor. An entry with no bid to exit into is rejected as `no_executable_liquidity`. Evaluations record `kelly_size`, `ask_depth`, `bid_depth` and `size_limited_by`.
+
+Queued orders reserve risk capacity before they fill. This prevents concurrent signals from sizing against the same available exposure.
+
+## Exit path
+
+Open positions are checked immediately after Kalshi WebSocket order-book snapshots and deltas, with `EXIT_MONITOR_INTERVAL` as a periodic fallback for timeouts and recovery. Updates wake a single exit-monitoring task rather than submitting orders from the WebSocket callback; bursts are coalesced and pending exits suppress duplicate sells. Each position is checked independently, so an error on one position is logged without skipping the stop-loss and timeout checks of the others. Sell orders go to a dedicated exit queue with its own submission worker, so they are never delayed by entry validation, which can include a REST verification of up to `PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS`. This follows Kalshi's [snapshot-then-delta stream](https://docs.kalshi.com/websockets/orderbook-updates). Exit triggers are evaluated in this order:
+
+1. Stop loss: the executable bid fell `MAX_LOSS_CENTS` below the bid recorded at entry (or below the entry price, if lower). The spread paid on entry is not counted as a loss. Positions restored from the exchange have no recorded entry bid and are measured from the entry price.
+2. Timeout: contracts held for `MAX_HOLD_TIME_SECONDS`. Each add to a position is tracked as its own lot, so only lots that reached the limit are sold; contracts added later keep their full hold window.
+3. Convergence: the Kalshi mid price reached (or passed) within `CONVERGENCE_THRESHOLD_CENTS` of the Pinnacle target and selling at the bid meets `MIN_NET_PROFIT_DOLLARS` after the exit fee. The entry fee is already paid whether or not the position is sold, so it is not counted here; otherwise a converged position with no upside left would be held until the timeout. There is no minimum hold for convergence; fresh executable quotes and the existing liquidity checks are still required.
+4. Break-even/profit-taking: a small qualifying profit, after both entry and exit fees, exists after `BREAK_EVEN_MIN_HOLD_SECONDS`.
+5. Edge gone: the live Pinnacle fair value, minus the current spread, is no more than `EDGE_GONE_EXIT_CENTS` above the current bid, so holding has no remaining upside. This catches Pinnacle reversals without waiting for the stop loss, sells only the quantity available at the bid, and does not wait for the minimum hold. Convergence and break-even take precedence when they also apply.
+
+The target follows the latest fresh Pinnacle price for the event on every check. When no fresh price is available, the last known target is kept.
+
+Stop-loss and timeout exits may sell only the quantity available at the visible bid. Missing liquidity is reported and retried; it is never counted as a completed exit.
+
+A pending exit order blocks further sells on that position until the executor reports it filled, cancelled or rejected. If that report is lost, the block would also stop the position's stop-loss and timeout checks. A pending exit older than `PENDING_EXIT_STALE_SECONDS` (default 15) is therefore released, but only when neither the executor nor the position manager still tracks the order; an order known anywhere is left for reconciliation, since releasing it could sell the position twice.

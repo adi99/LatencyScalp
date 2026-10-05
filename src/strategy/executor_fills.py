@@ -341,6 +341,26 @@ class FillProcessingMixin:
                     exchange_ts_ms=payload.get('ts_ms'), exchange_ts=payload.get('ts'),
                     sending_ts_ms=update.get('sending_ts_ms'),
                 ) if tracker else None
+                trade = dict(runtime_state.get('trades', [])[-1]) if runtime_state.get('trades') else {}
+                trade['operating_mode'] = metadata.get('operating_mode', 'unknown')
+                trade['sport'] = (metadata.get('execution_context') or {}).get('sport')
+                if action == 'sell' and state.get('position_before'):
+                    before = state['position_before']
+                    trade['sport'] = (before.get('risk_context') or {}).get('sport') or trade['sport']
+                    entry_fees = (Decimal(str(before['remaining_entry_fees'])) * Decimal(str(applied_size)) / Decimal(str(before['size']))
+                                  if 'remaining_entry_fees' in before else None)
+                    basis = (Decimal(str(before['total_cost_cents'])) * Decimal(str(applied_size)) / Decimal(str(before['size'])) / 100
+                             if 'total_cost_cents' in before else None)
+                    gross = Decimal(str(fill_price)) * Decimal(str(applied_size)) / 100 - basis if basis is not None else None
+                    trade['exit_accounting'] = {
+                        'entry_cost': str(basis) if basis is not None else None,
+                        'entry_fees': str(entry_fees) if entry_fees is not None else None,
+                        'exit_fees': str(fee),
+                        'net_pnl': str(gross - entry_fees - Decimal(str(fee))) if gross is not None and entry_fees is not None else None,
+                        'entry_time': before.get('entry_time'),
+                        'position_closed': await self.position_manager.get_position(fill_ticker, side=side) is None,
+                        'reason': metadata.get('close_reason') or 'fill',
+                    }
                 committed = await self.ledger.commit_fill(
                     fill={
                         'exchange_fill_id': fill_key,
@@ -350,7 +370,7 @@ class FillProcessingMixin:
                         'ticker': payload.get('market_ticker') or payload.get('ticker') or metadata['ticker'],
                         'side': side, 'action': action, 'size': applied_size,
                         'price_cents': fill_price, 'fee': fee,
-                        'trade': runtime_state.get('trades', [])[-1] if runtime_state.get('trades') else {},
+                        'trade': trade,
                     },
                     raw_payload=update,
                     checkpoints=[key for key, value in state.items() if value is True],
@@ -738,7 +758,7 @@ class FillProcessingMixin:
             return fill_size
 
         if 'position_before' not in state:
-            state['position_before'] = await self.position_manager.get_position(ticker, side=side)
+            state['position_before'] = await self.position_manager.get_position(ticker, side=side, include_cost_basis=True)
         position_before = state['position_before']
         if not state.get('position_applied'):
             state['pnl'] = await self.position_manager.close_position(

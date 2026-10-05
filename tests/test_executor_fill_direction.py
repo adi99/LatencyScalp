@@ -61,7 +61,7 @@ class _PositionManager:
     async def release_pending_order(self, client_order_id, filled_size=None):
         self.released.append((client_order_id, filled_size))
 
-    async def get_position(self, ticker, side=None):
+    async def get_position(self, ticker, side=None, include_cost_basis=False):
         return self.position
 
     async def export_durable_state(self):

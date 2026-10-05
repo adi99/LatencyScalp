@@ -267,8 +267,8 @@ def test_validate_live_demo_replay_and_alternate_ranges(tmp_path: Path):
         CONTROL_PLANE_ENABLED=False,
     )
     no_subaccount_errors = no_subaccount.validate()
-    assert any("dedicated KALSHI_SUBACCOUNT" in error for error in no_subaccount_errors)
-    assert "Live trading requires KALSHI_ORDER_GROUP_ID" in no_subaccount_errors
+    assert not any("dedicated KALSHI_SUBACCOUNT" in error for error in no_subaccount_errors)
+    assert "Live trading requires KALSHI_ORDER_GROUP_ID" not in no_subaccount_errors
     assert "Live trading requires CONTROL_PLANE_ENABLED=true" in no_subaccount_errors
 
     demo = _variant(OPERATING_MODE="demo", KALSHI_BASE_URL="https://prod.example")

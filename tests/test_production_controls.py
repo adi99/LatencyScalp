@@ -77,10 +77,11 @@ async def test_control_plane_authenticates_mutating_routes_and_exposes_metrics()
 
 
 @pytest.mark.asyncio
-async def test_live_order_carries_dedicated_subaccount_and_order_group():
+@pytest.mark.parametrize('sub,group,expected', [(7, 'group-1', (7, 'group-1')), (0, None, (0, None)), (7, None, (0, None)), (0, 'group-1', (0, None))])
+async def test_live_order_carries_selected_account_routing(sub, group, expected):
+    from src.utils.account_routing import account_routing
     client = object.__new__(KalshiAsyncClient)
-    client.subaccount = 7
-    client.order_group_id = "group-1"
+    client.subaccount, client.order_group_id = account_routing(sub, group)
     client._entries_blocked = False
     client._closing = False
     client.client = SimpleNamespace(create_order_v2=AsyncMock(return_value=SimpleNamespace(
@@ -99,12 +100,13 @@ async def test_live_order_carries_dedicated_subaccount_and_order_group():
 
     assert result["order"]["order_id"] == "order-1"
     submitted = client.client.create_order_v2.await_args.kwargs
-    assert submitted["subaccount"] == 7
-    assert submitted["order_group_id"] == "group-1"
+    assert submitted["subaccount"] == expected[0]
+    assert submitted.get("order_group_id") == expected[1]
 
 
 @pytest.mark.asyncio
-async def test_operator_kill_triggers_group_cancels_orders_and_is_exit_only():
+@pytest.mark.parametrize('group', ['group-one', None])
+async def test_operator_kill_triggers_group_cancels_orders_and_is_exit_only(group):
     executor = object.__new__(TradeExecutor)
     executor._entries_blocked = False
     executor._entry_block_reason = None
@@ -113,6 +115,7 @@ async def test_operator_kill_triggers_group_cancels_orders_and_is_exit_only():
     executor.submissions_enabled = True
     executor.order_queue = asyncio.Queue()
     executor.kalshi_client = SimpleNamespace(
+        order_group_id=group,
         block_new_entries=Mock(),
         discard_queued_entries=AsyncMock(return_value=[]),
         trigger_order_group=AsyncMock(),
@@ -122,5 +125,8 @@ async def test_operator_kill_triggers_group_cancels_orders_and_is_exit_only():
     result = await executor.operator_kill()
 
     assert result == {"mode": "exit_only", "errors": []}
-    executor.kalshi_client.trigger_order_group.assert_awaited_once()
+    if group:
+        executor.kalshi_client.trigger_order_group.assert_awaited_once()
+    else:
+        executor.kalshi_client.trigger_order_group.assert_not_awaited()
     executor.kalshi_client.cancel_all_resting_orders.assert_awaited_once()

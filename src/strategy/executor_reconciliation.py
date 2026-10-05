@@ -364,7 +364,7 @@ class ReconciliationMixin:
         discrepancies: List[Dict[str, Any]] = []
         repaired_fill_ids = []
 
-        if self.submissions_enabled and hasattr(self.kalshi_client, "get_order_group"):
+        if self.submissions_enabled and getattr(self.kalshi_client, "order_group_id", None):
             group_state = await self.kalshi_client.get_order_group()
             if not group_state.get("is_auto_cancel_enabled"):
                 self._order_group_triggered = True

@@ -18,7 +18,9 @@ _REDACTION_PATTERNS = (
     re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+"),
     re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+"),
     re.compile(r"(?i)(postgresql(?:\+asyncpg)?://[^:/\s]+:)[^@\s]+(@)"),
-    re.compile(r"-----BEGIN [^-]+ PRIVATE KEY-----.*?-----END [^-]+ PRIVATE KEY-----", re.S),
+    re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z]+ )?PRIVATE KEY-----", re.S),
+    re.compile(r"(?i)((?:x-portal-apikey|x-api-key|kalshi-access-key|kalshi-access-signature)\s*[:=]\s*)[^\s,;]+"),
+    re.compile(r"(?i)([?&](?:key|token|api_key)=)[^\s&#]+"),
 )
 
 

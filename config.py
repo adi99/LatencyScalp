@@ -18,11 +18,20 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 # even when commands are launched from another working directory.
 load_dotenv(PROJECT_ROOT / ".env")
 
+from src.dashboard.preferences import load_startup_preferences
+_dashboard_revision, _dashboard_credentials = load_startup_preferences()
+
 SECRET_PROVIDER = os.getenv("SECRET_PROVIDER", "environment").strip().lower()
 _secret_resolver = SecretResolver(SECRET_PROVIDER)
 
 
 def _secret_value(name: str, default: Optional[str] = None) -> Optional[str]:
+    if name == 'CONTROL_PLANE_TOKEN' and os.getenv('LATENCYSCALP_PROCESS_INSTANCE'):
+        # The local supervisor supplies its administrative channel token. Exchange
+        # credentials still follow the configured provider / OS-store overrides.
+        return os.getenv('CONTROL_PLANE_TOKEN', default)
+    if name in _dashboard_credentials:
+        return _dashboard_credentials[name]
     try:
         return _secret_resolver.value(name, default)
     except SecretResolutionError:
@@ -58,6 +67,8 @@ def _rest_verification_enabled(requested: Optional[str], betfair_mode: str) -> b
 
 
 def _secret_file(name: str) -> Optional[str]:
+    if name in _dashboard_credentials:
+        return _dashboard_credentials[name]
     try:
         return _secret_resolver.file_reference(name)
     except SecretResolutionError:
@@ -121,6 +132,7 @@ def _resolve_ledger_url(url: str) -> str:
 
 class Config:
     """Application configuration."""
+    DASHBOARD_REVISION = _dashboard_revision
 
     OPERATING_MODE = os.getenv("OPERATING_MODE", "shadow").strip().lower()
     INSTANCE_ROLE = os.getenv("INSTANCE_ROLE", "writer").strip().lower()
@@ -153,10 +165,12 @@ class Config:
         )
     ).rstrip("/")
     KALSHI_WS_URL = os.getenv("KALSHI_WS_URL", _derive_kalshi_ws_url(KALSHI_BASE_URL)).rstrip("/")
-    # Live deployments must use a dedicated strategy subaccount and an existing
-    # exchange order group. The API key should be restricted to that subaccount.
-    KALSHI_SUBACCOUNT = int(os.getenv("KALSHI_SUBACCOUNT", "0"))
+    # Dedicated routing requires both settings; incomplete pairs use primary (0)
+    # without an exchange order group.
+    KALSHI_SUBACCOUNT = int(os.getenv("KALSHI_SUBACCOUNT", "0") or "0")
     KALSHI_ORDER_GROUP_ID = os.getenv("KALSHI_ORDER_GROUP_ID", "").strip() or None
+    from src.utils.account_routing import account_routing as _account_routing
+    KALSHI_SUBACCOUNT, KALSHI_ORDER_GROUP_ID = _account_routing(KALSHI_SUBACCOUNT, KALSHI_ORDER_GROUP_ID)
     KALSHI_ORDER_GROUP_CONTRACT_LIMIT = int(os.getenv("KALSHI_ORDER_GROUP_CONTRACT_LIMIT", "100"))
     
     # Pinnodds API
@@ -809,11 +823,7 @@ class Config:
             errors.append("INSTANCE_ROLE must be writer or standby")
         if not 0 <= cls.KALSHI_SUBACCOUNT <= 63:
             errors.append("KALSHI_SUBACCOUNT must be between 0 and 63")
-        if cls.SUBMISSIONS_ENABLED and cls.KALSHI_SUBACCOUNT == 0:
-            errors.append("Live trading requires a dedicated KALSHI_SUBACCOUNT (1-63)")
-        if cls.SUBMISSIONS_ENABLED and not cls.KALSHI_ORDER_GROUP_ID:
-            errors.append("Live trading requires KALSHI_ORDER_GROUP_ID")
-        elif cls.SUBMISSIONS_ENABLED and cls.KALSHI_ORDER_GROUP_ID and _looks_like_placeholder(cls.KALSHI_ORDER_GROUP_ID):
+        if cls.SUBMISSIONS_ENABLED and cls.KALSHI_ORDER_GROUP_ID and _looks_like_placeholder(cls.KALSHI_ORDER_GROUP_ID):
             errors.append("KALSHI_ORDER_GROUP_ID still contains an example placeholder")
         if not 1 <= cls.KALSHI_ORDER_GROUP_CONTRACT_LIMIT <= 1_000_000:
             errors.append("KALSHI_ORDER_GROUP_CONTRACT_LIMIT must be between 1 and 1000000")

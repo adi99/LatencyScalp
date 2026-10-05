@@ -76,3 +76,10 @@ htmlcov/
 data/
 *.csv
 *.json
+
+# Monitoring dashboard
+release/
+dashboard/node_modules/
+!dashboard/package.json
+!dashboard/package-lock.json
+!dashboard/tsconfig.json

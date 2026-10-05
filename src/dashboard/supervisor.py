@@ -1,0 +1,233 @@
+"""Independent local process supervisor: python -m src.dashboard.supervisor."""
+import asyncio
+from contextlib import suppress
+from datetime import datetime, timezone
+import hmac
+import json
+import os
+import subprocess
+import socket
+import sys
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from dotenv import load_dotenv
+from .operations import Journal, ROOT
+from .preferences import Preferences
+from .process import ProcessLock, locked
+
+
+class Supervisor:
+    def __init__(self, journal, token, control_url, *, root=ROOT, launcher=None, preferences=None):
+        self.journal, self.token, self.control_url = journal, token, control_url
+        self.root = root
+        self.preferences = preferences or Preferences()
+        self.launcher = launcher or self.launch
+        self.child = None
+
+    async def engine(self, path='/status', method='GET'):
+        async with ClientSession(timeout=ClientTimeout(total=10 if method == 'POST' else 2)) as client:
+            async with client.request(method, self.control_url + path, headers={'Authorization': 'Bearer ' + self.token}) as response:
+                if response.status >= 400:
+                    raise RuntimeError('Engine rejected command; check readiness and active safeguards')
+                return await response.json()
+
+    def process_state(self):
+        try:
+            data = json.loads((self.root / 'data' / 'engine-process.json').read_text())
+        except (OSError, ValueError):
+            data = {}
+        held = locked(self.root / 'data' / 'engine.lock')
+        if not held and data.get('state') == 'running':
+            data.update(state='failed', shutdown_reason='Engine process ended without a shutdown report. It may have been terminated externally or crashed before cleanup.')
+            if self.child is not None and self.child.pid == data.get('pid'):
+                code = self.child.poll()
+                if isinstance(code, int):
+                    data['exit_code'] = code
+        return {**{k: data.get(k) for k in ('instance', 'pid', 'mode', 'exit_code', 'started_at', 'ended_at', 'startup_errors', 'shutdown_reason', 'error_details')},
+                'state': data.get('state', 'unknown') if not held else 'running', 'lock_held': held}
+
+    async def status(self):
+        process = await asyncio.to_thread(self.process_state)
+        try:
+            engine = await self.engine()
+        except (RuntimeError, ClientError, OSError, ValueError, asyncio.TimeoutError):
+            engine = None
+        def port_open():
+            from urllib.parse import urlparse
+            try:
+                with socket.create_connection(('127.0.0.1', urlparse(self.control_url).port), timeout=.3):
+                    return True
+            except OSError:
+                return False
+        occupied = engine is not None or await asyncio.to_thread(port_open)
+        return {'supervisor_online': True, 'process': process, 'engine_online': engine is not None,
+                'control_port_occupied': occupied,
+                'mode': engine.get('operating_mode') if engine else process.get('mode'),
+                'instance': engine.get('process_instance') if engine else process.get('instance'),
+                'trading_mode': engine.get('trading_mode') if engine else 'offline',
+                'ready': bool(engine and engine.get('ready')),
+                'reasons': engine.get('not_ready_reasons', []) if engine else [process.get('shutdown_reason') or 'Engine unavailable'],
+                'positions': len(engine.get('positions', [])) if engine else None,
+                'orders': len(engine.get('orders', [])) if engine else None,
+                'shutdown_requested': bool(engine and engine.get('shutdown_requested')),
+                'emergency_exit_requested': bool(engine and engine.get('emergency_exit_requested')),
+                'revision': engine.get('dashboard_revision') if engine else None,
+                'commands': self.journal.commands()}
+
+    def launch(self, command):
+        env = dict(os.environ, OPERATING_MODE=command['mode'], INSTANCE_ROLE='writer',
+                   CONTROL_PLANE_ENABLED='true', CONTROL_PLANE_TOKEN=self.token,
+                   CONTROL_PLANE_HOST='127.0.0.1', CONTROL_PLANE_PORT=self.control_url.rsplit(':', 1)[1],
+                   DASHBOARD_START_PAUSED='true', LATENCYSCALP_PROCESS_INSTANCE=command['id'])
+        # Selecting an account environment also selects its REST/WebSocket pair.
+        # Do not leave a production start pointed at endpoints inherited from demo.
+        demo = command['mode'] == 'demo'
+        env['KALSHI_BASE_URL'] = 'https://external-api.demo.kalshi.co/trade-api/v2' if demo else 'https://external-api.kalshi.com/trade-api/v2'
+        env['KALSHI_WS_URL'] = 'wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2' if demo else 'wss://external-api-ws.kalshi.com/trade-api/ws/v2'
+        if command['mode'] != 'live' or env.get('DEPLOYMENT_STAGE') not in ('tiny_production', 'production'):
+            env['DEPLOYMENT_STAGE'] = 'production' if command['mode'] == 'live' else command['mode']
+        kwargs = {'cwd': str(self.root), 'env': env, 'stdin': subprocess.DEVNULL,
+                  'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'close_fds': True}
+        if os.name == 'nt':
+            kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs['start_new_session'] = True
+        # Fixed argv; no request may supply paths, environment variables or shell text.
+        try:
+            self.child = subprocess.Popen([sys.executable, '-m', 'src.dashboard.runner'], **kwargs)
+        except OSError as exc:
+            from src.utils.logger import redact_secrets
+            raise RuntimeError('Could not launch engine: ' + redact_secrets(str(exc))[:1500]) from None
+
+    async def dispatch(self, command):
+        self.journal.update(command['id'], 'running', 'Checking engine state')
+        status = await self.status()
+        if command['action'] in ('start', 'resume') and command['revision'] != self.preferences.read()['revision']:
+            raise RuntimeError('Saved configuration changed; reload before issuing this command')
+        if command['action'] == 'start':
+            if status['control_port_occupied'] or status['process']['lock_held']:
+                raise RuntimeError('An engine is already running; no new process was launched')
+            self.journal.update(command['id'], 'running', 'Starting with entries paused', instance=command['id'])
+            await asyncio.to_thread(self.launcher, command)
+            return
+        if not status['engine_online']:
+            raise RuntimeError('Engine unavailable; no action was confirmed')
+        if status['mode'] != command['mode']:
+            raise RuntimeError('Engine mode changed; reload before issuing this command')
+        if command['action'] == 'resume' and status['revision'] != command['revision']:
+            raise RuntimeError('Saved configuration is pending engine restart')
+        self.journal.update(command['id'], 'running', 'Sending command', instance=status['instance'])
+        # Once dispatched, network loss is ambiguous. The worker reconciles state;
+        # it never blindly resubmits a command after a timeout or service restart.
+        try:
+            await self.engine('/' + command['action'], 'POST')
+        except RuntimeError:
+            raise
+        except (ClientError, OSError, ValueError, asyncio.TimeoutError):
+            self.journal.update(command['id'], 'needs_attention', 'Command delivery is uncertain; inspect engine state before a new action')
+            return
+        if command['action'] in ('pause', 'resume'):
+            fresh = await self.status()
+            expected = 'paused' if command['action'] == 'pause' else 'active'
+            if fresh['engine_online'] and fresh['trading_mode'] == expected:
+                self.journal.update(command['id'], 'completed', f'Engine confirmed {expected}')
+            else:
+                self.journal.update(command['id'], 'needs_attention', 'Engine has not confirmed the requested trading state')
+
+    async def reconcile(self, command):
+        status = await self.status()
+        process = status['process']
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(command['created_at'])).total_seconds()
+        same = status['instance'] == command['instance'] and command['instance'] is not None
+        if command['action'] == 'start':
+            if status['engine_online'] and same:
+                self.journal.update(command['id'], 'completed', 'Engine control plane is online; inspect readiness before Resume')
+            elif process['instance'] == command['instance'] and not process['lock_held'] and process['exit_code'] is not None:
+                errors = process.get('startup_errors') or []
+                message = process.get('shutdown_reason') or ('Startup configuration: ' + '; '.join(errors) if errors else 'Engine exited during startup; inspect local engine logs')
+                self.journal.update(command['id'], 'failed', message[:2500])
+            elif age > 60:
+                self.journal.update(command['id'], 'needs_attention', 'Startup was not confirmed; process may still be initializing. No automatic restart.')
+        elif command['action'] in ('shutdown', 'emergency_exit'):
+            if not process['lock_held'] and process['instance'] == command['instance'] and process['state'] == 'stopped' and process['exit_code'] == 0:
+                self.journal.update(command['id'], 'completed', 'Managed engine finished its safe shutdown workflow')
+            elif not status['engine_online'] and (not process['lock_held'] or age > 60):
+                self.journal.update(command['id'], 'needs_attention', 'Engine is unreachable; safe shutdown is not confirmed')
+            # Otherwise keep running, including open exposure and unavailable liquidity.
+        else:
+            expected = 'paused' if command['action'] == 'pause' else 'active'
+            self.journal.update(command['id'], 'completed' if same and status['trading_mode'] == expected else 'needs_attention',
+                                'Recovered command state from engine' if same else 'Command outcome requires inspection')
+
+    async def tick(self):
+        if self.child is not None:
+            self.child.poll()  # Reap exited children; never terminate a surviving engine.
+        for command in self.journal.commands(active=True):
+            try:
+                if command['state'] == 'requested':
+                    await self.dispatch(command)
+                else:
+                    await self.reconcile(command)
+            except RuntimeError as exc:
+                self.journal.update(command['id'], 'failed', str(exc))
+            except Exception:
+                self.journal.update(command['id'], 'needs_attention', 'Operation interrupted; inspect engine state and local logs')
+
+
+def create_supervisor_app(supervisor):
+    @web.middleware
+    async def auth(request, handler):
+        if not hmac.compare_digest(request.headers.get('Authorization', '').encode(), ('Bearer ' + supervisor.token).encode()):
+            raise web.HTTPUnauthorized()
+        return await handler(request)
+    app = web.Application(middlewares=[auth], client_max_size=4096)
+    async def status(request):
+        return web.json_response(await supervisor.status())
+    async def submit(request):
+        try:
+            data = await request.json()
+            if data.get('mode') == 'live' and data.get('action') == 'start' and data.pop('confirmation', None) != 'START LIVE':
+                raise ValueError('Live start requires START LIVE confirmation')
+            else:
+                data.pop('confirmation', None)
+            actor = request.headers.get('X-Operator', 'local-operator')
+            if not actor.startswith('session:') or len(actor) > 40:
+                actor = 'local-operator'
+            result = supervisor.journal.submit(data, actor)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            raise web.HTTPBadRequest(text='Invalid, conflicting or unconfirmed command') from None
+        return web.json_response(result, status=202)
+    async def worker(app):
+        async def loop():
+            while True:
+                await supervisor.tick()
+                await asyncio.sleep(1)
+        task = asyncio.create_task(loop())
+        yield
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        # Deliberately leave the independent engine alive.
+    app.cleanup_ctx.append(worker)
+    app.router.add_get('/status', status)
+    app.router.add_post('/commands', submit)
+    return app
+
+
+def main():
+    load_dotenv(ROOT / '.env')
+    token = os.getenv('CONTROL_PLANE_TOKEN', '')
+    if not token:
+        raise SystemExit('Set CONTROL_PLANE_TOKEN before starting the supervisor')
+    lock = ProcessLock(ROOT / 'data' / 'supervisor.lock')
+    if not lock.acquire():
+        lock.close()
+        raise SystemExit('A supervisor is already running for this workspace')
+    try:
+        supervisor = Supervisor(Journal(), token, f"http://127.0.0.1:{int(os.getenv('CONTROL_PLANE_PORT', '9090'))}")
+        web.run_app(create_supervisor_app(supervisor), host='127.0.0.1', port=int(os.getenv('SUPERVISOR_PORT', '9091')), access_log=None)
+    finally:
+        lock.close()
+
+
+if __name__ == '__main__':
+    main()

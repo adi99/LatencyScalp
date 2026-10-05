@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import shutil
 import signal
 import sys
@@ -61,6 +62,8 @@ class LatencyBot:
         # Validate configuration
         errors = Config.validate()
         if errors:
+            if os.getenv('LATENCYSCALP_PROCESS_INSTANCE'):
+                os.environ['LATENCYSCALP_STARTUP_ERRORS'] = json.dumps(errors[:20])
             logger.error("Configuration errors:")
             for error in errors:
                 logger.error(f"  - {error}")
@@ -347,6 +350,10 @@ class LatencyBot:
             trading_enabled=(Config.INSTANCE_ROLE == "writer"),
             position_manager=self.position_manager,
         )
+        if getattr(Config, 'DASHBOARD_REVISION', '') or os.getenv('DASHBOARD_START_PAUSED') == 'true':
+            # New local-product configurations always need an explicit resume after
+            # startup reconciliation. Restarting must not silently enable entries.
+            self.exchange_lifecycle.machine.pause('operator_pause')
         
         # Initialize opportunity scorer for trade prioritization
         if Config.SELECTIVE_EXECUTION:
@@ -392,8 +399,11 @@ class LatencyBot:
             ControlPlaneServer(
                 status_provider=self._control_plane_status,
                 pause_handler=self.exchange_lifecycle.operator_pause,
-                resume_handler=self.exchange_lifecycle.operator_resume,
+                resume_handler=self._dashboard_resume,
                 kill_handler=self.exchange_lifecycle.operator_kill,
+                shutdown_handler=self._operator_shutdown,
+                emergency_exit_handler=self._operator_emergency_exit,
+                position_exit_handler=self._operator_exit_position,
                 auth_token=Config.CONTROL_PLANE_TOKEN,
                 host=Config.CONTROL_PLANE_HOST,
                 port=Config.CONTROL_PLANE_PORT,
@@ -1578,6 +1588,9 @@ class LatencyBot:
 
     async def _validate_queued_entry(self, metadata: Dict[str, Any]) -> Optional[str]:
         """Recheck the original limit against current signals before submission."""
+        monitor = getattr(self, 'exit_monitor', None)
+        if f"{metadata.get('ticker')}:{metadata.get('side')}" in getattr(monitor, 'operator_exit_positions', set()):
+            return 'operator_exit_in_progress'
         if metadata.get("side") != "yes":
             return "yes_only_entries"
         context = metadata.get("execution_context") or {}
@@ -1610,11 +1623,14 @@ class LatencyBot:
                 event, timeout_seconds=Config.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS,
             )
             if snapshot is None:
+                await self._record_rest_verification(ticker, context, False, 'unavailable')
                 return "pinnodds_rest_unavailable"
             rest_fair = await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(snapshot, ticker)
             if rest_fair is None:
+                await self._record_rest_verification(ticker, context, False, 'mapping_invalidated')
                 return "rest_mapping_invalidated"
             if time.monotonic() - snapshot["observation_monotonic"] > Config.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS:
+                await self._record_rest_verification(ticker, context, False, 'expired')
                 return "pinnodds_rest_expired"
             if self.pinnodds_feed.get_latest_pipeline_event(
                 str(event_id), max_age_seconds=min(Config.OPPORTUNITY_TTL_SECONDS, Config.PINNODDS_STALENESS_SECONDS),
@@ -1628,6 +1644,7 @@ class LatencyBot:
                 "fair_probability": rest_fair,
             }
             fair_prob = min(fair_prob, rest_fair)
+            await self._record_rest_verification(ticker, context, True, 'snapshot_confirmed')
         # Only YES entries reach here, so fair_prob is already the contract's.
         tracker = getattr(self, 'latency_tracker', None)
         if tracker:
@@ -1723,6 +1740,14 @@ class LatencyBot:
                 pending.pop(pinnacle_id, None)
                 await self.handle_odds_update(event)
 
+    async def _record_rest_verification(self, ticker, context, verified, reason):
+        recorder = getattr(self, 'event_recorder', None)
+        if recorder is not None:
+            payload = {'ticker': ticker, 'sport': context.get('sport', 'Unknown'),
+                       'operating_mode': Config.OPERATING_MODE, 'mode': 'enforce', 'stage': 'queued_entry',
+                       'verified': verified, 'reason': reason, 'source_updated_at': None}
+            await recorder.capture('pinnodds_rest_verification', source='pinnodds', payload=payload, normalized=payload)
+
     async def _betfair_odds_check(
         self, pinnacle_event: Dict[str, Any] | None, *, ticker: str,
         fair_prob: float, ask: int, stage: str, size: int | None = None,
@@ -1760,6 +1785,8 @@ class LatencyBot:
         recorder = getattr(self, "event_recorder", None)
         if recorder is not None:
             payload = {"stage": stage, "ticker": ticker,
+                       "operating_mode": Config.OPERATING_MODE,
+                       "sport": PINNODDS_SPORTSMELD_SPORTS.get(pinnacle_event.get('sport_id'), 'Unknown'),
                        "mode": Config.BETFAIR_ODDS_VERIFICATION_MODE,
                        "verified": result.verified, **result.as_dict()}
             await recorder.capture("betfair_odds_verification", source="betfair_odds",
@@ -2132,12 +2159,72 @@ class LatencyBot:
         self._signal_close_task = loop.create_task(self.pinnodds_feed.close())
         self._signal_close_task.add_done_callback(self.executor._log_background_task_result)
 
+    def _operator_shutdown(self):
+        from src.dashboard.diagnostics import record_stop
+        record_stop('Safe shutdown requested by the operator.')
+        self.request_shutdown()
+        return {'state': 'requested', 'message': 'Safe shutdown requested; exposure must reconcile before disconnect'}
+
+    @staticmethod
+    def _position_exit_token(position):
+        # Bind the action to this holding, not a later position in the same market.
+        identity = [position.get(k) for k in ('ticker', 'side', 'client_order_id', 'entry_time')]
+        return hashlib.sha256(json.dumps(identity, default=str).encode()).hexdigest()
+
+    async def _operator_exit_position(self, data):
+        required = {'id', 'ticker', 'side', 'mode', 'instance', 'position_token'}
+        if not isinstance(data, dict) or set(data) != required or any(not isinstance(v, str) for v in data.values()):
+            raise RuntimeError('Invalid position exit request')
+        try:
+            if str(uuid.UUID(data['id'])) != data['id']:
+                raise ValueError()
+        except ValueError:
+            raise RuntimeError('Invalid exit request ID') from None
+        instance = os.getenv('LATENCYSCALP_PROCESS_INSTANCE') or self.strategy_run_id
+        if data['mode'] != Config.OPERATING_MODE or data['instance'] != instance:
+            raise RuntimeError('Engine changed. Refresh the position before requesting an exit.')
+        if not Config.SUBMISSIONS_ENABLED:
+            raise RuntimeError('This engine cannot submit orders. Start demo or production trading mode.')
+        if data['side'] != 'yes':
+            raise RuntimeError('This strategy manages YES positions only; use the exchange for this holding.')
+        if not hasattr(self, '_position_exit_lock'):
+            self._position_exit_lock = asyncio.Lock()
+            self._position_exit_requests = {}
+        async with self._position_exit_lock:
+            old = self._position_exit_requests.get(data['id'])
+            if old:
+                if old != data:
+                    raise RuntimeError('Exit request ID already belongs to another position')
+                return {'state': 'accepted', 'message': 'This exit request was already accepted. Check fills and the position status.'}
+            if len(self._position_exit_requests) >= 10000:
+                raise RuntimeError('Operator request capacity reached; inspect the engine before continuing')
+            position = await self.position_manager.get_position(data['ticker'], side=data['side'])
+            if not position or self._position_exit_token(position) != data['position_token']:
+                raise RuntimeError('Position changed or closed. Refresh before requesting an exit.')
+            key = self.exit_monitor._position_key(data['ticker'], data['side'])
+            if key not in self.exit_monitor.position_targets:
+                if not self.exit_monitor.register_reconciled_position(position):
+                    raise RuntimeError('Position cannot be registered for a managed exit')
+            self.exit_monitor.operator_exit_positions.add(key)
+            self._position_exit_requests[data['id']] = dict(data)
+            self.exit_monitor._orderbook_changed.set()
+            return {'state': 'accepted', 'message': 'Exit requested at available bid depth. Partial or pending fills remain monitored.'}
+
+    def _operator_emergency_exit(self):
+        from src.dashboard.diagnostics import record_stop
+        record_stop('Emergency exit requested by the operator.')
+        self.exit_monitor.emergency_requested = True
+        self.request_shutdown()
+        return {'state': 'requested', 'message': 'Emergency exits requested; liquidity and confirmed fills are still required'}
+
     async def _request_kill_switch_shutdown(self, trip):
         """Stop the signal feed, retaining exchange tracking for risk resolution."""
         if self.kill_switch_trip:
             return
 
         self.kill_switch_trip = trip
+        from src.dashboard.diagnostics import record_stop
+        record_stop(f'Risk kill switch: {trip.reason}')
         self.running = False
         self.executor.block_new_entries()
         logger.critical(f"KILL SWITCH TRIPPED: {trip.reason} - {trip.details}")
@@ -2182,6 +2269,39 @@ class LatencyBot:
             return 0.0
         values = sorted(float(value) for value in samples)
         return values[max(0, math.ceil(percentile * len(values)) - 1)]
+
+    def _monitoring_marks(self, positions):
+        """Read-only quotes; never invent marks when a book is stale."""
+        marks = {}
+        for position in positions:
+            ticker, side = position['ticker'], position['side']
+            try:
+                if not self.orderbook_manager.is_ready(ticker) or self.orderbook_manager.is_stale(ticker, Config.ORDERBOOK_STALENESS_SECONDS):
+                    continue
+                bid = self.orderbook_manager.get_best_bid(ticker, side)
+                if bid is None:
+                    continue
+                fee = self.fee_calculator.calculate_one_way_fees(
+                    price=bid, size=position['size'], side=side, is_maker=False, ticker=ticker)
+                marks[f'{ticker}:{side}'] = {'bid_cents': bid, 'exit_fee': fee,
+                    'quantity': position['size'], 'observed_at': time.time()}
+            except Exception:
+                continue
+        return marks
+
+    async def _dashboard_resume(self):
+        from src.dashboard.preferences import Preferences
+        preferences = await asyncio.to_thread(Preferences().read)
+        if preferences['revision'] != getattr(Config, 'DASHBOARD_REVISION', ''):
+            raise RuntimeError('Saved configuration is pending engine restart')
+        status = await self._control_plane_status()
+        blockers = [reason for reason in status['not_ready_reasons'] if reason != 'trading_paused']
+        quality = self.executor.get_execution_quality_summary()
+        if quality.get('suspended'):
+            blockers.append('execution_quality_suspended')
+        if blockers:
+            raise RuntimeError('Cannot resume: ' + ', '.join(blockers))
+        return await self.exchange_lifecycle.operator_resume()
 
     async def _control_plane_status(self) -> Dict[str, Any]:
         """Return a safe, correlated operational snapshot and active alerts."""
@@ -2348,7 +2468,15 @@ class LatencyBot:
             metric_values['latency_scalp_timing_observed_fill_rate'] = latency_timing['observed_order_fill_rate'] or 0
         return {
             "strategy_run_id": self.strategy_run_id,
+            "process_instance": os.getenv('LATENCYSCALP_PROCESS_INSTANCE') or getattr(self, 'strategy_run_id', None),
+            "position_controls": {f"{p['ticker']}:{p['side']}": {
+                'token': self._position_exit_token(p),
+                'exit_requested': f"{p['ticker']}:{p['side']}" in getattr(self.exit_monitor, 'operator_exit_positions', set()),
+            } for p in positions},
+            "shutdown_requested": bool(getattr(self, '_shutdown_requested', False)),
+            "emergency_exit_requested": bool(getattr(self.exit_monitor, 'emergency_requested', False)),
             "operating_mode": Config.OPERATING_MODE,
+            "position_marks": self._monitoring_marks(positions),
             "instance_role": Config.INSTANCE_ROLE,
             "writer_lease": {
                 "required": self.writer_lease is not None,
@@ -2358,6 +2486,7 @@ class LatencyBot:
             },
             "ready": ready,
             "not_ready_reasons": reasons,
+            "dashboard_revision": getattr(Config, 'DASHBOARD_REVISION', ''),
             "trading_mode": self.executor.trading_mode(),
             "exchange_lifecycle": self.exchange_lifecycle.snapshot(),
             "positions": positions,
@@ -2469,8 +2598,12 @@ class LatencyBot:
         except KeyboardInterrupt:
             logger.info("Received shutdown signal")
         except LeaseUnavailable as e:
+            from src.dashboard.diagnostics import record_failure
+            record_failure(e)
             logger.critical("Startup refused: %s", e)
         except Exception as e:
+            from src.dashboard.diagnostics import record_failure
+            record_failure(e)
             logger.error(f"Bot error: {e}", exc_info=True)
         finally:
             await self.shutdown()
@@ -2712,6 +2845,8 @@ def main():
     
     # Setup signal handlers
     def signal_handler(sig, frame):
+        from src.dashboard.diagnostics import record_stop
+        record_stop(f'Shutdown requested by operating-system signal {sig}.')
         logger.info("Received interrupt signal")
         # SystemExit would make asyncio.run cancel the stream and workers
         # before their pending fills are resolved.
@@ -2726,6 +2861,8 @@ def main():
     except KeyboardInterrupt:
         logger.info("Bot stopped by user")
     except Exception as e:
+        from src.dashboard.diagnostics import record_failure
+        record_failure(e)
         logger.error(f"Fatal error: {e}", exc_info=True)
         sys.exit(1)
 

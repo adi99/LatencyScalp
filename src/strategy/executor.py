@@ -410,7 +410,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 self.pending_client_order_ids[client_order_id] = (now, 0)
 
         await self.reconcile_state()
-        if self.submissions_enabled and hasattr(self.kalshi_client, "get_order_group"):
+        if self.submissions_enabled and getattr(self.kalshi_client, "order_group_id", None):
             group_state = await self.kalshi_client.get_order_group()
             configured_limit = Decimal(str(self._config_value(
                 "KALSHI_ORDER_GROUP_CONTRACT_LIMIT", 100
@@ -795,6 +795,10 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
     def _store_order_metadata(self, client_order_id: str, metadata: Dict[str, Any]):
         """Store order intent until real fill events arrive."""
+        metadata.setdefault('operating_mode', self._config_value('OPERATING_MODE', 'unknown'))
+        if metadata.get('execution_context') is None:
+            metadata['execution_context'] = {}
+        metadata['execution_context'].setdefault('operating_mode', metadata['operating_mode'])
         if client_order_id not in self.trade_metadata and len(self.trade_metadata) >= self._trade_metadata_max_size:
             raise RuntimeError("Trade metadata capacity reached; refusing to evict unreconciled order intent")
 
@@ -1489,11 +1493,12 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         await self._discard_queued_entries()
         errors = []
         if self.submissions_enabled and not getattr(self, "read_only", False):
-            try:
-                await self.kalshi_client.trigger_order_group()
-                self._order_group_triggered = True
-            except Exception as exc:
-                errors.append(f"order_group_trigger: {exc}")
+            if getattr(self.kalshi_client, "order_group_id", None):
+                try:
+                    await self.kalshi_client.trigger_order_group()
+                    self._order_group_triggered = True
+                except Exception as exc:
+                    errors.append(f"order_group_trigger: {exc}")
             try:
                 cancellation = await self.kalshi_client.cancel_all_resting_orders()
                 if cancellation.get("failed"):

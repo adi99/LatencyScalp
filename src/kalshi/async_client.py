@@ -79,8 +79,8 @@ class KalshiAsyncClient:
         self.base_url = base_url
         self.ws_url = ws_url or self._derive_ws_url(base_url)
         self.key_id = key_id
-        self.subaccount = subaccount
-        self.order_group_id = order_group_id
+        from src.utils.account_routing import account_routing
+        self.subaccount, self.order_group_id = account_routing(subaccount, order_group_id)
         self.order_group_state: Dict[str, Any] = {}
         self.event_recorder = event_recorder
         

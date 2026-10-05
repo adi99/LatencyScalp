@@ -35,6 +35,7 @@ class ControlPlaneServer:
         self, *, status_provider: Callable[[], Any], pause_handler: Callable[[], Any],
         resume_handler: Callable[[], Any], kill_handler: Callable[[], Any],
         auth_token: str, host: str = "127.0.0.1", port: int = 9090,
+        shutdown_handler=None, emergency_exit_handler=None, position_exit_handler=None,
     ):
         if not auth_token:
             raise ValueError("Control-plane auth token cannot be empty")
@@ -42,6 +43,9 @@ class ControlPlaneServer:
         self.pause_handler = pause_handler
         self.resume_handler = resume_handler
         self.kill_handler = kill_handler
+        self.shutdown_handler = shutdown_handler
+        self.emergency_exit_handler = emergency_exit_handler
+        self.position_exit_handler = position_exit_handler
         self.auth_token = auth_token
         self.host, self.port = host, port
         self.started_at = time.time()
@@ -98,6 +102,11 @@ class ControlPlaneServer:
         self.app.router.add_post("/pause", self._pause)
         self.app.router.add_post("/resume", self._resume)
         self.app.router.add_post("/kill", self._kill)
+        if shutdown_handler:
+            self.app.router.add_post('/shutdown', self._shutdown)
+        if emergency_exit_handler:
+            self.app.router.add_post('/emergency_exit', self._emergency_exit)
+        self.app.router.add_post('/exit_position', self._exit_position)
 
     async def _call(self, callback: Callable[[], Any]) -> Any:
         result = callback()
@@ -170,6 +179,23 @@ class ControlPlaneServer:
 
     async def _kill(self, request: web.Request) -> web.Response:
         return await self._operator_action(request, self.kill_handler)
+
+    async def _shutdown(self, request):
+        return await self._operator_action(request, self.shutdown_handler)
+
+    async def _emergency_exit(self, request):
+        return await self._operator_action(request, self.emergency_exit_handler)
+
+    async def _exit_position(self, request):
+        if not self._authorized(request):
+            return web.json_response({'error': 'unauthorized'}, status=401)
+        if self.position_exit_handler is None:
+            return web.json_response({'error': 'Position exit is unavailable in this engine'}, status=409)
+        try:
+            data = await request.json()
+        except (ValueError, TypeError):
+            return web.json_response({'error': 'Invalid exit request'}, status=400)
+        return await self._operator_action(request, lambda: self.position_exit_handler(data))
 
     async def start(self) -> None:
         self.runner = web.AppRunner(self.app, access_log=None)

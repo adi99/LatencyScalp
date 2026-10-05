@@ -11,6 +11,14 @@ The bot is designed around conservative failure behavior: ambiguous event matche
 > [!CAUTION]
 > This software can place real-money orders in `OPERATING_MODE=live`. Trading can lose money, and software safeguards cannot eliminate execution, liquidity, API, or market risk. Start in shadow or demo mode, inspect the logs, and independently verify the strategy and configuration before enabling live trading.
 
+## Local trading dashboard
+
+A local web dashboard provides overview, active positions, orders, executed exit
+history and live updates, plus credential setup, sports/settings and pause/resume.
+Saved configuration applies on engine restart. The dashboard runs independently. See
+[dashboard setup and accounting semantics](dashboard/README.md) for installation,
+local access, synthetic preview, and data availability limitations.
+
 ## How it works
 
 ```text
@@ -511,7 +519,7 @@ Keep `OPERATING_MODE=shadow` during initial testing. Use Kalshi's demo environme
 OPERATING_MODE=demo
 ```
 
-Production submission requires the explicit `OPERATING_MODE=live` setting plus the existing subaccount, order-group, and control-plane validations.
+Production submission requires explicit `OPERATING_MODE=live` and the existing control-plane and risk validations. A dedicated subaccount (1–63) and order group are optional as a pair: provide both to use them; if either is missing, trading uses primary account 0 without a group.
 
 Follow the log on PowerShell:
 
@@ -671,6 +679,7 @@ The process is retaining connectivity because positions, submitted orders, or un
 
 ## Additional documentation
 
+- [Dashboard operations and analytics](dashboard/OPERATIONS.md) — local release, supervised lifecycle, audit history, CSV exports and backups.
 - `GETTING_STARTED.md` — abbreviated setup walkthrough; some examples may lag the current implementation.
 - `SETUP_GUIDE.md` — detailed environment and credential setup.
 - `RUN_BOT_GUIDE.md` — operational examples and troubleshooting.

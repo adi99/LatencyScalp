@@ -82,6 +82,7 @@ class PositionExitMonitor:
         # when the fill closes the position.
         # Format: {position_key: (client_order_id, timestamp)}
         self.pending_exit_orders: Dict[str, Tuple[str, float]] = {}
+        self.operator_exit_positions = set()
 
         # Async (ticker, side) -> live fair probability of that contract, or
         # None when no fresh Pinnacle price is available.
@@ -315,6 +316,7 @@ class PositionExitMonitor:
         for key in keys:
             self.position_targets.pop(key, None)
             self.pending_exit_orders.pop(key, None)
+            getattr(self, 'operator_exit_positions', set()).discard(key)
         logger.debug(f"Unregistered position: {ticker}")
 
     def clear_pending_exit(
@@ -495,7 +497,9 @@ class PositionExitMonitor:
         if not target_info:
             return ExitCondition(False, None, "no_target", "Position not registered")
 
-        live_fair = await self._refresh_target(ticker, side, target_info)
+        individual_exit = self._position_key(ticker, side) in getattr(self, 'operator_exit_positions', set())
+        emergency = bool(getattr(self, 'emergency_requested', False)) or individual_exit
+        live_fair = None if emergency else await self._refresh_target(ticker, side, target_info)
         target_price = target_info['target_price']
         
         # Calculate hold time in UTC so daylight-saving changes cannot make it
@@ -517,7 +521,7 @@ class PositionExitMonitor:
             current_bid = self._last_known_exit_bid(ticker, side)
             stale_price_fallback = current_bid is not None
         if current_bid is None:
-            if timed_out:
+            if timed_out or emergency:
                 return ExitCondition(
                     False, None, "exit_liquidity_unavailable",
                     f"timeout: no executable structured bid ({validation.reason}); "
@@ -534,6 +538,9 @@ class PositionExitMonitor:
         # The orderbook manager returns bid/ask in the selected contract's price
         # space, so YES exits use YES bid and NO exits use NO bid.
         current_price = current_bid
+        if emergency:
+            return self._emergency_exit_at_bid(position, current_price, 'operator_exit' if individual_exit else 'operator_emergency',
+                                               'Operator requested immediate exit at available bid depth')
         
         # Calculate price movement (LONG positions only)
         # Both YES and NO: profit when our contract price increases
@@ -887,7 +894,7 @@ class PositionExitMonitor:
             return
         if self.pending_exit_orders.get(self._position_key(ticker, side)):
             return
-        if reason in ("stop_loss", "timeout"):
+        if reason in ("stop_loss", "timeout", "operator_emergency", "operator_exit"):
             validation = self._validate_emergency_exit_orderbook(position)
             if not validation.ok and (
                 not self._can_use_stale_price_for_forced_exit(validation)

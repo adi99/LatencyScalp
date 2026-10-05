@@ -38,6 +38,8 @@ def isolate_project_dotenv(monkeypatch):
     import dotenv
 
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setattr('src.dashboard.preferences.load_startup_preferences', lambda: ('', {}))
+    monkeypatch.setenv('SECRET_PROVIDER', 'environment')
     # config's import already loaded the local .env into os.environ; clear
     # everything these tests derive defaults from.
     for key in (
@@ -53,12 +55,25 @@ def isolate_project_dotenv(monkeypatch):
         "KALSHI_PROD_READ_ONLY_API_KEY_ID",
         "INSTANCE_ROLE",
         "KALSHI_KEY_ACCESS",
+        "KALSHI_SUBACCOUNT",
+        "KALSHI_ORDER_GROUP_ID",
         "PINNODDS_API_KEY",
         "PINNODDS_SSE_URL",
         "SPORTSMELD_API_KEY",
         "SPORTSMELD_BASE_URL",
     ):
         monkeypatch.delenv(key, raising=False)
+
+
+@pytest.mark.parametrize('sub,group,expected', [
+    ('', '', (0, None)), ('1', '', (0, None)),
+    ('0', 'group-one', (0, None)), ('1', 'group-one', (1, 'group-one')),
+])
+def test_optional_account_pair_resolved_during_config_load(monkeypatch, sub, group, expected):
+    monkeypatch.setenv('KALSHI_SUBACCOUNT', sub)
+    monkeypatch.setenv('KALSHI_ORDER_GROUP_ID', group)
+    module = importlib.reload(config_module)
+    assert (module.Config.KALSHI_SUBACCOUNT, module.Config.KALSHI_ORDER_GROUP_ID) == expected
 
 
 def test_kalshi_default_rest_host_uses_external_api_v2(monkeypatch):

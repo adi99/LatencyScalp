@@ -1,0 +1,230 @@
+"""Authenticated dashboard operations; exchange order submission is not exposed."""
+import asyncio
+import time
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from .preferences import Preferences, CONNECTIONS
+
+
+async def pinnodds_capability(client, values, rest_ok):
+    """Use the provider panel's read-only account endpoint, never a second SSE socket."""
+    state = 'unknown'
+    try:
+        response = await client.get('https://pinnodds.com/panel/api/me',
+            headers={'x-portal-apikey': values['PINNODDS_API_KEY']}, allow_redirects=False)
+        try:
+            if response.status == 200:
+                account = await response.json()
+                feature = account.get('plan', {}).get('features', {}).get('sse')
+                expiry = account.get('plan_expires_at')
+                if isinstance(feature, bool):
+                    state = 'available' if feature else 'unavailable'
+                    if expiry is not None:
+                        if not isinstance(expiry, (int, float)) or isinstance(expiry, bool):
+                            state = 'unknown'
+                        elif expiry <= time.time() * 1000:
+                            state = 'unavailable'
+        finally:
+            response.release()
+    except (ClientError, OSError, asyncio.TimeoutError, ValueError, AttributeError, TypeError):
+        pass
+    return {'ok': rest_ok and state == 'available', 'rest_ok': rest_ok, 'sse': state,
+            'message': f'REST: {"authenticated" if rest_ok else "verification failed"}. '
+                       f'SSE entitlement: {state}. Feed health is checked by the engine; no test stream was opened.'}
+
+
+async def probe(name, values):
+    """Use fixed service origins and read-only requests; never follow redirects with secrets."""
+    async with ClientSession(timeout=ClientTimeout(total=10)) as client:
+        if name.startswith('kalshi_'):
+            from src.kalshi.auth import KalshiAuth
+            prefix = 'KALSHI_DEMO' if name == 'kalshi_demo' else 'KALSHI_PROD'
+            auth = await asyncio.to_thread(KalshiAuth, values[prefix + '_API_KEY_ID'], values[prefix + '_PRIVATE_KEY'])
+            origin = 'https://external-api.demo.kalshi.co' if name == 'kalshi_demo' else 'https://external-api.kalshi.com'
+            path = '/trade-api/v2/portfolio/balance'
+            response = await client.get(origin + path, headers=auth.get_headers('GET', path), allow_redirects=False)
+        elif name == 'pinnodds':
+            response = await client.get('https://pinnodds.com/kit/v1/markets', params={'sport_id': 1},
+                                        headers={'x-portal-apikey': values['PINNODDS_API_KEY']}, allow_redirects=False)
+        elif name == 'sportsmeld':
+            # Unlike public demo name pairs, match-events always requires an active token.
+            response = await client.post('https://sportsmeld.arbitragex.pro/api/match-events',
+                json={'sport': 'soccer', 'sources': [
+                    {'name': 'connection_check_a', 'events': [{'id': 'a', 'left': 'Arsenal', 'right': 'Chelsea'}]},
+                    {'name': 'connection_check_b', 'events': [{'id': 'b', 'left': 'Arsenal', 'right': 'Chelsea'}]}]},
+                headers={'Authorization': 'Bearer ' + values['SPORTSMELD_API_KEY']}, allow_redirects=False)
+        else:
+            response = await client.get('https://betfair-odds.com/betfair/v1/me',
+                headers={'x-portal-apikey': values['BETFAIR_ODDS_API_KEY']}, allow_redirects=False)
+        try:
+            ok = 200 <= response.status < 300
+            if name == 'pinnodds':
+                response.release()
+                return await pinnodds_capability(client, values, ok)
+            if name == 'sportsmeld':
+                messages = {
+                    401: 'SportsMeld rejected the token: invalid or expired. Use the separate SportsMeld token, not your Pinnodds key.',
+                    403: 'SportsMeld token is valid but has no active plan or event-matching permission. Activate the SportsMeld plan with the provider.',
+                    429: 'SportsMeld rate limit reached. Wait before testing again.',
+                    400: 'SportsMeld rejected the test request or plan limits.',
+                    422: 'SportsMeld rejected the test request format.',
+                }
+                if ok:
+                    data = await response.json()
+                    ok = isinstance(data, dict) and isinstance(data.get('matched'), list)
+                    return {'ok': ok, 'message': 'SportsMeld token and event-matching access verified.' if ok else 'SportsMeld returned an unexpected response; access could not be verified.'}
+                return {'ok': False, 'message': messages.get(response.status, f'SportsMeld returned HTTP {response.status}. Try again later or check provider availability.')}
+            if name == 'betfair' and ok:
+                account = await response.json()
+                enabled = account.get('active') is True and account.get('ws_active') is True and 'ws_live' in account.get('capabilities', [])
+                return {'ok': enabled, 'message': 'Key and live-stream entitlement verified. Feed health is checked by the engine.' if enabled else 'Key accepted, but an active live-stream entitlement is missing.'}
+            return {'ok': ok, 'message': 'Authenticated request succeeded.' if ok else f'Service returned HTTP {response.status}. Check key and subscription.'}
+        finally:
+            response.release()
+
+
+def register_product(app, *, control_url, control_token, demo=False, preferences=None, demo_state=None):
+    store = preferences or Preferences(demo=demo)
+    lock = asyncio.Lock()
+    last_probe = {}
+    demo_state = demo_state if demo_state is not None else {'mode': 'active', 'online': True}
+
+    async def engine(path='/status', method='GET', payload=None):
+        if not control_token:
+            raise web.HTTPServiceUnavailable(text='CONTROL_PLANE_TOKEN is not configured for the dashboard')
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=15)) as client:
+                async with client.request(method, control_url + path, json=payload, headers={'Authorization': 'Bearer ' + control_token}) as response:
+                    if response.status == 401:
+                        raise web.HTTPServiceUnavailable(text='Engine control authentication failed')
+                    data = await response.json()
+                    if response.status >= 400:
+                        raise web.HTTPConflict(text=data.get('error', 'Engine rejected action'))
+                    return data
+        except (ClientError, OSError, asyncio.TimeoutError, ValueError):
+            raise web.HTTPServiceUnavailable(text='Engine is unavailable; no action was confirmed') from None
+
+    async def body(request):
+        try:
+            data = await request.json()
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest(text='Expected a JSON object')
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text='Expected a JSON object')
+        return data
+
+    async def read(request):
+        try:
+            data = await asyncio.to_thread(store.public)
+            status = {'dashboard_revision': '', 'trading_mode': demo_state['mode'], 'operating_mode': 'demo', 'not_ready_reasons': []} if demo else await engine()
+            data.update(engine_online=bool(demo_state['online']) if demo else True, applied_revision=status.get('dashboard_revision'),
+                        trading_mode=status.get('trading_mode'), operating_mode=status.get('operating_mode', 'unknown'), reasons=status.get('not_ready_reasons', []))
+        except web.HTTPException as exc:
+            data.update(engine_online=False, applied_revision=None, trading_mode='offline', reasons=[exc.text])
+        return web.json_response({**data, 'demo': demo})
+
+    async def save(request):
+        data = await body(request)
+        async with lock:
+            try:
+                await asyncio.to_thread(store.save, data.get('values'), data.get('revision'))
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc)) from None
+            except Exception:
+                raise web.HTTPServiceUnavailable(text='Could not persist settings') from None
+        return web.json_response({'saved': True, 'message': 'Saved for the next engine restart.'})
+
+    async def credential(request):
+        data = await body(request)
+        name = request.match_info['name']
+        message = 'Saved securely. Applies after engine restart.'
+        async with lock:
+            try:
+                preferred = (await asyncio.to_thread(store.public))['values']
+                saved = await asyncio.to_thread(store.save_credential, name, data.get('values'), data.get('revision'), data.get('private_key_pem'))
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc)) from None
+            except Exception:
+                raise web.HTTPServiceUnavailable(text='Credential store unavailable; credentials were not activated') from None
+            if name.startswith('kalshi_'):
+                from .kalshi_setup import discover_account, account_fields
+                from src.utils.account_routing import account_routing
+                try:
+                    sub_field, group_field = account_fields(name)
+                    sub, group = account_routing(int(preferred.get(sub_field) or 0), preferred.get(group_field))
+                    settings = {sub_field: sub, group_field: group or ''}
+                    if group:
+                        credentials = await asyncio.to_thread(store.credential, name)
+                        discovered = await discover_account(name, credentials, settings)
+                        if discovered != settings:
+                            raise ValueError('The configured subaccount and order group were not confirmed by Kalshi.')
+                    await asyncio.to_thread(store.save, settings, saved['revision'])
+                    message = (f"Saved securely. Using subaccount {sub} and order group {group}." if group else
+                               'Saved securely. Using primary account (0) without an order group.') + ' Applies after engine restart.'
+                except ValueError as exc:
+                    message = 'Credentials saved; account setup incomplete. ' + str(exc)
+                except Exception:
+                    message = 'Credentials saved; account setup incomplete. Could not discover and save Kalshi account settings. Check access and network, then save the connection again.'
+        return web.json_response({'saved': True, 'message': message})
+
+    async def test(request):
+        name = request.match_info['name']
+        if name not in CONNECTIONS:
+            raise web.HTTPNotFound()
+        if demo:
+            return web.json_response({'ok': False, 'message': 'Connection testing is disabled in preview mode.'})
+        if time.monotonic() - last_probe.get(name, -100) < 10:
+            raise web.HTTPTooManyRequests(text='Wait ten seconds before testing again')
+        last_probe[name] = time.monotonic()
+        try:
+            values = await asyncio.to_thread(store.credential, name)
+            if not values:
+                raise web.HTTPBadRequest(text='Save this connection first')
+            return web.json_response(await probe(name, values))
+        except web.HTTPException:
+            raise
+        except Exception:
+            return web.json_response({'ok': False, 'message': 'Connection test failed. Check credentials, key file and network.'})
+
+    async def action(request):
+        name = request.match_info['action']
+        async with lock:
+            if demo:
+                demo_state['mode'] = 'paused' if name == 'pause' else 'active'
+                return web.json_response({'mode': demo_state['mode'], 'demo': True})
+            if name == 'resume':
+                status = await engine()
+                data = await asyncio.to_thread(store.read)
+                if data['revision'] != status.get('dashboard_revision'):
+                    raise web.HTTPConflict(text='Saved changes are pending. Restart the engine before resuming.')
+            result = await engine('/' + name, 'POST')
+        return web.json_response(result)
+
+    async def exit_position(request):
+        data = await body(request)
+        from uuid import UUID
+        required = {'id', 'ticker', 'side', 'mode', 'instance', 'position_token'}
+        try:
+            if set(data) != required or any(not isinstance(v, str) or len(v) > 255 for v in data.values()):
+                raise ValueError()
+            if str(UUID(data['id'])) != data['id']:
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest(text='Invalid position exit request') from None
+        if demo:
+            if data['mode'] != 'demo' or data['instance'] != 'preview' or not demo_state['online']:
+                raise web.HTTPConflict(text='Preview state changed. Refresh the position.')
+            from .demo import demo_snapshot
+            key = data['ticker'] + ':' + data['side']
+            if not any(p['id'] == key for p in demo_snapshot()['positions']):
+                raise web.HTTPConflict(text='Unknown preview position')
+            demo_state.setdefault('exited', set()).add(key)
+            return web.json_response({'state': 'accepted', 'message': 'Simulated exit completed. No exchange was contacted.'})
+        return web.json_response(await engine('/exit_position', 'POST', data))
+
+    app.router.add_get('/api/settings', read)
+    app.router.add_put('/api/settings', save)
+    app.router.add_put('/api/connections/{name}', credential)
+    app.router.add_post('/api/connections/{name}/test', test)
+    app.router.add_post('/api/control/{action:pause|resume}', action)
+    app.router.add_post('/api/positions/exit', exit_position)
+    return lambda: demo_state['mode']

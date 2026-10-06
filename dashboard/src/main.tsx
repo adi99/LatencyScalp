@@ -85,13 +85,25 @@ function Empty({
     </div>
   );
 }
-function Market({ ticker, sport }: { ticker: string; sport: string }) {
+function Market({
+  ticker,
+  sport,
+  venue = "kalshi",
+  market,
+}: {
+  ticker: string;
+  sport: string;
+  venue?: string;
+  market?: string;
+}) {
   return (
     <div className="market">
       <span className="market-icon">{sport.slice(0, 1)}</span>
       <div>
-        <strong title={ticker}>{ticker}</strong>
-        <small>{sport}</small>
+        <strong title={ticker}>{market || ticker}</strong>
+        <small>
+          {sport} · {venue === "polymarket" ? "Polymarket" : "Kalshi"}
+        </small>
       </div>
     </div>
   );
@@ -177,7 +189,7 @@ function ExitChart({ trades }: { trades: Trade[] }) {
               className={Number(r.net_pnl) >= 0 ? "bar-up" : "bar-down"}
             >
               <title>
-                {r.ticker}: {cash(r.net_pnl)}
+                {r.market || r.ticker}: {cash(r.net_pnl)}
               </title>
             </rect>
           );
@@ -222,7 +234,7 @@ function Positions({
           {rows.map((p) => (
             <tr key={p.id}>
               <td>
-                <Market ticker={p.ticker} sport={p.sport} />
+                <Market ticker={p.ticker} sport={p.sport} venue={p.venue} market={p.market} />
               </td>
               <td>
                 <Badge>{p.side.toUpperCase()}</Badge>
@@ -313,6 +325,7 @@ function App() {
     [now, setNow] = useState(Date.now());
   const [search, setSearch] = useState(""),
     [mode, setMode] = useState("all"),
+    [venue, setVenue] = useState("all"),
     [offset, setOffset] = useState(0),
     [loadedPage, setPage] = useState<Page<Order | Trade> | null>(null),
     [loadedFor, setLoadedFor] = useState(""),
@@ -371,7 +384,7 @@ function App() {
     }
   }
   const searchRef = useRef<HTMLInputElement>(null);
-  const pageKey = `${tab}:${search}:${mode}:${offset}`;
+  const pageKey = `${tab}:${search}:${mode}:${venue}:${offset}`;
   const page = loadedFor === pageKey ? loadedPage : null;
   const receive = (v: Snapshot) => {
     if (v.sequence >= seq.current) {
@@ -439,13 +452,13 @@ function App() {
     setOffset(0);
     setPage(null);
     setPageError("");
-  }, [tab, search, mode]);
+  }, [tab, search, mode, venue]);
   useEffect(() => {
     if (!auth || !["Orders", "Trade history"].includes(tab)) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       apiFetch(
-        `/api/${tab === "Orders" ? "orders" : "trades"}?limit=25&offset=${offset}&search=${encodeURIComponent(search)}&mode=${mode}`,
+        `/api/${tab === "Orders" ? "orders" : "trades"}?limit=25&offset=${offset}&search=${encodeURIComponent(search)}&mode=${mode}&venue=${venue}`,
         { signal: controller.signal },
       )
         .then(async (r) => {
@@ -469,7 +482,7 @@ function App() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [tab, search, mode, offset, s?.sequence, auth, refresh]);
+  }, [tab, search, mode, venue, offset, s?.sequence, auth, refresh]);
   useEffect(() => {
     const fn = (e: KeyboardEvent) => {
       if (e.key === "Escape") setSelected(null);
@@ -556,7 +569,10 @@ function App() {
   const positions = (s?.positions || []).filter(
     (p) =>
       (mode === "all" || p.mode === mode) &&
-      `${p.ticker} ${p.sport}`.toLowerCase().includes(search.toLowerCase()),
+      (venue === "all" || p.venue === venue) &&
+      `${p.ticker} ${p.market} ${p.sport}`
+        .toLowerCase()
+        .includes(search.toLowerCase()),
   );
   const marked = fresh
     ? s?.positions?.filter((p) => p.unrealized_pnl != null) || []
@@ -612,6 +628,7 @@ function App() {
                 setTab(label);
                 setSearch("");
                 setMode("all");
+                setVenue("all");
               }}
             >
               <Icon size={18} />
@@ -683,6 +700,13 @@ function App() {
               <p>{titles[tab]}</p>
             </div>
             <div className="heading-actions">
+              {s?.engine_online && (
+                <Badge tone="neutral">
+                  {s.trading_venues === "both"
+                    ? "KALSHI + POLYMARKET"
+                    : (s.trading_venues || "kalshi").toUpperCase()}
+                </Badge>
+              )}
               <Badge tone={s?.mode === "live" ? "green" : "neutral"}>
                 {(s?.mode || "unknown").toUpperCase()} MODE
               </Badge>
@@ -833,7 +857,7 @@ function App() {
                     placeholder={
                       tab === "Active positions"
                         ? "Search market or sport…"
-                        : "Search market ticker…"
+                        : "Search market or ticker…"
                     }
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
@@ -854,6 +878,15 @@ function App() {
                       </option>
                     ),
                   )}
+                </select>
+                <select
+                  aria-label="Filter venue"
+                  value={venue}
+                  onChange={(e) => setVenue(e.target.value)}
+                >
+                  <option value="all">All venues</option>
+                  <option value="kalshi">Kalshi</option>
+                  <option value="polymarket">Polymarket</option>
                 </select>
                 <span className="results">
                   {tab === "Active positions"
@@ -934,7 +967,7 @@ function App() {
                         return (
                           <tr key={row.id}>
                             <td>
-                              <Market ticker={row.ticker} sport={row.sport} />
+                              <Market ticker={row.ticker} sport={row.sport} venue={row.venue} market={row.market} />
                               <small className="row-time">
                                 {date(row.time)} · {row.mode}
                                 {tab === "Trade history"
@@ -1062,7 +1095,7 @@ function App() {
           >
             <h2 id="exit-title">Exit position</h2>
             <p>
-              <strong>{exitRequest.position.ticker}</strong> ·{" "}
+              <strong>{exitRequest.position.market || exitRequest.position.ticker}</strong> ·{" "}
               {exitRequest.position.side.toUpperCase()} ·{" "}
               {num(exitRequest.position.quantity)} contracts
             </p>
@@ -1113,7 +1146,7 @@ function App() {
                 <X size={18} />
               </button>
             </div>
-            <Market ticker={selected.ticker} sport={selected.sport} />
+            <Market ticker={selected.ticker} sport={selected.sport} venue={selected.venue} market={selected.market} />
             <dl>
               {Object.entries(selected)
                 .filter(([k]) => k !== "exit_token")

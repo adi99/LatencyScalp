@@ -23,7 +23,7 @@ Usage:
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
-from typing import Any, Dict, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, Optional, TYPE_CHECKING
 
 from src.matching.market_index import KalshiMarketIndex
 from src.matching.normalizer import PinnacleNormalizer
@@ -146,6 +146,9 @@ class MarketMappingPipeline:
         self._started = False
         self._refresh_task: Optional[asyncio.Task] = None
         self._volume_task: Optional[asyncio.Task] = None
+        # Observers of every normalized alert, mapped to Kalshi or not
+        # (the Polymarket lag observer). Failures never affect mapping.
+        self.on_normalized: Optional[Callable[[Dict, Dict], None]] = None
 
         logger.info("MarketMappingPipeline created (not initialized)")
 
@@ -258,6 +261,11 @@ class MarketMappingPipeline:
         normalized = await self.normalizer.normalize(pinnacle_event)
         if not normalized:
             return None
+        if self.on_normalized is not None:
+            try:
+                self.on_normalized(pinnacle_event, normalized)
+            except Exception:
+                logger.exception("on_normalized observer failed")
 
         _state, resolution = self.matcher.lookup(normalized)
         if resolution is None:

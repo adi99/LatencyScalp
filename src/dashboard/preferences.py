@@ -22,27 +22,65 @@ FIELDS = {
     'MAX_HOLD_TIME_SECONDS': ('Maximum hold (seconds)', 60, 1, 86400, False),
     'MAX_LOSS_CENTS': ('Stop loss (cents)', 5, 1, 99, True),
     'PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS': ('REST verification timeout (seconds)', 1, .1, 30, False),
+    'POLYMARKET_MIN_DAILY_VOLUME_USD': ('Polymarket minimum 24h volume ($)', 1000, 0, 1000000000, False),
+    'POLYMARKET_MAX_GAME_HOURS': ('Polymarket entries stop this long after game start (hours)', 5, .5, 48, False),
 }
 # Stored as fractions, shown and entered as percentages in the UI.
 PERCENT_FIELDS = {'MIN_EDGE_THRESHOLD'}
 # Demo always trades the primary account without an order group; older
 # settings files may still carry these and are read without them.
-RETIRED_FIELDS = ('KALSHI_DEMO_SUBACCOUNT', 'KALSHI_DEMO_ORDER_GROUP_ID')
+RETIRED_FIELDS = ('KALSHI_DEMO_SUBACCOUNT', 'KALSHI_DEMO_ORDER_GROUP_ID', 'POLYMARKET_TRADING_ENABLED')
+VENUES = ['kalshi', 'polymarket', 'both']
+# Connections each venue choice needs to trade live (Pinnodds always). Each
+# entry is a group: any one connection in a group satisfies it.
+VENUE_CONNECTIONS = {
+    'kalshi': [['pinnodds'], ['sportsmeld'], ['kalshi_production']],
+    'polymarket': [['pinnodds'], ['polymarket', 'polymarket_session']],
+    'both': [['pinnodds'], ['sportsmeld'], ['kalshi_production'], ['polymarket', 'polymarket_session']],
+}
 CONNECTIONS = {
     'pinnodds': ['PINNODDS_API_KEY'],
     'sportsmeld': ['SPORTSMELD_API_KEY'],
     'betfair': ['BETFAIR_ODDS_API_KEY'],
     'kalshi_production': ['KALSHI_PROD_API_KEY_ID', 'KALSHI_PROD_PRIVATE_KEY'],
     'kalshi_demo': ['KALSHI_DEMO_API_KEY_ID', 'KALSHI_DEMO_PRIVATE_KEY'],
+    'polymarket': ['POLYMARKET_PRIVATE_KEY'],
+    'polymarket_session': ['POLYMARKET_SESSION_KEY', 'POLYMARKET_WALLET_ADDRESS'],
 }
+# Fields a connection may also carry; an empty value is left out. The API trio
+# is all-or-none (empty: derived from the key at startup).
+OPTIONAL_CONNECTION_FIELDS = {
+    'polymarket': ['POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET', 'POLYMARKET_API_PASSPHRASE'],
+}
+POLYMARKET_API_FIELDS = ('POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET', 'POLYMARKET_API_PASSPHRASE')
+# Not secret: saved as a setting (the engine reads it from the environment),
+# never in the credential store. Only the session key needs it; a wallet
+# private key trades for its own Deposit Wallet.
+SETTING_CONNECTION_FIELDS = {'POLYMARKET_WALLET_ADDRESS'}
+# Either Polymarket key signs orders; a session key cannot withdraw funds.
+POLYMARKET_KEYS = ['polymarket', 'polymarket_session']
+WALLET_KEY_FIELDS = {'POLYMARKET_PRIVATE_KEY', 'POLYMARKET_SESSION_KEY'}
+# Kalshi keys are RSA key files; the Polymarket key is a wallet's hex key.
+KEY_FILE_FIELDS = {'KALSHI_PROD_PRIVATE_KEY', 'KALSHI_DEMO_PRIVATE_KEY'}
 CHOICES = {
     'SECRET_PROVIDER': ('Credential provider (production requires file or keyring)', 'environment', ['environment', 'file', 'keyring']),
     'BETFAIR_ODDS_VERIFICATION_MODE': ('Betfair verification', 'observe', ['off', 'observe', 'enforce']),
     'PINNODDS_REST_VERIFICATION_ENABLED': ('Pinnodds REST verification', '', ['', 'true', 'false']),
+    'TRADING_VENUES': ('Trading venues', 'kalshi', VENUES),
+    'POLYMARKET_OBSERVER_ENABLED': ('Polymarket lag observer', 'false', ['false', 'true']),
+    'POLYMARKET_FILL_CONFIRMATION': ('Book Polymarket fills when trades are', 'CONFIRMED', ['CONFIRMED', 'MINED']),
 }
 
 
-SETTING_NAMES = set(FIELDS) | set(CHOICES) | {'SPORTS_TO_MONITOR', 'KALSHI_ORDER_GROUP_ID'}
+SETTING_NAMES = set(FIELDS) | set(CHOICES) | {'SPORTS_TO_MONITOR', 'KALSHI_ORDER_GROUP_ID', 'POLYMARKET_WALLET_ADDRESS'}
+
+
+def polymarket_private_key(value):
+    """Normalize a 32-byte hex wallet key to ``0x``-prefixed form."""
+    key = value[2:] if value[:2].lower() == '0x' else value
+    if len(key) != 64 or any(c not in '0123456789abcdefABCDEF' for c in key):
+        raise ValueError('Enter the wallet private key as 64 hexadecimal characters (optionally 0x-prefixed)')
+    return '0x' + key.lower()
 
 
 def validate(values):
@@ -53,6 +91,12 @@ def validate(values):
         if name == 'KALSHI_ORDER_GROUP_ID':
             if not isinstance(value, str) or len(value) > 128 or any(not (c.isalnum() or c in '-_') for c in value):
                 raise ValueError('Enter a valid existing Kalshi order group ID')
+            result[name] = value
+        elif name == 'POLYMARKET_WALLET_ADDRESS':
+            if not isinstance(value, str) or (value and (
+                    len(value) != 42 or value[:2].lower() != '0x'
+                    or any(c not in '0123456789abcdefABCDEF' for c in value[2:]))):
+                raise ValueError('Enter a 0x-prefixed Polygon wallet address, or leave it empty')
             result[name] = value
         elif name == 'SPORTS_TO_MONITOR':
             if not isinstance(value, list) or not value or any(not isinstance(s, str) or s not in SPORTS for s in value):
@@ -161,16 +205,29 @@ class Preferences:
         if revision != data['revision']:
             raise ValueError('Settings changed in another session. Reload first.')
         imported = private_key_pem is not None
-        key_field = next((f for f in CONNECTIONS.get(name, []) if f.endswith('PRIVATE_KEY')), None)
+        key_field = next((f for f in CONNECTIONS.get(name, []) if f in KEY_FILE_FIELDS), None)
         expected = set(CONNECTIONS.get(name, [])) - ({key_field} if imported else set())
-        if name not in CONNECTIONS or not isinstance(values, dict) or set(values) != expected or (imported and not key_field):
+        optional = set(OPTIONAL_CONNECTION_FIELDS.get(name, []))
+        if (name not in CONNECTIONS or not isinstance(values, dict) or (imported and not key_field)
+                or not expected <= set(values) <= expected | optional):
             raise ValueError('Supply every field for this connection')
-        if any(not isinstance(v, str) or not v.strip() or len(v) > 4096 or '\n' in v or '\r' in v for v in values.values()):
-            raise ValueError('Credential fields must be nonempty single-line values')
+        if any(not isinstance(v, str) or len(v) > 4096 or '\n' in v or '\r' in v for v in values.values()):
+            raise ValueError('Credential fields must be single-line values')
         values = {k: v.strip() for k, v in values.items()}
+        if any(not values[k] for k in expected):
+            raise ValueError('Credential fields must be nonempty single-line values')
+        # Settings fields keep an explicit empty value (clears the setting).
+        values = {k: v for k, v in values.items() if v or k in SETTING_CONNECTION_FIELDS}
+        api = [values.get(k) for k in POLYMARKET_API_FIELDS]
+        if any(api) and not all(api):
+            raise ValueError('Enter the CLOB API key, secret and passphrase together, or leave all three empty')
+        settings = {k: values.pop(k) for k in list(values) if k in SETTING_CONNECTION_FIELDS}
+        settings = validate(settings)
         previous = data['credentials'].get(name)
         for field, value in values.items():
-            if field.endswith('PRIVATE_KEY'):
+            if field in WALLET_KEY_FIELDS:
+                values[field] = polymarket_private_key(value)
+            elif field in KEY_FILE_FIELDS:
                 from src.utils.secrets import SecretResolver
                 from src.kalshi.auth import KalshiAuth
                 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
@@ -195,7 +252,8 @@ class Preferences:
                 values[key_field] = str(managed_path)
             vault.set_password(SERVICE, reference, json.dumps(values))
             saved_in_vault = True
-            result = self.write({**data, 'credentials': {**data['credentials'], name: reference}})
+            result = self.write({**data, 'values': {**data['values'], **settings},
+                                 'credentials': {**data['credentials'], name: reference}})
         except Exception:
             if managed_path:
                 managed_path.unlink(missing_ok=True)
@@ -242,11 +300,16 @@ class Preferences:
                 environment_errors.append(name)
         for name, spec in CHOICES.items():
             defaults[name] = os.getenv(name, spec[1])
+            if name == 'TRADING_VENUES' and not os.getenv(name):
+                # Older .env files enable Polymarket alongside Kalshi with a flag.
+                legacy = os.getenv('POLYMARKET_TRADING_ENABLED', 'false').lower() == 'true'
+                defaults[name] = 'both' if legacy else 'kalshi'
             if defaults[name] not in spec[2]:
                 defaults[name] = spec[1]
                 environment_errors.append(name)
         defaults['SPORTS_TO_MONITOR'] = os.getenv('SPORTS_TO_MONITOR', ','.join(SPORTS)).split(',')
         defaults['KALSHI_ORDER_GROUP_ID'] = os.getenv('KALSHI_ORDER_GROUP_ID', '')
+        defaults['POLYMARKET_WALLET_ADDRESS'] = os.getenv('POLYMARKET_WALLET_ADDRESS', '')
         return {**data, 'values': {**defaults, **saved},
                 'environment_values': defaults, 'overrides': sorted(data['values']),
                 'invalid_overrides': invalid, 'environment_errors': sorted(environment_errors),
@@ -254,7 +317,9 @@ class Preferences:
                 'fields': {k: {'label': v[0], 'min': v[2], 'max': v[3], 'integer': v[4],
                                'percent': k in PERCENT_FIELDS} for k, v in FIELDS.items()},
                 'choices': {k: {'label': v[0], 'options': v[2]} for k, v in CHOICES.items()},
-                'sports': SPORTS, 'connections': CONNECTIONS}
+                'sports': SPORTS, 'connections': CONNECTIONS, 'venue_connections': VENUE_CONNECTIONS,
+                'optional_connection_fields': OPTIONAL_CONNECTION_FIELDS,
+                'setting_connection_fields': sorted(SETTING_CONNECTION_FIELDS)}
 
 
 def load_startup_preferences():

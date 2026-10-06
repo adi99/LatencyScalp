@@ -42,6 +42,11 @@ type Request = {
   confirmation?: string;
 };
 const human = (value: string) => value.replaceAll("_", " ");
+const VENUE_NAMES: Record<string, string> = {
+  kalshi: "Kalshi",
+  polymarket: "Polymarket",
+  both: "Kalshi + Polymarket",
+};
 const stamp = (value: string) => new Date(value).toLocaleString();
 
 export function Operations() {
@@ -49,7 +54,10 @@ export function Operations() {
     [audit, setAudit] = useState<Audit[]>([]);
   const [offset, setOffset] = useState(0),
     [total, setTotal] = useState(0),
-    [mode, setMode] = useState("shadow");
+    [mode, setMode] = useState("shadow"),
+    [venues, setVenues] = useState("kalshi");
+  // Polymarket has no demo exchange, so demo starts need Kalshi alone.
+  const demoAllowed = venues === "kalshi";
   const [confirmLive, setConfirmLive] = useState(false),
     [message, setMessage] = useState("");
   const cancelLive = useRef<HTMLButtonElement>(null);
@@ -74,6 +82,12 @@ export function Operations() {
       throw Error("Operation history is unavailable. Check your session.");
     const state = await stateResponse.json();
     const history = await auditResponse.json();
+    const settings = await apiFetch("/api/settings");
+    if (settings.ok) {
+      const saved = String((await settings.json()).values?.TRADING_VENUES || "kalshi");
+      setVenues(saved);
+      if (saved !== "kalshi") setMode((m) => (m === "demo" ? "shadow" : m));
+    }
     setStatus(state);
     setAudit(history.items);
     setTotal(history.total);
@@ -197,6 +211,9 @@ export function Operations() {
           <span>
             Pending orders <strong>{status?.orders ?? "Unknown"}</strong>
           </span>
+          <span>
+            Venues for next start <strong>{VENUE_NAMES[venues] || venues}</strong>
+          </span>
         </div>
         {!!status?.reasons.length && (
           <p>{status.reasons.map(human).join(", ")}</p>
@@ -230,17 +247,24 @@ export function Operations() {
               onChange={(e) => setMode(e.target.value)}
             >
               {["shadow", "demo", "live"].map((m) => (
-                <option key={m} value={m}>
+                <option key={m} value={m} disabled={m === "demo" && !demoAllowed}>
                   {m === "live"
                     ? "Production (real money)"
                     : m === "demo"
-                      ? "Kalshi demo exchange"
+                      ? demoAllowed
+                        ? "Kalshi demo exchange"
+                        : "Kalshi demo exchange (Kalshi only)"
                       : "Shadow (no orders)"}
                 </option>
               ))}
             </select>
           </label>
         </div>
+        <p className="product-help">
+          Venues come from Settings &rarr; Trading venues.
+          {!demoAllowed &&
+            " Demo needs the Kalshi-only venue choice: Polymarket has no demo exchange."}
+        </p>
         <div className="product-actions">
           <button
             className="primary"
@@ -319,9 +343,15 @@ export function Operations() {
             <h2 id="live-title">Start production with real money?</h2>
             <div id="live-description">
               <p>
-                The engine will connect to your <strong>Kalshi production
-                account</strong>. Orders placed after you resume use real money
-                and can lose it.
+                The engine will trade with real money on{" "}
+                <strong>
+                  {venues === "both"
+                    ? "your Kalshi production account and your Polymarket wallet"
+                    : venues === "polymarket"
+                      ? "your Polymarket wallet"
+                      : "your Kalshi production account"}
+                </strong>
+                . Orders placed after you resume use real money and can lose it.
               </p>
               <ul>
                 <li>It starts with new entries paused.</li>

@@ -70,12 +70,12 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 | --- | --- |
 | **Overview** | Today's net P&L, open cost, estimated unrealized P&L, recent exits, and engine and feed health. Updates live every 2 seconds. |
 | **Active positions** | Contracts held, entry price, current bid, target and lot age, with a confirmed per-position **Exit** button. |
-| **Orders** | Every recorded order with limit, requested and filled size, fees, status and mode; searchable and paginated. |
+| **Orders** | Every recorded order with limit, requested and filled size, fees, status, mode and venue (Kalshi or Polymarket); searchable and paginated. |
 | **Trade history** | One row per executed sell fill, including partial exits and their realized P&L. |
-| **Connections** | Save and test Pinnodds, SportsMeld, Betfair and Kalshi (demo and production) credentials. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. |
-| **Settings** | Sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. Only values you change are saved; everything else follows `.env`, and each saved value can be reset to `.env`. |
+| **Connections** | Save and test Pinnodds, SportsMeld, Betfair, Kalshi (demo and production) and Polymarket credentials. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. |
+| **Settings** | Trading venues (Kalshi, Polymarket, or both), sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. Only values you change are saved; everything else follows `.env`, and each saved value can be reset to `.env`. |
 | **Operations** | Start the engine in shadow, demo or live mode (live asks for confirmation in a dialog), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. |
-| **Analytics** | Performance by date, sport and mode, CSV export, execution-timing percentiles, competition (how often someone else bought the target ask before our order, and how that affects fills) and verification outcomes. |
+| **Analytics** | Performance by date, sport, mode and venue, CSV export, execution-timing percentiles, competition (how often someone else bought the target ask before our order, and how that affects fills) and verification outcomes. |
 
 **Things to know**
 
@@ -154,6 +154,7 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | Strategy, execution, positions and exits | `src/strategy/` |
 | Guards, fees, kill switches and logging | `src/utils/` |
 | Ledger and replay | `src/storage/`, `src/replay/` |
+| Venue interface; Polymarket market data and lag observer | `src/venues/`, `src/polymarket_venue/` |
 | Dashboard backend and frontend | `src/dashboard/`, `dashboard/src/` |
 
 ## Testing
@@ -175,6 +176,7 @@ CI runs the full suite on every push and pull request to `main`. It requires 100
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Settings reference |
 | [docs/TESTING.md](docs/TESTING.md) | CI, coverage and focused checks |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common problems |
+| [docs/POLYMARKET.md](docs/POLYMARKET.md) | Polymarket trading, venue routing, lag observer and dashboard support |
 | [dashboard/README.md](dashboard/README.md), [dashboard/OPERATIONS.md](dashboard/OPERATIONS.md) | Dashboard setup, APIs and operations |
 | [DEPLOYMENT.md](DEPLOYMENT.md), [PORTFOLIO_RISK.md](PORTFOLIO_RISK.md) | Production deployment and portfolio risk rules |
 | [src/matching/README.md](src/matching/README.md) | Matching pipeline design |

@@ -32,9 +32,50 @@ async def pinnodds_capability(client, values, rest_ok):
                        f'SSE entitlement: {state}. Feed health is checked by the engine; no test stream was opened.'}
 
 
+async def polymarket_probe(values, client, gateway_factory=None):
+    """Region access, API-credential derivation and balance. Never places an order."""
+    from src.polymarket_venue.gateway import SdkPolymarketGateway, check_geoblock
+    try:
+        geo = await check_geoblock(client)
+    except Exception:
+        return {'ok': False, 'message': 'Could not reach Polymarket to check region access. Check the network and try again.'}
+    region = geo.get('country') or 'unknown'
+    if geo.get('blocked'):
+        return {'ok': False, 'message': f'Polymarket blocks trading from this network ({region}). The engine will block Polymarket entries.'}
+    if gateway_factory is None:
+        try:
+            import polymarket  # noqa: F401  (native dependencies can be blocked by OS policy)
+        except (ImportError, OSError):
+            return {'ok': False, 'message': 'The Polymarket SDK could not load on this computer (see docs/POLYMARKET.md). The key was saved but not verified.'}
+    session = values.get('POLYMARKET_SESSION_KEY')
+    if session and not values.get('POLYMARKET_WALLET_ADDRESS'):
+        return {'ok': False, 'message': 'A session key trades for your Deposit Wallet: save its Deposit Wallet address with the session key in Connections first.'}
+    factory = gateway_factory or SdkPolymarketGateway
+    # A wallet private key always tests its own Deposit Wallet.
+    gateway = factory(private_key=session or values['POLYMARKET_PRIVATE_KEY'],
+                      wallet=values['POLYMARKET_WALLET_ADDRESS'] if session else None)
+    try:
+        await gateway.start()
+        balance = await gateway.collateral_balance()
+        closed_only = await gateway.closed_only()
+        wallet = gateway.wallet
+    except Exception:
+        return {'ok': False, 'message': 'Polymarket rejected the key or wallet, or is unreachable. Check the key, wallet address and network.'}
+    finally:
+        try:
+            await gateway.close()
+        except Exception:
+            pass
+    if closed_only:
+        return {'ok': False, 'message': f'Wallet {wallet} is in close-only mode: positions can be closed but not opened.'}
+    return {'ok': True, 'message': f'Region {region} allowed. Wallet {wallet} authenticated; {balance:.2f} pUSD available. No order was placed.'}
+
+
 async def probe(name, values):
     """Use fixed service origins and read-only requests; never follow redirects with secrets."""
     async with ClientSession(timeout=ClientTimeout(total=10)) as client:
+        if name in ('polymarket', 'polymarket_session'):
+            return await polymarket_probe(values, client)
         if name.startswith('kalshi_'):
             from src.kalshi.auth import KalshiAuth
             prefix = 'KALSHI_DEMO' if name == 'kalshi_demo' else 'KALSHI_PROD'
@@ -116,9 +157,11 @@ def register_product(app, *, control_url, control_token, preferences=None):
             data = await asyncio.to_thread(store.public)
             status = await engine()
             data.update(engine_online=True, applied_revision=status.get('dashboard_revision'),
-                        trading_mode=status.get('trading_mode'), operating_mode=status.get('operating_mode', 'unknown'), reasons=status.get('not_ready_reasons', []))
+                        trading_mode=status.get('trading_mode'), operating_mode=status.get('operating_mode', 'unknown'), reasons=status.get('not_ready_reasons', []),
+                        running_venues=status.get('trading_venues'))
         except web.HTTPException as exc:
-            data.update(engine_online=False, applied_revision=None, trading_mode='offline', reasons=[exc.text])
+            data.update(engine_online=False, applied_revision=None, trading_mode='offline', reasons=[exc.text],
+                        running_venues=None)
         return web.json_response(data)
 
     async def save(request):
@@ -189,6 +232,9 @@ def register_product(app, *, control_url, control_token, preferences=None):
             values = await asyncio.to_thread(store.credential, name)
             if not values:
                 raise web.HTTPBadRequest(text='Save this connection first')
+            if name in ('polymarket', 'polymarket_session'):
+                wallet = (await asyncio.to_thread(store.public))['values'].get('POLYMARKET_WALLET_ADDRESS')
+                values = {**values, 'POLYMARKET_WALLET_ADDRESS': wallet}
             return web.json_response(await probe(name, values))
         except web.HTTPException:
             raise

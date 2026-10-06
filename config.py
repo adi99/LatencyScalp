@@ -66,6 +66,15 @@ def _rest_verification_enabled(requested: Optional[str], betfair_mode: str) -> b
     return betfair_mode != "enforce"
 
 
+TRADING_VENUE_CHOICES = ("kalshi", "polymarket", "both")
+
+
+def _trading_venues(requested: Optional[str], polymarket_enabled: bool) -> str:
+    """Venues the bot trades. ``POLYMARKET_TRADING_ENABLED=true`` alone means both."""
+    requested = (requested or "").strip().lower()
+    return requested or ("both" if polymarket_enabled else "kalshi")
+
+
 def _secret_file(name: str) -> Optional[str]:
     if name in _dashboard_credentials:
         return _dashboard_credentials[name]
@@ -256,6 +265,56 @@ class Config:
     # Maximum back/lay gap per runner, in probability points.
     BETFAIR_ODDS_MAX_SPREAD = float(os.getenv("BETFAIR_ODDS_MAX_SPREAD", "0.03"))
     BETFAIR_ODDS_START_TOLERANCE_MINUTES = float(os.getenv("BETFAIR_ODDS_START_TOLERANCE_MINUTES", "30"))
+
+    # Polymarket lag observer (read-only measurement; never places orders).
+    # Records how Polymarket books move after each Pinnodds alert, including
+    # whether a lagging ask survives Polymarket's sports matching delay.
+    POLYMARKET_OBSERVER_ENABLED = os.getenv("POLYMARKET_OBSERVER_ENABLED", "false").lower() == "true"
+    POLYMARKET_GAMMA_URL = os.getenv("POLYMARKET_GAMMA_URL", "https://gamma-api.polymarket.com").rstrip("/")
+    POLYMARKET_MARKET_WS_URL = os.getenv(
+        "POLYMARKET_MARKET_WS_URL", "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+    )
+    POLYMARKET_OBSERVER_FILE = os.getenv("POLYMARKET_OBSERVER_FILE", "./data/polymarket_observations.jsonl")
+    POLYMARKET_OBSERVER_WINDOW_SECONDS = float(os.getenv("POLYMARKET_OBSERVER_WINDOW_SECONDS", "30"))
+    # Contracts used to price fees for the edge estimate.
+    POLYMARKET_OBSERVER_REFERENCE_SIZE = float(os.getenv("POLYMARKET_OBSERVER_REFERENCE_SIZE", "10"))
+    POLYMARKET_CATALOG_REFRESH_SECONDS = float(os.getenv("POLYMARKET_CATALOG_REFRESH_SECONDS", "900"))
+    POLYMARKET_START_TOLERANCE_MINUTES = float(os.getenv("POLYMARKET_START_TOLERANCE_MINUTES", "30"))
+
+    # Polymarket trading (docs/POLYMARKET.md). Off by default. Shadow mode
+    # evaluates and records Polymarket entries without credentials; live mode
+    # signs FAK orders with this wallet key. Polymarket has no demo exchange.
+    # Which venues the bot trades: kalshi, polymarket, or both. Polymarket-only
+    # needs no Kalshi or SportsMeld credentials (games are matched to Polymarket
+    # directly). POLYMARKET_TRADING_ENABLED=true without TRADING_VENUES means both.
+    TRADING_VENUES = _trading_venues(
+        os.getenv("TRADING_VENUES"), os.getenv("POLYMARKET_TRADING_ENABLED", "false").lower() == "true",
+    )
+    POLYMARKET_TRADING_ENABLED = TRADING_VENUES in {"polymarket", "both"}
+    KALSHI_TRADING_ENABLED = TRADING_VENUES in {"kalshi", "both"}
+    # Polymarket orders are signed by one of two keys; either is enough to trade.
+    # The wallet's own private key, or a session key the wallet authorized
+    # (scripts/polymarket_session_key.py) that can trade but never withdraw.
+    # With both set, the session key signs. A session key needs
+    # POLYMARKET_WALLET_ADDRESS (the Deposit Wallet it trades for); the wallet
+    # private key always trades for its own Deposit Wallet.
+    POLYMARKET_PRIVATE_KEY = (_secret_value("POLYMARKET_PRIVATE_KEY") or "").strip() or None
+    POLYMARKET_SESSION_KEY = (_secret_value("POLYMARKET_SESSION_KEY") or "").strip() or None
+    # Optional existing CLOB API credentials. When unset, the SDK derives them
+    # from the signing key at startup. Orders are always signed with the key.
+    POLYMARKET_API_KEY = (_secret_value("POLYMARKET_API_KEY") or "").strip() or None
+    POLYMARKET_API_SECRET = (_secret_value("POLYMARKET_API_SECRET") or "").strip() or None
+    POLYMARKET_API_PASSPHRASE = (_secret_value("POLYMARKET_API_PASSPHRASE") or "").strip() or None
+    # Deposit Wallet a session key trades for; ignored with the wallet private key.
+    POLYMARKET_WALLET_ADDRESS = (os.getenv("POLYMARKET_WALLET_ADDRESS") or "").strip() or None
+    # Book a fill once its on-chain trade is CONFIRMED (final) or MINED (faster).
+    POLYMARKET_FILL_CONFIRMATION = os.getenv("POLYMARKET_FILL_CONFIRMATION", "CONFIRMED").strip().upper()
+    # Data API positions trail settlement; reconciliation treats this window as lag.
+    POLYMARKET_SETTLE_GRACE_SECONDS = float(os.getenv("POLYMARKET_SETTLE_GRACE_SECONDS", "30"))
+    POLYMARKET_SETTLEMENT_ALERT_SECONDS = float(os.getenv("POLYMARKET_SETTLEMENT_ALERT_SECONDS", "120"))
+    # Gamma end dates are unreliable for sports; entries stop this long after start.
+    POLYMARKET_MAX_GAME_HOURS = float(os.getenv("POLYMARKET_MAX_GAME_HOURS", "5"))
+    POLYMARKET_MIN_DAILY_VOLUME_USD = float(os.getenv("POLYMARKET_MIN_DAILY_VOLUME_USD", "1000"))
 
     # Pinnodds feed circuit breaker
     # Maximum concurrent callback tasks before dropping events to prevent memory exhaustion
@@ -611,6 +670,59 @@ class Config:
         return errors
 
     @classmethod
+    def _validate_polymarket_trading(cls) -> List[str]:
+        if not cls.POLYMARKET_TRADING_ENABLED or cls.OPERATING_MODE == "replay":
+            return []
+        errors = []
+        if cls.OPERATING_MODE == "demo":
+            errors.append("Polymarket trading needs shadow or live mode: Polymarket has no demo exchange")
+        if cls.OPERATING_MODE == "live":
+            if not (cls.POLYMARKET_PRIVATE_KEY or cls.POLYMARKET_SESSION_KEY):
+                errors.append(
+                    "Live Polymarket trading needs POLYMARKET_PRIVATE_KEY or POLYMARKET_SESSION_KEY"
+                )
+            for name in ("POLYMARKET_PRIVATE_KEY", "POLYMARKET_SESSION_KEY"):
+                if getattr(cls, name) and _looks_like_placeholder(getattr(cls, name)):
+                    errors.append(f"{name} still contains an example placeholder")
+            if cls.POLYMARKET_SESSION_KEY and not cls.POLYMARKET_WALLET_ADDRESS:
+                errors.append(
+                    "POLYMARKET_SESSION_KEY needs POLYMARKET_WALLET_ADDRESS: the Deposit Wallet it trades for"
+                )
+        api_credentials = (cls.POLYMARKET_API_KEY, cls.POLYMARKET_API_SECRET, cls.POLYMARKET_API_PASSPHRASE)
+        if any(api_credentials) and not all(api_credentials):
+            errors.append(
+                "Set POLYMARKET_API_KEY, POLYMARKET_API_SECRET and POLYMARKET_API_PASSPHRASE together, "
+                "or leave all three empty to derive them from the private key"
+            )
+        if cls.POLYMARKET_FILL_CONFIRMATION not in {"CONFIRMED", "MINED"}:
+            errors.append("POLYMARKET_FILL_CONFIRMATION must be CONFIRMED or MINED")
+        for name in ("POLYMARKET_SETTLE_GRACE_SECONDS", "POLYMARKET_SETTLEMENT_ALERT_SECONDS",
+                     "POLYMARKET_MAX_GAME_HOURS"):
+            if not 0 < getattr(cls, name) < float("inf"):
+                errors.append(f"{name} must be finite and positive")
+        if cls.POLYMARKET_MIN_DAILY_VOLUME_USD < 0:
+            errors.append("POLYMARKET_MIN_DAILY_VOLUME_USD must be non-negative")
+        return errors
+
+    @classmethod
+    def _validate_polymarket_observer(cls) -> List[str]:
+        if not (cls.POLYMARKET_OBSERVER_ENABLED or cls.POLYMARKET_TRADING_ENABLED):
+            return []
+        errors = []
+        if urlparse(cls.POLYMARKET_GAMMA_URL).scheme != "https":
+            errors.append("POLYMARKET_GAMMA_URL must be an HTTPS URL")
+        if urlparse(cls.POLYMARKET_MARKET_WS_URL).scheme not in {"ws", "wss"}:
+            errors.append("POLYMARKET_MARKET_WS_URL must be a WS(S) URL")
+        if not 0 < cls.POLYMARKET_OBSERVER_WINDOW_SECONDS <= 300:
+            errors.append("POLYMARKET_OBSERVER_WINDOW_SECONDS must be in (0, 300]")
+        for name in ("POLYMARKET_OBSERVER_REFERENCE_SIZE", "POLYMARKET_START_TOLERANCE_MINUTES"):
+            if getattr(cls, name) <= 0:
+                errors.append(f"{name} must be positive")
+        if cls.POLYMARKET_CATALOG_REFRESH_SECONDS < 60:
+            errors.append("POLYMARKET_CATALOG_REFRESH_SECONDS must be at least 60")
+        return errors
+
+    @classmethod
     def validate(cls) -> List[str]:
         """
         Validate configuration and return list of errors.
@@ -643,15 +755,20 @@ class Config:
         if cls.SUBMISSIONS_ENABLED and cls.KALSHI_KEY_ACCESS != "trading":
             errors.append("Order submission requires a trading-enabled Kalshi key")
         
-        # Required credentials (replay is deliberately offline).
-        if cls.OPERATING_MODE != "replay" and not cls.KALSHI_API_KEY_ID:
+        if cls.TRADING_VENUES not in TRADING_VENUE_CHOICES:
+            errors.append("TRADING_VENUES must be kalshi, polymarket, or both")
+
+        # Required credentials (replay is deliberately offline). Kalshi and
+        # SportsMeld are only needed when Kalshi trades.
+        kalshi_required = cls.OPERATING_MODE != "replay" and cls.KALSHI_TRADING_ENABLED
+        if kalshi_required and not cls.KALSHI_API_KEY_ID:
             errors.append("KALSHI_API_KEY_ID is required")
-        elif cls.OPERATING_MODE != "replay" and _looks_like_placeholder(cls.KALSHI_API_KEY_ID):
+        elif kalshi_required and _looks_like_placeholder(cls.KALSHI_API_KEY_ID):
             errors.append("KALSHI_API_KEY_ID still contains an example placeholder")
 
-        if cls.OPERATING_MODE != "replay" and not cls.KALSHI_PRIVATE_KEY_PATH_RAW:
+        if kalshi_required and not cls.KALSHI_PRIVATE_KEY_PATH_RAW:
             errors.append("KALSHI_PRIVATE_KEY_PATH is required")
-        elif cls.OPERATING_MODE != "replay":
+        elif kalshi_required:
             private_key_path = Path(cls.KALSHI_PRIVATE_KEY_PATH)
             if not private_key_path.exists():
                 errors.append("Configured Kalshi private key file was not found")
@@ -677,9 +794,9 @@ class Config:
         elif parsed_pinnodds_url.path != "/odds-drop":
             errors.append("PINNODDS_SSE_URL must be the live /odds-drop stream; prematch is not traded")
 
-        if cls.OPERATING_MODE != "replay" and not cls.SPORTSMELD_API_KEY:
+        if kalshi_required and not cls.SPORTSMELD_API_KEY:
             errors.append("SPORTSMELD_API_KEY is required")
-        elif cls.OPERATING_MODE != "replay" and _looks_like_placeholder(cls.SPORTSMELD_API_KEY):
+        elif kalshi_required and _looks_like_placeholder(cls.SPORTSMELD_API_KEY):
             errors.append("SPORTSMELD_API_KEY still contains an example placeholder")
 
         parsed_sportsmeld_url = urlparse(cls.SPORTSMELD_BASE_URL)
@@ -696,6 +813,8 @@ class Config:
         if cls.SPORTSMELD_NO_MATCH_RETRY_SECONDS <= 0:
             errors.append("SPORTSMELD_NO_MATCH_RETRY_SECONDS must be positive")
         errors.extend(cls._validate_betfair_odds())
+        errors.extend(cls._validate_polymarket_observer())
+        errors.extend(cls._validate_polymarket_trading())
         errors.extend(cls._validate_pinnacle_limits())
 
         if cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS <= 0:
@@ -1089,6 +1208,11 @@ class Config:
         else:
             sources = f"Pinnodds + betfair-odds ({cls.BETFAIR_ODDS_VERIFICATION_MODE})"
         print(f"Odds Sources: {sources}")
+        print(f"Polymarket Lag Observer: {'on' if cls.POLYMARKET_OBSERVER_ENABLED else 'off'}")
+        print(f"Trading Venues: {cls.TRADING_VENUES}")
+        signer = (" (signing with session key)" if cls.POLYMARKET_SESSION_KEY
+                  else " (signing with wallet private key)" if cls.POLYMARKET_PRIVATE_KEY else "")
+        print(f"Polymarket Trading: {'on' if cls.POLYMARKET_TRADING_ENABLED else 'off'}{signer}")
         print("Pinnodds Transport: SSE")
         print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")
         print(f"Min Edge Threshold: {cls.MIN_EDGE_THRESHOLD * 100}%")

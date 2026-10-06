@@ -19,6 +19,15 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `MIN_PINNACLE_OVERROUND` | `0.98` | Lowest accepted sum of a book's raw implied probabilities; slightly below 1 allows rebuilt no-vig books |
 | `MAX_PINNACLE_OVERROUND` | `1.10` | Highest accepted sum; books above it are rejected as corrupt or incoherent before vig removal |
 | `MIN_EDGE_THRESHOLD` | `0.05` | Minimum edge per contract after round-trip fees for the sized order |
+| `POLYMARKET_OBSERVER_ENABLED` | `false` | Record Polymarket lag after each alert, read-only (see [POLYMARKET.md](POLYMARKET.md)) |
+| `POLYMARKET_OBSERVER_WINDOW_SECONDS` | `30` | How long each alert's Polymarket books are followed (max 300) |
+| `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both`. With both, each outcome goes to the venue with the better net edge. Polymarket needs shadow or live mode; Polymarket-only needs no Kalshi or SportsMeld key |
+| `POLYMARKET_PRIVATE_KEY` | unset | Wallet's own key for signing Polymarket orders. Live mode needs this or `POLYMARKET_SESSION_KEY` |
+| `POLYMARKET_SESSION_KEY` | unset | Session key (can trade, never withdraw); signs instead of the private key when both are set. Requires `POLYMARKET_WALLET_ADDRESS` |
+| `POLYMARKET_WALLET_ADDRESS` | unset | Deposit Wallet the session key trades for; ignored when the wallet private key signs |
+| `POLYMARKET_FILL_CONFIRMATION` | `CONFIRMED` | Book Polymarket fills once on-chain trades are `CONFIRMED` (final) or `MINED` (faster) |
+| `POLYMARKET_MAX_GAME_HOURS` | `5` | Polymarket entries stop this long after the scheduled start |
+| `POLYMARKET_MIN_DAILY_VOLUME_USD` | `1000` | Minimum 24-hour Polymarket volume for entries |
 | `KALSHI_FEE_PRECISION_DOLLARS` | `0.01` | Precision Kalshi rounds each order's fee up to; `0.0001` for direct members |
 | `BREAK_EVEN_MIN_HOLD_SECONDS` | `5.0` | How long a position is held before a break-even exit is allowed |
 | `PENDING_EXIT_STALE_SECONDS` | `15.0` | Release a pending exit this old when no component still tracks its order, so exit checks resume |

@@ -1,5 +1,7 @@
 export type Position = {
   id: string;
+  venue: string;
+  market: string;
   ticker: string;
   side: string;
   sport: string;
@@ -18,6 +20,8 @@ export type Position = {
 };
 export type Order = {
   id: string;
+  venue: string;
+  market: string;
   exchange_id: string | null;
   ticker: string;
   side: string;
@@ -33,6 +37,8 @@ export type Order = {
 };
 export type Trade = {
   id: string;
+  venue: string;
+  market: string;
   ticker: string;
   side: string;
   sport: string;
@@ -63,6 +69,7 @@ export type Snapshot = {
   process_instance?: string;
   mode: string;
   trading_mode: string;
+  trading_venues?: string;
   ready: boolean;
   positions: Position[];
   positions_total: number | null;

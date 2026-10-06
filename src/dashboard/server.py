@@ -195,7 +195,8 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
         try:
             data = await asyncio.to_thread(reader.page, request.match_info['view'],
                 int(request.query.get('limit', 25)), int(request.query.get('offset', 0)),
-                request.query.get('search', ''), request.query.get('mode', 'all'))
+                request.query.get('search', ''), request.query.get('mode', 'all'),
+                request.query.get('venue', 'all'))
             return web.json_response(data)
         except ValueError:
             raise web.HTTPBadRequest(text='Invalid filter or pagination')
@@ -245,6 +246,7 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
             data.update(engine_online=True, mode=status.get('operating_mode', 'unknown'),
                 process_instance=status.get('process_instance'),
                 trading_mode=status.get('trading_mode', 'unknown'), ready=bool(status.get('ready')),
+                trading_venues=status.get('trading_venues', 'kalshi'),
                 feeds={k: status.get('feeds', {}).get(k) for k in ('kalshi_connected', 'pinnodds_connected', 'pinnodds_age_seconds', 'books_synchronized')},
                 alerts=[a.get('code', 'unknown') for a in status.get('alerts', [])],
                 latency=status.get('latency_timing', {}).get('latency_ms', {}) if status.get('latency_timing') else {})

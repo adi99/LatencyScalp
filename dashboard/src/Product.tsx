@@ -16,13 +16,64 @@ type Settings = {
   choices: Record<string, { label: string; options: string[] }>;
   sports: string[];
   connections: Record<string, string[]>;
+  // Groups of connections; any one connection in a group is enough.
+  venue_connections: Record<string, string[][]>;
   credentials: Record<string, boolean>;
+  // Extra fields a connection may carry, and fields saved as plain settings.
+  optional_connection_fields: Record<string, string[]>;
+  setting_connection_fields: string[];
+  running_venues?: string | null;
   engine_online: boolean;
   trading_mode: string;
   operating_mode: string;
   reasons: string[];
 };
 const title = (v: string) => v.replaceAll("_", " ");
+const isPolymarket = (key: string) => key.startsWith("POLYMARKET_");
+export const VENUES: Record<string, { name: string; text: string }> = {
+  kalshi: {
+    name: "Kalshi",
+    text: "Trade Kalshi markets only. Shadow, demo and live modes.",
+  },
+  polymarket: {
+    name: "Polymarket",
+    text: "Trade Polymarket only. No Kalshi or SportsMeld key is needed. Shadow and live modes; Polymarket has no demo exchange.",
+  },
+  both: {
+    name: "Kalshi + Polymarket",
+    text: "Each outcome goes to the venue with the better edge after fees, one venue per game. Shadow and live modes.",
+  },
+};
+export const venueName = (value?: string | null) =>
+  VENUES[value || ""]?.name || "Kalshi";
+const CONNECTION_NAMES: Record<string, string> = {
+  pinnodds: "Pinnodds",
+  sportsmeld: "SportsMeld",
+  betfair: "Betfair",
+  kalshi_production: "Kalshi production",
+  kalshi_demo: "Kalshi demo",
+  polymarket: "Polymarket private key",
+  polymarket_session: "Polymarket session key",
+};
+const FIELD_LABELS: Record<string, string> = {
+  POLYMARKET_PRIVATE_KEY: "Wallet private key (64 hex characters)",
+  POLYMARKET_SESSION_KEY: "Session key (64 hex characters)",
+  POLYMARKET_WALLET_ADDRESS: "Deposit Wallet address",
+  POLYMARKET_API_KEY: "CLOB API key",
+  POLYMARKET_API_SECRET: "CLOB API secret",
+  POLYMARKET_API_PASSPHRASE: "CLOB API passphrase",
+};
+const groupName = (group: string[]) =>
+  group.length > 1 && group.every((c) => c.startsWith("polymarket"))
+    ? "Polymarket key"
+    : group.map((c) => CONNECTION_NAMES[c] || c).join(" or ");
+// Practice-exchange connections, shown in their own section below the live ones.
+const DEMO_CONNECTIONS = ["kalshi_demo"];
+// Connections a venue choice uses; Kalshi demo only matters for demo starts.
+const neededFor = (settings: Settings, venue: string) => [
+  ...(settings.venue_connections[venue] || []).flat(),
+  ...(venue === "polymarket" ? [] : ["kalshi_demo"]),
+];
 async function api(path: string, method = "GET", body?: unknown) {
   const response = await apiFetch(path, {
     method,
@@ -46,14 +97,31 @@ function Connection({
   saved,
   revision,
   reload,
+  needed,
+  usedLabel = "Used by your venue choice",
+  optional = [],
+  settingFields = [],
+  settingValues = {},
 }: {
   name: string;
   fields: string[];
   saved: boolean;
   revision: string;
   reload: () => Promise<void>;
+  needed: boolean;
+  usedLabel?: string;
+  optional?: string[];
+  settingFields?: string[];
+  settingValues?: Record<string, string>;
 }) {
-  const [values, setValues] = useState<Record<string, string>>({});
+  // Plain settings (not secrets) start with their saved value.
+  const [values, setValues] = useState<Record<string, string>>(() =>
+    Object.fromEntries(
+      [...fields, ...optional]
+        .filter((field) => settingFields.includes(field))
+        .map((field) => [field, settingValues[field] || ""]),
+    ),
+  );
   const [busy, setBusy] = useState(false);
   const [savedHere, setSavedHere] = useState(false);
   const [message, setMessage] = useState("");
@@ -61,7 +129,10 @@ function Connection({
   const [keyFile, setKeyFile] = useState<File | null>(null);
   const [keyPem, setKeyPem] = useState("");
   const [fileVersion, setFileVersion] = useState(0);
-  const privateKeyField = fields.find((field) => field.endsWith("PRIVATE_KEY"));
+  // Kalshi keys are RSA key files; Polymarket's is a wallet key typed in.
+  const privateKeyField = fields.find(
+    (field) => field.startsWith("KALSHI_") && field.endsWith("PRIVATE_KEY"),
+  );
   return (
     <form
       className="product-card"
@@ -105,13 +176,18 @@ function Connection({
       }}
     >
       <div className="product-card-heading">
-        <h2>{title(name)}</h2>
-        <span className="badge">
-          {saved || savedHere ? "Saved in OS store" : "No dashboard override"}
+        <h2>{CONNECTION_NAMES[name] || title(name)}</h2>
+        <span className="venue-needs">
+          <span className={`badge ${needed ? "green" : ""}`}>
+            {needed ? usedLabel : "Not used by your venue choice"}
+          </span>
+          <span className="badge">
+            {saved || savedHere ? "Saved in OS store" : "No dashboard override"}
+          </span>
         </span>
       </div>
-      {fields.map((field) =>
-        field.endsWith("PRIVATE_KEY") ? (
+      {[...fields, ...optional].map((field) =>
+        field === privateKeyField ? (
           <div key={field}>
             <label>
               Private key input
@@ -197,19 +273,25 @@ function Connection({
           </div>
         ) : (
           <label key={field}>
-            {field.endsWith("PRIVATE_KEY")
-              ? "RSA private-key file — absolute path on this computer"
-              : field.endsWith("API_KEY_ID")
-                ? "API key ID"
-                : "API key"}
+            {FIELD_LABELS[field] ||
+              (field.endsWith("API_KEY_ID") ? "API key ID" : "API key")}
+            {optional.includes(field) && " (optional)"}
             <input
-              type="password"
-              autoComplete="new-password"
-              required
+              type={settingFields.includes(field) ? "text" : "password"}
+              autoComplete={settingFields.includes(field) ? "off" : "new-password"}
+              spellCheck={false}
+              required={!optional.includes(field)}
               value={values[field] || ""}
               disabled={busy}
+              maxLength={settingFields.includes(field) ? 42 : undefined}
               placeholder={
-                saved ? "Enter replacement value" : "Enter credential"
+                settingFields.includes(field)
+                  ? "0x…"
+                  : optional.includes(field)
+                    ? "Empty: derived from the key"
+                    : saved
+                      ? "Enter replacement value"
+                      : "Enter credential"
               }
               onChange={(e) =>
                 setValues({ ...values, [field]: e.target.value })
@@ -217,6 +299,27 @@ function Connection({
             />
           </label>
         ),
+      )}
+      {name === "polymarket" && (
+        <p className="product-help">
+          Your wallet's own key. Either this or a session key is enough to
+          trade Polymarket; with both saved, the session key signs. The CLOB
+          API key, secret and passphrase are optional: enter all three to use
+          existing credentials, or leave them empty and the bot derives them
+          from the key. Saving replaces every value of this connection. Use a
+          dedicated wallet that holds only the funds you intend to trade.
+          Testing checks region access, authenticates the wallet and reads its
+          pUSD balance; it never places an order.
+        </p>
+      )}
+      {name === "polymarket_session" && (
+        <p className="product-help">
+          A key your wallet authorized to trade for it: it can place and cancel
+          orders but can never withdraw funds, and expires after 180 days.
+          Create one with <code>python scripts/polymarket_session_key.py create</code>,
+          which saves it here for you. Enter the address of the Deposit Wallet
+          the key was authorized for; the session key trades for that wallet.
+        </p>
       )}
       <div className="product-actions">
         <button className="primary" disabled={busy}>
@@ -483,20 +586,68 @@ export function Product({ page }: { page: string }) {
             Finish existing exposure before restarting with a different account.
             Tests use provider requests and may consume API quota. Betfair
             testing checks key entitlement; feed health is checked by the
-            engine.
+            engine. Polymarket uses a wallet private key.
           </p>
-          <div className="product-grid">
-            {Object.entries(settings.connections).map(([name, fields]) => (
-              <Connection
-                key={name}
-                name={name}
-                fields={fields}
-                saved={settings.credentials[name]}
-                revision={settings.revision}
-                reload={load}
-              />
-            ))}
+          <div className="notice">
+            <span>
+              Trading venues:{" "}
+              <strong>{venueName(String(settings.values.TRADING_VENUES))}</strong>.
+              Needed for live trading:{" "}
+              {(settings.venue_connections[String(settings.values.TRADING_VENUES)] || [])
+                .map(groupName)
+                .join(", ")}
+              . Change the venue choice in Settings.
+            </span>
           </div>
+          <div className="product-grid">
+            {Object.entries(settings.connections)
+              .filter(([name]) => !DEMO_CONNECTIONS.includes(name))
+              .map(([name, fields]) => ({
+                name,
+                fields,
+                needed: neededFor(settings, String(settings.values.TRADING_VENUES)).includes(name),
+              }))
+              .sort((a, b) => Number(b.needed) - Number(a.needed))
+              .map(({ name, fields, needed }) => (
+                <Connection
+                  key={name}
+                  name={name}
+                  fields={fields}
+                  saved={settings.credentials[name]}
+                  revision={settings.revision}
+                  reload={load}
+                  needed={needed}
+                  optional={settings.optional_connection_fields[name] || []}
+                  settingFields={settings.setting_connection_fields}
+                  settingValues={{
+                    POLYMARKET_WALLET_ADDRESS: String(settings.values.POLYMARKET_WALLET_ADDRESS || ""),
+                  }}
+                />
+              ))}
+          </div>
+          <section className="connection-section">
+            <h2>Demo</h2>
+            <p className="product-help">
+              Practice credentials for Kalshi's demo exchange, used only when
+              Operations starts the engine in demo mode. Demo orders use play
+              money and never touch your production account. Demo needs the
+              Kalshi venue choice: Polymarket has no demo exchange.
+            </p>
+            <div className="product-grid">
+              {DEMO_CONNECTIONS.filter((name) => settings.connections[name]).map((name) => (
+                <Connection
+                  key={name}
+                  name={name}
+                  fields={settings.connections[name]}
+                  saved={settings.credentials[name]}
+                  revision={settings.revision}
+                  reload={load}
+                  needed={neededFor(settings, String(settings.values.TRADING_VENUES)).includes(name)}
+                  usedLabel="Used for demo starts"
+                />
+              ))}
+            </div>
+          </section>
         </>
       ) : (
         <form
@@ -530,6 +681,59 @@ export function Product({ page }: { page: string }) {
             }
           }}
         >
+          <section className="product-card">
+            <div className="product-card-heading">
+              <h2>Trading venues</h2>
+              {settings.engine_online && settings.running_venues && (
+                <span className="badge green">
+                  Running: {venueName(settings.running_venues)}
+                </span>
+              )}
+            </div>
+            <p>
+              Choose where the bot trades. The choice applies on the next engine
+              start; open positions on any venue keep being managed until they
+              close.
+            </p>
+            <div className="venue-options" role="radiogroup" aria-label="Trading venues">
+              {Object.entries(VENUES).map(([key, venue]) => (
+                <label className="venue-option" key={key}>
+                  <input
+                    type="radio"
+                    name="trading-venues"
+                    value={key}
+                    checked={values.TRADING_VENUES === key}
+                    onChange={() => update("TRADING_VENUES", key)}
+                  />
+                  <strong>{venue.name}</strong>
+                  <small>{venue.text}</small>
+                  <span className="venue-needs">
+                    {(settings.venue_connections[key] || []).map((group) => {
+                      const saved = group.some((c) => settings.credentials[c]);
+                      return (
+                        <span
+                          key={group.join("|")}
+                          className={`badge ${saved ? "green" : "amber"}`}
+                          title={
+                            (group.length > 1
+                              ? `Any one of: ${group.map((c) => CONNECTION_NAMES[c] || c).join(", ")}. `
+                              : "") +
+                            (saved
+                              ? "Saved in the dashboard"
+                              : "Not saved in the dashboard; .env or file credentials may still apply")
+                          }
+                        >
+                          {groupName(group)}
+                          {saved ? " \u2713" : ""}
+                        </span>
+                      );
+                    })}
+                  </span>
+                </label>
+              ))}
+            </div>
+            <p>{source("TRADING_VENUES")}</p>
+          </section>
           <section className="product-card">
             <h2>Sports selection</h2>
             <p>
@@ -569,7 +773,7 @@ export function Product({ page }: { page: string }) {
               settings.
             </p>
             <div className="product-grid">
-              {Object.entries(settings.fields).map(([key, field]) => (
+              {Object.entries(settings.fields).filter(([key]) => !isPolymarket(key)).map(([key, field]) => (
                 <label key={key}>
                   {field.label}
                   <input
@@ -631,7 +835,7 @@ export function Product({ page }: { page: string }) {
               credentials can prevent startup.
             </p>
             <div className="product-grid">
-              {Object.entries(settings.choices).map(([key, choice]) => (
+              {Object.entries(settings.choices).filter(([key]) => !isPolymarket(key) && key !== "TRADING_VENUES").map(([key, choice]) => (
                 <label key={key}>
                   {choice.label}
                   <select
@@ -654,6 +858,67 @@ export function Product({ page }: { page: string }) {
                 </label>
               ))}
             </div>
+          </section>
+          <section className="product-card">
+            <h2>Polymarket</h2>
+            <p>
+              {values.TRADING_VENUES === "kalshi"
+                ? "Polymarket is not selected as a trading venue. These settings apply once you choose Polymarket or Kalshi + Polymarket above; the lag observer can still run on its own."
+                : "Shadow mode records Polymarket decisions without a key; live mode needs the Polymarket connection. Polymarket has no demo exchange."}{" "}
+              The lag observer only measures and never trades.
+            </p>
+            <div className="product-grid">
+              {Object.entries(settings.choices).filter(([key]) => isPolymarket(key)).map(([key, choice]) => (
+                <label key={key}>
+                  {choice.label}
+                  <select
+                    value={values[key] as string}
+                    onChange={(e) => update(key, e.target.value)}
+                  >
+                    {choice.options.map((option) => (
+                      <option key={option} value={option}>
+                        {option === "true"
+                          ? "Enabled"
+                          : option === "false"
+                            ? "Disabled"
+                            : option === "CONFIRMED"
+                              ? "Confirmed on-chain (final)"
+                              : option === "MINED"
+                                ? "Mined (faster)"
+                                : title(option)}
+                      </option>
+                    ))}
+                  </select>
+                  {source(key)}
+                </label>
+              ))}
+              {Object.entries(settings.fields).filter(([key]) => isPolymarket(key)).map(([key, field]) => (
+                <label key={key}>
+                  {field.label}
+                  <input
+                    type="number"
+                    required
+                    min={field.min}
+                    max={field.max}
+                    step={field.integer ? 1 : "any"}
+                    value={values[key] as number}
+                    onChange={(e) =>
+                      update(
+                        key,
+                        e.target.value === ""
+                          ? ("" as unknown as number)
+                          : Number(e.target.value),
+                      )
+                    }
+                  />
+                  {source(key)}
+                </label>
+              ))}
+            </div>
+            <p className="product-help">
+              The signing key, Deposit Wallet address and CLOB API credentials
+              are set in Connections.
+            </p>
           </section>
           <div className="product-actions">
             <button className="primary" disabled={busy || !dirty}>

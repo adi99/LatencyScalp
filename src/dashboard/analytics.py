@@ -6,13 +6,13 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import io
 import json
-from .queries import obj, iso
+from .queries import VENUES, iso, market_label, obj, venue_of, venue_sql
 from src.strategy.latency_report import build_latency_report, distribution, elapsed
 
 LIMIT = 50000
 MODES = ('all', 'unknown', 'shadow', 'demo', 'live', 'replay')
 EXPORT_COLUMNS = ('id', 'time', 'ticker', 'sport', 'mode', 'side', 'quantity', 'exit_price',
-                  'entry_cost', 'entry_fees', 'exit_fees', 'net_pnl', 'reason', 'status')
+                  'entry_cost', 'entry_fees', 'exit_fees', 'net_pnl', 'reason', 'status', 'venue', 'market')
 
 
 def filters(query):
@@ -20,12 +20,14 @@ def filters(query):
     start = date.fromisoformat(query.get('start', (end - timedelta(days=29)).isoformat()))
     mode = query.get('mode', 'all')
     sport = query.get('sport', '').lower()
-    if start > end or (end - start).days > 366 or mode not in MODES or len(sport) > 60:
-        raise ValueError('Choose a valid date range (up to 367 days), mode and sport')
-    return {'start': start.isoformat(), 'end': end.isoformat(), 'mode': mode, 'sport': sport}
+    venue = query.get('venue', 'all')
+    if (start > end or (end - start).days > 366 or mode not in MODES or len(sport) > 60
+            or venue not in VENUES):
+        raise ValueError('Choose a valid date range (up to 367 days), mode, sport and venue')
+    return {'start': start.isoformat(), 'end': end.isoformat(), 'mode': mode, 'sport': sport, 'venue': venue}
 
 
-def clause(f, time_column, mode_column, sport_column):
+def clause(f, time_column, mode_column, sport_column, ticker_column=None):
     conditions = [f'julianday({time_column}) >= julianday(?)', f'julianday({time_column}) < julianday(?)']
     args = [f['start'], (date.fromisoformat(f['end']) + timedelta(days=1)).isoformat()]
     if f['mode'] != 'all':
@@ -34,11 +36,14 @@ def clause(f, time_column, mode_column, sport_column):
     if f['sport']:
         conditions.append(f"lower(coalesce({sport_column}, 'Unknown')) = ?")
         args.append(f['sport'])
+    if f.get('venue', 'all') != 'all' and ticker_column:
+        conditions.append(f'{venue_sql(ticker_column)} = ?')
+        args.append(f['venue'])
     return ' AND '.join(conditions), args
 
 
 def summarize(rows):
-    groups, days = {}, {}
+    groups, days, venues = {}, {}, {}
     def blank():
         return {'exit_fills': 0, 'accounted_fills': 0, 'wins': 0, 'losses': 0, 'breakeven': 0,
                 'net_pnl': Decimal(0), 'exit_fees': Decimal(0), 'quantity': Decimal(0)}
@@ -46,7 +51,8 @@ def summarize(rows):
     for row in rows:
         group = groups.setdefault((row['sport'], row['mode']), blank())
         day = days.setdefault(row['time'][:10], blank())
-        for target in (total, group, day):
+        venue = venues.setdefault(row.get('venue') or venue_of(row.get('ticker')), blank())
+        for target in (total, group, day, venue):
             target['exit_fills'] += 1
             target['quantity'] += Decimal(str(row['quantity']))
             if row['exit_fees'] is not None:
@@ -63,12 +69,13 @@ def summarize(rows):
                 'missing_accounting': row['exit_fills'] - row['accounted_fills']}
     return {'summary': finish(total),
             'by_sport': [{'sport': sport, 'mode': mode, **finish(row)} for (sport, mode), row in sorted(groups.items())],
-            'daily': [{'date': day, **finish(row)} for day, row in sorted(days.items())]}
+            'daily': [{'date': day, **finish(row)} for day, row in sorted(days.items())],
+            'by_venue': [{'venue': venue, **finish(row)} for venue, row in sorted(venues.items())]}
 
 
 def exits(db, f):
     where, args = clause(f, 'f.processed_at', "json_extract(t.details,'$.operating_mode')",
-                         "json_extract(t.details,'$.sport')")
+                         "json_extract(t.details,'$.sport')", 'f.ticker')
     rows = db.execute(f'''SELECT f.exchange_fill_id,f.ticker,f.side,f.size,f.price_cents,f.fee,
                         f.processed_at,t.details FROM fills f LEFT JOIN trade_records t
                         ON f.exchange_fill_id=t.exchange_fill_id WHERE f.action='sell' AND {where}
@@ -85,7 +92,8 @@ def exits(db, f):
             'entry_cost': accounting.get('entry_cost'), 'entry_fees': accounting.get('entry_fees'),
             'exit_fees': str(row['fee']) if row['fee'] is not None else None, 'net_pnl': accounting.get('net_pnl'),
             'reason': accounting.get('reason', 'Unknown'),
-            'status': ('Closed' if accounting['position_closed'] else 'Partial exit') if 'position_closed' in accounting else 'Executed exit'})
+            'status': ('Closed' if accounting['position_closed'] else 'Partial exit') if 'position_closed' in accounting else 'Executed exit',
+            'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], details)})
     return result
 
 
@@ -171,7 +179,8 @@ def report(reader, f):
         result.update(filters=f, generated_at=datetime.now(timezone.utc).isoformat(), latency=None,
                       verification=None, competition=None)
         if {'latency_signals', 'latency_observations'} <= tables:
-            where, args = clause(f, 'created_at', "json_extract(context,'$.mode')", "json_extract(context,'$.sport')")
+            where, args = clause(f, 'created_at', "json_extract(context,'$.mode')", "json_extract(context,'$.sport')",
+                                 "json_extract(context,'$.ticker')")
             signals = db.execute(f'SELECT * FROM latency_signals WHERE {where} ORDER BY created_at DESC LIMIT 1001', args).fetchall()
             if len(signals) > 1000:
                 result['latency_note'] = 'More than 1,000 signals match. Narrow filters for complete timing evidence.'
@@ -214,7 +223,7 @@ def csv_text(rows):
             value = row.get(key)
             text = '' if value is None else str(value)
             # Text fields may originate upstream. Prevent spreadsheet formula execution.
-            if key in ('id', 'time', 'ticker', 'sport', 'mode', 'side', 'reason', 'status') and text.lstrip().startswith(('=', '+', '-', '@', '\t', '\r', '\n')):
+            if key in ('id', 'time', 'ticker', 'sport', 'mode', 'side', 'reason', 'status', 'venue', 'market') and text.lstrip().startswith(('=', '+', '-', '@', '\t', '\r', '\n')):
                 text = "'" + text
             values.append(text)
         writer.writerow(values)

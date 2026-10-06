@@ -15,6 +15,29 @@ def money(value):
     return str(Decimal(str(value))) if value is not None else None
 
 
+VENUES = ('all', 'kalshi', 'polymarket')
+
+
+def venue_sql(column):
+    """Venue of a ledger row: Polymarket tickers are ``PM-<asset_id>``."""
+    return f"(CASE WHEN substr({column}, 1, 3) = 'PM-' THEN 'polymarket' ELSE 'kalshi' END)"
+
+
+def venue_of(ticker):
+    return 'polymarket' if str(ticker or '').startswith('PM-') else 'kalshi'
+
+
+def market_label(ticker, *contexts):
+    """Readable market name; Polymarket tickers are long asset ids."""
+    for context in contexts:
+        label = (context or {}).get('market_label')
+        if label:
+            return label
+    if venue_of(ticker) == 'polymarket' and len(ticker) > 14:
+        return f'Polymarket …{ticker[-8:]}'
+    return ticker
+
+
 def iso(value):
     if not value:
         return None
@@ -34,25 +57,32 @@ class LedgerReader:
         db.execute('BEGIN')
         return db
 
-    def page(self, table, limit=25, offset=0, search='', mode='all'):
+    def page(self, table, limit=25, offset=0, search='', mode='all', venue='all'):
         with closing(self.connect()) as db:
-            return self._page(db, table, limit, offset, search, mode)
+            return self._page(db, table, limit, offset, search, mode, venue)
 
-    def _page(self, db, table, limit=25, offset=0, search='', mode='all'):
+    def _page(self, db, table, limit=25, offset=0, search='', mode='all', venue='all'):
         if table not in ('orders', 'trades'):
             raise ValueError('Unsupported view')
         if not 1 <= limit <= 100 or not 0 <= offset <= 100000 or len(search) > 100:
             raise ValueError('Invalid pagination or search')
         if mode not in ('all', 'unknown', 'live', 'demo', 'shadow', 'replay'):
             raise ValueError('Invalid operating mode')
+        if venue not in VENUES:
+            raise ValueError('Invalid venue')
         is_trade = table == 'trades'
         source = 'fills f LEFT JOIN trade_records t ON t.exchange_fill_id=f.exchange_fill_id' if is_trade else 'orders f'
         details = 't.details' if is_trade else 'f.details'
         where = ["f.action='sell'"] if is_trade else ['1=1']
         args = []
         if search:
-            where.append('instr(lower(f.ticker), lower(?)) > 0')
+            label = (f"json_extract({details}, '$.market_label')" if is_trade
+                     else "json_extract(f.details, '$.execution_context.market_label')")
+            where.append(f"instr(lower(f.ticker || ' ' || coalesce({label}, '')), lower(?)) > 0")
             args.append(search)
+        if venue != 'all':
+            where.append(f"{venue_sql('f.ticker')} = ?")
+            args.append(venue)
         if mode != 'all':
             where.append(f"coalesce(json_extract({details}, '$.operating_mode'), 'unknown') = ?")
             args.append(mode)
@@ -66,6 +96,7 @@ class LedgerReader:
             d = obj(row['trade_details'] if is_trade else row['details'])
             context = d.get('execution_context') or {}
             common = {'ticker': row['ticker'], 'side': row['side'], 'mode': d.get('operating_mode', 'unknown'),
+                      'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], d, context),
                       'sport': d.get('sport') or context.get('sport') or 'Unknown'}
             if is_trade:
                 close = d.get('exit_accounting') or {}
@@ -92,6 +123,7 @@ class LedgerReader:
                 d = obj(row['details'])
                 risk = d.get('risk_context') or {}
                 positions.append({'id': row['position_key'], 'ticker': row['ticker'], 'side': row['side'],
+                    'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], risk),
                     'quantity': money(row['size']), 'cost': money(Decimal(str(row['cost_cents'])) / 100),
                     'entry_price': money(Decimal(str(row['cost_cents'])) / Decimal(str(row['size']))),
                     'entry_fees': d.get('remaining_entry_fees'), 'entry_time': d.get('entry_time'),

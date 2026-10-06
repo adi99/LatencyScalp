@@ -15,6 +15,7 @@ from typing import Awaitable, Callable, Dict, Any, Optional, Tuple
 from datetime import datetime, timezone
 
 from ..utils.logger import get_logger
+from ..venues.tickers import is_polymarket_ticker
 
 logger = get_logger(__name__)
 
@@ -588,6 +589,9 @@ class PositionExitMonitor:
         admitted the exit still holds.
         """
         if not getattr(self.config, "MAKER_EXITS_ENABLED", False) or ask is None:
+            return None
+        if is_polymarket_ticker(target_info.get('ticker')):
+            # Polymarket exits are FAK sells at the bid; no resting maker orders.
             return None
         if target_info.get('maker_exit_attempted'):
             return None

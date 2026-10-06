@@ -50,6 +50,7 @@ type Report = {
   summary: Totals;
   by_sport: (Totals & { sport: string; mode: string })[];
   daily: (Totals & { date: string })[];
+  by_venue?: (Totals & { venue: string })[];
   generated_at: string;
   latency_note?: string;
   verification_note?: string;
@@ -249,7 +250,8 @@ export function Analytics() {
   const [start, setStart] = useState(date(29)),
     [end, setEnd] = useState(date(0)),
     [mode, setMode] = useState("all"),
-    [sport, setSport] = useState("");
+    [sport, setSport] = useState(""),
+    [venue, setVenue] = useState("all");
   const [query, setQuery] = useState(
     new URLSearchParams({
       start: date(29),
@@ -311,7 +313,9 @@ export function Analytics() {
         className="product-card"
         onSubmit={(e) => {
           e.preventDefault();
-          setQuery(new URLSearchParams({ start, end, mode, sport }).toString());
+          setQuery(
+            new URLSearchParams({ start, end, mode, sport, venue }).toString(),
+          );
         }}
       >
         <h2>Historical performance</h2>
@@ -367,6 +371,14 @@ export function Analytics() {
                   {human(s)}
                 </option>
               ))}
+            </select>
+          </label>
+          <label>
+            Venue
+            <select value={venue} onChange={(e) => setVenue(e.target.value)}>
+              <option value="all">All venues</option>
+              <option value="kalshi">Kalshi</option>
+              <option value="polymarket">Polymarket</option>
             </select>
           </label>
         </div>
@@ -458,6 +470,45 @@ export function Analytics() {
               <p>No accounted exits match these filters.</p>
             )}
           </section>
+          {!!report.by_venue?.length && (
+            <section className="product-card">
+              <h2>Performance by venue</h2>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      {[
+                        "Venue",
+                        "Exit fills",
+                        "Accounted",
+                        "Known net P&L",
+                        "Positive fills",
+                        "Exit fees",
+                      ].map((h) => (
+                        <th key={h}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.by_venue.map((r) => (
+                      <tr key={r.venue}>
+                        <td>{r.venue === "polymarket" ? "Polymarket" : "Kalshi"}</td>
+                        <td>{r.exit_fills}</td>
+                        <td>{r.accounted_fills}</td>
+                        <td>{money(r.net_pnl)}</td>
+                        <td>
+                          {r.win_rate == null
+                            ? "—"
+                            : (r.win_rate * 100).toFixed(1) + "%"}
+                        </td>
+                        <td>{money(r.exit_fees)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
           <section className="product-card">
             <h2>Performance by sport</h2>
             <div className="table-wrap">

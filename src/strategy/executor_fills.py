@@ -344,6 +344,13 @@ class FillProcessingMixin:
                 trade = dict(runtime_state.get('trades', [])[-1]) if runtime_state.get('trades') else {}
                 trade['operating_mode'] = metadata.get('operating_mode', 'unknown')
                 trade['sport'] = (metadata.get('execution_context') or {}).get('sport')
+                # Readable name for markets whose ticker is opaque (Polymarket).
+                label = (
+                    ((state.get('position_before') or {}).get('risk_context') or {}).get('market_label')
+                    or (metadata.get('execution_context') or {}).get('market_label')
+                )
+                if label:
+                    trade['market_label'] = label
                 if action == 'sell' and state.get('position_before'):
                     before = state['position_before']
                     trade['sport'] = (before.get('risk_context') or {}).get('sport') or trade['sport']

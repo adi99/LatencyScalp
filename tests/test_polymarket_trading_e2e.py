@@ -143,8 +143,12 @@ async def test_fill_is_booked_only_after_on_chain_confirmation_then_reconciles(s
     stack.gateway.responses.append(accepted("o1"))
     client_order_id = await buy(stack)
     await until(lambda: stack.gateway.posted)
-    assert stack.gateway.posted[0] == {"asset_id": "t-mav", "side": "BUY", "price": Decimal("0.48"),
-                                       "size": Decimal("10"), "order_type": "FAK"}
+    posted = dict(stack.gateway.posted[0])
+    expiration = posted.pop("expiration")
+    # Entries are share-sized GTD orders: a FAK BUY would target collateral.
+    assert posted == {"asset_id": "t-mav", "side": "BUY", "price": Decimal("0.48"),
+                      "size": Decimal("10"), "order_type": "GTD"}
+    assert 180 < expiration - stack.trading.clock() <= 300
 
     for status in ("MATCHED", "MINED"):
         stack.trading.handle_user_event({"type": "trade", "payload": trade("t1", "o1", status=status)})
@@ -209,13 +213,18 @@ async def test_delayed_order_partially_fills_and_failed_trade_is_never_booked(st
 
 
 @pytest.mark.asyncio
-async def test_entries_respect_blocks_and_minimum_size_while_exits_do_not(stack):
+async def test_entries_respect_blocks_and_every_order_respects_the_minimum_size(stack):
     client_order_id = await buy(stack, size=3)  # below the 5-share minimum
     await until(lambda: client_order_id not in stack.executor.pending_client_order_ids)
     assert stack.gateway.posted == []
     stack.router.block_new_entries()
     assert (await stack.trading.create_order(TICKER, "yes", "buy", 10, yes_price=48))["not_submitted"]
     stack.router.kalshi.block_new_entries.assert_called_once()
-    stack.gateway.responses.append({"ok": False, "code": "unknown", "message": "x"})
+    # The CLOB rejects any order below the minimum, so a 3-share sell is never sent.
+    sent = len(stack.gateway.posted)
     result = await stack.trading.create_order(TICKER, "yes", "sell", 3, yes_price=48)
-    assert result["rejected"] and stack.gateway.posted[-1]["size"] == Decimal("3")
+    assert result["not_submitted"] and result["error"].startswith("polymarket_below_min_order_size")
+    assert len(stack.gateway.posted) == sent
+    stack.gateway.responses.append({"ok": False, "code": "unknown", "message": "x"})
+    result = await stack.trading.create_order(TICKER, "yes", "sell", 5, yes_price=48)
+    assert result["rejected"] and stack.gateway.posted[-1]["size"] == Decimal("5")

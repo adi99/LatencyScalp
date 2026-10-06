@@ -288,6 +288,23 @@ class ReconciliationMixin:
             "caught_up": caught_up,
         }
 
+    async def _market_settling(self, ticker: str) -> bool:
+        """Whether ``ticker``'s market is settling, per the settlement monitor.
+
+        Between a market settling on the exchange and its payout being booked
+        (or, on Polymarket, booked but not yet redeemed), the exchange and the
+        ledger legitimately disagree about the position. An unreadable status
+        is not proof of settlement: the mismatch stays a divergence.
+        """
+        probe = getattr(self, 'settlement_probe', None)
+        if probe is None:
+            return False
+        try:
+            return bool(await probe(ticker))
+        except Exception:
+            logger.exception("Settlement status for %s is unavailable", ticker)
+            return False
+
     def _alert_unsafe_reconciliation(self, summary: Dict[str, Any]) -> None:
         """Enter exit-only mode and notify registered operator integrations."""
         self.block_new_entries()
@@ -465,10 +482,12 @@ class ReconciliationMixin:
             local_size = local_by_key.get((ticker, side), 0)
             exchange_size = exchange_by_key.get((ticker, side), 0)
             if local_size != exchange_size:
+                settling = (snapshot_classification == "unsafe_divergence"
+                            and await self._market_settling(ticker))
                 discrepancies.append({
-                    "kind": "position_quantity_mismatch",
+                    "kind": "position_settling" if settling else "position_quantity_mismatch",
                     "entity_key": f"{ticker}:{side}",
-                    "classification": snapshot_classification,
+                    "classification": "expected_lag" if settling else snapshot_classification,
                     "ledger_size": local_size, "exchange_size": exchange_size,
                 })
 

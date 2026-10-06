@@ -43,6 +43,9 @@ async def test_poll_finishes_a_delayed_order_from_trades_when_the_stream_is_sile
     gateway.trades_list = [stamped(trade("t1", "o1", size="7"), now[0] - 1)]
     await trading.poll_once()
     assert [fill["msg"]["count_fp"] for fill in fills] == ["7.00"]
+    assert not updates  # the CLOB forgot it: trades get a grace period before it finishes
+    now[0] += trading.settle_grace_seconds
+    await trading.poll_once()
     assert fills[0]["msg"]["client_order_id"] == "c1" and fills[0]["msg"]["fee_cost"]
     assert updates[-1]["msg"]["status"] == "canceled" and updates[-1]["msg"]["fill_count_fp"] == "7.00"
     assert (await trading.get_order("o1"))["order"]["status"] == "canceled"

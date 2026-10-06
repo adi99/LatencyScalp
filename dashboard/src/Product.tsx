@@ -58,10 +58,12 @@ const CONNECTION_NAMES: Record<string, string> = {
 const FIELD_LABELS: Record<string, string> = {
   POLYMARKET_PRIVATE_KEY: "Wallet private key (64 hex characters)",
   POLYMARKET_SESSION_KEY: "Session key (64 hex characters)",
-  POLYMARKET_WALLET_ADDRESS: "Deposit Wallet address",
+  POLYMARKET_WALLET_ADDRESS: "Wallet address",
   POLYMARKET_API_KEY: "CLOB API key",
   POLYMARKET_API_SECRET: "CLOB API secret",
   POLYMARKET_API_PASSPHRASE: "CLOB API passphrase",
+  POLYMARKET_RELAYER_API_KEY: "Relayer API key (optional, for redemption)",
+  POLYMARKET_RELAYER_API_KEY_ADDRESS: "Relayer API key address",
 };
 const groupName = (group: string[]) =>
   group.length > 1 && group.every((c) => c.startsWith("polymarket"))
@@ -303,10 +305,16 @@ function Connection({
       {name === "polymarket" && (
         <p className="product-help">
           Your wallet's own key. Either this or a session key is enough to
-          trade Polymarket; with both saved, the session key signs. The CLOB
+          trade Polymarket; with both saved, the session key signs. Leave the
+          wallet address empty to trade your Deposit Wallet (accounts created
+          on or after May 4, 2026); for an older Proxy or Safe wallet, enter
+          its address, shown in your Polymarket profile. The CLOB
           API key, secret and passphrase are optional: enter all three to use
           existing credentials, or leave them empty and the bot derives them
-          from the key. Saving replaces every value of this connection. Use a
+          from the key. With a relayer API key and its address (from your
+          Polymarket settings), the bot redeems winning shares of markets it
+          held to resolution; without one, redeem them on polymarket.com.
+          Saving replaces every value of this connection. Use a
           dedicated wallet that holds only the funds you intend to trade.
           Testing checks region access, authenticates the wallet and reads its
           pUSD balance; it never places an order.

@@ -183,6 +183,11 @@ async def test_polymarket_probe_outcomes():
     assert not rejected["ok"] and "rejected the key" in rejected["message"]
     closed = await product.polymarket_probe(values, allowed, lambda **kw: Gateway(closed=True, **kw))
     assert not closed["ok"] and "close-only" in closed["message"]
+    # A private key with a saved (legacy Proxy/Safe) wallet tests that wallet.
+    legacy = {**values, "POLYMARKET_WALLET_ADDRESS": "0x" + "1" * 40}
+    made = []
+    ok = await product.polymarket_probe(legacy, allowed, lambda **kw: made.append(Gateway(**kw)) or made[-1])
+    assert ok["ok"] and made[0].wallet_arg == "0x" + "1" * 40 and ("0x" + "1" * 40) in ok["message"]
 
 
 @pytest.mark.asyncio
@@ -251,9 +256,14 @@ def test_polymarket_connection_fields(tmp_path):
     with pytest.raises(ValueError, match="single-line"):
         store.save_credential("polymarket", {"POLYMARKET_PRIVATE_KEY": KEY, "POLYMARKET_API_KEY": "a\nb"},
                               saved["revision"])
-    # The private key trades for its own Deposit Wallet: no wallet field.
-    with pytest.raises(ValueError, match="Supply every field"):
-        store.save_credential("polymarket", {"POLYMARKET_PRIVATE_KEY": KEY, "POLYMARKET_WALLET_ADDRESS": wallet},
+    # The private key may name its wallet (a legacy Proxy or Safe wallet); it is
+    # saved as a setting, never with the key.
+    saved = store.save_credential("polymarket", {"POLYMARKET_PRIVATE_KEY": KEY, "POLYMARKET_WALLET_ADDRESS": wallet},
+                                  saved["revision"])
+    assert store.public()["values"]["POLYMARKET_WALLET_ADDRESS"] == wallet
+    assert "POLYMARKET_WALLET_ADDRESS" not in store.credential("polymarket")
+    with pytest.raises(ValueError, match="0x-prefixed"):
+        store.save_credential("polymarket", {"POLYMARKET_PRIVATE_KEY": KEY, "POLYMARKET_WALLET_ADDRESS": "nope"},
                               saved["revision"])
     saved = store.save_credential("polymarket", {
         "POLYMARKET_PRIVATE_KEY": KEY, "POLYMARKET_API_KEY": " k ", "POLYMARKET_API_SECRET": "s",
@@ -268,6 +278,7 @@ def test_polymarket_connection_fields(tmp_path):
     assert store.credential("polymarket") == {"POLYMARKET_PRIVATE_KEY": "0x" + KEY}
     public = store.public()
     assert public["optional_connection_fields"]["polymarket"] == [
-        "POLYMARKET_API_KEY", "POLYMARKET_API_SECRET", "POLYMARKET_API_PASSPHRASE"]
+        "POLYMARKET_WALLET_ADDRESS", "POLYMARKET_API_KEY", "POLYMARKET_API_SECRET", "POLYMARKET_API_PASSPHRASE",
+        "POLYMARKET_RELAYER_API_KEY", "POLYMARKET_RELAYER_API_KEY_ADDRESS"]
     assert public["setting_connection_fields"] == ["POLYMARKET_WALLET_ADDRESS"]
     assert KEY not in store.path.read_text() and session_key not in store.path.read_text()

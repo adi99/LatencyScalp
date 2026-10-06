@@ -96,8 +96,7 @@ async def test_market_index_closing_and_fees():
     assert index.get_market_fee("PM-x") is None and index.get_market_metadata("PM-x") is None
     assert not index.is_market_closing_soon(ticker, buffer_seconds=30)
     assert await index.check_market_closing_soon(ticker, buffer_seconds=120)
-    with pytest.raises(ValueError):
-        index.is_market_closing_soon("PM-x")
+    assert index.is_market_closing_soon("PM-x")  # unindexed: never open for entries
     unpriced = SimpleNamespace(fee=None)
     assert not market_fee_for(unpriced).priceable
     assert not market_fee_for(SimpleNamespace(fee=QuadraticFeeModel(rate=.05, exponent=2))).priceable

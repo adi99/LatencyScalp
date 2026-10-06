@@ -36,6 +36,47 @@ class FillProcessingMixin:
         except RuntimeError as e:
             logger.error(f"Could not schedule fill handling: {e}")
 
+    async def book_settlement(
+        self, ticker: str, side: str, yes_payout_cents: float, *,
+        source: str, exit_monitor: Any = None,
+    ) -> Optional[float]:
+        """Close a position its market settled, at the payout, exactly once.
+
+        A settled market pays each YES contract ``yes_payout_cents`` (100 or 0,
+        or 50 for a 50/50 resolution) and each NO contract the rest, with no
+        fee. The closure goes through the ordinary fill path as a sell of the
+        whole position, committed under ``settlement:<ticker>:<side>``: the
+        ledger records it once (a replay is ignored), and realized P&L, trade
+        history and exit monitoring update as for any exit. Returns the size
+        closed, or None when there was nothing to close.
+        """
+        if side not in ("yes", "no") or not 0 <= yes_payout_cents <= 100:
+            raise ValueError(f"Invalid settlement for {ticker}: {side} pays {yes_payout_cents}")
+        position = await self.position_manager.get_position(ticker, side=side)
+        if not position or not position.get('size'):
+            return None
+        size = position['size']
+        payout = yes_payout_cents if side == "yes" else 100 - yes_payout_cents
+        fill_id = f"settlement:{ticker}:{side}"
+        outcome_side, book_side = self._expected_canonical_direction(side, "sell")
+        metadata = {
+            'client_order_id': fill_id, 'ticker': ticker, 'side': side, 'action': 'sell',
+            'price': payout, 'size': size, 'quantity': size, 'edge': 0.0,
+            'close_reason': 'settlement', 'settlement_source': source,
+            'operating_mode': self._config_value('OPERATING_MODE', 'unknown'),
+            'execution_context': {}, 'exit_monitor': exit_monitor, 'status': 'settled',
+        }
+        update = {'type': 'settlement', 'msg': {
+            'trade_id': fill_id, 'market_ticker': ticker, 'ticker': ticker,
+            'outcome_side': outcome_side, 'book_side': book_side,
+            'count_fp': str(size), f'{side}_price_dollars': f"{Decimal(str(payout)) / 100:.4f}",
+            'fee_cost': '0', 'is_taker': False, 'ts_ms': int(time.time() * 1000),
+            'settlement_source': source,
+        }}
+        logger.info("Booking settlement of %s %s %s @ %s¢ (%s)", ticker, side, size, payout, source)
+        await self._apply_fill_update(update, metadata)
+        return size
+
     def _handle_order_update(self, update: Dict[str, Any]):
         """Capture order_id/client_order_id links from user order updates."""
         self._observe_user_event(update)

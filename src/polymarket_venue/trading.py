@@ -7,14 +7,18 @@ order formats) for ``PM-`` tickers.
 
 How Polymarket differs, and how it is handled:
 
-- **Orders.** Entries and exits are share-sized limit orders posted as FAK
-  (fill what is available at the limit or better, kill the rest), signed with
-  the official SDK. Post-only maker orders are not supported: the exit monitor
+- **Orders.** Every order is a share-sized limit order signed with the official
+  SDK. Exits post as FAK (fill what is available at the limit or better, kill
+  the rest). Entries post as GTD and their unfilled remainder is cancelled at
+  once: a FAK BUY targets collateral, not shares, so at better prices it would
+  fill more shares than reserved. The GTD expiry bounds the remainder if a
+  cancel fails. Post-only maker orders are not supported: the exit monitor
   sells at the bid instead. A definitive rejection (``fak_not_filled``, no
   balance, ...) creates no order and is reported as ``not_submitted``.
 - **Sports delay.** Marketable sports orders can come back ``delayed`` and match
   after the market's ``secondsDelay``. The order stays pending until order or
-  trade events (or polling) show it finished.
+  trade events (or polling) show it finished. An entry's remainder is
+  cancelled only once the delay is over, never during it.
 - **Settlement.** A match is not final until it is mined and confirmed on
   Polygon, and can still fail. A fill is delivered to the executor only when
   its trade reaches ``fill_status`` (``CONFIRMED`` by default), so the ledger
@@ -33,20 +37,86 @@ https://docs.polymarket.com/concepts/order-lifecycle
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections import Counter
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional, Set
 
+from src.strategy.settlement import resolved_position_row
 from src.utils.logger import get_logger
-from src.venues.tickers import asset_id_for, polymarket_ticker
+from src.venues.tickers import asset_id_for, is_polymarket_order_id, polymarket_ticker
 
 logger = get_logger(__name__)
 
 TERMINAL_TRADE_STATUSES = frozenset({"CONFIRMED", "FAILED"})
+# CLOB order statuses that can still match.
+OPEN_ORDER_STATUSES = frozenset({"LIVE", "DELAYED"})
+# CLOB order statuses that can no longer match.
+CLOSED_ORDER_STATUSES = frozenset({
+    "MATCHED", "CANCELED", "CANCELLED", "UNMATCHED", "INVALID", "EXPIRED", "CANCELED_MARKET_RESOLVED",
+})
 DELIVERY_STATUSES = {"CONFIRMED": frozenset({"CONFIRMED"}), "MINED": frozenset({"MINED", "CONFIRMED"})}
 CENT = Decimal("0.01")
+# Clock skew allowed between a submission and the CLOB's record of its order.
+ADOPT_SLACK_SECONDS = 5.0
+# How often settled orders and trades are dropped from memory.
+PRUNE_INTERVAL_SECONDS = 60.0
+# The CLOB's below-minimum rejection: "Size (3) lower than the minimum: 5".
+MIN_SIZE_IN_ERROR = re.compile(r"lower than the minimum:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+# Default entry pause per exchange restriction when the server gives no
+# Retry-After. A restart is followed by two minutes of post-only mode, in which
+# only post-only orders are accepted; cancel-only and unannounced 503s are
+# re-probed after 30s by the next entry.
+RESTRICTION_PAUSE_SECONDS = {
+    "restricted_restarting": 10.0,
+    "restricted_post_only": 120.0,
+    "restricted_cancel_only": 30.0,
+    "unavailable": 30.0,
+    "restricted_rate_limited": 5.0,
+    "rate_limited": 5.0,
+}
+# Entry GTD expiration: a backstop only, as remainders are cancelled at once.
+# The CLOB requires at least 180s by its own clock and expires orders 60s early;
+# 300s tolerates two minutes of clock skew and leaves a ~4 minute lifetime.
+ENTRY_EXPIRATION_SECONDS = 300
+
+
+def _definitive_rejection(error: BaseException) -> Optional[tuple[str, bool]]:
+    """``(reason, expected)`` when a failed order post certainly created no order.
+
+    The SDK raises ``RequestRejectedError`` (with the HTTP ``status``) when the
+    CLOB answers with an error, and ``RateLimitError`` for 429. Per Polymarket's
+    error reference these are refusals, not unknown outcomes: 4xx (bad order,
+    balance/allowance, closed-only, auth, 425 engine restarting, 429), 503
+    (cancel-only / post-only / trading disabled) and 500 "order timed out"
+    ("rejected before reaching the order book and can be safely resubmitted").
+    ``expected`` marks exchange-wide restrictions and rate limits, which are
+    not account faults. Anything else (transport errors, other 5xx, 408)
+    leaves the outcome unknown. Matched by class name: the SDK loads lazily.
+    https://docs.polymarket.com/resources/error-codes
+    """
+    names = {cls.__name__ for cls in type(error).__mro__}
+    if "RateLimitError" in names:
+        return "rate_limited", True
+    if "RequestRejectedError" not in names:
+        return None
+    status = getattr(error, "status", None)
+    if not isinstance(status, int):
+        return None
+    if status == 400 and "lower than the minimum" in str(error).lower():
+        return "below_min_order_size", True  # an order-size fact, not an account fault
+    restriction = getattr(error, "restriction", None)
+    if status in (425, 429) or restriction:
+        return f"restricted_{restriction or ('restarting' if status == 425 else 'rate_limited')}", True
+    if status == 503:
+        return "unavailable", True
+    if 400 <= status < 500 and status != 408:
+        return f"http_{status}", False
+    if status == 500 and "order timed out" in str(error).lower():
+        return "order_timed_out", True
+    return None
 
 
 def _decimal(value: Any) -> Optional[Decimal]:
@@ -98,6 +168,7 @@ class PolymarketTradingClient:
         settlement_alert_seconds: float = 120.0,
         poll_interval_seconds: float = 1.0,
         fills_lookback_seconds: float = 86400.0,
+        retention_seconds: float = 3600.0,
         clock: Callable[[], float] = time.time,
     ):
         if fill_status not in DELIVERY_STATUSES:
@@ -109,6 +180,7 @@ class PolymarketTradingClient:
         self.settlement_alert_seconds = settlement_alert_seconds
         self.poll_interval_seconds = poll_interval_seconds
         self.fills_lookback_seconds = fills_lookback_seconds
+        self.retention_seconds = retention_seconds
         self.clock = clock
         self.order_submission_validator = None
         self.latency_tracker = None
@@ -117,9 +189,22 @@ class PolymarketTradingClient:
         self._order_callbacks: List[Callable] = []
         self._error_callbacks: List[Callable] = []
         self._entries_blocked = False
+        # Exchange restrictions (engine restart, post-only, cancel-only, rate limits).
+        self._entries_paused_until = 0.0
+        self._orders_paused_until = 0.0
+        self._pause_reason = ""
         self._closing = False
         self.orders: Dict[str, Dict[str, Any]] = {}
         self.trades: Dict[str, Dict[str, Any]] = {}
+        # Trade keys by order, so per-order lookups do not scan every trade.
+        self._order_trades: Dict[str, Set[str]] = {}
+        # Keys of settled trades dropped from memory, by match time, so a
+        # later read (e.g. 24h of fills for reconciliation) does not re-add them.
+        self._pruned: Dict[str, float] = {}
+        self._last_prune = clock()
+        # Submissions that raised after possibly reaching the CLOB, by
+        # client_order_id, until the order they created is identified.
+        self.uncertain: Dict[str, Dict[str, Any]] = {}
         self.stats: Counter = Counter()
         self._tasks: Set[asyncio.Task] = set()
         self._connected = False
@@ -155,7 +240,9 @@ class PolymarketTradingClient:
         self._entries_blocked = True
 
     def owns_order(self, order_id: Any) -> bool:
-        return str(order_id) in self.orders
+        # Orders placed before a restart are not in memory; their ID format
+        # still identifies them, so recovery reaches Polymarket, not Kalshi.
+        return str(order_id) in self.orders or is_polymarket_order_id(str(order_id))
 
     # ------------------------------------------------------------------ callbacks
     def on_fill(self, callback: Callable) -> None:
@@ -180,26 +267,69 @@ class PolymarketTradingClient:
 
     # ------------------------------------------------------------------ orders
     def _blocked(self, action: str, *, attempted: bool = False) -> Optional[Dict[str, Any]]:
+        now = self.clock()
         if self._closing:
             reason = "Polymarket client is closing; order submission blocked"
         elif action == "buy" and self._entries_blocked:
             reason = "New entries are blocked; buy order submission blocked"
+        elif action == "buy" and now < self._entries_paused_until:
+            reason = f"polymarket_paused_{self._pause_reason}"
+        elif now < self._orders_paused_until:
+            reason = f"polymarket_paused_{self._pause_reason}"
         else:
             return None
         return {"error": reason, "not_submitted": not attempted}
 
+    def _pause(self, reason: str, retry_after: Any) -> None:
+        """Hold new orders while the exchange restricts them.
+
+        Entries wait for the server's ``Retry-After``, or a default for the
+        restriction when none is given. Exits wait only for an explicit
+        ``Retry-After``: otherwise they keep trying, so a position is sold as
+        soon as the exchange accepts orders again. Each refused try is cheap
+        and is reported as not submitted.
+        https://docs.polymarket.com/trading/matching-engine
+        """
+        default = RESTRICTION_PAUSE_SECONDS.get(reason)
+        if default is None:
+            return
+        now = self.clock()
+        server = float(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else None
+        until = now + (server if server is not None else default)
+        if until > self._entries_paused_until:
+            logger.warning("Polymarket %s: new entries paused for %.0fs", reason, until - now)
+            # The reason reported is the restriction holding entries the longest.
+            self._entries_paused_until, self._pause_reason = until, reason
+        if server is not None:
+            self._orders_paused_until = max(self._orders_paused_until, now + server)
+        self.stats[f"paused_{reason}"] += 1
+
+    def _learn_min_order_size(self, ticker: str, error: BaseException) -> None:
+        """Record the minimum the CLOB stated (``... lower than the minimum: 5``).
+
+        Restored positions can lack catalog metadata; once known, the exit
+        monitor holds a smaller position instead of retrying a refused sell.
+        """
+        match = MIN_SIZE_IN_ERROR.search(str(error))
+        metadata = getattr(self.market_index, "market_metadata", {}).get(ticker)
+        if match and metadata is not None:
+            metadata["min_order_size"] = float(match.group(1))
+
     def _check_order(self, ticker: str, price: Decimal, size: Decimal, action: str) -> Optional[str]:
         metadata = (self.market_index.get_market_metadata(ticker) or {}) if self.market_index else {}
-        if not metadata:
-            return "polymarket_market_not_indexed"
         if not 0 < price < 1:
             return "polymarket_price_out_of_range"
+        if not metadata:
+            # An exit must never be blocked by missing metadata (e.g. a position
+            # restored after a restart); the CLOB still rejects an off-tick price.
+            return "polymarket_market_not_indexed" if action == "buy" else None
         tick = _decimal(metadata.get("tick_size"))
         if tick and tick > 0 and price % tick != 0:
             return f"polymarket_price_off_tick_{tick}"
         minimum = _decimal(metadata.get("min_order_size"))
-        # Exits may need to sell a remainder below the minimum; only entries are held to it.
-        if action == "buy" and minimum and size < minimum:
+        # The CLOB rejects any order below the minimum, sells included; the exit
+        # monitor holds a smaller position until the market resolves.
+        if minimum and size < minimum:
             return f"polymarket_below_min_order_size_{minimum}"
         return None
 
@@ -258,11 +388,15 @@ class PolymarketTradingClient:
 
         poly_side = "BUY" if action == "buy" else "SELL"
         created = self.clock()
+        # Entries rest-then-cancel as GTD (share-targeted); exits kill as FAK.
+        order_type, expiration = (("GTD", int(created) + ENTRY_EXPIRATION_SECONDS) if poly_side == "BUY"
+                                  else ("FAK", None))
         if tracker is not None:
             tracker.stage(client_order_id, "http_attempt_started", attempt=1)
         try:
             response = await self.gateway.place_order(
-                asset_id=asset_id_for(ticker), side=poly_side, price=price, size=size, order_type="FAK",
+                asset_id=asset_id_for(ticker), side=poly_side, price=price, size=size,
+                order_type=order_type, expiration=expiration,
             )
         except Exception as error:
             if tracker is not None:
@@ -270,7 +404,27 @@ class PolymarketTradingClient:
             if type(error).__name__ == "UserInputError":
                 # Raised by the SDK while building the order, before anything is sent.
                 return {"error": f"polymarket_invalid_order: {error}", "not_submitted": True}
+            rejection = _definitive_rejection(error)
+            if rejection is not None:
+                # The CLOB answered and refused: no order exists, so nothing can fill.
+                reason, expected = rejection
+                self.stats[f"rejected_{reason}"] += 1
+                logger.warning("Polymarket %s order for %s rejected (%s): %s", poly_side, ticker, reason, error)
+                self._pause(reason, getattr(error, "retry_after", None))
+                if reason == "below_min_order_size":
+                    self._learn_min_order_size(ticker, error)
+                if not expected:
+                    # Persistent causes (no balance, wrong wallet, auth) must reach the kill switch.
+                    self._api_error("order_rejected", ticker=ticker, reason=reason, error=str(error))
+                return {"error": f"polymarket_{reason}: {error}", "not_submitted": True, "rejected": True}
             self._api_error("order_submission_failed", ticker=ticker, error=str(error))
+            if client_order_id:
+                # The order may exist without our knowing its ID. Polymarket has
+                # no client order ID, so it is identified later by its terms.
+                self.uncertain[client_order_id] = {
+                    "client_order_id": client_order_id, "ticker": ticker, "asset_id": asset_id_for(ticker),
+                    "side": poly_side, "price": price, "size": size, "created": created,
+                }
             raise
         if tracker is not None:
             tracker.stage(client_order_id, "http_response_received", attempt=1)
@@ -283,17 +437,54 @@ class PolymarketTradingClient:
         order_id = response["order_id"]
         status = response["status"]
         immediate = response["taking_amount"] if poly_side == "BUY" else response["making_amount"]
+        # A matched FAK has finished matching: its unfilled rest was killed. A
+        # GTD entry has finished only when fully filled; otherwise its
+        # remainder rests until cancelled.
+        done = status == "matched" and (order_type == "FAK" or immediate >= size)
         self.orders[order_id] = {
             "order_id": order_id, "client_order_id": client_order_id, "ticker": ticker,
             "asset_id": asset_id_for(ticker), "side": poly_side, "price": price, "size": size,
-            "created": created, "status": status,
-            # A matched FAK has finished matching: its unfilled rest was killed.
-            "done": status == "matched", "matched": immediate if status == "matched" else None,
+            "created": created, "status": status, "done": done, "matched": immediate if done else None,
             "trade_ids": set(response.get("trade_ids") or ()), "finished": False,
+            "cancel_rest": order_type == "GTD", "cancel_sent": False,
         }
         logger.info("Polymarket order %s %s %s %s @ %s: %s", order_id, poly_side, size, ticker, price, status)
         self._maybe_finish(order_id)
+        if status != "delayed":
+            self._request_cancel_rest(order_id)
         return {"order": self._order_payload(self.orders[order_id])}
+
+    def _request_cancel_rest(self, order_id: str) -> None:
+        """Cancel an entry's unfilled remainder in the background."""
+        order = self.orders.get(order_id)
+        if order is None or not order.get("cancel_rest") or order["done"] or order["cancel_sent"]:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # no running loop; the poll loop retries
+            return
+        order["cancel_sent"] = True
+        self._spawn(self._cancel_rest(order_id), f"polymarket-cancel-{order_id[:12]}")
+
+    async def _cancel_rest(self, order_id: str) -> None:
+        try:
+            await self.cancel_order(order_id)
+            order = self.orders.get(order_id)
+            if order is not None and order["done"] and order["matched"] is None:
+                # The cancel answer has no fill count; the CLOB's order record does.
+                matched = _decimal((await self.gateway.get_order(order_id) or {}).get("size_matched"))
+                if matched is not None:
+                    order["matched"] = matched
+                    await self._refresh_asset(order["asset_id"], since=order["created"])
+                    self._maybe_finish(order_id)
+        except Exception as error:
+            logger.warning("Polymarket remainder cancel for %s failed (%s); retrying; GTD expiry bounds it",
+                           order_id, error)
+            self._api_error("remainder_cancel_failed", order_id=order_id, error=str(error))
+        order = self.orders.get(order_id)
+        if order is not None and not order["done"]:
+            # Not cancelled (failed, or already matching): the poll retries or settles it.
+            order["cancel_sent"] = False
 
     def _order_payload(self, order: Dict[str, Any]) -> Dict[str, Any]:
         outcome_side, book_side = _direction(order["side"])
@@ -315,6 +506,7 @@ class PolymarketTradingClient:
         order = self.orders.get(str(order_id))
         if order is not None and str(order_id) in result.get("canceled", []):
             order["done"] = True
+            order.setdefault("gone_at", self.clock())
             self._maybe_finish(str(order_id))
         # Terminal state (with its confirmed fill count) is reported once settled.
         payload = self._order_payload(order) if order else {"order_id": str(order_id), "status": "pending"}
@@ -327,12 +519,52 @@ class PolymarketTradingClient:
 
     async def get_order(self, order_id: str) -> Dict[str, Any]:
         order = self.orders.get(str(order_id))
-        if order is None:
-            remote = await self.gateway.get_order(str(order_id))
-            if remote is None:
-                return {"order": {"order_id": str(order_id), "status": "unknown"}}
+        if order is not None:
+            return {"order": self._order_payload(order)}
+        remote = await self.gateway.get_order(str(order_id))
+        status = str((remote or {}).get("status") or "").upper().removeprefix("ORDER_STATUS_")
+        if remote is not None and status not in CLOSED_ORDER_STATUSES:
+            # Open, or a status we do not recognise: either way it may still fill.
             return {"order": self._open_order_payload(remote)}
-        return {"order": self._order_payload(order)}
+        return {"order": await self._recovered_order_payload(str(order_id), remote)}
+
+    async def _recovered_order_payload(self, order_id: str, remote: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Terminal state of a finished order this process did not place (a restart).
+
+        The count is what the order's settled trades delivered, exactly as for
+        orders placed in this process. While any of its trades is unsettled, or
+        the trades API has not yet caught up with the CLOB's matched size, the
+        order is reported pending and the executor keeps its risk reserved.
+        """
+        remote = remote or {}
+        asset_id = remote.get("asset_id")
+        created = _epoch(remote.get("created_at"))
+        since = (created - 60) if created is not None else self.clock() - self.fills_lookback_seconds
+        trades = await self.gateway.trades(after=datetime.fromtimestamp(since, timezone.utc),
+                                           asset_id=str(asset_id) if asset_id else None)
+        fills = []
+        for trade in trades:
+            status = str(trade.get("status") or "").upper()
+            fills.extend({**fill, "status": status} for fill in self._fills_in_trade(trade)
+                         if fill["order_id"] == order_id)
+        if not remote and not fills:
+            # No record of the order anywhere: never assume it is done and empty.
+            return {"order_id": order_id, "status": "unknown"}
+        pending = {"order_id": order_id, "status": "pending", "venue": "polymarket"}
+        if asset_id or fills:
+            pending["ticker"] = pending["market_ticker"] = polymarket_ticker(str(asset_id or fills[0]["asset_id"]))
+        settled = self.delivery_statuses | {"FAILED"}
+        if any(fill["status"] not in settled for fill in fills):
+            return pending
+        matched = _decimal(remote.get("size_matched"))
+        if matched is not None and sum((fill["size"] for fill in fills), Decimal(0)) < matched:
+            return pending
+        delivered = sum((fill["size"] for fill in fills if fill["status"] in self.delivery_statuses), Decimal(0))
+        size = _decimal(remote.get("original_size"))
+        status = "executed" if size is not None and delivered >= size else "canceled"
+        finished_at = max((fill["matched_at"] for fill in fills), default=self.clock())
+        return {**pending, "status": status, "fill_count_fp": _amount(delivered),
+                "ts_ms": int(finished_at * 1000)}
 
     # ------------------------------------------------------------------ trades and settlement
     def _fills_in_trade(self, trade: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -367,8 +599,11 @@ class PolymarketTradingClient:
     def record_trade(self, trade: Dict[str, Any], *, deliver: bool = True) -> None:
         status = str(trade.get("status") or "").upper()
         for fill in self._fills_in_trade(trade):
+            if fill["key"] in self._pruned:
+                continue  # settled and forgotten; already delivered if it ever was going to be
             state = self.trades.setdefault(fill["key"], {**fill, "status": None, "delivered": False,
                                                          "failed": False, "first_seen": self.clock()})
+            self._order_trades.setdefault(state["order_id"], set()).add(fill["key"])
             state["status"] = status or state["status"]
             state["updated"] = self.clock()
             state["transaction_hash"] = trade.get("transaction_hash") or state.get("transaction_hash")
@@ -383,6 +618,11 @@ class PolymarketTradingClient:
                 else:
                     logger.warning("Polymarket trade %s failed on-chain; no fill booked", fill["key"])
             if deliver and not state["delivered"] and not state["failed"] and state["status"] in self.delivery_statuses:
+                if order is not None and order["finished"]:
+                    # Its terminal count already went out without this fill.
+                    logger.critical("Polymarket fill %s arrived after order %s was reported finished",
+                                    fill["key"], state["order_id"])
+                    self._api_error("fill_after_terminal", trade_key=fill["key"], order_id=state["order_id"])
                 self._deliver(state)
             self._maybe_finish(state["order_id"])
 
@@ -408,6 +648,46 @@ class PolymarketTradingClient:
             payload["fee_cost"] = str(outcome.fee.order_fee(float(state["price"]), float(state["size"])))
         return payload
 
+    def _trades_of(self, order_id: str) -> List[Dict[str, Any]]:
+        return [self.trades[key] for key in self._order_trades.get(order_id, ()) if key in self.trades]
+
+    def _forget_trade(self, key: str) -> None:
+        state = self.trades.pop(key)
+        self._pruned[key] = state["matched_at"]
+        keys = self._order_trades.get(state["order_id"])
+        if keys is not None:
+            keys.discard(key)
+            if not keys:
+                del self._order_trades[state["order_id"]]
+
+    def prune(self) -> None:
+        """Drop orders finished, and trades settled, over ``retention_seconds`` ago.
+
+        Keeps memory and per-event work bounded over a long session. Only
+        settled state is dropped; anything uncertain or unsettled stays. Late
+        reads of a dropped order fall back to the CLOB (``get_order``).
+        """
+        now = self.clock()
+        cutoff = now - self.retention_seconds
+        for order_id, order in list(self.orders.items()):
+            if not order["finished"] or order["finished_at"] > cutoff:
+                continue
+            fills = self._trades_of(order_id)
+            if any(state["status"] not in TERMINAL_TRADE_STATUSES for state in fills):
+                continue
+            for state in fills:
+                self._forget_trade(state["key"])
+            del self.orders[order_id]
+        for key, state in list(self.trades.items()):
+            # Trades of orders this process does not track (earlier runs, reconciliation reads).
+            if (state["order_id"] not in self.orders and state["status"] in TERMINAL_TRADE_STATUSES
+                    and state["updated"] <= cutoff and not self._uncertain_asset(state["asset_id"])):
+                self._forget_trade(key)
+        # Reads look back at most fills_lookback_seconds, so older keys cannot return.
+        horizon = now - self.fills_lookback_seconds - self.retention_seconds
+        self._pruned = {key: matched_at for key, matched_at in self._pruned.items() if matched_at >= horizon}
+        self._last_prune = now
+
     def _deliver(self, state: Dict[str, Any]) -> None:
         state["delivered"] = True
         state["delivered_at"] = self.clock()
@@ -418,7 +698,7 @@ class PolymarketTradingClient:
         order = self.orders.get(order_id)
         if order is None or order["finished"] or not order["done"] or order["matched"] is None:
             return
-        fills = [state for state in self.trades.values() if state["order_id"] == order_id]
+        fills = self._trades_of(order_id)
         if any(not state["delivered"] and not state["failed"] for state in fills):
             return
         if sum((state["size"] for state in fills), Decimal(0)) < order["matched"]:
@@ -447,6 +727,9 @@ class PolymarketTradingClient:
             order["done"] = True
             if order["matched"] is None:
                 order["matched"] = Decimal(0)
+        elif status and status != "DELAYED":
+            # Past any matching delay with shares unfilled: cancel the remainder.
+            self._request_cancel_rest(order["order_id"])
         self._maybe_finish(order["order_id"])
 
     async def _stream_loop(self) -> None:
@@ -476,26 +759,111 @@ class PolymarketTradingClient:
             except Exception:
                 logger.exception("Polymarket settlement poll failed")
 
+    def _uncertain_asset(self, asset_id: str) -> bool:
+        return any(attempt["asset_id"] == asset_id for attempt in self.uncertain.values())
+
+    async def _resolve_uncertain(self) -> None:
+        """Identify the orders created by submissions that raised.
+
+        Candidates are this account's unknown taker orders (from trades) and
+        open orders on the same asset, placed no earlier than the attempt. The
+        CLOB's own record of each must show the attempt's exact side, limit
+        price and size, and exactly one candidate may match exactly one
+        attempt; anything else stays uncertain, so its risk stays reserved.
+        """
+        if not self.uncertain:
+            return
+        now = self.clock()
+        by_asset: Dict[str, List[Dict[str, Any]]] = {}
+        for attempt in self.uncertain.values():
+            by_asset.setdefault(attempt["asset_id"], []).append(attempt)
+        open_rows = await self.gateway.open_orders()
+        for asset_id, attempts in by_asset.items():
+            since = min(attempt["created"] for attempt in attempts) - ADOPT_SLACK_SECONDS
+            candidates = set()
+            for trade in await self.gateway.trades(after=datetime.fromtimestamp(since, timezone.utc),
+                                                   asset_id=asset_id):
+                candidates.update(fill["order_id"] for fill in self._fills_in_trade(trade)
+                                  if not fill["maker"] and fill["order_id"] not in self.orders
+                                  and fill["matched_at"] >= since)
+            candidates.update(str(row.get("id")) for row in open_rows
+                              if str(row.get("asset_id")) == asset_id and str(row.get("id")) not in self.orders)
+            matches: Dict[str, List[tuple]] = {}
+            for order_id in sorted(candidates):
+                remote = await self.gateway.get_order(order_id)
+                if remote is None:
+                    continue
+                terms = (str(remote.get("side") or "").upper(), _decimal(remote.get("price")),
+                         _decimal(remote.get("original_size")))
+                placed = _epoch(remote.get("created_at"))
+                for attempt in attempts:
+                    if (terms == (attempt["side"], attempt["price"], attempt["size"])
+                            and (placed is None or placed >= attempt["created"] - ADOPT_SLACK_SECONDS)):
+                        matches.setdefault(attempt["client_order_id"], []).append((order_id, remote))
+            claims = Counter(order_id for found in matches.values() for order_id, _ in found)
+            for attempt in attempts:
+                found = matches.get(attempt["client_order_id"], [])
+                if len(found) == 1 and claims[found[0][0]] == 1:
+                    self._adopt(attempt, *found[0])
+                elif found and not attempt.get("ambiguous"):
+                    attempt["ambiguous"] = True
+                    logger.critical("Polymarket submission %s matches several orders %s; left unresolved",
+                                    attempt["client_order_id"], [order_id for order_id, _ in found])
+                    self._api_error("uncertain_order_ambiguous", client_order_id=attempt["client_order_id"])
+                elif not found and now - attempt["created"] > self.settlement_alert_seconds and not attempt.get("alerted"):
+                    attempt["alerted"] = True
+                    logger.critical("Polymarket submission %s still unidentified after %.0fs",
+                                    attempt["client_order_id"], now - attempt["created"])
+                    self._api_error("uncertain_order_unresolved", client_order_id=attempt["client_order_id"])
+
+    def _adopt(self, attempt: Dict[str, Any], order_id: str, remote: Dict[str, Any]) -> None:
+        """Track an identified order as if its placement had answered normally."""
+        del self.uncertain[attempt["client_order_id"]]
+        status = str(remote.get("status") or "").upper().removeprefix("ORDER_STATUS_")
+        done = status in CLOSED_ORDER_STATUSES
+        self.orders[order_id] = {
+            "order_id": order_id, "client_order_id": attempt["client_order_id"], "ticker": attempt["ticker"],
+            "asset_id": attempt["asset_id"], "side": attempt["side"], "price": attempt["price"],
+            "size": attempt["size"], "created": attempt["created"], "status": status.lower(),
+            "done": done, "matched": (_decimal(remote.get("size_matched")) or Decimal(0)) if done else None,
+            "trade_ids": set(), "finished": False,
+        }
+        self.stats["uncertain_orders_adopted"] += 1
+        logger.warning("Polymarket submission %s identified as order %s (%s)",
+                       attempt["client_order_id"], order_id, status)
+        # Links the order for the executor; fills it already received for this
+        # order ID are held unmatched until this link and then applied.
+        self._emit(self._order_callbacks, {"type": "user_order", "msg": self._order_payload(self.orders[order_id])})
+        self._maybe_finish(order_id)
+
     async def poll_once(self) -> None:
         """Recover from missed stream events: settle trades, finish delayed orders."""
+        await self._resolve_uncertain()
         now = self.clock()
         for order in list(self.orders.values()):
             if order["done"]:
                 continue
             delay = (self.market_index.get_market_metadata(order["ticker"]) or {}).get("seconds_delay") or 0
-            if now - order["created"] < float(delay) + 3:
+            # An entry's remainder must be cancelled promptly once its delay ends.
+            if now - order["created"] < float(delay) + (0.5 if order.get("cancel_rest") else 3):
                 continue
             remote = await self.gateway.get_order(order["order_id"])
             status = str((remote or {}).get("status") or "").upper()
-            if remote is None or status not in ("LIVE", "DELAYED"):
-                await self._refresh_asset(order["asset_id"], since=order["created"])
-                matched = _decimal((remote or {}).get("size_matched"))
-                if matched is None:
-                    matched = sum((state["size"] for state in self.trades.values()
-                                   if state["order_id"] == order["order_id"]), Decimal(0))
-                order["matched"] = matched
-                order["done"] = True
-                self._maybe_finish(order["order_id"])
+            if remote is not None and status in OPEN_ORDER_STATUSES:
+                if status == "LIVE":
+                    self._request_cancel_rest(order["order_id"])
+                continue
+            order["done"] = True
+            matched = _decimal((remote or {}).get("size_matched"))
+            if matched is None:
+                # The CLOB no longer reports how much matched. The trades API can
+                # trail it, so the count is taken from trades only after they
+                # have had settle_grace_seconds to appear (below).
+                order.setdefault("gone_at", now)
+                continue
+            await self._refresh_asset(order["asset_id"], since=order["created"])
+            order["matched"] = matched
+            self._maybe_finish(order["order_id"])
         pending_assets = {}
         for state in self.trades.values():
             if state["status"] in TERMINAL_TRADE_STATUSES:
@@ -513,17 +881,26 @@ class PolymarketTradingClient:
         for asset_id, since in pending_assets.items():
             await self._refresh_asset(asset_id, since=since)
         for order in list(self.orders.values()):
-            # The placement response's matched amount is trusted until trades
-            # account for it; past the alert window, settle on what trades show.
-            if (order["done"] and not order["finished"]
-                    and now - order["created"] > self.settlement_alert_seconds):
-                fills = [state for state in self.trades.values() if state["order_id"] == order["order_id"]]
+            if not order["done"] or order["finished"]:
+                continue
+            if order["matched"] is None:
+                # Matched size unknown: settle on trades once they had time to appear.
+                gone_at = order.get("gone_at")
+                ready = gone_at is not None and now - gone_at >= self.settle_grace_seconds
+            else:
+                # The placement response's matched amount is trusted until trades
+                # account for it; past the alert window, settle on what trades show.
+                ready = now - order["created"] > self.settlement_alert_seconds
+            if ready:
+                fills = self._trades_of(order["order_id"])
                 if all(state["status"] in TERMINAL_TRADE_STATUSES for state in fills):
                     seen = sum((state["size"] for state in fills), Decimal(0))
                     logger.warning("Polymarket order %s: trades show %s of %s matched; finishing",
                                    order["order_id"], seen, order["matched"])
                     order["matched"] = seen
                     self._maybe_finish(order["order_id"])
+        if now - self._last_prune >= PRUNE_INTERVAL_SECONDS:
+            self.prune()
 
     async def _refresh_asset(self, asset_id: str, *, since: float) -> None:
         after = datetime.fromtimestamp(since - 60, timezone.utc)
@@ -556,9 +933,18 @@ class PolymarketTradingClient:
                              "remaining_count_fp": _amount(order["size"]), "fill_count_fp": "0.00"})
         return {"orders": rows}
 
+    @staticmethod
+    def _resolved(row: Dict[str, Any]) -> bool:
+        """A position in a resolved market: no longer traded, its payout is fixed."""
+        return resolved_position_row(row)
+
     async def get_positions(self, ticker: Optional[str] = None) -> Dict[str, Any]:
         positions = []
         for row in await self.gateway.positions():
+            if self._resolved(row):
+                # Settled in the ledger at its payout (see SettlementMonitor), so
+                # it is not an open position, even before it is redeemed.
+                continue
             size = _decimal(row.get("current_size")) or Decimal(0)
             if size <= 0:
                 continue
@@ -588,6 +974,10 @@ class PolymarketTradingClient:
             if status not in self.delivery_statuses:
                 continue
             for fill in self._fills_in_trade(trade):
+                if fill["order_id"] not in self.orders and self._uncertain_asset(fill["asset_id"]):
+                    # Possibly an uncertain submission's order: reported once it
+                    # is identified and carries its client_order_id.
+                    continue
                 if order_id is None or fill["order_id"] == str(order_id):
                     fills.append(self._fill_payload({**fill, "status": status,
                                                      "transaction_hash": trade.get("transaction_hash")}))
@@ -596,7 +986,7 @@ class PolymarketTradingClient:
 
     async def get_balance(self) -> Dict[str, Any]:
         cash = await self.gateway.collateral_balance()
-        positions = await self.gateway.positions()
+        positions = [row for row in await self.gateway.positions() if not self._resolved(row)]
         value = sum((_decimal(row.get("current_value")) or Decimal(0) for row in positions), Decimal(0))
         return {"balance": float(cash * 100), "portfolio_value": float(value * 100)}
 
@@ -612,6 +1002,8 @@ class PolymarketTradingClient:
         for order in self.orders.values():
             if not order["finished"]:
                 as_of = min(as_of, order["created"] - 0.001)
+        for attempt in self.uncertain.values():
+            as_of = min(as_of, attempt["created"] - 0.001)
         return {"as_of_time": _iso(as_of)}
 
     def get_rate_limit_stats(self) -> Dict[str, Any]:

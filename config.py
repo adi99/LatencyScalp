@@ -296,8 +296,9 @@ class Config:
     # The wallet's own private key, or a session key the wallet authorized
     # (scripts/polymarket_session_key.py) that can trade but never withdraw.
     # With both set, the session key signs. A session key needs
-    # POLYMARKET_WALLET_ADDRESS (the Deposit Wallet it trades for); the wallet
-    # private key always trades for its own Deposit Wallet.
+    # POLYMARKET_WALLET_ADDRESS (the Deposit Wallet it trades for). The wallet
+    # private key trades for POLYMARKET_WALLET_ADDRESS when set (required for a
+    # legacy Proxy or Safe wallet) and otherwise for its own Deposit Wallet.
     POLYMARKET_PRIVATE_KEY = (_secret_value("POLYMARKET_PRIVATE_KEY") or "").strip() or None
     POLYMARKET_SESSION_KEY = (_secret_value("POLYMARKET_SESSION_KEY") or "").strip() or None
     # Optional existing CLOB API credentials. When unset, the SDK derives them
@@ -305,7 +306,13 @@ class Config:
     POLYMARKET_API_KEY = (_secret_value("POLYMARKET_API_KEY") or "").strip() or None
     POLYMARKET_API_SECRET = (_secret_value("POLYMARKET_API_SECRET") or "").strip() or None
     POLYMARKET_API_PASSPHRASE = (_secret_value("POLYMARKET_API_PASSPHRASE") or "").strip() or None
-    # Deposit Wallet a session key trades for; ignored with the wallet private key.
+    # Relayer API key and its address (polymarket.com settings). With the wallet
+    # private key, lets the bot redeem resolved positions from a Deposit, Proxy
+    # or Safe wallet (gasless). Not used with a session key, which cannot redeem.
+    POLYMARKET_RELAYER_API_KEY = (_secret_value("POLYMARKET_RELAYER_API_KEY") or "").strip() or None
+    POLYMARKET_RELAYER_API_KEY_ADDRESS = (_secret_value("POLYMARKET_RELAYER_API_KEY_ADDRESS") or "").strip() or None
+    # Wallet the bot trades for: a session key's Deposit Wallet, or a legacy
+    # Proxy/Safe wallet with the wallet private key (empty: its Deposit Wallet).
     POLYMARKET_WALLET_ADDRESS = (os.getenv("POLYMARKET_WALLET_ADDRESS") or "").strip() or None
     # Book a fill once its on-chain trade is CONFIRMED (final) or MINED (faster).
     POLYMARKET_FILL_CONFIRMATION = os.getenv("POLYMARKET_FILL_CONFIRMATION", "CONFIRMED").strip().upper()
@@ -693,6 +700,10 @@ class Config:
             errors.append(
                 "Set POLYMARKET_API_KEY, POLYMARKET_API_SECRET and POLYMARKET_API_PASSPHRASE together, "
                 "or leave all three empty to derive them from the private key"
+            )
+        if bool(cls.POLYMARKET_RELAYER_API_KEY) != bool(cls.POLYMARKET_RELAYER_API_KEY_ADDRESS):
+            errors.append(
+                "Set POLYMARKET_RELAYER_API_KEY and POLYMARKET_RELAYER_API_KEY_ADDRESS together, or leave both empty"
             )
         if cls.POLYMARKET_FILL_CONFIRMATION not in {"CONFIRMED", "MINED"}:
             errors.append("POLYMARKET_FILL_CONFIRMATION must be CONFIRMED or MINED")

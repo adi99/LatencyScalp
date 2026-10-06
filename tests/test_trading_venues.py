@@ -231,8 +231,8 @@ def test_print_config_names_the_signing_key(capsys, private, session, shown):
 
 
 @pytest.mark.parametrize("private,session,expected", [
-    # A saved wallet address is used only by the session key.
-    (KEY_A, None, (KEY_A, "wallet private key", None)),
+    # Either key trades for the saved wallet (a legacy Proxy/Safe wallet for the private key).
+    (KEY_A, None, (KEY_A, "wallet private key", WALLET)),
     (KEY_A, KEY_B, (KEY_B, "session key", WALLET)),
     (None, KEY_B, (KEY_B, "session key", WALLET)),
 ])
@@ -242,7 +242,8 @@ def test_signing_key_prefers_the_session_key(private, session, expected):
     config = SimpleNamespace(POLYMARKET_PRIVATE_KEY=private, POLYMARKET_SESSION_KEY=session,
                              POLYMARKET_WALLET_ADDRESS=WALLET)
     assert signing_key(config) == expected
-    legacy = SimpleNamespace(POLYMARKET_PRIVATE_KEY=KEY_A, POLYMARKET_WALLET_ADDRESS=WALLET)
+    # Settings without a session key field; no saved wallet means the key's own Deposit Wallet.
+    legacy = SimpleNamespace(POLYMARKET_PRIVATE_KEY=KEY_A, POLYMARKET_WALLET_ADDRESS=None)
     assert signing_key(legacy) == (KEY_A, "wallet private key", None)
 
 
@@ -269,7 +270,7 @@ async def test_connection_probe_with_a_session_key():
 
 
 @pytest.mark.asyncio
-async def test_private_key_probe_ignores_a_leftover_wallet_address():
+async def test_private_key_probe_tests_the_saved_wallet():
     from src.dashboard import product
     from tests.test_dashboard_polymarket import Client, Gateway
 
@@ -282,10 +283,15 @@ async def test_private_key_probe_ignores_a_leftover_wallet_address():
     result = await product.polymarket_probe(
         {"POLYMARKET_PRIVATE_KEY": KEY_A, "POLYMARKET_WALLET_ADDRESS": WALLET},
         Client({"blocked": False, "country": "IN"}), factory)
-    assert result["ok"] and seen == {"private_key": KEY_A, "wallet": None}
+    assert result["ok"] and seen == {"private_key": KEY_A, "wallet": WALLET}
+    seen.clear()
+    result = await product.polymarket_probe(
+        {"POLYMARKET_PRIVATE_KEY": KEY_A, "POLYMARKET_WALLET_ADDRESS": ""},
+        Client({"blocked": False, "country": "IN"}), factory)
+    assert result["ok"] and seen == {"private_key": KEY_A, "wallet": None}  # its own Deposit Wallet
 
 
-def test_live_private_key_gateway_trades_for_its_own_wallet():
+def test_live_gateway_trades_for_the_saved_wallet_with_either_key():
     from src.polymarket_venue import venue as venue_module
 
     config = SimpleNamespace(
@@ -299,7 +305,12 @@ def test_live_private_key_gateway_trades_for_its_own_wallet():
     )
     gateway = venue_module.build_polymarket_venue(
         config, kalshi_index=SimpleNamespace(), kalshi_books=SimpleNamespace()).trading.gateway
-    assert gateway._wallet is None
+    assert gateway._wallet == WALLET  # e.g. a legacy Proxy or Safe wallet
+    config.POLYMARKET_WALLET_ADDRESS = None
+    gateway = venue_module.build_polymarket_venue(
+        config, kalshi_index=SimpleNamespace(), kalshi_books=SimpleNamespace()).trading.gateway
+    assert gateway._wallet is None  # the key's own Deposit Wallet
+    config.POLYMARKET_WALLET_ADDRESS = WALLET
     config.POLYMARKET_SESSION_KEY = KEY_B
     gateway = venue_module.build_polymarket_venue(
         config, kalshi_index=SimpleNamespace(), kalshi_books=SimpleNamespace()).trading.gateway

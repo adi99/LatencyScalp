@@ -51,9 +51,10 @@ async def polymarket_probe(values, client, gateway_factory=None):
     if session and not values.get('POLYMARKET_WALLET_ADDRESS'):
         return {'ok': False, 'message': 'A session key trades for your Deposit Wallet: save its Deposit Wallet address with the session key in Connections first.'}
     factory = gateway_factory or SdkPolymarketGateway
-    # A wallet private key always tests its own Deposit Wallet.
+    # Tests the wallet the engine will trade: the saved address, or for a
+    # wallet private key with none saved, the key's own Deposit Wallet.
     gateway = factory(private_key=session or values['POLYMARKET_PRIVATE_KEY'],
-                      wallet=values['POLYMARKET_WALLET_ADDRESS'] if session else None)
+                      wallet=values.get('POLYMARKET_WALLET_ADDRESS') or None)
     try:
         await gateway.start()
         balance = await gateway.collateral_balance()

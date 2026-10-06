@@ -48,6 +48,9 @@ class PolymarketOutcome:
     fee: Optional[QuadraticFeeModel]
     is_draw: bool = False
     volume_24h_usd: float = 0.0
+    # Position of this outcome in its market's outcome pair: the index of its
+    # payout in a resolution (https://docs.polymarket.com/concepts/resolution).
+    outcome_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -123,7 +126,8 @@ def _tradeable(market: Mapping[str, Any]) -> bool:
     )
 
 
-def _outcome(market: Mapping[str, Any], name: str, asset_id: str, *, is_draw: bool) -> PolymarketOutcome:
+def _outcome(market: Mapping[str, Any], name: str, asset_id: str, *, is_draw: bool,
+             outcome_index: int = 0) -> PolymarketOutcome:
     return PolymarketOutcome(
         name=name, cleaned=clean_name(name), asset_id=asset_id,
         condition_id=str(market.get("conditionId") or ""), slug=str(market.get("slug") or ""),
@@ -131,7 +135,7 @@ def _outcome(market: Mapping[str, Any], name: str, asset_id: str, *, is_draw: bo
         tick_size=_float(market.get("orderPriceMinTickSize")),
         min_size=_float(market.get("orderMinSize")),
         fee=polymarket_fee_model(market), is_draw=is_draw,
-        volume_24h_usd=_float(market.get("volume24hr")) or 0.0,
+        volume_24h_usd=_float(market.get("volume24hr")) or 0.0, outcome_index=outcome_index,
     )
 
 
@@ -163,7 +167,8 @@ def parse_games(markets: Iterable[Mapping[str, Any]]) -> List[PolymarketGame]:
             game["outcomes"].append(_outcome(market, "Draw" if is_draw else title, assets[0], is_draw=is_draw))
         else:
             game["outcomes"].extend(
-                _outcome(market, name, asset, is_draw=False) for name, asset in zip(names, assets)
+                _outcome(market, name, asset, is_draw=False, outcome_index=index)
+                for index, (name, asset) in enumerate(zip(names, assets))
             )
     games = []
     for event_id, game in grouped.items():

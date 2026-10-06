@@ -65,12 +65,17 @@ class SdkPolymarketGateway:
     """Trading and account calls for one Polymarket wallet."""
 
     def __init__(self, *, private_key: str, wallet: Optional[str] = None, client: Any = None,
-                 api_credentials: Optional[Dict[str, str]] = None):
+                 api_credentials: Optional[Dict[str, str]] = None,
+                 relayer_key: Optional[Dict[str, str]] = None):
         self._private_key = private_key
         self._wallet = wallet
         self._client = client
         # Existing CLOB API key/secret/passphrase; derived from the key when None.
         self._api_credentials = api_credentials
+        # Relayer API key (key, address): gasless wallet transactions such as
+        # redeeming resolved positions. Without it the gateway cannot redeem.
+        self._relayer_key = relayer_key
+        self.can_redeem = bool(relayer_key)
 
     async def start(self) -> None:
         if self._client is None:
@@ -81,11 +86,18 @@ class SdkPolymarketGateway:
                 from polymarket import ApiKeyCreds
 
                 options["credentials"] = ApiKeyCreds(**self._api_credentials)
+            if self._relayer_key:
+                from polymarket import RelayerApiKey
+
+                options["api_key"] = RelayerApiKey(**self._relayer_key)
             self._client = await AsyncSecureClient.create(
                 private_key=self._private_key, wallet=self._wallet, **options,
             )
+        # An EOA pays its own gas; smart wallets redeem through the relayer.
+        self.can_redeem = bool(self._relayer_key) or str(getattr(self._client, "wallet_type", "")) == "EOA"
         self._private_key = ""
         self._api_credentials = None
+        self._relayer_key = None
 
     @property
     def wallet(self) -> str:
@@ -99,14 +111,19 @@ class SdkPolymarketGateway:
         return bool(await self._client.get_closed_only_mode())
 
     async def place_order(self, *, asset_id: str, side: str, price: Decimal, size: Decimal,
-                          order_type: str = "FAK") -> Dict[str, Any]:
+                          order_type: str = "FAK", expiration: Optional[int] = None) -> Dict[str, Any]:
         """Sign a share-sized limit order and post it as ``order_type``.
 
-        A FAK limit order fills at most ``size`` shares at ``price`` or better
-        and kills the rest; unlike a BUY market order (sized in dollars) it can
-        never buy more shares than were reserved.
+        Sizing depends on the order type: GTC/GTD BUYs target shares, while
+        FAK/FOK BUYs target collateral (``price × size``) and can fill more
+        than ``size`` shares at better prices. Entries therefore post GTD
+        (``expiration`` set) and cancel the remainder; SELLs target shares
+        either way and post FAK.
+        https://docs.polymarket.com/migrate/polymarket-v2/api-integrations
         """
-        signed = await self._client.create_limit_order(asset_id=asset_id, price=price, size=size, side=side)
+        signed = await self._client.create_limit_order(
+            asset_id=asset_id, price=price, size=size, side=side, expiration=expiration,
+        )
         if order_type != signed.order_type:
             signed = dataclasses.replace(signed, order_type=order_type)
         return order_response(await self._client.post_order(signed))
@@ -142,6 +159,18 @@ class SdkPolymarketGateway:
     async def collateral_balance(self) -> Decimal:
         result = await self._client.get_balance_allowance(asset_type="COLLATERAL")
         return Decimal(int(_dump(result)["balance"])) / COLLATERAL_DECIMALS
+
+    async def resolutions(self, condition_ids: List[str]) -> List[Dict[str, Any]]:
+        """Resolution state per condition; ``payouts`` is USDC per share by outcome index."""
+        if not condition_ids:
+            return []
+        return [_dump(row) for row in await self._client.get_resolutions(condition_ids=list(condition_ids))]
+
+    async def redeem(self, condition_id: str) -> Dict[str, Any]:
+        """Redeem this wallet's resolved positions in one condition (CTF or V2) and wait."""
+        handle = await self._client.redeem_positions(condition_id=condition_id)
+        outcome = await handle.wait()
+        return _dump(outcome) if outcome is not None else {}
 
     async def user_events(self) -> AsyncIterator[Dict[str, Any]]:
         """Order and trade events for this account, as ``{"type", "payload"}``."""

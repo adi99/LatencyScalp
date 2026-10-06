@@ -50,12 +50,14 @@ CONNECTIONS = {
 # Fields a connection may also carry; an empty value is left out. The API trio
 # is all-or-none (empty: derived from the key at startup).
 OPTIONAL_CONNECTION_FIELDS = {
-    'polymarket': ['POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET', 'POLYMARKET_API_PASSPHRASE'],
+    'polymarket': ['POLYMARKET_WALLET_ADDRESS', 'POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET',
+                   'POLYMARKET_API_PASSPHRASE', 'POLYMARKET_RELAYER_API_KEY',
+                   'POLYMARKET_RELAYER_API_KEY_ADDRESS'],
 }
 POLYMARKET_API_FIELDS = ('POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET', 'POLYMARKET_API_PASSPHRASE')
 # Not secret: saved as a setting (the engine reads it from the environment),
-# never in the credential store. Only the session key needs it; a wallet
-# private key trades for its own Deposit Wallet.
+# never in the credential store. A session key needs it; a wallet private key
+# needs it for a legacy Proxy or Safe wallet and otherwise uses its own Deposit Wallet.
 SETTING_CONNECTION_FIELDS = {'POLYMARKET_WALLET_ADDRESS'}
 # Either Polymarket key signs orders; a session key cannot withdraw funds.
 POLYMARKET_KEYS = ['polymarket', 'polymarket_session']
@@ -221,6 +223,8 @@ class Preferences:
         api = [values.get(k) for k in POLYMARKET_API_FIELDS]
         if any(api) and not all(api):
             raise ValueError('Enter the CLOB API key, secret and passphrase together, or leave all three empty')
+        if bool(values.get('POLYMARKET_RELAYER_API_KEY')) != bool(values.get('POLYMARKET_RELAYER_API_KEY_ADDRESS')):
+            raise ValueError('Enter the relayer API key and its address together, or leave both empty')
         settings = {k: values.pop(k) for k in list(values) if k in SETTING_CONNECTION_FIELDS}
         settings = validate(settings)
         previous = data['credentials'].get(name)

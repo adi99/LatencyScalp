@@ -12,15 +12,23 @@ goes to the Kalshi client unchanged.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
-from typing import Any, Dict
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
 
 from .tickers import is_polymarket_ticker
 
 
-def _as_of(response: Any) -> float:
-    raw = (response or {}).get("as_of_time")
-    parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+def _as_of(response: Any) -> Optional[float]:
+    """The response's watermark, or None when it has no readable one."""
+    raw = response.get("as_of_time") if isinstance(response, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.timestamp()
 
 
@@ -133,4 +141,12 @@ class VenueRoutingClient:
         kalshi, polymarket = await asyncio.gather(
             self.kalshi.get_user_data_timestamp(), self.polymarket.get_user_data_timestamp(),
         )
-        return kalshi if _as_of(kalshi) <= _as_of(polymarket) else polymarket
+        kalshi_as_of, polymarket_as_of = _as_of(kalshi), _as_of(polymarket)
+        # An unreadable watermark is passed on, not dropped: the executor then
+        # rejects it as it would any malformed response, rather than trusting
+        # the other venue's watermark for both.
+        if kalshi_as_of is None:
+            return kalshi
+        if polymarket_as_of is None:
+            return polymarket
+        return kalshi if kalshi_as_of <= polymarket_as_of else polymarket

@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from src.utils.fee_schedule import MarketFee
-from src.venues.tickers import polymarket_ticker
+from src.venues.tickers import asset_id_for, polymarket_ticker
 
 from .catalog import PolymarketGame, PolymarketOutcome
 
@@ -60,6 +60,7 @@ class PolymarketMarketIndex:
             "ticker": ticker,
             "asset_id": outcome.asset_id,
             "condition_id": outcome.condition_id,
+            "outcome_index": outcome.outcome_index,
             "title": game.title,
             "outcome_name": outcome.name,
             "event_ticker": event_ticker,
@@ -76,6 +77,30 @@ class PolymarketMarketIndex:
         }
         return ticker
 
+    def register_held(self, ticker: str, *, event_ticker: str, label: Optional[str] = None) -> str:
+        """Index a held outcome missing from the catalog so it can be exited.
+
+        With no known close time it reports closing soon, so it never takes an
+        entry; exits sell at the bid. A later catalog match replaces it.
+        """
+        self.market_metadata[ticker] = {
+            "venue": "polymarket",
+            "ticker": ticker,
+            "asset_id": asset_id_for(ticker),
+            "title": label or ticker,
+            "event_ticker": event_ticker,
+            "series_ticker": "polymarket",
+            "close_time_utc": None,
+            "seconds_delay": 0,
+            "volume_24h": 0,
+            "fee": MarketFee(fee_type="unpriceable", multiplier=0.0),
+            "held_only": True,
+        }
+        return ticker
+
+    def held_only_tickers(self) -> list:
+        return [ticker for ticker, metadata in self.market_metadata.items() if metadata.get("held_only")]
+
     def get_market_metadata(self, ticker: str) -> Optional[Dict[str, Any]]:
         metadata = self.market_metadata.get(ticker)
         return dict(metadata) if metadata is not None else None
@@ -86,8 +111,9 @@ class PolymarketMarketIndex:
 
     def _seconds_until_close(self, ticker: str) -> float:
         metadata = self.market_metadata.get(ticker)
-        if metadata is None:
-            raise ValueError(f"Polymarket market {ticker} is not indexed")
+        if metadata is None or metadata.get("close_time_utc") is None:
+            # Unknown close time: treat as closing now so no entry can pass.
+            return 0.0
         return (metadata["close_time_utc"] - self.clock()).total_seconds()
 
     def is_market_closing_soon(self, ticker: str, buffer_seconds: int = 60) -> bool:

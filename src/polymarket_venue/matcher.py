@@ -10,6 +10,7 @@ qualify. Anything else is reported with a reason and not observed.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Mapping, Optional, Tuple
@@ -19,6 +20,22 @@ from .catalog import PolymarketCatalog, PolymarketGame, PolymarketOutcome, clean
 MIN_NAME_SCORE = 0.6
 # Generic words that do not identify a team on their own.
 STOPWORDS = frozenset({"fc", "cf", "sc", "ac", "afc", "club", "de", "the", "united", "city", "w", "women"})
+# Markers of a different squad of the same club. Both names must carry the
+# same ones: "Arsenal" is not "Arsenal W", "Arsenal U21" or "Real Madrid II".
+WOMEN_MARKERS = frozenset({"w", "women", "womens", "ladies", "fem", "femenino", "feminino", "feminine"})
+RESERVE_MARKERS = frozenset({"ii", "b", "reserve", "reserves", "res", "jong"})
+YOUTH_MARKER = re.compile(r"u\d{2}")
+# Club words that tell two clubs of one city apart ("Manchester United" vs
+# "Manchester City"). Either may be omitted, but they may not conflict.
+CLUB_WORDS = frozenset({"united", "city"})
+
+
+def _squad(tokens: set) -> frozenset:
+    return frozenset(
+        "women" if token in WOMEN_MARKERS else token
+        for token in tokens
+        if token in WOMEN_MARKERS or token in RESERVE_MARKERS or YOUTH_MARKER.fullmatch(token)
+    )
 
 
 @dataclass(frozen=True)
@@ -29,12 +46,19 @@ class PolymarketMatch:
 
 def name_score(pinnacle: str, polymarket: str) -> float:
     """1.0 for equal names, 0.9 when one name's tokens contain the other's,
-    otherwise the token overlap (Jaccard). Generic tokens are ignored."""
+    otherwise the token overlap (Jaccard). Generic tokens are ignored.
+    Names of different squads, or with conflicting club words, score 0."""
     if not pinnacle or not polymarket:
         return 0.0
     if pinnacle == polymarket:
         return 1.0
-    left = {token for token in pinnacle.split() if token not in STOPWORDS} or set(pinnacle.split())
+    left_all, right_all = set(pinnacle.split()), set(polymarket.split())
+    if _squad(left_all) != _squad(right_all):
+        return 0.0
+    left_club, right_club = left_all & CLUB_WORDS, right_all & CLUB_WORDS
+    if left_club and right_club and left_club != right_club:
+        return 0.0
+    left ={token for token in pinnacle.split() if token not in STOPWORDS} or set(pinnacle.split())
     right = {token for token in polymarket.split() if token not in STOPWORDS} or set(polymarket.split())
     if left <= right or right <= left:
         return 0.9

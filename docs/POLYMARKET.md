@@ -68,11 +68,12 @@ If outcomes are tradeable at receipt but rarely survive the delay, the delay is 
 
 Polymarket outcomes are addressed by tickers of the form `PM-<asset_id>`. The executor, ledger, position manager, exit monitor, kill switches and reconciliation handle them exactly as they handle Kalshi tickers, so every existing safeguard applies. The venue of any ledger row is recoverable from its ticker, so the ledger schema is unchanged.
 
-- **Orders.** Entries and exits are share-sized limit orders posted as FAK (fill what is available at the limit or better, cancel the rest). They can never buy more shares than were reserved. Orders below the market's minimum size are not sent. Maker exits are not used on Polymarket; exits sell at the bid.
-- **Sports delay.** A marketable sports order can return `delayed` and match after the market's `secondsDelay`. It stays pending, with its risk reserved, until the order and its trades resolve.
+- **Orders.** All orders are share-sized limit orders. Entries are posted as GTD and any unfilled remainder is cancelled immediately, so an entry never buys more shares than were reserved. A FAK buy would not guarantee that: Polymarket sizes FAK/FOK buys by their dollar amount, so at better prices they fill extra shares ([V2 migration guide](https://docs.polymarket.com/migrate/polymarket-v2/api-integrations)). The GTD expiry (five minutes, which Polymarket ends one minute early) bounds a remainder whose cancel fails. Exits sell as FAK, which is sized in shares. Orders below the market's minimum size are not sent, exits included, because Polymarket rejects them. A partial fill can leave a position below that minimum: it cannot be sold on the order book, so it is held until the market resolves (logged once as critical and listed under `held_to_resolution` in the exit monitor's statistics). An exit is never sized to leave such a remainder: it is raised to the minimum, or sells the whole position. Maker exits are not used on Polymarket; exits sell at the bid.
+- **Sports delay.** A marketable sports order can return `delayed` and match after the market's `secondsDelay`. It stays pending, with its risk reserved, until the order and its trades resolve. An entry's remainder is cancelled only after the delay, never during it.
 - **Settlement.** A fill is booked only when its on-chain trade reaches `POLYMARKET_FILL_CONFIRMATION` (`CONFIRMED` by default). A trade that fails on-chain is never booked. Exits sell only settled shares.
-- **Fees.** Polymarket charges takers `rate × p × (1 − p)` per share (5% for sports) in cash. Entry decisions use the bot's fee calculator, which rounds each order's fee up to the cent: slightly conservative. Each fill records the exact fee.
+- **Fees.** Polymarket charges takers `rate × p × (1 − p)` per share (5% for sports) in cash: on a buy the fee is paid on top, so the full share count is received; on a sell it is deducted from the proceeds. Entry decisions use the bot's fee calculator, which rounds each order's fee up to the cent: slightly conservative. Each fill records the exact fee.
 - **Reconciliation.** Positions, open orders, recent fills and balances from both venues are merged and compared with the ledger. While trades are settling, or within `POLYMARKET_SETTLE_GRACE_SECONDS` of a fill, differences are classified as expected lag rather than divergence.
+- **Market resolution.** A position still held when its market resolves (for example a remainder below the minimum order size) is booked at the resolution payout: $1 a share if it won, $0 if it lost, $0.50 for a 50/50 resolution, with no fee. Booking happens once, through the ordinary fill path, so P&L, trade history and the dashboard include it. Until it is booked, reconciliation treats the market as settling rather than as a divergence. Kalshi positions held to settlement are booked the same way once the market is `finalized`. Winning shares are then redeemed for pUSD automatically when the bot signs with the wallet private key and has a relayer API key (`POLYMARKET_RELAYER_API_KEY` and `POLYMARKET_RELAYER_API_KEY_ADDRESS`). A session key cannot redeem; without a relayer key, redeem on polymarket.com.
 - **Safety at startup.** The bot checks Polymarket's geoblock and the account's close-only mode. If either applies, Polymarket entries are blocked; exits still run.
 
 ### Routing between venues
@@ -93,7 +94,7 @@ Every Polymarket order must be signed by a private key; API key, secret and pass
 
 | Setting | Dashboard connection | What it is |
 | --- | --- | --- |
-| `POLYMARKET_PRIVATE_KEY` | Polymarket private key | Your wallet's own key. Always trades for its own Deposit Wallet; `POLYMARKET_WALLET_ADDRESS` is ignored |
+| `POLYMARKET_PRIVATE_KEY` | Polymarket private key | Your wallet's own key. Trades for `POLYMARKET_WALLET_ADDRESS` when set, otherwise for the key's own Deposit Wallet. Accounts created before May 4, 2026 hold funds in a Proxy or Safe wallet and must set the address ([wallet types](https://docs.polymarket.com/trading/wallets-auth)) |
 | `POLYMARKET_SESSION_KEY` | Polymarket session key | A key your wallet authorized to trade. Requires `POLYMARKET_WALLET_ADDRESS` |
 
 With both set, orders are signed with the session key, and startup logs which key is in use.
@@ -128,7 +129,7 @@ With a session key, `POLYMARKET_WALLET_ADDRESS` must be your Deposit Wallet (the
 - **Operations:** shows the venues the next start will trade, offers demo only for Kalshi-only, and names every real-money account in the live-start confirmation. The page header shows the running engine's venues.
 - **Connections → Polymarket private key / Polymarket session key:** either key, stored in the OS credential store, each with a read-only connection test. Venue requirements show "Polymarket key", satisfied by either.
   - The session-key card requires the Deposit Wallet address the key was authorized for.
-  - The private-key card takes optional CLOB API key, secret and passphrase (all three, or none to derive them from the key). It needs no wallet address: the key trades for its own Deposit Wallet.
+  - The private-key card takes an optional wallet address (required for a legacy Proxy or Safe wallet; empty means the key's own Deposit Wallet) and optional CLOB API key, secret and passphrase (all three, or none to derive them from the key).
   - The wallet address is saved as a plain setting; the keys and API credentials go to the OS credential store. Saving a card replaces all of its values.
 - **Connections:** marks which connections your venue choice uses and lists those first.
 - **Settings → Polymarket:** the observer switch, fill confirmation level, minimum 24-hour volume, and entry cut-off after game start.

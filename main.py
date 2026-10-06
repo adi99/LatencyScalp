@@ -34,6 +34,7 @@ from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.opportunity_scorer import OpportunityScorer
 from src.strategy.latency_tracker import LatencyTracker, alert_context, ask_depth, timestamp
 from src.strategy.lifecycle import ExchangeLifecycleSupervisor
+from src.strategy.settlement import KalshiSettlements, PolymarketSettlements, SettlementMonitor
 from src.strategy.portfolio_risk import PortfolioRiskEngine, PortfolioRiskLimits
 from src.storage import DatabaseLeaderLease, LeaseUnavailable, TransactionalLedger
 from src.replay import DeterministicEventRecorder, configuration_fingerprint, git_commit_sha
@@ -64,6 +65,7 @@ class LatencyBot:
             Config.POLYMARKET_API_KEY,
             Config.POLYMARKET_API_SECRET,
             Config.POLYMARKET_API_PASSPHRASE,
+            Config.POLYMARKET_RELAYER_API_KEY,
         )
         logger.info("Initializing Kalshi Latency Bot...")
         self.strategy_run_id = str(uuid.uuid4())
@@ -406,6 +408,18 @@ class LatencyBot:
             trading_enabled=(Config.INSTANCE_ROLE == "writer"),
             position_manager=self.position_manager,
         )
+        # Positions that reach their market's settlement are booked at the
+        # payout; until then reconciliation treats the market as settling.
+        polymarket_live = bool(self.polymarket and self.polymarket.live)
+        self.settlement_monitor = SettlementMonitor(
+            self.executor, self.position_manager,
+            kalshi=KalshiSettlements(self.kalshi_client) if Config.KALSHI_TRADING_ENABLED else None,
+            polymarket=(PolymarketSettlements(self.polymarket.trading.gateway, self.polymarket.index)
+                        if polymarket_live else None),
+            exit_monitor=self.exit_monitor,
+        )
+        self.executor.settlement_probe = self.settlement_monitor.is_settling
+        self.kalshi_client.on_market_update(self.settlement_monitor.on_market_update)
         if getattr(Config, 'DASHBOARD_REVISION', '') or os.getenv('DASHBOARD_START_PAUSED') == 'true':
             # New local-product configurations always need an explicit resume after
             # startup reconciliation. Restarting must not silently enable entries.
@@ -1370,6 +1384,11 @@ class LatencyBot:
             ticker=ticker, side=side, market_metadata=market_metadata,
             odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
         )
+        if is_polymarket_ticker(ticker) and self._ticker_pinnacle_role.get(ticker):
+            # Kept with the position so a restart can restore its live fair value.
+            risk_context["pinnacle_role"] = self._ticker_pinnacle_role[ticker]
+        if getattr(self, 'polymarket', None):
+            await self._share_game_risk_key(risk_context, ticker)
         betfair_odds = await self._betfair_odds_check(
             odds_data, ticker=ticker, fair_prob=fair_prob, ask=ask, stage="decision", size=size,
         )
@@ -1635,6 +1654,34 @@ class LatencyBot:
                     return event_ticker
         return f"PIN-{pinnacle_event_id}"
 
+    async def _share_game_risk_key(self, risk_context: Dict[str, Any], ticker: str) -> None:
+        """Keep every position on one game under one portfolio-risk event.
+
+        A game is keyed by its Kalshi event, or by ``PIN-<id>`` when it reached
+        Polymarket before any Kalshi mapping. A new entry joins the key its
+        game's open positions and orders already use, so per-event limits see
+        all of them. Hedge credit is not claimed across keys: the venues name
+        outcomes differently, so they could not be told apart.
+        """
+        pinnacle_event_id = self._ticker_pinnacle_event.get(ticker)
+        if not pinnacle_event_id:
+            return
+        positions = await self.position_manager.get_all_positions()
+        pending = await self.position_manager.get_pending_orders()
+        for row in [*positions, *pending]:
+            other = row.get('ticker')
+            if other == ticker or self._ticker_pinnacle_event.get(other) != pinnacle_event_id:
+                continue
+            key = (row.get('risk_context') or row.get('execution_context') or {}).get('event_id')
+            if not key:
+                continue
+            if key != risk_context.get('event_id'):
+                logger.info("%s joins risk event %s held by %s", ticker, key, other)
+                risk_context.update(event_id=key, correlation_group=key)
+                for field in ('outcome_group', 'outcome', 'outcome_count'):
+                    risk_context.pop(field, None)
+            return
+
     async def _event_venues(self, pinnacle_event_id: Optional[str]) -> set:
         """Venues holding a position or pending order on this Pinnacle event."""
         if not pinnacle_event_id:
@@ -1698,11 +1745,16 @@ class LatencyBot:
         """
         routed.add(role)
         candidate = await self._polymarket_candidate(odds_data, role)
-        if candidate is None:
-            await self._evaluate_opportunity(**kalshi)
-            return
         event_id = self._pinnacle_event_id_from_odds(odds_data)
         held = await self._event_venues(event_id)
+        if candidate is None:
+            # Polymarket unavailable for this outcome right now; the game still
+            # stays on the venue that already holds it.
+            if held == {'polymarket'}:
+                await self._capture_rejection("game_held_on_polymarket", event_id=event_id, ticker=kalshi['ticker'])
+                return
+            await self._evaluate_opportunity(**kalshi)
+            return
         kalshi_edge, polymarket_edge = self._candidate_edge(kalshi), self._candidate_edge(candidate)
         if held:
             venue = 'kalshi' if 'kalshi' in held else 'polymarket'
@@ -2480,6 +2532,36 @@ class LatencyBot:
             except Exception as e:
                 logger.error(f"Error in kill switch monitor: {e}", exc_info=True)
 
+    async def _restore_polymarket_markets(self):
+        """Re-index Polymarket outcomes held across a restart, before exits resume.
+
+        Polymarket outcomes are otherwise indexed only when an alert matches
+        their game, so restored positions would have no metadata, book or
+        Pinnacle link until the next alert for that game.
+        """
+        if not getattr(self, "polymarket", None):
+            return
+        positions = await self.position_manager.get_all_positions()
+        pending_orders = await self.position_manager.get_pending_orders()
+        held: Dict[str, Dict[str, Any]] = {}
+        for row in [*positions, *pending_orders]:
+            ticker = row.get('ticker')
+            if is_polymarket_ticker(ticker) and not held.get(ticker):
+                held[ticker] = dict(row.get('risk_context') or row.get('execution_context') or {})
+        if not held:
+            return
+        try:
+            await self.polymarket.restore(held)
+        except Exception:
+            # Exits still go out: Polymarket sells do not require indexed metadata.
+            logger.exception("Could not re-index held Polymarket outcomes")
+        for ticker, context in held.items():
+            if context.get('pinnacle_event_id'):
+                self._ticker_pinnacle_event.setdefault(ticker, str(context['pinnacle_event_id']))
+            if context.get('pinnacle_role'):
+                self._ticker_pinnacle_role.setdefault(ticker, context['pinnacle_role'])
+        logger.info("Restored %d held Polymarket outcome(s)", len(held))
+
     async def _restore_exit_monitor_state(self):
         """Register exchange-restored positions and open exits after reconciliation."""
         positions = await self.position_manager.get_all_positions()
@@ -2790,7 +2872,10 @@ class LatencyBot:
             # Re-register positions restored from Kalshi so restart exposure is
             # actively managed before the monitor loop begins.
             if Config.INSTANCE_ROLE != "standby":
+                await self._restore_polymarket_markets()
                 await self._restore_exit_monitor_state()
+                if getattr(self, "settlement_monitor", None):
+                    self.settlement_monitor.start()
             
             # Start cache cleanup task
             self.cache_cleanup_task = asyncio.create_task(self._cache_cleanup_loop())
@@ -2946,6 +3031,8 @@ class LatencyBot:
             await self.betfair_odds_feed.close()
         if getattr(self, "polymarket_observer", None):
             await self.polymarket_observer.stop()
+        if getattr(self, "settlement_monitor", None):
+            await self.settlement_monitor.stop()
         if getattr(self, "polymarket", None):
             await self.polymarket.stop()
         control_plane = getattr(self, "control_plane", None)

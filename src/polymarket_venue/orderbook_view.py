@@ -43,12 +43,22 @@ class PolymarketOrderbookView:
         return is_polymarket_ticker(ticker) and asset_id_for(ticker) in self.books.ready
 
     def get_best_bid(self, ticker: str, side: str = "yes"):
-        levels = self._levels(ticker, side)
-        return max(levels) if levels else None
+        # Only the top level is converted: these reads sit on the entry path.
+        # The result equals the best of the fully converted ``_levels``.
+        if not is_polymarket_ticker(ticker):
+            return None
+        asset = asset_id_for(ticker)
+        if side == "yes":
+            bids = self.books.bids.get(asset)
+            return to_cents(max(bids)) if bids else None
+        if side == "no":
+            asks = self.books.asks.get(asset)
+            return to_cents(round(1 - min(asks), 6)) if asks else None
+        return None
 
     def get_best_ask(self, ticker: str, side: str = "yes"):
-        opposite = self._levels(ticker, "no" if side == "yes" else "yes")
-        return round(100 - max(opposite), 4) if opposite else None
+        opposite = self.get_best_bid(ticker, "no" if side == "yes" else "yes")
+        return round(100 - opposite, 4) if opposite is not None else None
 
     def get_best_bid_ask(self, ticker: str, side: str = "yes") -> Tuple[Any, Any]:
         bid, ask = self.get_best_bid(ticker, side), self.get_best_ask(ticker, side)

@@ -10,6 +10,7 @@ from typing import Any, Optional
 from src.utils.logger import get_logger
 from src.venues.composite import VenueMarketIndex, VenueOrderbookManager
 from src.venues.router import VenueRoutingClient
+from src.venues.tickers import asset_id_for
 
 from .catalog import PolymarketCatalog, PolymarketGame, PolymarketOutcome
 from .gateway import SdkPolymarketGateway, check_geoblock
@@ -61,6 +62,46 @@ class PolymarketVenue:
         await self.stream.subscribe([o.asset_id for o in game.outcomes])
         return ticker
 
+    def _find_outcome(self, asset_id: str) -> Optional[tuple[PolymarketGame, PolymarketOutcome]]:
+        for game in self.catalog.games:
+            for outcome in game.outcomes:
+                if outcome.asset_id == asset_id:
+                    return game, outcome
+        return None
+
+    async def restore(self, held: dict, *, catalog_wait_seconds: float = 30.0) -> None:
+        """Re-index outcomes held across a restart so they can be exited.
+
+        ``held`` maps each ``PM-`` ticker with a position or open order to its
+        saved risk context. Outcomes still in the catalog are registered as
+        usual; the rest are indexed exit-only. Either way their books stream.
+        """
+        tickers = [ticker for ticker in held if self.index.get_market_metadata(ticker) is None]
+        if not tickers:
+            return
+        try:
+            await asyncio.wait_for(self.catalog.ready.wait(), timeout=catalog_wait_seconds)
+        except asyncio.TimeoutError:
+            logger.warning("Polymarket catalog not ready; restoring %d held outcome(s) exit-only", len(tickers))
+        for ticker in tickers:
+            context = held[ticker] or {}
+            event_ticker = context.get("event_id") or ticker
+            found = self._find_outcome(asset_id_for(ticker))
+            if found is not None:
+                await self.register(*found, event_ticker=event_ticker)
+            else:
+                logger.warning("Held Polymarket outcome %s is not in the catalog; indexed exit-only", ticker)
+                self.index.register_held(ticker, event_ticker=event_ticker, label=context.get("market_label"))
+                await self.stream.subscribe([asset_id_for(ticker)])
+
+    async def _upgrade_held(self) -> None:
+        """Replace exit-only entries once the catalog lists their game."""
+        for ticker in self.index.held_only_tickers():
+            found = self._find_outcome(asset_id_for(ticker))
+            if found is not None:
+                metadata = self.index.get_market_metadata(ticker) or {}
+                await self.register(*found, event_ticker=metadata.get("event_ticker") or ticker)
+
     async def start(self) -> None:
         await self.catalog.start()
         await self.stream.start()
@@ -103,6 +144,7 @@ class PolymarketVenue:
         while True:
             try:
                 await self.catalog.ready.wait()
+                await self._upgrade_held()
                 await self.prefetch_once()
             except asyncio.CancelledError:
                 raise
@@ -115,13 +157,15 @@ def signing_key(config) -> tuple[Optional[str], str, Optional[str]]:
     """(key, kind, wallet) that sign Polymarket orders.
 
     The session key when set, trading for the configured Deposit Wallet.
-    Otherwise the wallet private key, which always trades for its own Deposit
-    Wallet: a saved wallet address (left over from a session key) is ignored.
+    Otherwise the wallet private key, trading for the configured wallet: a
+    legacy Proxy or Safe wallet (accounts before May 4, 2026) must be named,
+    and with no address the SDK uses the key's own Deposit Wallet.
+    https://docs.polymarket.com/trading/wallets-auth
     """
     session = getattr(config, "POLYMARKET_SESSION_KEY", None)
     if session:
         return session, "session key", config.POLYMARKET_WALLET_ADDRESS
-    return config.POLYMARKET_PRIVATE_KEY, "wallet private key", None
+    return config.POLYMARKET_PRIVATE_KEY, "wallet private key", config.POLYMARKET_WALLET_ADDRESS
 
 
 def build_market_data(config) -> tuple[PolymarketCatalog, PolymarketMarketStream, PolymarketMatcher]:
@@ -152,7 +196,13 @@ def build_polymarket_venue(config, *, kalshi_index: Any, kalshi_books: Any) -> P
     if live:
         key, kind, wallet = signing_key(config)
         logger.info("Polymarket orders are signed with the %s", kind)
-        gateway = SdkPolymarketGateway(private_key=key, wallet=wallet, api_credentials=api_credentials)
+        relayer_key = None
+        # Redemption is an owner action: a session key cannot redeem.
+        if kind == "wallet private key" and getattr(config, "POLYMARKET_RELAYER_API_KEY", None):
+            relayer_key = {"key": config.POLYMARKET_RELAYER_API_KEY,
+                           "address": config.POLYMARKET_RELAYER_API_KEY_ADDRESS}
+        gateway = SdkPolymarketGateway(private_key=key, wallet=wallet, api_credentials=api_credentials,
+                                       relayer_key=relayer_key)
     trading = PolymarketTradingClient(
         gateway, index,
         fill_status=config.POLYMARKET_FILL_CONFIRMATION,

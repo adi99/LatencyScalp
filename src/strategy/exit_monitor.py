@@ -113,6 +113,9 @@ class PositionExitMonitor:
             'edge_gone': 0,
             'break_even': 0
         }
+        # Position keys below their venue's minimum order size: they cannot be
+        # sold on the order book and are held until the market resolves.
+        self.held_to_resolution: Dict[str, float] = {}
 
     def set_fair_value_provider(
         self, provider: Callable[[str, str], Awaitable[Optional[float]]]
@@ -407,6 +410,11 @@ class PositionExitMonitor:
         """Mark a position as closed after the executor receives a sell fill."""
         self.exits_executed += 1
         self.exits_by_reason[reason] = self.exits_by_reason.get(reason, 0) + 1
+        if side is not None:
+            self.held_to_resolution.pop(self._position_key(ticker, side), None)
+        else:
+            for key in [key for key in self.held_to_resolution if key.startswith(f"{ticker}:")]:
+                del self.held_to_resolution[key]
         self.unregister_position(ticker, side=side)
         logger.info(f"Position closed by fill and removed from exit monitoring: {ticker}")
     
@@ -1059,8 +1067,11 @@ class PositionExitMonitor:
             size = min(size, exit_condition.exit_size)
         if size <= 0:
             return
-        maker = bool(getattr(exit_condition, 'maker', False))
         position_key = self._position_key(ticker, side)
+        size = self._sellable_size(position_key, ticker, position['size'], size)
+        if size <= 0:
+            return
+        maker = bool(getattr(exit_condition, 'maker', False))
         if maker:
             target_info = self.position_targets.get(position_key)
             if target_info is not None:
@@ -1112,6 +1123,46 @@ class PositionExitMonitor:
         except Exception as e:
             logger.error(f"Error executing exit for {ticker}: {e}", exc_info=True)
     
+    def _min_sell_size(self, ticker: str) -> float:
+        """The venue's minimum order size for ``ticker`` (0: no minimum known).
+
+        Kalshi accepts any whole contract. Polymarket rejects orders below the
+        market's ``min_order_size``, sells included.
+        https://docs.polymarket.com/market-data/market-details#trading-constraints
+        """
+        if not is_polymarket_ticker(ticker) or self.market_index is None:
+            return 0.0
+        metadata = self.market_index.get_market_metadata(ticker) or {}
+        try:
+            return max(float(metadata.get('min_order_size') or 0), 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _sellable_size(self, position_key: str, ticker: str, held: float, size: float) -> float:
+        """Fit an exit to the venue minimum; 0 when the position cannot be sold.
+
+        A position below the minimum is held until the market resolves. An exit
+        smaller than the minimum (e.g. cut to book depth) is raised to it, and
+        one that would leave an unsellable remainder sells the whole position.
+        """
+        minimum = self._min_sell_size(ticker)
+        if not minimum:
+            return size
+        if held < minimum:
+            if position_key not in self.held_to_resolution:
+                logger.critical(
+                    "%s: %s shares is below the market minimum of %s and cannot be sold on the "
+                    "order book; holding until the market resolves", ticker, held, minimum,
+                )
+            self.held_to_resolution[position_key] = minimum
+            return 0
+        if self.held_to_resolution.pop(position_key, None) is not None:
+            logger.info("%s: position is sellable again (%s >= minimum %s)", ticker, held, minimum)
+        size = max(size, minimum)
+        if 0 < held - size < minimum:
+            size = held
+        return min(size, held)
+
     def get_statistics(self) -> Dict[str, Any]:
         """Get exit monitoring statistics."""
         return {
@@ -1119,5 +1170,6 @@ class PositionExitMonitor:
             'exits_by_reason': self.exits_by_reason.copy(),
             'positions_monitored': len(self.position_targets),
             'pending_exit_orders': len(self.pending_exit_orders),
+            'held_to_resolution': sorted(self.held_to_resolution),
             'running': self.running
         }

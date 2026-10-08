@@ -176,6 +176,7 @@ def _enforcing_bot_with_real_verifier(monkeypatch):
 async def test_enforce_does_not_block_sports_betfair_odds_does_not_carry(monkeypatch, sport_id):
     """Nothing to confirm against: the check is recorded but never blocks."""
     bot = _enforcing_bot_with_real_verifier(monkeypatch)
+    monkeypatch.setattr(main.Config, "PINNODDS_PLAN", "pro_sse")
     monkeypatch.setattr(main.Config, "PINNODDS_REST_VERIFICATION_ENABLED", False)
     monkeypatch.setattr(main.Config, "PINNODDS_REST_VERIFICATION_REQUESTED", None)
     pinnacle = {**PINNACLE, "sport_id": sport_id}
@@ -381,3 +382,19 @@ async def test_outcome_without_a_fair_price_is_not_evaluated(monkeypatch):
     await bot._evaluate_opportunity("HOME", None, 52, 49, "Home", True)
     bot.mapping_pipeline.market_index.get_market_metadata.assert_not_called()
     bot.event_recorder.capture.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stream_plan_never_rest_verifies_sports_betfair_odds_does_not_carry(monkeypatch):
+    """Stream keeps its REST allowance for /health: no REST check at submission."""
+    bot = _enforcing_bot_with_real_verifier(monkeypatch)
+    monkeypatch.setattr(main.Config, "PINNODDS_PLAN", "stream")
+    monkeypatch.setattr(main.Config, "PINNODDS_REST_VERIFICATION_ENABLED", False)
+    monkeypatch.setattr(main.Config, "PINNODDS_REST_VERIFICATION_REQUESTED", None)
+    pinnacle = {**PINNACLE, "sport_id": 7}
+    queued = _queued(bot)
+    queued["execution_context"]["sport"] = "7"
+    bot.pinnodds_feed.get_latest_pipeline_event = Mock(return_value=pinnacle)
+    bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value=None)
+    assert await bot._validate_queued_entry(queued) != "pinnodds_rest_unavailable"
+    bot.pinnodds_feed.verify_rest_event.assert_not_awaited()

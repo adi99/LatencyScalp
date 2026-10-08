@@ -5,7 +5,7 @@ This implementation follows the official Kalshi WebSocket API v2 specification:
 https://docs.kalshi.com/getting_started/quick_start_websockets
 
 Key Features:
-- Authenticated WebSocket connection with RSA-PSS signature
+- Authenticated WebSocket connection with RSA-PSS or Ed25519 signature
 - Real-time orderbook updates (snapshot + incremental deltas)
 - Trade execution notifications
 - Fill notifications for order executions
@@ -31,7 +31,7 @@ Channels:
 Authentication:
 - Headers required during WebSocket handshake:
   * KALSHI-ACCESS-KEY: API key ID
-  * KALSHI-ACCESS-SIGNATURE: RSA-PSS signature
+  * KALSHI-ACCESS-SIGNATURE: RSA-PSS or Ed25519 signature
   * KALSHI-ACCESS-TIMESTAMP: Unix timestamp in milliseconds
 
 Message Format:
@@ -53,6 +53,7 @@ from websockets.exceptions import WebSocketException
 
 from .auth import KalshiAuth
 from ..utils.logger import get_logger
+from ..utils.provider_errors import ProviderErrorLog, explain_kalshi
 
 logger = get_logger(__name__)
 
@@ -62,11 +63,12 @@ class KalshiWebSocket:
     WebSocket client for real-time Kalshi data.
     
     Implements the Kalshi WebSocket API v2 with:
-    - Authenticated connection with RSA-PSS signatures
-    - Subscription management for market data channels
+    - Authenticated connection with RSA-PSS or Ed25519 signatures
     - Subscription management for documented WebSocket channels
-    - Automatic reconnection with exponential backoff
     - Local orderbook state management
+
+    One connection per ``connect()``. Reconnecting, with exponential backoff,
+    and replaying subscriptions belong to ``KalshiAsyncClient._stream_ws_loop``.
     
     Usage:
         ws = KalshiWebSocket(ws_url, key_id, private_key_path)
@@ -85,13 +87,14 @@ class KalshiWebSocket:
                 Production: wss://external-api-ws.kalshi.com/trade-api/ws/v2
                 Demo: wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2
             key_id: Kalshi API key ID
-            private_key_path: Path to RSA private key file for signing
+            private_key_path: Path to an RSA or Ed25519 private key file for signing
         """
         self.ws_url = ws_url
         self.auth = KalshiAuth(key_id, private_key_path)
         self.websocket = None
         self.running = False
-        self.reconnect_delay = 5
+        # The latest Kalshi failure per operation, explained for the dashboard.
+        self.errors = ProviderErrorLog("kalshi")
         
         # Callbacks for different message types
         self.orderbook_callbacks = []
@@ -143,6 +146,12 @@ class KalshiWebSocket:
         """Register callback run when a connection ends or is replaced."""
         self.disconnect_callbacks.append(callback)
 
+    def _error_log(self) -> ProviderErrorLog:
+        log = getattr(self, "errors", None)
+        if log is None:
+            log = self.errors = ProviderErrorLog("kalshi")
+        return log
+
     def _notify_disconnect(self):
         """Tell listeners that data from the previous connection is no longer live."""
         for callback in getattr(self, 'disconnect_callbacks', []):
@@ -176,8 +185,13 @@ class KalshiWebSocket:
             logger.info(f"Connected to Kalshi WebSocket: {self.ws_url}")
             self.running = True
             self.channel_sids.clear()
-            
+            self._error_log().clear("websocket")
+
         except Exception as e:
+            # A refused handshake carries the HTTP status (401 for a bad key or signature).
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            self._error_log().record("websocket", status if isinstance(status, int) else None,
+                               detail=f"{type(e).__name__}: {e}")
             logger.error(f"Failed to connect to Kalshi WebSocket: {e}")
             raise
     
@@ -444,47 +458,20 @@ class KalshiWebSocket:
             error_code = error_msg.get('code') if isinstance(error_msg, dict) else None
             error_text = error_msg.get('msg') if isinstance(error_msg, dict) else str(error_msg)
             
-            # Map error codes to descriptions (from Kalshi docs)
-            error_descriptions = {
-                1: "Unable to process message (invalid JSON or schema)",
-                2: "Params required",
-                3: "Channels required",
-                4: "Subscription IDs required",
-                5: "Unknown command",
-                6: "Already subscribed",
-                7: "Unknown subscription ID",
-                8: "Unknown channel name",
-                9: "Authentication required",
-                10: "Channel error (internal)",
-                11: "Invalid parameter",
-                12: "Exactly one subscription ID is required",
-                13: "Unsupported action",
-                14: "Market Ticker required",
-                15: "Action required",
-                16: "Market not found",
-                17: "Internal error",
-                18: "Command timeout",
-                19: "shard_factor must be > 0",
-                20: "shard_factor is required when shard_key is set",
-                21: "shard_key must be >= 0 and < shard_factor",
-                22: "shard_factor must be <= 100",
-                25: "Subscription buffer overflow"
-            }
-            
-            error_desc = error_descriptions.get(error_code, "Unknown error")
+            # Codes and meanings: Kalshi's WebSocket error table (provider_errors).
+            explained = explain_kalshi(None, error_code, error_text)
+            self._error_log().record("websocket_command", None, error_code, error_text)
             logger.error(
-                f"Kalshi WebSocket error {error_code}: {error_desc} - {error_text}"
+                f"Kalshi WebSocket error {error_code}: {explained['title']} - {error_text}"
             )
-        
+            # A refused update_subscription (e.g. 26 or 27) can also take a seq
+            # on its subscription; unseen, the next delta would look like a gap
+            # and resync every book on it, sending yet more commands.
+            self._forward_sequence_ack(data)
+
         elif msg_type in ('subscribed', 'ok'):
-            # An update_subscription acknowledgement takes a sequence number
-            # on its subscription; consumers must see it or report a gap.
-            if data.get('sid') is not None and data.get('seq') is not None:
-                for callback in getattr(self, 'sequence_ack_callbacks', []):
-                    try:
-                        callback(data)
-                    except Exception as e:
-                        logger.error(f"Sequence acknowledgement callback failed: {e}", exc_info=True)
+            self._error_log().clear("websocket_command")
+            self._forward_sequence_ack(data)
             # Handle subscription confirmation
             if self._record_subscription_sids(data):
                 return
@@ -492,6 +479,21 @@ class KalshiWebSocket:
         
         else:
             logger.debug(f"Unknown message type: {msg_type}")
+
+    def _forward_sequence_ack(self, data: Dict[str, Any]) -> None:
+        """Pass a command reply that takes a seq on its subscription to consumers.
+
+        ``ok`` and ``error`` replies to update_subscription may carry ``sid``
+        and ``seq``; consumers must see them or report a gap.
+        https://docs.kalshi.com/websockets/websocket-connection
+        """
+        if data.get('sid') is None or data.get('seq') is None:
+            return
+        for callback in getattr(self, 'sequence_ack_callbacks', []):
+            try:
+                callback(data)
+            except Exception as e:
+                logger.error(f"Sequence acknowledgement callback failed: {e}", exc_info=True)
 
     def _record_subscription_sids(self, data: Dict[str, Any]) -> bool:
         """Extract channel -> sid mappings from subscribed/ok responses."""
@@ -522,28 +524,6 @@ class KalshiWebSocket:
                     callback(data)
             except Exception as e:
                 logger.error(f"Error in callback: {e}", exc_info=True)
-    
-    async def run(self):
-        """Connect and listen with auto-reconnect."""
-        while True:
-            try:
-                existing_orderbook_tickers = list(self.subscribed_tickers)
-                await self.connect()
-
-                if existing_orderbook_tickers:
-                    self.subscribed_tickers.clear()
-                    await self.subscribe_orderbook(existing_orderbook_tickers)
-
-                await self.listen()
-            
-            except Exception as e:
-                logger.error(f"WebSocket connection lost: {e}")
-                
-                if self.running:
-                    logger.info(f"Reconnecting in {self.reconnect_delay} seconds...")
-                    await asyncio.sleep(self.reconnect_delay)
-                else:
-                    break
     
     async def close(self):
         """Close WebSocket connection."""

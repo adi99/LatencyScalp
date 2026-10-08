@@ -13,9 +13,11 @@ from .observer import KalshiQuote, PolymarketLagObserver
 from .venue import PolymarketVenue, build_market_data, build_polymarket_venue
 
 
-def build_lag_observer(config, kalshi_quote: KalshiQuote | None = None, market_data=None) -> PolymarketLagObserver:
+def build_lag_observer(
+    config, kalshi_quote: KalshiQuote | None = None, market_data=None, sportsmeld_client=None,
+) -> PolymarketLagObserver:
     """Wire the observer from ``Config``, sharing ``market_data`` when trading also runs."""
-    catalog, stream, matcher = market_data or build_market_data(config)
+    catalog, stream, matcher = market_data or build_market_data(config, sportsmeld_client)
     return PolymarketLagObserver(
         catalog, stream, matcher,
         output_path=Path(config.POLYMARKET_OBSERVER_FILE),

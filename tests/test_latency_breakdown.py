@@ -38,7 +38,8 @@ def test_every_requested_stage_is_reported_with_its_clock_basis():
         assert name in LATENCIES and name in CLOCK_BASIS
     assert set(CROSS_CLOCK) <= set(LATENCIES)
     report = build_latency_report([], [])
-    assert report['clock_skew_samples'] == {'source_to_decision': 0, 'exchange_fill_to_receipt': 0}
+    assert report['clock_skew_samples'] == {'source_to_decision': 0, 'dispatch_to_receipt': 0,
+                                            'dispatch_to_decision': 0, 'exchange_fill_to_receipt': 0}
     assert report['clock_basis'] == CLOCK_BASIS
 
 
@@ -62,6 +63,49 @@ def test_source_time_comes_from_the_triggering_drop_not_the_oldest_cached_outcom
                           'pinnodds_drop': {'source_updated_at': 1000.1}})['alert_source_updated_at'] == 1000.1
     assert alert_context({'source_updated_at': 990.0})['alert_source_updated_at'] is None
     assert alert_context({'pinnodds_drop': 'bad'})['alert_source_updated_at'] is None
+
+
+def test_dispatch_stamps_give_millisecond_pinnodds_timing():
+    report = build_latency_report([_context(alert_flushed_at=1000.101, alert_dispatched_at=1000.134)], [])
+    assert _latency(report, 'flush_to_dispatch')['p50'] == pytest.approx(33.0)
+    assert _latency(report, 'dispatch_to_receipt')['p50'] == pytest.approx(66.0)
+    assert _latency(report, 'dispatch_to_decision')['p50'] == pytest.approx(81.0)
+    for name in ('flush_to_dispatch', 'dispatch_to_receipt', 'dispatch_to_decision'):
+        assert name in LATENCIES and name in CLOCK_BASIS
+
+
+def test_missing_dispatch_stamps_report_no_samples():
+    report = build_latency_report([_context()], [])
+    for name in ('flush_to_dispatch', 'dispatch_to_receipt', 'dispatch_to_decision'):
+        assert _latency(report, name)['samples'] == 0
+    assert report['clock_skew_samples']['dispatch_to_receipt'] == 0
+
+
+def test_dispatch_after_receipt_is_counted_as_clock_skew():
+    report = build_latency_report([_context(alert_dispatched_at=1000.3)], [])
+    assert _latency(report, 'dispatch_to_receipt')['samples'] == 0
+    assert report['clock_skew_samples']['dispatch_to_receipt'] == 1
+
+
+def test_flush_after_dispatch_is_ignored():
+    report = build_latency_report([_context(alert_flushed_at=1000.2, alert_dispatched_at=1000.1)], [])
+    assert _latency(report, 'flush_to_dispatch')['samples'] == 0
+
+
+@pytest.mark.parametrize('drop,flushed,dispatched', [
+    ({'flushed_ms': 1777625196201, 'dispatched_ms': 1777625196234}, 1777625196.201, 1777625196.234),
+    ({'flushed_ms': '1777625196201', 'dispatched_ms': 1777625196234.0}, 1777625196.201, 1777625196.234),
+    ({}, None, None),
+    ({'flushed_ms': None, 'dispatched_ms': True}, None, None),
+    ({'flushed_ms': 'soon', 'dispatched_ms': float('nan')}, None, None),
+    # Seconds, not milliseconds: would otherwise read as 1970.
+    ({'flushed_ms': 1777625196, 'dispatched_ms': 1777625196}, None, None),
+])
+def test_alert_context_reads_millisecond_drop_stamps(drop, flushed, dispatched):
+    context = alert_context({'pinnodds_drop': drop})
+    assert context['alert_flushed_at'] == (pytest.approx(flushed) if flushed else None)
+    assert context['alert_dispatched_at'] == (pytest.approx(dispatched) if dispatched else None)
+    assert alert_context({})['alert_dispatched_at'] is None
 
 
 def test_source_after_decision_is_counted_as_clock_skew_not_latency():

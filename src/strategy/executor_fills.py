@@ -395,6 +395,11 @@ class FillProcessingMixin:
                 if action == 'sell' and state.get('position_before'):
                     before = state['position_before']
                     trade['sport'] = (before.get('risk_context') or {}).get('sport') or trade['sport']
+                    # Age of the Pinnacle price the position was entered on;
+                    # Analytics groups exit P&L by it.
+                    reference_age = (before.get('risk_context') or {}).get('pinnacle_reference_age_seconds')
+                    if reference_age is not None:
+                        trade['pinnacle_reference_age_seconds'] = reference_age
                     entry_fees = (Decimal(str(before['remaining_entry_fees'])) * Decimal(str(applied_size)) / Decimal(str(before['size']))
                                   if 'remaining_entry_fees' in before else None)
                     basis = (Decimal(str(before['total_cost_cents'])) * Decimal(str(applied_size)) / Decimal(str(before['size'])) / 100

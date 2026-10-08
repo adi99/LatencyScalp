@@ -2,18 +2,25 @@
 import asyncio
 import time
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
-from .preferences import Preferences, CONNECTIONS
+from .preferences import (
+    CONNECTIONS, DEFAULT_SPORTSMELD_PLAN, SPORTSMELD_CUSTOM_FIELDS, Preferences, sportsmeld_plan_limits,
+)
+from src.matching.sportsmeld_plans import plan_summary as sportsmeld_plan_summary
+from src.pinnacle.account import classify_account
+from src.utils.provider_errors import explain
 
 
 async def pinnodds_capability(client, values, rest_ok):
     """Use the provider panel's read-only account endpoint, never a second SSE socket."""
     state = 'unknown'
+    plan = None
     try:
         response = await client.get('https://pinnodds.com/panel/api/me',
-            headers={'x-portal-apikey': values['PINNODDS_API_KEY']}, allow_redirects=False)
+            headers={'x-api-key': values['PINNODDS_API_KEY'], 'x-portal-apikey': values['PINNODDS_API_KEY']}, allow_redirects=False)
         try:
             if response.status == 200:
                 account = await response.json()
+                plan = classify_account(account)
                 feature = account.get('plan', {}).get('features', {}).get('sse')
                 expiry = account.get('plan_expires_at')
                 if isinstance(feature, bool):
@@ -27,9 +34,24 @@ async def pinnodds_capability(client, values, rest_ok):
             response.release()
     except (ClientError, OSError, asyncio.TimeoutError, ValueError, AttributeError, TypeError):
         pass
-    return {'ok': rest_ok and state == 'available', 'rest_ok': rest_ok, 'sse': state,
+    if plan is not None and state == 'unknown' and plan.sse is not None:
+        state = 'available' if plan.sse and not plan.expired else 'unavailable'
+    plan_name = (plan.label or plan.plan_id) if plan is not None else None
+    plan_text = ''
+    if plan is not None and plan.usable:
+        plan_text = f' Plan: {plan_name} (the engine uses {plan.plan}).'
+    elif plan_name:
+        plan_text = f' Plan: {plan_name}.'
+    error = None
+    if plan is not None and plan.expired:
+        error = explain('pinnodds', None, 'plan_expired')
+    elif state == 'unavailable':
+        error = explain('pinnodds', 403, 'plan_lacks_sse')
+    return {'ok': rest_ok and state == 'available', 'rest_ok': rest_ok, 'sse': state, 'error': error,
+            'plan': plan.plan if plan is not None and plan.usable else None, 'plan_label': plan_name,
             'message': f'REST: {"authenticated" if rest_ok else "verification failed"}. '
-                       f'SSE entitlement: {state}. Feed health is checked by the engine; no test stream was opened.'}
+                       f'SSE entitlement: {state}.{plan_text} Feed health is checked by the engine; '
+                       'no test stream was opened.'}
 
 
 async def polymarket_probe(values, client, gateway_factory=None):
@@ -41,7 +63,8 @@ async def polymarket_probe(values, client, gateway_factory=None):
         return {'ok': False, 'message': 'Could not reach Polymarket to check region access. Check the network and try again.'}
     region = geo.get('country') or 'unknown'
     if geo.get('blocked'):
-        return {'ok': False, 'message': f'Polymarket blocks trading from this network ({region}). The engine will block Polymarket entries.'}
+        return {'ok': False, 'error': explain('polymarket', None, 'geoblocked', f'geoblock: {region}'),
+                'message': f'Polymarket blocks trading from this network ({region}). The engine will block Polymarket entries.'}
     if gateway_factory is None:
         try:
             import polymarket  # noqa: F401  (native dependencies can be blocked by OS policy)
@@ -60,16 +83,42 @@ async def polymarket_probe(values, client, gateway_factory=None):
         balance = await gateway.collateral_balance()
         closed_only = await gateway.closed_only()
         wallet = gateway.wallet
-    except Exception:
-        return {'ok': False, 'message': 'Polymarket rejected the key or wallet, or is unreachable. Check the key, wallet address and network.'}
+    except Exception as error:
+        status = getattr(error, 'status', None)
+        return {'ok': False, 'error': explain('polymarket', status if isinstance(status, int) else None, None, str(error)),
+                'message': 'Polymarket rejected the key or wallet, or is unreachable. Check the key, wallet address and network.'}
     finally:
         try:
             await gateway.close()
         except Exception:
             pass
     if closed_only:
-        return {'ok': False, 'message': f'Wallet {wallet} is in close-only mode: positions can be closed but not opened.'}
+        return {'ok': False, 'error': explain('polymarket', None, 'close_only'),
+                'message': f'Wallet {wallet} is in close-only mode: positions can be closed but not opened.'}
     return {'ok': True, 'message': f'Region {region} allowed. Wallet {wallet} authenticated; {balance:.2f} pUSD available. No order was placed.'}
+
+
+def sportsmeld_plan_check(values, reported_limit):
+    """Confirm access, and that the chosen plan matches the rate SportsMeld reports for the token."""
+    try:
+        # A connection saved before plans were chosen uses the default plan, as the engine does.
+        plan = sportsmeld_plan_limits({**values, 'SPORTSMELD_PLAN': values.get('SPORTSMELD_PLAN') or DEFAULT_SPORTSMELD_PLAN})
+    except ValueError as error:
+        return {'ok': False, 'message': f'SportsMeld token verified, but the plan is not usable: {error}.'}
+    summary = f'Plan {sportsmeld_plan_summary(plan)}; the bot uses only these limits.'
+    try:
+        reported = float(reported_limit)
+    except (TypeError, ValueError):
+        return {'ok': True, 'message': f'SportsMeld token and event-matching access verified. {summary}'}
+    if reported < plan.requests_per_second:
+        return {'ok': False, 'message': (
+            f"SportsMeld allows this token {reported:g} requests/second, less than the {plan.name} plan's "
+            f'{plan.requests_per_second:g}. Choose the plan you hold; until then the bot paces at {reported:g}.')}
+    if reported > plan.requests_per_second:
+        return {'ok': True, 'message': (
+            f"SportsMeld token verified. It allows {reported:g} requests/second, more than the {plan.name} plan's "
+            f'{plan.requests_per_second:g}: if you hold a higher plan, choose it to use its limits. {summary}')}
+    return {'ok': True, 'message': f'SportsMeld token, event matching and plan verified. {summary}'}
 
 
 async def probe(name, values):
@@ -86,7 +135,7 @@ async def probe(name, values):
             response = await client.get(origin + path, headers=auth.get_headers('GET', path), allow_redirects=False)
         elif name == 'pinnodds':
             response = await client.get('https://pinnodds.com/kit/v1/markets', params={'sport_id': 1},
-                                        headers={'x-portal-apikey': values['PINNODDS_API_KEY']}, allow_redirects=False)
+                                        headers={'x-api-key': values['PINNODDS_API_KEY'], 'x-portal-apikey': values['PINNODDS_API_KEY']}, allow_redirects=False)
         elif name == 'sportsmeld':
             # Unlike public demo name pairs, match-events always requires an active token.
             response = await client.post('https://sportsmeld.arbitragex.pro/api/match-events',
@@ -100,6 +149,16 @@ async def probe(name, values):
         try:
             ok = 200 <= response.status < 300
             if name == 'pinnodds':
+                if not ok:
+                    # Documented REST errors carry {"error": code} (docs#errors).
+                    try:
+                        data = await response.json(content_type=None)
+                        code = data.get('error') if isinstance(data, dict) else None
+                    except Exception:
+                        code = None
+                    error = explain('pinnodds', response.status, code)
+                    return {'ok': False, 'rest_ok': False, 'sse': 'unknown', 'error': error,
+                            'message': f"{error['title']}. {error['cause']}"}
                 response.release()
                 return await pinnodds_capability(client, values, ok)
             if name == 'sportsmeld':
@@ -113,13 +172,34 @@ async def probe(name, values):
                 if ok:
                     data = await response.json()
                     ok = isinstance(data, dict) and isinstance(data.get('matched'), list)
-                    return {'ok': ok, 'message': 'SportsMeld token and event-matching access verified.' if ok else 'SportsMeld returned an unexpected response; access could not be verified.'}
-                return {'ok': False, 'message': messages.get(response.status, f'SportsMeld returned HTTP {response.status}. Try again later or check provider availability.')}
+                    if not ok:
+                        return {'ok': False, 'message': 'SportsMeld returned an unexpected response; access could not be verified.'}
+                    return sportsmeld_plan_check(values, response.headers.get('X-RateLimit-Limit'))
+                try:
+                    data = await response.json(content_type=None)
+                except Exception:
+                    data = None
+                detail = data.get('detail') if isinstance(data, dict) and isinstance(data.get('detail'), str) else None
+                code = data.get('error') if isinstance(data, dict) else None
+                return {'ok': False, 'error': explain('sportsmeld', response.status, code, detail),
+                        'message': messages.get(response.status, f'SportsMeld returned HTTP {response.status}. Try again later or check provider availability.')}
             if name == 'betfair' and ok:
                 account = await response.json()
                 enabled = account.get('active') is True and account.get('ws_active') is True and 'ws_live' in account.get('capabilities', [])
                 return {'ok': enabled, 'message': 'Key and live-stream entitlement verified. Feed health is checked by the engine.' if enabled else 'Key accepted, but an active live-stream entitlement is missing.'}
-            return {'ok': ok, 'message': 'Authenticated request succeeded.' if ok else f'Service returned HTTP {response.status}. Check key and subscription.'}
+            result = {'ok': ok, 'message': 'Authenticated request succeeded.' if ok else f'Service returned HTTP {response.status}. Check key and subscription.'}
+            if not ok and name.startswith('kalshi_'):
+                # Kalshi REST errors: {"error": {"code", "message", "details"}}.
+                try:
+                    data = await response.json(content_type=None)
+                except Exception:
+                    data = None
+                inner = data.get('error') if isinstance(data, dict) else None
+                code = inner.get('code') if isinstance(inner, dict) and isinstance(inner.get('code'), str) else None
+                detail = (inner.get('message') or inner.get('details')) if isinstance(inner, dict) else None
+                result['error'] = explain('kalshi', response.status, code, detail)
+                result['message'] = f"{result['error']['title']}. {result['error']['cause']}"
+            return result
         finally:
             response.release()
 
@@ -236,11 +316,19 @@ def register_product(app, *, control_url, control_token, preferences=None):
             if name in ('polymarket', 'polymarket_session'):
                 wallet = (await asyncio.to_thread(store.public))['values'].get('POLYMARKET_WALLET_ADDRESS')
                 values = {**values, 'POLYMARKET_WALLET_ADDRESS': wallet}
+            elif name == 'sportsmeld':
+                # The plan is a plain setting saved with the key.
+                saved = (await asyncio.to_thread(store.public))['values']
+                values = {**values, **{k: saved.get(k, '') for k in ('SPORTSMELD_PLAN', *SPORTSMELD_CUSTOM_FIELDS)}}
             return web.json_response(await probe(name, values))
         except web.HTTPException:
             raise
-        except Exception:
-            return web.json_response({'ok': False, 'message': 'Connection test failed. Check credentials, key file and network.'})
+        except Exception as error:
+            result = {'ok': False, 'message': 'Connection test failed. Check credentials, key file and network.'}
+            provider = 'kalshi' if name.startswith('kalshi_') else name
+            if provider in ('pinnodds', 'sportsmeld', 'kalshi') and isinstance(error, (ClientError, OSError, asyncio.TimeoutError)):
+                result['error'] = explain(provider, None, detail=type(error).__name__)
+            return web.json_response(result)
 
     async def exit_position(request):
         data = await body(request)

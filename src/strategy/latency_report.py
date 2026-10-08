@@ -14,15 +14,22 @@ OUTCOMES = ('filled_before_gap', 'filled_after_gap', 'mixed_partial_fills',
 # CROSS_CLOCK durations subtract another host's wall clock from ours: they
 # include any clock offset, and negative results are counted as clock skew
 # rather than reported as latency.
-LATENCIES = ('receipt_to_decision', 'source_to_decision', 'decision_to_submit', 'queue_to_http',
+LATENCIES = ('receipt_to_decision', 'source_to_decision', 'flush_to_dispatch', 'dispatch_to_receipt',
+             'dispatch_to_decision', 'decision_to_submit', 'queue_to_http',
              'attempt_to_response', 'alert_to_first_fill', 'alert_to_final_fill', 'alert_to_gap_closed',
              'alert_to_depth_pulled', 'alert_to_competing_trade', 'exchange_fill_to_receipt',
              'fill_to_confirmation')
-CROSS_CLOCK = ('source_to_decision', 'exchange_fill_to_receipt')
+CROSS_CLOCK = ('source_to_decision', 'dispatch_to_receipt', 'dispatch_to_decision', 'exchange_fill_to_receipt')
 CLOCK_BASIS = {
     'receipt_to_decision': 'local monotonic: Pinnodds alert receipt -> trade decision',
     'source_to_decision': ('Pinnodds source wall clock (alerted, whole seconds) -> local wall clock '
                            'at decision; includes clock offset and up to 1 s of source rounding'),
+    'flush_to_dispatch': ('Pinnodds server clock: drop flushed_ms -> dispatched_ms (both Pinnodds stamps, '
+                          'no clock offset)'),
+    'dispatch_to_receipt': ('Pinnodds dispatched_ms (millisecond server wall clock) -> local wall clock at '
+                            'alert receipt; network delivery plus clock offset'),
+    'dispatch_to_decision': ('Pinnodds dispatched_ms (millisecond server wall clock) -> local wall clock at '
+                             'decision; includes clock offset, without the 1 s rounding of alerted'),
     'decision_to_submit': 'local monotonic: trade decision -> first order HTTP request sent',
     'exchange_fill_to_receipt': ('Kalshi fill wall clock -> local wall clock at fill message receipt; '
                                  'includes clock offset'),
@@ -121,6 +128,12 @@ def build_latency_report(signals, events):
         add_cross_clock('source_to_decision',
                         source if source is not None else context.get('source_updated_at'),
                         context.get('decision_completed'))
+        dispatched = context.get('alert_dispatched_at')
+        add_cross_clock('dispatch_to_receipt', dispatched, context.get('received'))
+        add_cross_clock('dispatch_to_decision', dispatched, context.get('decision_completed'))
+        flushed = wall_elapsed(context.get('alert_flushed_at'), {'wall_time': dispatched})
+        if flushed is not None and flushed >= 0:
+            samples['flush_to_dispatch'].append(flushed)
         if gap and same_clock(gap):
             add('alert_to_gap_closed', context.get('received'), gap.get('boundary'))
         pulls = [row for row in rows if row['stage'] == 'depth_pulled']

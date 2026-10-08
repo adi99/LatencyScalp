@@ -2,7 +2,7 @@
 Market Matching Pipeline
 
 Maps Pinnacle/Pinnodds odds events to Kalshi markets:
-- Stage 1: Market Index (open Kalshi sports markets, built at startup)
+- Stage 1: Market Index (open Kalshi sports markets, rebuilt every few minutes)
 - Stage 2: Pinnacle Event Normalization (validation, vig removal)
 - Stage 3: SportsMeld matching (event and side resolution, in the background)
 
@@ -15,22 +15,22 @@ Usage:
     if assignment:
         await calculate_edge_and_trade(assignment)
     elif pipeline.is_match_pending(message):
-        ...  # SportsMeld has not answered yet; a later update will map
+        ...  # SportsMeld has not answered yet: keep the message and evaluate
+             # it when pipeline.matcher.on_resolved reports the match
 
     await pipeline.stop()
 """
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
-from typing import Any, Callable, Dict, Optional, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Dict, Optional, TYPE_CHECKING
 
 from src.matching.market_index import KalshiMarketIndex
 from src.matching.normalizer import PinnacleNormalizer
 from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
 from src.matching.sportsmeld_client import DEFAULT_BASE_URL, SportsMeldClient
 from src.matching.sportsmeld_matcher import Resolution, SportsMeldMatcher
-from src.matching.ticker_utils import ET, extract_ticker_suffix
+from src.matching.ticker_utils import extract_ticker_suffix
 from src.utils.logger import get_logger
 
 # Type checking imports (avoid circular imports)
@@ -48,7 +48,8 @@ class PipelineConfig:
     """Configuration for the matching pipeline."""
 
     # Normalization settings
-    devig_method: str = "multiplicative"
+    devig_method: str = "power"
+    devig_method_three_way: str = "power"
     min_overround: float = 0.98
     max_overround: float = 1.10
 
@@ -58,8 +59,7 @@ class PipelineConfig:
     sportsmeld_requests_per_second: float = 3.0
     sportsmeld_max_events_per_source: int = 50
     sportsmeld_timeout_seconds: float = 10.0
-    sportsmeld_batch_interval_seconds: float = 1.0
-    sportsmeld_no_match_retry_seconds: float = 3600.0
+    sportsmeld_batch_interval_seconds: float = 0.5
 
     # How long a resolved event-to-ticker mapping is trusted
     mapping_ttl_hours: float = 24.0
@@ -67,8 +67,9 @@ class PipelineConfig:
     # How often the rolling 24h contract volume of indexed markets is re-read
     volume_refresh_seconds: float = 300.0
 
-    # Daily market index rebuild time (ET)
-    refresh_time: time = time(6, 0)
+    # How often the market index is rebuilt, so games Kalshi lists during the
+    # day are matched and their order books followed
+    index_refresh_seconds: float = 600.0
 
 
 class MarketMappingPipeline:
@@ -120,6 +121,7 @@ class MarketMappingPipeline:
         # sports SportsMeld cannot match are filtered out here.
         self.normalizer = PinnacleNormalizer(
             devig_method=self.config.devig_method,
+            devig_method_three_way=self.config.devig_method_three_way,
             sport_mappings=dict(PINNODDS_SPORTSMELD_SPORTS),
             min_overround=self.config.min_overround,
             max_overround=self.config.max_overround,
@@ -137,7 +139,6 @@ class MarketMappingPipeline:
             client=self.sportsmeld_client,
             max_events_per_source=self.config.sportsmeld_max_events_per_source,
             batch_interval_seconds=self.config.sportsmeld_batch_interval_seconds,
-            no_match_retry_seconds=self.config.sportsmeld_no_match_retry_seconds,
             mapping_ttl_seconds=self.config.mapping_ttl_hours * 3600,
         )
 
@@ -149,6 +150,8 @@ class MarketMappingPipeline:
         # Observers of every normalized alert, mapped to Kalshi or not
         # (the Polymarket lag observer). Failures never affect mapping.
         self.on_normalized: Optional[Callable[[Dict, Dict], None]] = None
+        # Awaited after each rebuild, e.g. to follow newly listed markets' books.
+        self.on_index_rebuilt: Optional[Callable[[], Awaitable[None]]] = None
 
         logger.info("MarketMappingPipeline created (not initialized)")
 
@@ -176,7 +179,7 @@ class MarketMappingPipeline:
 
     async def start(self) -> None:
         """
-        Start background tasks: SportsMeld resolution and the daily index rebuild.
+        Start background tasks: SportsMeld resolution and the periodic index rebuild.
 
         Raises:
             RuntimeError: If pipeline not initialized or already started
@@ -189,7 +192,7 @@ class MarketMappingPipeline:
             )
 
         await self.matcher.start()
-        self._refresh_task = asyncio.create_task(self._daily_refresh_loop())
+        self._refresh_task = asyncio.create_task(self._index_refresh_loop())
         self._volume_task = asyncio.create_task(self._volume_refresh_loop())
         self._started = True
         logger.info("✅ Matching pipeline background tasks started")
@@ -219,7 +222,7 @@ class MarketMappingPipeline:
         self._started = False
         logger.info("✅ Pipeline stopped")
 
-    async def process(self, pinnacle_event: Dict) -> Optional[Dict]:
+    async def process(self, pinnacle_event: Dict, *, notify: bool = True) -> Optional[Dict]:
         """
         Map a Pinnacle event to Kalshi tickers with fresh fair probabilities.
 
@@ -228,6 +231,9 @@ class MarketMappingPipeline:
         event that has no Kalshi market.
 
         Args:
+            notify: Report the normalized event to ``on_normalized``. False for
+                re-reads of an already processed event (fair-value refreshes),
+                which are not new alerts.
             pinnacle_event: Raw Pinnacle/Pinnodds stream message
                 {
                     "id": "12345",
@@ -261,7 +267,7 @@ class MarketMappingPipeline:
         normalized = await self.normalizer.normalize(pinnacle_event)
         if not normalized:
             return None
-        if self.on_normalized is not None:
+        if notify and self.on_normalized is not None:
             try:
                 self.on_normalized(pinnacle_event, normalized)
             except Exception:
@@ -276,6 +282,11 @@ class MarketMappingPipeline:
         """Return True while SportsMeld has not yet answered for this event."""
         event_id = pinnacle_event.get("id") or pinnacle_event.get("event_id")
         return event_id is not None and self.matcher.is_pending(event_id)
+
+    def duplicate_of(self, pinnacle_event: Dict) -> Optional[str]:
+        """The Pinnacle event holding this game's Kalshi market, when this is a duplicate listing."""
+        event_id = pinnacle_event.get("id") or pinnacle_event.get("event_id")
+        return self.matcher.duplicate_of(event_id) if event_id is not None else None
 
     @staticmethod
     def _build_assignment(resolution: Resolution, normalized: Dict) -> Dict[str, Any]:
@@ -314,13 +325,14 @@ class MarketMappingPipeline:
         Rebuild fair probability for a ticker from the latest Pinnodds odds.
 
         Uses the stored ticker mapping with fresh odds normalization, matching
-        the hot odds callback.
+        the hot odds callback. Exit checks and entry validation call this
+        repeatedly for one alert, so it is not reported to ``on_normalized``.
         """
         if not self._initialized:
             return None
 
         try:
-            assignment = await self.process(pinnacle_event)
+            assignment = await self.process(pinnacle_event, notify=False)
         except Exception:
             logger.warning(
                 "Failed to refresh fair probability for %s",
@@ -340,39 +352,31 @@ class MarketMappingPipeline:
         return None
 
     async def refresh_market_index(self) -> None:
-        """Rebuild the Kalshi market index and let unmatched events be retried."""
+        """Rebuild the Kalshi market index and revalidate mappings against it.
+
+        Newly listed games become matchable, and events rejected for lack of
+        a game are asked about again once a game they could be appears.
+        """
         await self.market_index.build_index()
         self.matcher.on_index_refreshed()
+        if self.on_index_rebuilt is not None:
+            try:
+                await self.on_index_rebuilt()
+            except Exception:
+                logger.exception("on_index_rebuilt hook failed")
 
-    async def _daily_refresh_loop(self) -> None:
-        """Background task to rebuild the market index daily at refresh_time."""
+    async def _index_refresh_loop(self) -> None:
+        """Background task to rebuild the market index every index_refresh_seconds."""
         while True:
             try:
-                now = datetime.now(ET)
-                target = now.replace(
-                    hour=self.config.refresh_time.hour,
-                    minute=self.config.refresh_time.minute,
-                    second=0,
-                    microsecond=0,
-                )
-                if target <= now:
-                    target += timedelta(days=1)
-
-                wait_seconds = (target - now).total_seconds()
-                logger.info(
-                    f"Next market index refresh scheduled for "
-                    f"{target.strftime('%Y-%m-%d %H:%M:%S')} ET "
-                    f"(in {wait_seconds / 3600:.1f} hours)"
-                )
-                await asyncio.sleep(wait_seconds)
+                await asyncio.sleep(self.config.index_refresh_seconds)
                 await self.refresh_market_index()
-
             except asyncio.CancelledError:
-                logger.info("Daily refresh loop cancelled")
+                logger.info("Market index refresh loop cancelled")
                 break
             except Exception as e:
-                logger.error(f"Error in daily refresh loop: {e}", exc_info=True)
-                await asyncio.sleep(3600)  # Wait 1 hour before retry
+                # The previous index stays in use until the next rebuild.
+                logger.error(f"Market index refresh failed: {e}", exc_info=True)
 
     async def _volume_refresh_loop(self) -> None:
         """Background task to keep the 24h contract volume of indexed markets current."""

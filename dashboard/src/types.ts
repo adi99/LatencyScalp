@@ -81,5 +81,20 @@ export type Snapshot = {
   trades: Page<Trade>;
   feeds: Record<string, boolean | number | null>;
   alerts?: string[];
+  provider_errors?: ProviderError[];
   error?: string;
+};
+
+/** A Pinnodds, SportsMeld, Kalshi or Polymarket failure with its documented cause (src/utils/provider_errors.py). */
+export type ProviderError = {
+  provider: "pinnodds" | "sportsmeld" | "kalshi" | "polymarket";
+  status: number | null;
+  code: string | null;
+  title: string;
+  cause: string;
+  action: string;
+  detail?: string | null;
+  docs: string;
+  where?: string | null;
+  at?: number;
 };

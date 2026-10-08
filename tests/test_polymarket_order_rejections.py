@@ -26,6 +26,9 @@ PM = "PM-t-mav"
     (RequestRejectedError("cancel-only", status=503, restriction="cancel_only"), ("restricted_cancel_only", True)),
     (RequestRejectedError("Service Unavailable", status=503), ("unavailable", True)),
     (RequestRejectedError("order timed out", status=500), ("order_timed_out", True)),
+    # A maker exit the book moved through: expected, not an account fault.
+    (RequestRejectedError("invalid post-only order: order crosses book", status=400),
+     ("post_only_would_cross", True)),
     (RateLimitError("slow down", retry_after=2), ("rate_limited", True)),
 ])
 def test_refusals_are_definitive(error, expected):

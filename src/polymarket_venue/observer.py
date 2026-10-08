@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -41,6 +41,8 @@ logger = get_logger(__name__)
 
 CHECKPOINTS = (0.5, 1, 2, 3, 5, 10, 20, 30)
 STATS_INTERVAL_SECONDS = 300
+# Alerts already observed, remembered so a re-processed alert is not observed twice.
+MAX_REMEMBERED_ALERTS = 10000
 # (ticker, current top, per-contract fee at a price) for one Pinnacle outcome.
 KalshiQuote = Callable[[str, str], Optional[Tuple[str, BookTop, Callable[[float], float]]]]
 
@@ -75,6 +77,7 @@ class PolymarketLagObserver:
         self.stats: Counter = Counter()
         self._active: set[asyncio.Task] = set()
         self._watchers: Dict[str, List[Callable[[], None]]] = {}
+        self._observed_alerts: OrderedDict = OrderedDict()
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
         self._writer: Optional[asyncio.Task] = None
         self._stats_task: Optional[asyncio.Task] = None
@@ -85,6 +88,7 @@ class PolymarketLagObserver:
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         await self.catalog.start()
         await self.stream.start()
+        await self.matcher.start()
         self._writer = asyncio.create_task(self._write_loop(), name="polymarket-observer-writer")
         self._stats_task = asyncio.create_task(self._stats_loop(), name="polymarket-observer-stats")
         logger.info("Polymarket lag observer writing to %s", self.output_path)
@@ -104,6 +108,7 @@ class PolymarketLagObserver:
                 pass
             self._writer.cancel()
             await asyncio.gather(self._writer, return_exceptions=True)
+        await self.matcher.stop()
         await self.stream.stop()
         await self.catalog.stop()
 
@@ -116,15 +121,32 @@ class PolymarketLagObserver:
             self.stats[reason] += 1
             if match is None:
                 return
+            alert_key = self._alert_key(pinnacle_event, normalized)
+            if alert_key is not None and alert_key in self._observed_alerts:
+                # The same alert again (e.g. re-evaluated once its match landed).
+                self.stats["duplicate_alert"] += 1
+                return
             if len(self._active) >= self.max_active:
                 self.stats["dropped_capacity"] += 1
                 return
             task = asyncio.create_task(self._observe(pinnacle_event, normalized, match))
             self._active.add(task)
             task.add_done_callback(self._active.discard)
+            if alert_key is not None:
+                self._observed_alerts[alert_key] = None
+                while len(self._observed_alerts) > MAX_REMEMBERED_ALERTS:
+                    self._observed_alerts.popitem(last=False)
         except Exception:
             self.stats["observer_errors"] += 1
             logger.exception("Polymarket observation failed to start")
+
+    @staticmethod
+    def _alert_key(pinnacle_event: Mapping[str, Any], normalized: Mapping[str, Any]) -> Optional[Tuple[str, str]]:
+        """(alert id, event id) identifying one Pinnodds alert, or None without an alert id."""
+        alert_id = (pinnacle_event.get("_latency_alert") or {}).get("alert_id")
+        if not alert_id:
+            return None
+        return str(alert_id), str(normalized.get("event_id"))
 
     # ------------------------------------------------------------------ observation
     def _poly_fee(self, outcome) -> Optional[Callable[[float], float]]:

@@ -28,9 +28,9 @@ def test_polymarket_settings_are_validated_only_when_enabled():
     errors = _variant(
         POLYMARKET_OBSERVER_ENABLED=True, POLYMARKET_GAMMA_URL="http://x", POLYMARKET_MARKET_WS_URL="https://x",
         POLYMARKET_OBSERVER_WINDOW_SECONDS=0, POLYMARKET_OBSERVER_REFERENCE_SIZE=0,
-        POLYMARKET_START_TOLERANCE_MINUTES=-1, POLYMARKET_CATALOG_REFRESH_SECONDS=5,
+        POLYMARKET_CATALOG_REFRESH_SECONDS=5,
     )._validate_polymarket_observer()
-    assert len(errors) == 6
+    assert len(errors) == 5
     assert any("POLYMARKET_GAMMA_URL" in error for error in errors)
     invalid = _variant(POLYMARKET_OBSERVER_ENABLED=True, POLYMARKET_OBSERVER_WINDOW_SECONDS=301)
     assert any("POLYMARKET_OBSERVER_WINDOW_SECONDS" in error for error in invalid.validate())

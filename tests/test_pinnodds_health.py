@@ -1,0 +1,315 @@
+"""Pinnodds staleness per https://pinnodds.com/docs#staleness: /health alongside the drop
+stream, within the plan's REST budget."""
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+import main
+from src.pinnacle import health as health_module
+from src.pinnacle.health import PLANS, PinnoddsHealthMonitor, PinnoddsRestBudget
+from src.pinnacle.sse import PinnoddsSSEClient
+from tests.sportsmeld_fakes import Clock
+
+HEALTHY = {"status": "healthy", "degraded_reason": None, "live_write_age_ms": 546, "source": "ws",
+           "events_in_store": 145}
+
+
+# --- the plan's REST budget -------------------------------------------------------------
+
+
+def test_stream_plan_keeps_part_of_each_window_for_health():
+    clock = Clock(now=1_800_000_000.0)  # start of a UTC minute
+    budget = PinnoddsRestBudget(PLANS["stream"], clock=clock)
+    # 20/min with 2 kept for /health: 18 snapshot or verification requests.
+    assert sum(budget.try_acquire() for _ in range(20)) == 18
+    assert budget.try_acquire(health=True) and budget.try_acquire(health=True)
+    assert not budget.try_acquire(health=True)  # the minute itself is full
+    assert budget.used() == {"minute": 20, "hour": 20, "day": 20}
+    assert budget.denied == 3
+
+
+def test_stream_plan_day_budget_leaves_fifty_requests_for_health():
+    clock = Clock(now=1_800_000_000.0)
+    budget = PinnoddsRestBudget(PLANS["stream"], clock=clock)
+    allowed = 0
+    for _ in range(200):
+        clock.advance(61)  # a new minute each time; the hour and day fill up
+        allowed += budget.try_acquire()
+    assert allowed == 50  # 100/hour and 100/day, with 50 kept for /health
+    health = 0
+    for _ in range(200):
+        clock.advance(61)
+        health += budget.try_acquire(health=True)
+    assert health == 50  # the day's 100 is reached; Pinnodds would answer 429 until midnight UTC
+
+
+def test_windows_reset_on_their_boundaries():
+    clock = Clock(now=1_800_000_000.0)
+    budget = PinnoddsRestBudget(PLANS["pro_sse"], clock=clock)
+    assert sum(budget.try_acquire() for _ in range(12)) == 9  # 10/s, 1 kept for /health
+    assert budget.try_acquire(health=True)
+    clock.advance(1)
+    assert budget.try_acquire() and budget.used() == {"second": 1}
+
+
+# --- the /health verdict -------------------------------------------------------------------
+
+
+def monitor(**kwargs):
+    clock = Clock()
+    silence = {"value": None}
+    budget = kwargs.pop("budget", PinnoddsRestBudget(PLANS["stream"], clock=Clock(now=1_800_000_000.0)))
+    kwargs.setdefault("session", SimpleNamespace(get=Mock(side_effect=AssertionError("unexpected request"))))
+    mon = PinnoddsHealthMonitor(
+        base_url="https://pinnodds.example/", api_key="key", budget=budget, max_write_age_seconds=15,
+        data_silence_seconds=lambda: silence["value"], silence_threshold_seconds=180, clock=clock,
+        tick_seconds=0, **kwargs,
+    )
+    return mon, clock, silence
+
+
+@pytest.mark.parametrize("health,reason", [
+    (HEALTHY, None),
+    ({**HEALTHY, "status": "degraded", "degraded_reason": "no live write for 900s"}, "no live write for 900s"),
+    ({**HEALTHY, "status": "degraded", "degraded_reason": None}, "no reason given"),
+    ({**HEALTHY, "source": "rest"}, "not the WebSocket upstream"),
+    ({**HEALTHY, "source": "none"}, "not the WebSocket upstream"),
+    ({**HEALTHY, "live_write_age_ms": 15_001}, "no live write for 15.0s"),
+    ({**HEALTHY, "live_write_age_ms": None}, "live_write_age_ms missing"),
+    ({**HEALTHY, "live_write_age_ms": -1}, "live_write_age_ms invalid"),
+    ({**HEALTHY, "live_write_age_ms": "nan"}, "live_write_age_ms invalid"),
+    ({}, "status None"),
+])
+def test_health_verdicts(health, reason):
+    mon, _, _ = monitor()
+    mon._apply(health)
+    if reason is None:
+        assert not mon.degraded and mon.degraded_reason is None
+    else:
+        assert mon.degraded and reason in mon.degraded_reason
+
+
+def test_degraded_until_a_healthy_answer_and_status_reports_it():
+    mon, _, silence = monitor()
+    mon._apply({**HEALTHY, "source": "rest"})
+    assert mon.degraded
+    mon._apply(HEALTHY)
+    assert not mon.degraded
+    silence["value"] = 12.0
+    status = mon.status()
+    assert status["degraded"] is False and status["last_health"]["source"] == "ws"
+    assert status["data_silence_seconds"] == 12.0 and status["plan"] == "Stream"
+    assert status["seconds_since_check"] is None and status["degraded_checks"] == 1
+
+
+# --- when /health is asked ------------------------------------------------------------------
+
+
+def test_checks_at_start_on_schedule_on_silence_and_while_degraded():
+    mon, clock, silence = monitor()
+    assert mon._due()  # startup
+    mon._last_check = clock()
+    clock.advance(899)
+    silence["value"] = 1000.0
+    assert not mon._due()  # never sooner than 15 minutes on Stream
+    clock.advance(1)
+    assert mon._due()  # the stream has been silent past 180 s
+    silence["value"] = 10.0
+    assert not mon._due()  # data is flowing: wait for the schedule
+    mon.degraded_reason = "x"
+    assert mon._due()  # degraded: recheck at the minimum gap
+    mon.degraded_reason = None
+    clock.advance(2700)
+    assert mon._due()  # hourly schedule
+
+
+class FakeResponse:
+    def __init__(self, status, body):
+        self.status, self.body = status, body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def json(self, content_type=None):
+        if isinstance(self.body, Exception):
+            raise self.body
+        return self.body
+
+
+@pytest.mark.asyncio
+async def test_check_reads_health_with_the_key_and_applies_it():
+    session = SimpleNamespace(get=Mock(return_value=FakeResponse(200, {**HEALTHY, "source": "rest"})))
+    mon, _, _ = monitor(session=session)
+    await mon.check()
+    url = session.get.call_args.args[0]
+    assert url == "https://pinnodds.example/health"
+    assert session.get.call_args.kwargs["headers"] == {"x-api-key": "key", "x-portal-apikey": "key"}
+    assert mon.degraded and mon.stats["checks"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [FakeResponse(429, {}), FakeResponse(200, ValueError("bad json"))])
+async def test_no_answer_keeps_the_previous_state(response):
+    mon, _, _ = monitor(session=SimpleNamespace(get=Mock(return_value=response)))
+    mon._apply({**HEALTHY, "status": "degraded"})
+    await mon.check()
+    assert mon.degraded and mon.stats["failures"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_non_object_answer_counts_as_degraded():
+    mon, _, _ = monitor(session=SimpleNamespace(get=Mock(return_value=FakeResponse(200, ["?"]))))
+    await mon.check()
+    assert mon.degraded
+
+
+@pytest.mark.asyncio
+async def test_no_budget_left_skips_the_check_without_a_request():
+    budget = PinnoddsRestBudget(PLANS["stream"], clock=Clock(now=1_800_000_000.0))
+    while budget.try_acquire(health=True):
+        pass
+    mon, _, _ = monitor(budget=budget)  # the session raises if called
+    await mon.check()
+    assert mon.stats["skipped_budget"] == 1 and mon.stats["checks"] == 0
+
+
+@pytest.mark.asyncio
+async def test_runs_in_the_background_and_closes_its_own_session(monkeypatch):
+    created = []
+
+    class Session:
+        def __init__(self):
+            created.append(self)
+            self.closed = False
+
+        def get(self, *args, **kwargs):
+            return FakeResponse(200, HEALTHY)
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(health_module.aiohttp, "ClientSession", Session)
+    mon, _, _ = monitor(session=None)
+    mon._owns_session = True
+    await mon.start()
+    await mon.start()
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if mon.stats["checks"]:
+            break
+    await mon.stop()
+    assert mon.stats["checks"] == 1 and created and created[0].closed
+    await mon.stop()  # idempotent
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_error_does_not_stop_the_loop(monkeypatch):
+    mon, _, _ = monitor()
+    calls = []
+
+    async def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("bug")
+
+    mon.check = flaky
+    mon._due = lambda: True
+    await mon.start()
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if len(calls) >= 2:
+            break
+    await mon.stop()
+    assert len(calls) >= 2
+
+
+# --- the drop stream: data frames versus keep-alives -------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_keep_alives_and_control_frames_are_not_data():
+    client = PinnoddsSSEClient(api_key="k")
+    assert client.data_silence_seconds() is None
+    await client._process_sse_data('{"type": "ping"}')
+    assert client.last_message_at is not None and client.last_data_at is None
+    await client._process_sse_data('[]')
+    assert client.last_data_at is not None and client.data_silence_seconds() >= 0
+    assert client.get_stats()["last_data_at"] == client.last_data_at
+
+
+@pytest.mark.asyncio
+async def test_snapshots_are_not_requested_past_the_plan_budget():
+    budget = Mock(try_acquire=Mock(return_value=False))
+    client = PinnoddsSSEClient(api_key="k", rest_budget=budget)
+    client.session = SimpleNamespace(get=AsyncMock(side_effect=AssertionError("no request expected")))
+    assert await client._fetch_moneyline_snapshot("1", verification=True) is None
+    assert client.rest_budget_denials == 1 and client.snapshot_requests == 0
+
+
+# --- engine wiring ------------------------------------------------------------------------
+
+
+def test_the_engine_checks_health_except_when_replaying(monkeypatch):
+    from tests.test_main_initialization import _replace_components
+
+    _replace_components(monkeypatch)
+    monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
+    monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
+    monkeypatch.setattr(main.Config, "PINNODDS_PLAN", "stream")
+    monkeypatch.setattr(main.Config, "PINNODDS_SSE_URL", "https://pinnodds.com/odds-drop")
+    bot = main.LatencyBot()
+    assert isinstance(bot.pinnodds_health, PinnoddsHealthMonitor)
+    assert bot.pinnodds_health._url == "https://pinnodds.com/health"
+    assert bot.pinnodds_rest_budget.plan is PLANS["stream"]
+    assert main.PinnoddsSSEClient.call_args.kwargs["rest_budget"] is bot.pinnodds_rest_budget
+
+    monkeypatch.setattr(main.Config, "OPERATING_MODE", "replay")
+    assert main.LatencyBot().pinnodds_health is None
+
+
+@pytest.mark.asyncio
+async def test_entries_are_blocked_while_the_upstream_is_degraded():
+    from tests.test_main_orchestration import _bot
+
+    bot = _bot()
+    bot.pinnodds_health = SimpleNamespace(degraded=True)
+    queued = {"ticker": "HOME", "side": "yes", "execution_context": {"pinnacle_event_id": "e"}}
+    assert await bot._validate_queued_entry(queued) == "pinnodds_upstream_degraded"
+
+
+@pytest.mark.asyncio
+async def test_status_reports_and_alerts_on_upstream_health(monkeypatch):
+    from tests.test_main_orchestration import _bot
+
+    bot = _bot()
+    monkeypatch.setattr(main.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**12))
+    report = {"degraded": True, "reason": "live source 'rest', not the WebSocket upstream"}
+    bot.pinnodds_health = SimpleNamespace(status=Mock(return_value=report))
+    status = await bot._control_plane_status()
+    assert status["feeds"]["pinnodds_health"] == report
+    assert any(alert["code"] == "pinnodds_upstream_degraded" for alert in status["alerts"])
+
+
+@pytest.mark.asyncio
+async def test_run_starts_and_shutdown_stops_the_health_monitor(monkeypatch):
+    from tests.test_main_orchestration import _bot
+
+    bot = _bot()
+    bot.pinnodds_health = Mock(start=AsyncMock(), stop=AsyncMock())
+    # The live volleyball board follows the same lifecycle.
+    bot.pinnodds_sport_board = Mock(start=AsyncMock(), stop=AsyncMock())
+    bot.load_kalshi_markets = AsyncMock()
+    for name in ("_cache_cleanup_loop", "_stats_logging_loop", "_kill_switch_loop", "_restore_exit_monitor_state"):
+        setattr(bot, name, AsyncMock())
+    monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
+    await bot.run()
+    bot.pinnodds_health.start.assert_awaited_once()
+    bot.pinnodds_health.stop.assert_awaited_once()
+    bot.pinnodds_sport_board.start.assert_awaited_once()
+    bot.pinnodds_sport_board.stop.assert_awaited_once()

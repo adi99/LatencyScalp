@@ -594,12 +594,14 @@ class PositionExitMonitor:
         Tried once per position; after it expires or is cancelled, later
         profit-taking exits sell at the bid. A price above the bid always
         nets more than selling into it, so the taker-based profit check that
-        admitted the exit still holds.
+        admitted the exit still holds. Polymarket has its own switch, since it
+        has no demo exchange to measure maker fill rates on first.
         """
-        if not getattr(self.config, "MAKER_EXITS_ENABLED", False) or ask is None:
-            return None
         if is_polymarket_ticker(target_info.get('ticker')):
-            # Polymarket exits are FAK sells at the bid; no resting maker orders.
+            enabled = getattr(self.config, "POLYMARKET_MAKER_EXITS_ENABLED", False) is True
+        else:
+            enabled = getattr(self.config, "MAKER_EXITS_ENABLED", False)
+        if not enabled or ask is None:
             return None
         if target_info.get('maker_exit_attempted'):
             return None
@@ -1128,7 +1130,7 @@ class PositionExitMonitor:
 
         Kalshi accepts any whole contract. Polymarket rejects orders below the
         market's ``min_order_size``, sells included.
-        https://docs.polymarket.com/market-data/market-details#trading-constraints
+        https://docs.polymarket.com/trading/place-orders#place-a-limit-order
         """
         if not is_polymarket_ticker(ticker) or self.market_index is None:
             return 0.0

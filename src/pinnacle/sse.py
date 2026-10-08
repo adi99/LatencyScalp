@@ -15,6 +15,8 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import aiohttp
 
 from ..utils.logger import get_logger
+from ..utils.provider_errors import ProviderErrorLog
+from .sport_board import resolve_other_sport
 from .sports import canonical_sport_id, resolve_pinnodds_sports
 
 logger = get_logger(__name__)
@@ -27,6 +29,24 @@ class PinnoddsAccessDenied(ConnectionError):
         super().__init__(f"Pinnodds SSE returned HTTP {status}: {body[:500]}")
         self.status = status
         self.code = code
+
+    @staticmethod
+    def code_from_body(body: str) -> str:
+        """Read the error code from a refused stream's body.
+
+        Pinnodds frames SSE failures as ``data: {"type":"error","error":...}``
+        (https://pinnodds.com/docs#errors); plain JSON bodies are accepted too.
+        """
+        lines = [line.strip() for line in body.splitlines()]
+        payloads = [line[5:].strip() for line in lines if line.startswith("data:")] or [body]
+        for payload in payloads:
+            try:
+                code = json.loads(payload).get("error")
+            except (ValueError, AttributeError):
+                continue
+            if code:
+                return str(code)
+        return "access_denied"
 
 
 class PinnoddsSSEClient:
@@ -55,6 +75,10 @@ class PinnoddsSSEClient:
         rest_snapshots_enabled: bool = True,
         outcome_count_provider: Optional[Callable[[Dict[str, Any]], Optional[int]]] = None,
         rest_snapshot_sport_ids: Optional[Iterable[int]] = None,
+        rest_budget: Optional[Any] = None,
+        stream_idle_seconds: Optional[float] = 60.0,
+        sport_board: Optional[Any] = None,
+        errors: Optional[ProviderErrorLog] = None,
     ):
         """
         Initialize the Pinnodds streaming client.
@@ -73,9 +97,19 @@ class PinnoddsSSEClient:
             rest_snapshot_sport_ids: Sports that keep REST snapshots when
                 rest_snapshots_enabled is False, because outcome_count_provider
                 has no data for them (betfair-odds does not carry them)
+            stream_idle_seconds: Reconnect after this long without any bytes
+                on the stream (data, handshake or keep-alive); None waits forever
+            sport_board: Live volleyball board (PinnoddsSportBoard); sport-10
+                "Other" events on it are treated as volleyball (14)
         """
         self.sse_url = sse_url or "https://pinnodds.com/odds-drop"
         self.api_key = api_key
+        self.stream_idle_seconds = stream_idle_seconds
+        # The latest Pinnodds failure per operation ("stream", "snapshot",
+        # "health", ...), explained for the dashboard.
+        self.errors = errors if errors is not None else ProviderErrorLog("pinnodds")
+        self.sport_board = sport_board
+        self.idle_timeout_count = 0
         self._source_max_age_seconds = source_max_age_seconds
         self.stale_source_count = 0
         self.prematch_rejected_count = 0
@@ -83,6 +117,9 @@ class PinnoddsSSEClient:
         self.rest_snapshots_enabled = rest_snapshots_enabled
         self.rest_snapshot_sport_ids = frozenset(rest_snapshot_sport_ids or ())
         self._outcome_count_provider = outcome_count_provider
+        # The plan's shared REST budget (PinnoddsRestBudget); None = unlimited.
+        self.rest_budget = rest_budget
+        self.rest_budget_denials = 0
         self._snapshot_min_interval_seconds = snapshot_min_interval_seconds
         if not math.isfinite(snapshot_min_interval_seconds) or snapshot_min_interval_seconds < 0:
             raise ValueError("snapshot_min_interval_seconds must be finite and nonnegative")
@@ -100,13 +137,19 @@ class PinnoddsSSEClient:
         self.session: Optional[aiohttp.ClientSession] = None
         self.response: Optional[aiohttp.ClientResponse] = None
         self.running = False
-        self.reconnect_delay = 5
+        # Exponential reconnect backoff, as Pinnodds recommends: 1 s, 2 s, 4 s ...
+        # capped at 30 s; a connection that stays up that long resets it.
+        self.reconnect_delay = 1.0
+        self.max_reconnect_delay = 30.0
         self.callbacks: list[Callable[[Dict[str, Any]], None]] = []
 
         self.connected = False
         self.connection_lock = asyncio.Lock()
         self.last_ping = time.time()
         self.last_message_at: Optional[float] = None
+        # Last odds data frame. Keep-alive comments and control frames update
+        # last_message_at only: they prove the connection, not fresh data.
+        self.last_data_at: Optional[float] = None
         self.last_odds_message_at: Optional[float] = None
 
         self.active_tasks: set[asyncio.Task] = set()
@@ -183,20 +226,22 @@ class PinnoddsSSEClient:
 
             await self._close_response()
 
+            # sock_read bounds the wait for the next bytes, so a connection
+            # that dropped without closing raises instead of hanging forever.
             self.session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=None, sock_read=None)
+                timeout=aiohttp.ClientTimeout(total=None, sock_read=self.stream_idle_seconds)
             )
             url = self._build_sse_url()
             try:
                 self.response = await self.session.get(url, headers=self._headers())
                 if self.response.status != 200:
                     body = await self.response.text()
+                    code = PinnoddsAccessDenied.code_from_body(body)
+                    self.errors.record("stream", self.response.status,
+                                       None if code == "access_denied" else code, body[:300])
                     if self.response.status in (401, 403):
-                        try:
-                            code = str(json.loads(body).get("error") or "")
-                        except (ValueError, AttributeError):
-                            code = ""
-                        raise PinnoddsAccessDenied(self.response.status, code or "access_denied", body)
+                        raise PinnoddsAccessDenied(
+                            self.response.status, PinnoddsAccessDenied.code_from_body(body), body)
                     raise ConnectionError(
                         f"Pinnodds SSE returned HTTP {self.response.status}: {body[:500]}"
                     )
@@ -205,7 +250,12 @@ class PinnoddsSSEClient:
                 self.running = True
                 self.last_ping = time.time()
                 self.last_message_at = time.time()
+                self.errors.clear("stream")
                 logger.info("Connected to Pinnodds SSE stream: %s", urlparse(url).path)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                self.errors.record("stream", None, detail=f"{type(exc).__name__}: {exc}")
+                await self._close_response()
+                raise
             except Exception:
                 await self._close_response()
                 raise
@@ -257,6 +307,15 @@ class PinnoddsSSEClient:
 
             if self.running:
                 raise ConnectionError("Pinnodds SSE stream ended")
+        except asyncio.TimeoutError as exc:
+            self.idle_timeout_count += 1
+            self.errors.record("stream", None, "stream_silent",
+                               f"no bytes for {self.stream_idle_seconds}s; reconnecting")
+            self.connected = False
+            await self._close_response(close_session=False)
+            raise ConnectionError(
+                f"Pinnodds SSE stream sent no bytes for {self.stream_idle_seconds}s; reconnecting"
+            ) from exc
         except Exception:
             self.connected = False
             await self._close_response(close_session=False)
@@ -278,6 +337,7 @@ class PinnoddsSSEClient:
         if isinstance(payload, dict) and self._is_control_message(payload):
             self._handle_control_message(payload)
             return
+        self.last_data_at = received_at
 
         items = payload if isinstance(payload, list) else [payload]
         for item in items:
@@ -296,7 +356,7 @@ class PinnoddsSSEClient:
 
             # Soccer NVP describes this outcome directly; no opponent/draw
             # reconstruction or REST wait is needed for the selected outcome.
-            if (canonical_sport_id(self._coerce_int(item.get("sport_id")), item) == self.SOCCER_SPORT_ID
+            if (self._sport_id(item) == self.SOCCER_SPORT_ID
                     and self._coerce_decimal_odds(item.get("nvp")) is not None):
                 messages = self._adapt_to_pipeline_messages(item)
                 for message in messages:
@@ -323,19 +383,25 @@ class PinnoddsSSEClient:
             return True
         return False
 
+    def data_silence_seconds(self) -> Optional[float]:
+        """Seconds since the last odds data frame, or None before the first one."""
+        if self.last_data_at is None:
+            return None
+        return max(0.0, time.time() - self.last_data_at)
+
     def _rest_snapshots_for(self, sport_id: Any) -> bool:
         """Whether Pinnodds REST snapshots supply event structure for this sport."""
         return self.rest_snapshots_enabled or sport_id in self.rest_snapshot_sport_ids
 
     def _event_sport_id(self, key: str) -> Any:
         record = self._snapshot_drops.get(key) or self._event_books.get(key) or {}
-        return canonical_sport_id(self._coerce_int(record.get("sport_id")), record)
+        return self._sport_id(record)
 
     def _bootstrap_snapshot(self, drop: Dict[str, Any], *, refresh: bool = False) -> bool:
         """Schedule bounded, deduplicated REST work without blocking the stream."""
         if "periods" in drop or not self._is_full_game_drop(drop):
             return False
-        sport_id = canonical_sport_id(self._coerce_int(drop.get("sport_id")), drop)
+        sport_id = self._sport_id(drop)
         if not self._rest_snapshots_for(sport_id):
             return False
         event_id = self._first_present(drop, "event_id", "id")
@@ -432,7 +498,7 @@ class PinnoddsSSEClient:
             latest = self._snapshot_drops.get(key)
             if snapshot is None or latest is None or not self.running or not self.connected:
                 return False
-            sport_id = canonical_sport_id(self._coerce_int(latest.get("sport_id")), latest)
+            sport_id = self._sport_id(latest)
             # REST does not always echo doubleheader aliases; validate any it
             # does provide, then retain the triggering alert's explicit aliases.
             identity = self._game_identity(snapshot)
@@ -523,7 +589,12 @@ class PinnoddsSSEClient:
         headers = {"Accept": "application/json"}
         api_key = self.api_key or query.get("key")
         if api_key:
+            headers["x-api-key"] = api_key
             headers["x-portal-apikey"] = api_key
+        if self.rest_budget is not None and not self.rest_budget.try_acquire():
+            # Out of the plan's REST allowance (part of it is kept for /health).
+            self.rest_budget_denials += 1
+            return None
         self.snapshot_requests += 1
         response = await self.session.get(
             url, params={"event_id": key}, headers=headers,
@@ -531,6 +602,12 @@ class PinnoddsSSEClient:
         )
         try:
             if response.status != 200:
+                try:
+                    body = await response.json(content_type=None)
+                    code = body.get("error") if isinstance(body, dict) else None
+                except Exception:
+                    code = None
+                self.errors.record("snapshot", response.status, code)
                 delay = 300 if response.status in (401, 403) else self._snapshot_retry_delay_seconds
                 if response.status == 429:
                     try:
@@ -541,6 +618,7 @@ class PinnoddsSSEClient:
                         delay = 60
                 self._snapshot_next_request_at = max(self._snapshot_next_request_at, time.monotonic() + delay)
                 raise ValueError("Snapshot HTTP request rejected")
+            self.errors.clear("snapshot")
             expected_board = "live"
             age_ms = float(response.headers.get("X-Data-Age-Ms", "nan"))
             if (response.headers.get("X-Data-Status") != "fresh"
@@ -582,7 +660,7 @@ class PinnoddsSSEClient:
         if "periods" in data:
             return []
 
-        sport_id = canonical_sport_id(self._coerce_int(data.get("sport_id")), data)
+        sport_id = self._sport_id(data)
         if self._outcome_count_provider is not None and not self._rest_snapshots_for(sport_id):
             event_id = str(self._first_present(data, "event_id", "id"))
             identity = {**data, "sport_id": sport_id,
@@ -645,7 +723,7 @@ class PinnoddsSSEClient:
             return None
 
         event_id = self._first_present(data, "event_id", "id")
-        sport_id = canonical_sport_id(self._coerce_int(data.get("sport_id")), data)
+        sport_id = self._sport_id(data)
         home = data.get("home")
         away = data.get("away")
         starts = self._format_starts(self._first_present(data, "starts", "start_ts", "start_time"))
@@ -695,7 +773,7 @@ class PinnoddsSSEClient:
             return None
 
         event_id = self._first_present(drop, "event_id", "id")
-        sport_id = canonical_sport_id(self._coerce_int(drop.get("sport_id")), drop)
+        sport_id = self._sport_id(drop)
         if event_id is None or sport_id is None:
             return None
 
@@ -1131,6 +1209,15 @@ class PinnoddsSSEClient:
             except Exception:
                 logger.error("Error in Pinnodds callback", exc_info=True)
 
+    def _sport_id(self, record: Dict[str, Any]) -> Any:
+        """Pinnodds sport id of a record; sport-10 events on the volleyball board are 14.
+
+        Stream alerts file volleyball under 10 "Other" with no sub-sport label,
+        so the board's event ids are what tell volleyball from handball.
+        """
+        sport_id = canonical_sport_id(self._coerce_int(record.get("sport_id")), record)
+        return resolve_other_sport(sport_id, self._first_present(record, "event_id", "id"), self.sport_board)
+
     @staticmethod
     def _is_control_message(data: Dict[str, Any]) -> bool:
         return data.get("type") in {
@@ -1192,10 +1279,13 @@ class PinnoddsSSEClient:
         """Maintain the Pinnodds SSE connection with auto-reconnect."""
         await self.subscribe(sports, market_types)
         self.running = True
+        delay = self.reconnect_delay
 
         while self.running:
+            connected_at = None
             try:
                 await self.connect()
+                connected_at = time.monotonic()
                 await self.listen()
             except PinnoddsAccessDenied as exc:
                 # A plan or key problem: retrying only hammers the API.
@@ -1213,11 +1303,13 @@ class PinnoddsSSEClient:
                 logger.error("Pinnodds SSE connection lost: %s", exc)
                 self.connected = False
 
-                if self.running:
-                    logger.info("Reconnecting to Pinnodds SSE in %s seconds...", self.reconnect_delay)
-                    await asyncio.sleep(self.reconnect_delay)
-                else:
+                if not self.running:
                     break
+                if connected_at is not None and time.monotonic() - connected_at >= self.max_reconnect_delay:
+                    delay = self.reconnect_delay
+                logger.info("Reconnecting to Pinnodds SSE in %s seconds...", delay)
+                await asyncio.sleep(delay)
+                delay = min(max(delay * 2, self.reconnect_delay), self.max_reconnect_delay)
 
     async def close(self):
         """Close Pinnodds SSE connection gracefully and stop callbacks."""
@@ -1386,6 +1478,7 @@ class PinnoddsSSEClient:
             "stale_source_updates": self.stale_source_count,
             "prematch_rejected": self.prematch_rejected_count,
             "disabled_reason": self.disabled_reason,
+            "idle_timeout_count": self.idle_timeout_count,
             "rest_snapshots_enabled": self.rest_snapshots_enabled,
             "rest_snapshot_sport_ids": sorted(self.rest_snapshot_sport_ids),
             "snapshot_requests": self.snapshot_requests,
@@ -1398,6 +1491,8 @@ class PinnoddsSSEClient:
             "unsupported_markets": self.unsupported_market_count,
             "unsupported_periods": self.unsupported_period_count,
             "last_message_at": self.last_message_at,
+            "last_data_at": self.last_data_at,
+            "rest_budget_denials": self.rest_budget_denials,
             "last_odds_message_at": self.last_odds_message_at,
             "drop_rate": round(drop_rate, 2),
             "max_concurrent_tasks": self.max_concurrent_tasks,

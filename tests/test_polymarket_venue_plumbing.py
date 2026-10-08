@@ -170,7 +170,7 @@ async def test_router_routes_orders_and_merges_account_reads():
 def built_venue(monkeypatch, live=False):
     config = SimpleNamespace(
         POLYMARKET_GAMMA_URL="https://gamma.example", POLYMARKET_CATALOG_REFRESH_SECONDS=900,
-        POLYMARKET_MARKET_WS_URL="wss://ws.example", POLYMARKET_START_TOLERANCE_MINUTES=30,
+        POLYMARKET_MARKET_WS_URL="wss://ws.example", SPORTSMELD_API_KEY="sm-key", SPORTSMELD_BASE_URL="https://sportsmeld.example", SPORTSMELD_REQUESTS_PER_SECOND=3, SPORTSMELD_TIMEOUT_SECONDS=10, SPORTSMELD_MAX_EVENTS_PER_SOURCE=50, SPORTSMELD_BATCH_INTERVAL_SECONDS=1,
         POLYMARKET_MAX_GAME_HOURS=5, POLYMARKET_MIN_DAILY_VOLUME_USD=1000, MIN_DAILY_VOLUME=10,
         SUBMISSIONS_ENABLED=live, POLYMARKET_PRIVATE_KEY="0x" + "1" * 64, POLYMARKET_WALLET_ADDRESS=None,
         POLYMARKET_API_KEY=None, POLYMARKET_API_SECRET=None, POLYMARKET_API_PASSPHRASE=None,
@@ -184,6 +184,8 @@ def built_venue(monkeypatch, live=False):
 async def test_shadow_venue_refuses_exchange_calls(monkeypatch):
     venue = built_venue(monkeypatch)
     assert isinstance(venue.trading.gateway, venue_module.ShadowGateway) and not venue.live
+    # Order checks see the market stream's tick_size_change updates.
+    assert venue.trading.tick_sizes is venue.stream.books.tick_size
     with pytest.raises(RuntimeError, match="shadow mode"):
         await venue.trading.gateway.place_order()
     assert isinstance(venue.routing_client(SimpleNamespace()), VenueRoutingClient)

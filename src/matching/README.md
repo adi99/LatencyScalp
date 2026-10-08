@@ -36,7 +36,7 @@ Pinnodds update ──► Normalizer ──► SportsMeldMatcher.lookup() ──
                                                  validated mapping stored
 ```
 
-1. **Market index** (`market_index.py`). Builds an in-memory index of open Kalshi markets at startup and rebuilds it daily. Game-winner series are reduced to `KalshiFixture`s: exactly two participant markets plus at most one tie market, keyed by SportsMeld sport and ET game date. Events that do not fit that shape are left out rather than guessed at.
+1. **Market index** (`market_index.py`). Builds an in-memory index of open Kalshi markets at startup and rebuilds it every `KALSHI_MARKET_INDEX_REFRESH_SECONDS` (default 600). A series whose fetch fails during a rebuild keeps its markets from the previous build. Game-winner series are reduced to `KalshiFixture`s: exactly two participant markets plus at most one tie market, keyed by SportsMeld sport and ET game date. Events that do not fit that shape are left out rather than guessed at.
 2. **Normalizer** (`normalizer.py`). Validates the Pinnodds message, keeps full-game moneylines only, maps the Pinnodds `sport_id` to a SportsMeld sport, converts the start time, and removes vig. Sports SportsMeld does not support are filtered here.
 3. **Matcher** (`sportsmeld_matcher.py`). Resolves events through SportsMeld in the background.
 4. **Pipeline** (`pipeline.py`). Wires the stages together and builds the assignment with fresh probabilities.
@@ -48,10 +48,10 @@ Pinnodds update ──► Normalizer ──► SportsMeldMatcher.lookup() ──
 | Result | Meaning |
 | --- | --- |
 | `MATCHED` | A validated mapping exists; the assignment is built from it with the update's fresh probabilities |
-| `NO_MATCH` | SportsMeld could not match the event; it will not be asked again until `SPORTSMELD_NO_MATCH_RETRY_SECONDS` passes or the index is rebuilt |
+| `NO_MATCH` | SportsMeld could not match the event; it is not asked again until a rebuild changes the venue games it could be, or the event's identity (start time, names, sport, market type) changes. A refused request is retried after 60 seconds |
 | `PENDING` | The event is new; it was queued and this update is skipped |
 
-A background task wakes when events are queued, waits `SPORTSMELD_BATCH_INTERVAL_SECONDS` so a burst becomes one batch, and resolves everything queued, grouped by sport and game date.
+A background task wakes when events are queued, waits `SPORTSMELD_BATCH_INTERVAL_SECONDS` so a burst becomes one batch, and resolves everything queued, grouped by sport and game date. Groups are resolved concurrently, and an event's home and away side requests are sent together (`/api/match` takes one reference per request). The client paces every request at the plan's rate, so concurrency never exceeds it, but one slow or timed-out request no longer holds up the others.
 
 ## How an event is resolved
 
@@ -67,7 +67,7 @@ The index also records each market's 24h volume in contracts (Kalshi's `volume_2
 
 The Kalshi SDK returns timestamps as `datetime` objects rather than ISO strings; `parse_timestamp` in `src/utils/timestamps.py` accepts both, and every reader of exchange data uses it.
 
-The stored mapping is dropped when the event's sport, start time or roles change, when it is older than 24 hours, when any of its markets leave the index, or when the index is rebuilt. A rebuild also prevents in-flight requests against the old index from publishing mappings; pending events are resolved against the new candidates.
+The stored mapping is dropped when the event's sport, start time or roles change, when it is older than 24 hours, or when any of its markets leave the index. A rebuild keeps it unless the games SportsMeld could confuse with the matched one changed (for example, the other game of a doubleheader was listed); then the event is matched afresh. A rebuild also prevents in-flight requests against the old index from publishing mappings; pending events are resolved against the new candidates.
 
 ## Rejection reasons
 
@@ -82,9 +82,14 @@ Logged as `No Kalshi market for <home> vs <away> (event <id>): <reason>` and cou
 | `market_type_mismatch` | Two-way feed against a three-way Kalshi game, or the reverse |
 | `side_assignment` | A team did not resolve to exactly one distinct Kalshi outcome |
 | `unusable_name` | A team name had no characters SportsMeld accepts |
-| `request_rejected` | SportsMeld refused the request (400/422) |
+| `request_rejected` | SportsMeld refused the event request (400/422). A refused batch is split in halves until the refused events are alone, so other events in it still match. Retried after 60 seconds |
+| `side_request_rejected` | SportsMeld refused a side request (400/422). Retried after 60 seconds |
+| `duplicate_listing` | Pinnodds lists the game under another event id too (same sport, start, home and away), and that listing holds the venue game. Only one listing is sent to SportsMeld; the copy is asked about again only if the holder loses its mapping. The engine records it as `duplicate_listing`, not as an unmapped event |
+| `venue_game_taken` | A different Pinnacle game was matched to a venue game another event already holds; one of the two answers must be wrong, so the newcomer is not trusted |
 
 If SportsMeld itself is unavailable, events are not rejected: they stay queued and are retried with exponential backoff, and no event trades until it is matched. A 401/403 is logged at critical level.
+
+Following [SportsMeld's error reference](https://sportsmeld.arbitragex.pro/docs), only a 400 can report a plan limit (too many events per source); only then is the batch size halved. A 422 is a schema error, such as a name over 500 characters, and is handled like any other refused request.
 
 ## Files
 
@@ -107,7 +112,8 @@ src/matching/
 from src.matching import MarketMappingPipeline, PipelineConfig
 
 config = PipelineConfig(
-    devig_method="multiplicative",
+    devig_method="power",               # two-way books
+    devig_method_three_way="shin",      # home/draw/away books
     sportsmeld_api_key="sportsmeld_...",
     sportsmeld_requests_per_second=3,      # your plan's limit
     sportsmeld_max_events_per_source=50,   # your plan's limit
@@ -115,7 +121,7 @@ config = PipelineConfig(
 
 pipeline = MarketMappingPipeline(kalshi_client, config)
 await pipeline.initialize()   # builds the market index
-await pipeline.start()        # starts the SportsMeld task and daily rebuild
+await pipeline.start()        # starts the SportsMeld task and periodic rebuild
 
 assignment = await pipeline.process(pinnacle_message)
 if assignment:
@@ -160,8 +166,7 @@ See [SPORTS_COVERAGE.md](../../SPORTS_COVERAGE.md) for the public Kalshi verific
 | `SPORTSMELD_REQUESTS_PER_SECOND` | `3` | Request spacing; set to your plan's limit |
 | `SPORTSMELD_MAX_EVENTS_PER_SOURCE` | `50` | Batch size; set to your plan's limit |
 | `SPORTSMELD_TIMEOUT_SECONDS` | `10` | Per-request timeout |
-| `SPORTSMELD_BATCH_INTERVAL_SECONDS` | `1` | How long new events accumulate into one batch |
-| `SPORTSMELD_NO_MATCH_RETRY_SECONDS` | `3600` | Delay before an unmatched event is retried |
+| `SPORTSMELD_BATCH_INTERVAL_SECONDS` | `0.5` | How long new events accumulate into one batch |
 
 ## Monitoring
 

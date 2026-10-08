@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from src.utils.logger import get_logger
 from src.venues.composite import VenueMarketIndex, VenueOrderbookManager
+from src.matching.sportsmeld_client import SportsMeldClient
 from src.venues.router import VenueRoutingClient
 from src.venues.tickers import asset_id_for
 
@@ -105,16 +106,20 @@ class PolymarketVenue:
     async def start(self) -> None:
         await self.catalog.start()
         await self.stream.start()
+        await self.matcher.start()
         if self.live:
             try:
                 geoblock = await check_geoblock()
             except Exception:
                 logger.exception("Polymarket geoblock check failed; Polymarket entries are blocked")
+                self.trading.errors.record("geoblock", None, detail="geoblock check failed")
                 self.trading.block_new_entries()
             else:
                 if geoblock.get("blocked"):
                     logger.critical("Polymarket blocks trading from %s; Polymarket entries are blocked",
                                     geoblock.get("country"))
+                    self.trading.errors.record("geoblock", None, "geoblocked",
+                                               f"geoblock: trading blocked from {geoblock.get('country')}")
                     self.trading.block_new_entries()
             await self.trading.connect()
         if self._prefetch_task is None:
@@ -128,6 +133,7 @@ class PolymarketVenue:
         try:
             await self.trading.close()
         finally:
+            await self.matcher.stop()
             await self.stream.stop()
             await self.catalog.stop()
 
@@ -168,17 +174,39 @@ def signing_key(config) -> tuple[Optional[str], str, Optional[str]]:
     return config.POLYMARKET_PRIVATE_KEY, "wallet private key", config.POLYMARKET_WALLET_ADDRESS
 
 
-def build_market_data(config) -> tuple[PolymarketCatalog, PolymarketMarketStream, PolymarketMatcher]:
+def sportsmeld_client_for(config) -> SportsMeldClient:
+    """A SportsMeld client from ``Config`` (when none is shared from the Kalshi pipeline)."""
+    return SportsMeldClient(
+        api_key=config.SPORTSMELD_API_KEY, base_url=config.SPORTSMELD_BASE_URL,
+        requests_per_second=config.SPORTSMELD_REQUESTS_PER_SECOND,
+        timeout_seconds=config.SPORTSMELD_TIMEOUT_SECONDS,
+    )
+
+
+def build_market_data(
+    config, sportsmeld_client: Optional[SportsMeldClient] = None,
+) -> tuple[PolymarketCatalog, PolymarketMarketStream, PolymarketMatcher]:
+    """Catalog, book stream and SportsMeld matcher.
+
+    Pass the Kalshi pipeline's SportsMeld client so both venues share one
+    client and its rate limit.
+    """
     catalog = PolymarketCatalog(
         base_url=config.POLYMARKET_GAMMA_URL, refresh_seconds=config.POLYMARKET_CATALOG_REFRESH_SECONDS,
     )
     stream = PolymarketMarketStream(url=config.POLYMARKET_MARKET_WS_URL)
-    matcher = PolymarketMatcher(catalog, start_tolerance_minutes=config.POLYMARKET_START_TOLERANCE_MINUTES)
+    matcher = PolymarketMatcher(
+        catalog, sportsmeld_client or sportsmeld_client_for(config),
+        max_events_per_source=config.SPORTSMELD_MAX_EVENTS_PER_SOURCE,
+        batch_interval_seconds=config.SPORTSMELD_BATCH_INTERVAL_SECONDS,
+    )
     return catalog, stream, matcher
 
 
-def build_polymarket_venue(config, *, kalshi_index: Any, kalshi_books: Any) -> PolymarketVenue:
-    catalog, stream, matcher = build_market_data(config)
+def build_polymarket_venue(
+    config, *, kalshi_index: Any, kalshi_books: Any, sportsmeld_client: Optional[SportsMeldClient] = None,
+) -> PolymarketVenue:
+    catalog, stream, matcher = build_market_data(config, sportsmeld_client)
     index = PolymarketMarketIndex(
         max_game_hours=config.POLYMARKET_MAX_GAME_HOURS,
         min_daily_volume_usd=config.POLYMARKET_MIN_DAILY_VOLUME_USD,
@@ -208,6 +236,7 @@ def build_polymarket_venue(config, *, kalshi_index: Any, kalshi_books: Any) -> P
         fill_status=config.POLYMARKET_FILL_CONFIRMATION,
         settle_grace_seconds=config.POLYMARKET_SETTLE_GRACE_SECONDS,
         settlement_alert_seconds=config.POLYMARKET_SETTLEMENT_ALERT_SECONDS,
+        tick_sizes=stream.books.tick_size,
     )
     orderbook_manager = VenueOrderbookManager(kalshi_books, books)
     trading.orderbook_manager = orderbook_manager

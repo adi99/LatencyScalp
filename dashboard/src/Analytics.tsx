@@ -51,6 +51,8 @@ type Report = {
   by_sport: (Totals & { sport: string; mode: string })[];
   daily: (Totals & { date: string })[];
   by_venue?: (Totals & { venue: string })[];
+  by_reference_age?: (Totals & { bucket: string })[];
+  skips?: { stage: string; reason: string; count: number }[];
   generated_at: string;
   latency_note?: string;
   verification_note?: string;
@@ -509,6 +511,82 @@ export function Analytics() {
               </div>
             </section>
           )}
+          {!!report.by_reference_age?.length && (
+            <section className="product-card">
+              <h2>Performance by Pinnacle price age</h2>
+              <p>
+                How old the oldest Pinnacle price behind each entry was when its
+                order was sent. If older prices lose more than newer ones, the
+                edges they showed were partly stale; lower
+                PINNODDS_ENTRY_MAX_AGE_SECONDS to the age where results turn.
+                Entries from before this was recorded are Unknown.
+              </p>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      {[
+                        "Price age",
+                        "Exit fills",
+                        "Accounted",
+                        "Known net P&L",
+                        "Positive fills",
+                        "Exit fees",
+                      ].map((h) => (
+                        <th key={h}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.by_reference_age.map((r) => (
+                      <tr key={r.bucket}>
+                        <td>{r.bucket}</td>
+                        <td>{r.exit_fills}</td>
+                        <td>{r.accounted_fills}</td>
+                        <td>{money(r.net_pnl)}</td>
+                        <td>{percent(r.win_rate)}</td>
+                        <td>{money(r.exit_fees)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+          <section className="product-card">
+            <h2>Skipped entries</h2>
+            <p>
+              Why candidate entries were not sent. Many stale-price skips
+              (stale_pinnacle_reference, stale_pinnacle_signal) point to the
+              Pinnacle feed; few, while edges still vanish, point to losing the
+              race (see Competition). Evaluation skips are kept only while
+              event capture is enabled.
+            </p>
+            {report.skips?.length ? (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      {["Stage", "Reason", "Entries"].map((h) => (
+                        <th key={h}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.skips.map((r) => (
+                      <tr key={r.stage + r.reason}>
+                        <td>{r.stage === "submission" ? "Before sending" : "Evaluation"}</td>
+                        <td>{human(r.reason)}</td>
+                        <td>{r.count.toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p>No skipped entries match these filters.</p>
+            )}
+          </section>
           <section className="product-card">
             <h2>Performance by sport</h2>
             <div className="table-wrap">

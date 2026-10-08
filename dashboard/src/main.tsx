@@ -26,6 +26,7 @@ import "./styles.css";
 import { Product } from "./Product";
 import { Operations } from "./Operations";
 import { Analytics } from "./Analytics";
+import { ProviderErrors } from "./ProviderErrors";
 const cash = (v: unknown) =>
   v == null
     ? "—"
@@ -845,6 +846,7 @@ function App() {
                   {s.alerts.map(human).join(" · ")}
                 </div>
               )}
+              <ProviderErrors errors={s?.provider_errors} />
             </>
           ) : (
             <section className="panel list-panel">

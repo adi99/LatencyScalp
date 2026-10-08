@@ -75,6 +75,14 @@ A price can drop because Pinnacle widened its margin rather than changed its opi
 
 `PINNACLE_MIN_NVP_MOVE` (default `0`, disabled) rejects entries whose alerted outcome's no-vig probability rose by less than the minimum, including moves in the opposite direction, with reason `pinnacle_nvp_unmoved`. It skips only drops known to be margin changes: the first alert on an outcome has no earlier value to compare, records `null`, and is not blocked, because that first move is often the largest one. Re-processing the same alert, such as a retried cached alert, reports its original move. The move is measured against the previous alert on that outcome, which may be some time earlier because the stream only reports drops.
 
+## Pinnacle price age
+
+A fair value is only as current as the oldest Pinnacle price behind it. If Pinnacle has repriced and the cached price has not caught up, the "edge" may not exist; and the fake edges that fill are disproportionately the bad ones, because a venue has no reason to pull a price that is wrong in its favour ([Pinnodds](https://pinnodds.com/blog/why-do-positive-ev-bets-disappear-when-i-click-them)). The drop stream reports only drops, so a price can move without an alert.
+
+`PINNODDS_ENTRY_MAX_AGE_SECONDS` (default `5`, also capped by `OPPORTUNITY_TTL_SECONDS`) bounds the age of the oldest price used to price an entry: at evaluation (reason `stale_pinnacle_reference`) and again just before the order is sent (`stale_pinnacle_signal`). Exits and the feed health check keep the looser `PINNODDS_STALENESS_SECONDS` (15 s), since an exit needs a target more than precision.
+
+The age is recorded on every strategy evaluation (`pinnacle_reference_age_seconds`), on each entry order at the moment it is sent, and on the exits of the position it opened. **Analytics → Performance by Pinnacle price age** groups exit P&L by it, and **Skipped entries** counts why entries were not sent. Choose the limit from them: if entries on older prices do worse, lower it to the age where results turn. Many stale-price skips mean the Pinnacle feed is the bottleneck; few, while edges still vanish, mean the race is being lost (see **Competition**).
+
 See `src/matching/README.md` for the matching model and maintenance guidance.
 
 ## Entry path
@@ -111,6 +119,8 @@ The target follows the latest fresh Pinnacle price for the event on every check.
 With `MAKER_EXITS_ENABLED=true`, convergence and break-even exits first rest a post-only sell instead of selling into the bid. The price is one cent inside the ask when that stays above the bid, otherwise the ask itself, so the order never crosses. Selling there saves the spread, and series whose `fee_type` is `quadratic` charge makers no fee (`quadratic_with_maker_fees` charges a quarter of the taker rate). The order carries a Kalshi `expiration_time` of `MAKER_EXIT_TIMEOUT_SECONDS` (default 5), so the exchange cancels it even if the bot stops; the bot also cancels it two seconds after that if no terminal update arrived. A maker exit is tried once per position: after it expires or is cancelled, any remaining contracts exit at the bid on the next check.
 
 A resting maker exit never suspends risk checks. Every check still evaluates stop loss, timeout, edge gone and operator exits; if one applies, the maker order is cancelled and the position sells at the bid once Kalshi confirms the cancellation. A maker order is submitted once, never retried: a 4xx response (for example, a price the book has since crossed) is a definitive rejection and releases the position at once, while a network error leaves the order uncertain for reconciliation like any other. Resting maker exits are excluded from the queue fill-rate execution-quality check, since they are designed to expire unfilled. The dry-run simulator fills them immediately, which overstates how often they fill; measure fill rates in demo before enabling them live.
+
+Polymarket maker exits work the same way under their own switch, `POLYMARKET_MAKER_EXITS_ENABLED`, which is on by default; see [POLYMARKET.md](POLYMARKET.md#trading) for how the venue's three-minute GTD minimum is handled.
 
 Stop-loss and timeout exits may sell only the quantity available at the visible bid. Missing liquidity is reported and retried; it is never counted as a completed exit.
 

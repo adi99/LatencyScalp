@@ -9,7 +9,14 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from src.utils.secrets import SecretResolutionError, SecretResolver
 from src.matching.sports import DEFAULT_SPORTS_TO_MONITOR
+from src.matching.sportsmeld_plans import (
+    DEFAULT_PLAN as DEFAULT_SPORTSMELD_PLAN, PLANS as SPORTSMELD_PLANS,
+    plan_summary as sportsmeld_plan_summary, resolve_plan as resolve_sportsmeld_plan,
+)
 from src.pinnacle.limits import parse_sport_limits
+from src.pinnacle.health import PLAN_CHOICES as PINNODDS_PLAN_CHOICES
+from src.pinnacle.sport_board import VOLLEYBALL_SPORT_ID, board_runs_on
+from src.pinnacle.sports import resolve_pinnodds_sports
 from src.storage.sqlite import sqlite_database_path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -52,14 +59,19 @@ def _betfair_odds_mode(requested: Optional[str], api_key: Optional[str]) -> str:
     return (requested or "observe").strip().lower()
 
 
-def _rest_verification_enabled(requested: Optional[str], betfair_mode: str) -> bool:
+def _rest_verification_enabled(requested: Optional[str], betfair_mode: str, plan: str = "") -> bool:
     """Pinnodds REST entry verification: on by default, off when betfair-odds enforces.
 
     In enforce mode the betfair-odds stream blocks entries it cannot confirm
     against a fresh price, from its local cache without a network wait on the
     buy path. Observe mode never blocks, so REST stays on there. An explicit
-    true/false wins.
+    true/false wins, except on the Stream plan: it is never used there.
     """
+    if plan == "stream":
+        # The Stream plan is an SSE product: 100 REST requests a day, most of
+        # them kept for /health. A REST check on every entry would run out and
+        # then reject entries as unverifiable.
+        return False
     requested = (requested or "").strip().lower()
     if requested:
         return requested == "true"
@@ -184,6 +196,27 @@ class Config:
     
     # Pinnodds API
     PINNODDS_API_KEY = _secret_value("PINNODDS_API_KEY")
+    # Plan behind the key (https://pinnodds.com/docs#rate-limits): stream, pro_sse
+    # or scale (plans with the SSE drop stream). Sets the REST budget shared by
+    # snapshots, entry verification and /health, and how often /health is checked.
+    PINNODDS_PLAN = os.getenv("PINNODDS_PLAN", "stream").strip().lower()
+    # At engine start the key's plan is read from Pinnodds (/panel/api/me) and
+    # replaces PINNODDS_PLAN; PINNODDS_PLAN is the fallback when it cannot be read.
+    PINNODDS_PLAN_DETECTION = os.getenv("PINNODDS_PLAN_DETECTION", "true").strip().lower() != "false"
+    # "configured" (PINNODDS_PLAN) or "detected" (read from the account).
+    PINNODDS_PLAN_SOURCE = "configured"
+    # The drop stream carries no freshness signal ("silence is the signal"):
+    # after this long without an odds data frame, /health is checked.
+    PINNODDS_DATA_SILENCE_SECONDS = float(os.getenv("PINNODDS_DATA_SILENCE_SECONDS", "180"))
+    # A stream that delivers no bytes at all (data, handshake or keep-alive)
+    # for this long is treated as dead and reconnected; this catches a
+    # connection that dropped without being closed.
+    PINNODDS_STREAM_IDLE_SECONDS = float(os.getenv("PINNODDS_STREAM_IDLE_SECONDS", "60"))
+    # Pro + SSE and Scale: how often the live volleyball board is fetched to
+    # tell volleyball from handball in sport 10 "Other" alerts (one request).
+    PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS = float(
+        os.getenv("PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS", "60")
+    )
     PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS", "0"))
     PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS", "0.05"))
     PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS = float(os.getenv("PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS", "1.0"))
@@ -219,13 +252,31 @@ class Config:
     SPORTSMELD_BASE_URL = os.getenv(
         "SPORTSMELD_BASE_URL", "https://sportsmeld.arbitragex.pro"
     ).rstrip("/")
-    # Set to the plan's per-second limit (Bettor 3, Scout 15)
-    SPORTSMELD_REQUESTS_PER_SECOND = float(os.getenv("SPORTSMELD_REQUESTS_PER_SECOND", "3"))
-    # Set to the plan's per-source event limit (Bettor 50, Scout 500)
-    SPORTSMELD_MAX_EVENTS_PER_SOURCE = int(os.getenv("SPORTSMELD_MAX_EVENTS_PER_SOURCE", "50"))
+    # The pricing plan held: bettor, scout or custom (set next to the API key in
+    # the dashboard). Every request limit below comes from the plan alone; a
+    # Custom plan's limits are the ones SportsMeld assigned to the token.
+    SPORTSMELD_PLAN = (os.getenv("SPORTSMELD_PLAN") or DEFAULT_SPORTSMELD_PLAN).strip().lower()
+    SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND = os.getenv("SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND")
+    SPORTSMELD_CUSTOM_MAX_SOURCES = os.getenv("SPORTSMELD_CUSTOM_MAX_SOURCES")
+    SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE = os.getenv("SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE")
+    try:
+        _SPORTSMELD_LIMITS = resolve_sportsmeld_plan(
+            SPORTSMELD_PLAN, requests_per_second=SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND,
+            max_sources=SPORTSMELD_CUSTOM_MAX_SOURCES, max_events_per_source=SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE,
+        )
+        SPORTSMELD_PLAN_ERROR = None
+    except ValueError as _plan_error:
+        # Reported by validate(); the bot does not start on an unusable plan.
+        _SPORTSMELD_LIMITS = SPORTSMELD_PLANS[DEFAULT_SPORTSMELD_PLAN]
+        SPORTSMELD_PLAN_ERROR = str(_plan_error)
+    SPORTSMELD_REQUESTS_PER_SECOND = _SPORTSMELD_LIMITS.requests_per_second
+    SPORTSMELD_MAX_SOURCES_PER_REQUEST = _SPORTSMELD_LIMITS.max_sources
+    SPORTSMELD_MAX_EVENTS_PER_SOURCE = _SPORTSMELD_LIMITS.max_events_per_source
     SPORTSMELD_TIMEOUT_SECONDS = float(os.getenv("SPORTSMELD_TIMEOUT_SECONDS", "10"))
-    SPORTSMELD_BATCH_INTERVAL_SECONDS = float(os.getenv("SPORTSMELD_BATCH_INTERVAL_SECONDS", "1"))
-    SPORTSMELD_NO_MATCH_RETRY_SECONDS = float(os.getenv("SPORTSMELD_NO_MATCH_RETRY_SECONDS", "3600"))
+    SPORTSMELD_BATCH_INTERVAL_SECONDS = float(os.getenv("SPORTSMELD_BATCH_INTERVAL_SECONDS", "0.5"))
+    # How often the Kalshi market index is rebuilt, so games listed during the
+    # day are matched and their order books followed.
+    KALSHI_MARKET_INDEX_REFRESH_SECONDS = float(os.getenv("KALSHI_MARKET_INDEX_REFRESH_SECONDS", "600"))
 
     # betfair-odds exchange cross-check of Pinnacle prices before entries.
     # Docs: https://betfair-odds.com/docs
@@ -240,7 +291,7 @@ class Config:
     # and pinnodds_rest_verification_for (sports betfair-odds does not carry).
     PINNODDS_REST_VERIFICATION_REQUESTED = os.getenv("PINNODDS_REST_VERIFICATION_ENABLED")
     PINNODDS_REST_VERIFICATION_ENABLED = _rest_verification_enabled(
-        PINNODDS_REST_VERIFICATION_REQUESTED, BETFAIR_ODDS_VERIFICATION_MODE,
+        PINNODDS_REST_VERIFICATION_REQUESTED, BETFAIR_ODDS_VERIFICATION_MODE, PINNODDS_PLAN,
     )
     # In-play only: the live-only stream, the low-latency one (one socket per plan).
     BETFAIR_ODDS_WS_URL = os.getenv(
@@ -279,14 +330,13 @@ class Config:
     # Contracts used to price fees for the edge estimate.
     POLYMARKET_OBSERVER_REFERENCE_SIZE = float(os.getenv("POLYMARKET_OBSERVER_REFERENCE_SIZE", "10"))
     POLYMARKET_CATALOG_REFRESH_SECONDS = float(os.getenv("POLYMARKET_CATALOG_REFRESH_SECONDS", "900"))
-    POLYMARKET_START_TOLERANCE_MINUTES = float(os.getenv("POLYMARKET_START_TOLERANCE_MINUTES", "30"))
 
     # Polymarket trading (docs/POLYMARKET.md). Off by default. Shadow mode
     # evaluates and records Polymarket entries without credentials; live mode
     # signs FAK orders with this wallet key. Polymarket has no demo exchange.
     # Which venues the bot trades: kalshi, polymarket, or both. Polymarket-only
-    # needs no Kalshi or SportsMeld credentials (games are matched to Polymarket
-    # directly). POLYMARKET_TRADING_ENABLED=true without TRADING_VENUES means both.
+    # needs no Kalshi credentials; SportsMeld matches games for every venue.
+    # POLYMARKET_TRADING_ENABLED=true without TRADING_VENUES means both.
     TRADING_VENUES = _trading_venues(
         os.getenv("TRADING_VENUES"), os.getenv("POLYMARKET_TRADING_ENABLED", "false").lower() == "true",
     )
@@ -316,6 +366,10 @@ class Config:
     POLYMARKET_WALLET_ADDRESS = (os.getenv("POLYMARKET_WALLET_ADDRESS") or "").strip() or None
     # Book a fill once its on-chain trade is CONFIRMED (final) or MINED (faster).
     POLYMARKET_FILL_CONFIRMATION = os.getenv("POLYMARKET_FILL_CONFIRMATION", "CONFIRMED").strip().upper()
+    # Maker exits on Polymarket: convergence/break-even exits first rest a
+    # post-only sell at the ask for MAKER_EXIT_TIMEOUT_SECONDS. On by default;
+    # separate from MAKER_EXITS_ENABLED (Kalshi, off by default).
+    POLYMARKET_MAKER_EXITS_ENABLED = os.getenv("POLYMARKET_MAKER_EXITS_ENABLED", "true").lower() == "true"
     # Data API positions trail settlement; reconciliation treats this window as lag.
     POLYMARKET_SETTLE_GRACE_SECONDS = float(os.getenv("POLYMARKET_SETTLE_GRACE_SECONDS", "30"))
     POLYMARKET_SETTLEMENT_ALERT_SECONDS = float(os.getenv("POLYMARKET_SETTLEMENT_ALERT_SECONDS", "120"))
@@ -349,7 +403,10 @@ class Config:
     SPORTS_TO_MONITOR = os.getenv("SPORTS_TO_MONITOR", DEFAULT_SPORTS_TO_MONITOR).split(",")
     
     # Vig Removal (CRITICAL: Pinnacle odds include vig)
-    DEVIG_METHOD = os.getenv("DEVIG_METHOD", "multiplicative")  # multiplicative, power, additive
+    DEVIG_METHOD = os.getenv("DEVIG_METHOD", "power")  # two-way books: multiplicative, power, additive, shin
+    # home/draw/away books. Power matches Pinnodds' own nvp (the power method),
+    # which three-way alert prices use directly, so both paths agree.
+    DEVIG_METHOD_THREE_WAY = os.getenv("DEVIG_METHOD_THREE_WAY", "power")
     # Accepted range for the sum of raw implied probabilities of a Pinnacle book.
     # Books outside it are rejected before de-vigging (which would hide them).
     MIN_PINNACLE_OVERROUND = float(os.getenv("MIN_PINNACLE_OVERROUND", "0.98"))
@@ -481,6 +538,13 @@ class Config:
     MIN_LATENCY_SAMPLES = int(os.getenv("MIN_LATENCY_SAMPLES", "10"))
     DISCONNECT_GRACE_SECONDS = float(os.getenv("DISCONNECT_GRACE_SECONDS", "15"))
     PINNODDS_STALENESS_SECONDS = float(os.getenv("PINNODDS_STALENESS_SECONDS", str(DISCONNECT_GRACE_SECONDS)))
+    # Entries only: the oldest Pinnacle price behind a fair value may be at most
+    # this old when an entry is evaluated and again just before it is sent.
+    # Exits and feed health keep PINNODDS_STALENESS_SECONDS. A stale reference
+    # makes fake edges, and the fake edges are the ones that fill
+    # (https://pinnodds.com/blog/why-do-positive-ev-bets-disappear-when-i-click-them);
+    # choose it from Analytics → Performance by Pinnacle price age.
+    PINNODDS_ENTRY_MAX_AGE_SECONDS = float(os.getenv("PINNODDS_ENTRY_MAX_AGE_SECONDS", "5.0"))
     POSITION_EXIT_MANAGEMENT_GRACE_SECONDS = float(os.getenv("POSITION_EXIT_MANAGEMENT_GRACE_SECONDS", "2"))
     FILL_MISMATCH_KILL_SWITCH = os.getenv("FILL_MISMATCH_KILL_SWITCH", "true").lower() == "true"
 
@@ -612,10 +676,71 @@ class Config:
         cannot, so REST verification stays on for them unless explicitly
         disabled. An explicit true/false applies to every sport.
         """
+        if cls.PINNODDS_PLAN == "stream":
+            return False
         explicit = (cls.PINNODDS_REST_VERIFICATION_REQUESTED or "").strip()
         return cls.PINNODDS_REST_VERIFICATION_ENABLED or (
             not explicit and cls.BETFAIR_ODDS_VERIFICATION_MODE == "enforce" and not betfair_covers_sport
         )
+
+    @classmethod
+    def apply_pinnodds_plan_detection(cls, detection) -> tuple[list[str], list[str]]:
+        """Use the plan read from the account, and return (errors, warnings).
+
+        ``detection`` is a ``PlanDetection``, or None when the account endpoint
+        could not be read; PINNODDS_PLAN then stands. A plan without the drop
+        stream, or an expired one, is an error: the bot cannot run on it.
+        """
+        configured = cls.PINNODDS_PLAN
+        if detection is None:
+            return [], [f"Could not read the Pinnodds plan from the account; using PINNODDS_PLAN={configured}"]
+        name = detection.label or detection.plan_id or "unknown"
+        if detection.expired:
+            return [f"The Pinnodds plan {name} on PINNODDS_API_KEY has expired; renew it at "
+                    "https://pinnodds.com/panel"], []
+        if detection.sse is False:
+            return [f"The Pinnodds plan {name} on PINNODDS_API_KEY does not include the SSE drop "
+                    "stream the bot trades from; upgrade to Stream, Pro + SSE or Scale at "
+                    "https://pinnodds.com/panel"], []
+        if not detection.usable or detection.plan not in PINNODDS_PLAN_CHOICES:
+            return [], [f"Pinnodds plan {name} not recognised ({detection.reason}); "
+                        f"using PINNODDS_PLAN={configured}"]
+        warnings = []
+        if detection.plan != configured and os.getenv("PINNODDS_PLAN"):
+            warnings.append(f"PINNODDS_PLAN={configured} does not match the key's plan {name}; "
+                            f"using {detection.plan} ({detection.reason})")
+        cls.PINNODDS_PLAN = detection.plan
+        cls.PINNODDS_PLAN_SOURCE = "detected"
+        # REST verification depends on the plan (never on Stream).
+        cls.PINNODDS_REST_VERIFICATION_ENABLED = _rest_verification_enabled(
+            cls.PINNODDS_REST_VERIFICATION_REQUESTED, cls.BETFAIR_ODDS_VERIFICATION_MODE, cls.PINNODDS_PLAN,
+        )
+        return [], warnings
+
+    @classmethod
+    def pinnodds_sports_to_monitor(cls) -> tuple[list[str], list[str]]:
+        """SPORTS_TO_MONITOR for the Pinnodds plan, and the entries dropped from it.
+
+        Volleyball alerts arrive under sport 10 "Other" and are told apart from
+        handball by the live volleyball board, a REST request per refresh. The
+        Stream plan's REST allowance cannot carry it, so volleyball is dropped
+        there rather than monitored without ever matching.
+        """
+        if board_runs_on(cls.PINNODDS_PLAN):
+            return list(cls.SPORTS_TO_MONITOR), []
+        kept, dropped = [], []
+        for sport in cls.SPORTS_TO_MONITOR:
+            try:
+                volleyball = resolve_pinnodds_sports([sport]) == [VOLLEYBALL_SPORT_ID]
+            except ValueError:
+                volleyball = False  # validation reports unknown names
+            (dropped if volleyball else kept).append(sport)
+        return kept, dropped
+
+    @classmethod
+    def entry_reference_max_age(cls) -> float:
+        """Oldest Pinnacle price an entry may rely on: its own limit within the opportunity's life."""
+        return min(cls.OPPORTUNITY_TTL_SECONDS, cls.PINNODDS_ENTRY_MAX_AGE_SECONDS)
 
     @classmethod
     def pinnacle_min_limit(cls, sport_id) -> float:
@@ -726,9 +851,8 @@ class Config:
             errors.append("POLYMARKET_MARKET_WS_URL must be a WS(S) URL")
         if not 0 < cls.POLYMARKET_OBSERVER_WINDOW_SECONDS <= 300:
             errors.append("POLYMARKET_OBSERVER_WINDOW_SECONDS must be in (0, 300]")
-        for name in ("POLYMARKET_OBSERVER_REFERENCE_SIZE", "POLYMARKET_START_TOLERANCE_MINUTES"):
-            if getattr(cls, name) <= 0:
-                errors.append(f"{name} must be positive")
+        if cls.POLYMARKET_OBSERVER_REFERENCE_SIZE <= 0:
+            errors.append("POLYMARKET_OBSERVER_REFERENCE_SIZE must be positive")
         if cls.POLYMARKET_CATALOG_REFRESH_SECONDS < 60:
             errors.append("POLYMARKET_CATALOG_REFRESH_SECONDS must be at least 60")
         return errors
@@ -805,24 +929,26 @@ class Config:
         elif parsed_pinnodds_url.path != "/odds-drop":
             errors.append("PINNODDS_SSE_URL must be the live /odds-drop stream; prematch is not traded")
 
-        if kalshi_required and not cls.SPORTSMELD_API_KEY:
+        # SportsMeld matches games for every venue: Kalshi, Polymarket trading
+        # and the Polymarket lag observer.
+        sportsmeld_required = kalshi_required or (cls.OPERATING_MODE != "replay" and (
+            cls.POLYMARKET_TRADING_ENABLED or cls.POLYMARKET_OBSERVER_ENABLED))
+        if sportsmeld_required and not cls.SPORTSMELD_API_KEY:
             errors.append("SPORTSMELD_API_KEY is required")
-        elif kalshi_required and _looks_like_placeholder(cls.SPORTSMELD_API_KEY):
+        elif sportsmeld_required and _looks_like_placeholder(cls.SPORTSMELD_API_KEY):
             errors.append("SPORTSMELD_API_KEY still contains an example placeholder")
 
         parsed_sportsmeld_url = urlparse(cls.SPORTSMELD_BASE_URL)
         if parsed_sportsmeld_url.scheme not in {"http", "https"} or not parsed_sportsmeld_url.netloc:
             errors.append("SPORTSMELD_BASE_URL must be an HTTP(S) URL")
-        if cls.SPORTSMELD_REQUESTS_PER_SECOND <= 0:
-            errors.append("SPORTSMELD_REQUESTS_PER_SECOND must be positive")
-        if cls.SPORTSMELD_MAX_EVENTS_PER_SOURCE <= 0:
-            errors.append("SPORTSMELD_MAX_EVENTS_PER_SOURCE must be positive")
+        if cls.SPORTSMELD_PLAN_ERROR:
+            errors.append(cls.SPORTSMELD_PLAN_ERROR)
         if cls.SPORTSMELD_TIMEOUT_SECONDS <= 0:
             errors.append("SPORTSMELD_TIMEOUT_SECONDS must be positive")
         if cls.SPORTSMELD_BATCH_INTERVAL_SECONDS < 0:
             errors.append("SPORTSMELD_BATCH_INTERVAL_SECONDS must be non-negative")
-        if cls.SPORTSMELD_NO_MATCH_RETRY_SECONDS <= 0:
-            errors.append("SPORTSMELD_NO_MATCH_RETRY_SECONDS must be positive")
+        if cls.KALSHI_MARKET_INDEX_REFRESH_SECONDS < 60:
+            errors.append("KALSHI_MARKET_INDEX_REFRESH_SECONDS must be at least 60")
         errors.extend(cls._validate_betfair_odds())
         errors.extend(cls._validate_polymarket_observer())
         errors.extend(cls._validate_polymarket_trading())
@@ -836,6 +962,15 @@ class Config:
 
         if not 0 < cls.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS < float("inf"):
             errors.append("PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS must be finite and positive")
+        if cls.PINNODDS_PLAN not in PINNODDS_PLAN_CHOICES:
+            errors.append(
+                f"PINNODDS_PLAN must be one of {', '.join(PINNODDS_PLAN_CHOICES)} (a plan with the "
+                f"SSE drop stream), got {cls.PINNODDS_PLAN!r}"
+            )
+        if not 0 < cls.PINNODDS_DATA_SILENCE_SECONDS < float("inf"):
+            errors.append("PINNODDS_DATA_SILENCE_SECONDS must be finite and positive")
+        if not 0 < cls.PINNODDS_STREAM_IDLE_SECONDS < float("inf"):
+            errors.append("PINNODDS_STREAM_IDLE_SECONDS must be finite and positive")
 
         # Trading parameters (probabilities and percentages: 0-1)
         if not 0 <= cls.MIN_EDGE_THRESHOLD <= 1:
@@ -1139,6 +1274,12 @@ class Config:
 
         if cls.PINNODDS_STALENESS_SECONDS <= 0:
             errors.append(f"PINNODDS_STALENESS_SECONDS must be positive, got {cls.PINNODDS_STALENESS_SECONDS}")
+        if not 0 < cls.PINNODDS_ENTRY_MAX_AGE_SECONDS <= cls.PINNODDS_STALENESS_SECONDS:
+            # Older prices are purged from the cache, so a larger limit would do nothing.
+            errors.append(
+                "PINNODDS_ENTRY_MAX_AGE_SECONDS must be positive and at most PINNODDS_STALENESS_SECONDS "
+                f"({cls.PINNODDS_STALENESS_SECONDS:g}), got {cls.PINNODDS_ENTRY_MAX_AGE_SECONDS:g}"
+            )
 
         # Rate limiting (must be positive)
         if cls.KALSHI_READ_RATE_LIMIT <= 0:
@@ -1185,9 +1326,14 @@ class Config:
             errors.append(str(exc))
         
         # Devig method (must be valid)
-        valid_devig_methods = ["multiplicative", "power", "additive"]
+        valid_devig_methods = ["multiplicative", "power", "additive", "shin"]
         if cls.DEVIG_METHOD not in valid_devig_methods:
             errors.append(f"DEVIG_METHOD must be one of {valid_devig_methods}, got {cls.DEVIG_METHOD}")
+        if cls.DEVIG_METHOD_THREE_WAY not in valid_devig_methods:
+            errors.append(
+                f"DEVIG_METHOD_THREE_WAY must be one of {valid_devig_methods}, "
+                f"got {cls.DEVIG_METHOD_THREE_WAY}"
+            )
         if not 0 < cls.MIN_PINNACLE_OVERROUND <= 1.0 <= cls.MAX_PINNACLE_OVERROUND:
             errors.append(
                 "Pinnacle overround bounds must satisfy "
@@ -1197,6 +1343,20 @@ class Config:
         # Sports list (must not be empty)
         if not cls.SPORTS_TO_MONITOR:
             errors.append("SPORTS_TO_MONITOR must not be empty")
+        elif not cls.pinnodds_sports_to_monitor()[0]:
+            errors.append(
+                "SPORTS_TO_MONITOR has only volleyball, which the Pinnodds Stream plan cannot "
+                "trade (it needs the live volleyball board, a REST request per refresh); "
+                "use PINNODDS_PLAN=pro_sse or scale, or monitor other sports"
+            )
+        if (cls.PINNODDS_PLAN == "stream"
+                and (cls.PINNODDS_REST_VERIFICATION_REQUESTED or "").strip().lower() == "true"):
+            errors.append(
+                "PINNODDS_REST_VERIFICATION_ENABLED=true is not available on the Pinnodds Stream "
+                "plan, whose REST allowance is kept for /health; leave it unset or use pro_sse or scale"
+            )
+        if not 0 < cls.PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS < float("inf"):
+            errors.append("PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS must be finite and positive")
         
         return errors
     
@@ -1214,6 +1374,7 @@ class Config:
         print(f"Kalshi WebSocket URL: {cls.KALSHI_WS_URL}")
         print(f"Pinnodds Credentials Loaded: {bool(cls.PINNODDS_API_KEY)}")
         print(f"SportsMeld Credentials Loaded: {bool(cls.SPORTSMELD_API_KEY)}")
+        print(f"SportsMeld Plan: {sportsmeld_plan_summary(cls._SPORTSMELD_LIMITS)}")
         if cls.BETFAIR_ODDS_VERIFICATION_MODE == "off":
             sources = "Pinnodds only" + ("" if cls.BETFAIR_ODDS_API_KEY else " (no BETFAIR_ODDS_API_KEY)")
         else:
@@ -1226,6 +1387,7 @@ class Config:
         print(f"Polymarket Trading: {'on' if cls.POLYMARKET_TRADING_ENABLED else 'off'}{signer}")
         print("Pinnodds Transport: SSE")
         print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")
+        print(f"Pinnodds Plan: {cls.PINNODDS_PLAN} ({cls.PINNODDS_PLAN_SOURCE})")
         print(f"Min Edge Threshold: {cls.MIN_EDGE_THRESHOLD * 100}%")
         print(f"Max Position Size: {cls.EFFECTIVE_MAX_POSITION_SIZE} contracts")
         print(f"Max Total Exposure: ${cls.EFFECTIVE_MAX_TOTAL_EXPOSURE}")

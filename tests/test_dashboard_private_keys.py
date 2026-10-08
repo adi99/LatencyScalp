@@ -73,6 +73,14 @@ def test_reject_invalid_encrypted_small_and_non_rsa_keys(pem):
         assert value not in str(error.value)
 
 
+def test_ed25519_keys_are_accepted():
+    # Kalshi API keys may be Ed25519 as well as RSA.
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    key=ed25519.Ed25519PrivateKey.generate()
+    pem=key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()).decode()
+    assert serialization.load_pem_private_key(validate_pem(pem),None).public_key()==key.public_key()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('sub,group', [(0, ''), (1, ''), (0, 'group-only')])
 async def test_import_api_auth_redaction_and_startup_path_compatibility(tmp_path,pem,monkeypatch,sub,group):

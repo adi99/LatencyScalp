@@ -238,7 +238,8 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
             data = {'ledger_available': False, 'positions': [], 'positions_total': None,
                     'orders': {'items': [], 'total': 0}, 'trades': {'items': [], 'total': 0},
                     'error': 'Ledger unavailable. Start or configure the bot; existing data is never created or migrated by this service.'}
-        data.update(engine_online=False, mode='unknown', trading_mode='offline', ready=False, feeds={})
+        data.update(engine_online=False, mode='unknown', trading_mode='offline', ready=False, feeds={},
+                    provider_errors=[])
         try:
             async with http.get(control_url + '/status', headers={'Authorization': f'Bearer {control_token}'}) as response:
                 response.raise_for_status()
@@ -249,6 +250,7 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
                 trading_venues=status.get('trading_venues', 'kalshi'),
                 feeds={k: status.get('feeds', {}).get(k) for k in ('kalshi_connected', 'pinnodds_connected', 'pinnodds_age_seconds', 'books_synchronized')},
                 alerts=[a.get('code', 'unknown') for a in status.get('alerts', [])],
+                provider_errors=[e for e in status.get('provider_errors', []) if isinstance(e, dict)][:10],
                 latency=status.get('latency_timing', {}).get('latency_ms', {}) if status.get('latency_timing') else {})
             for p in data['positions']:
                 control = status.get('position_controls', {}).get(p['id'], {})

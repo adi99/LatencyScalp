@@ -1,4 +1,4 @@
-"""Bounded Polymarket client state, strict squad matching and the merged watermark."""
+"""Bounded Polymarket client state and the merged watermark."""
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from src.polymarket_venue.matcher import name_score
 from src.venues.router import VenueRoutingClient, _as_of
 from tests.test_polymarket_trading_e2e import accepted, trade
 from tests.test_polymarket_uncertain_and_risk_key import _client, _stamped
@@ -59,24 +58,6 @@ async def test_unsettled_unfinished_and_uncertain_state_is_kept():
     now[0] += 1
     trading.prune()
     assert set(trading.orders) == {"o1", "o2"} and set(trading.trades) == {"t2", "t3"}
-
-
-@pytest.mark.parametrize("pinnacle,polymarket,matches", [
-    ("manchester united", "manchester city", False),
-    ("leeds united", "leeds", True),
-    ("arsenal", "arsenal w", False),
-    ("arsenal w", "arsenal women", True),
-    ("arsenal ladies", "arsenal women", True),
-    ("arsenal u21", "arsenal", False),
-    ("arsenal u21", "arsenal u23", False),
-    ("arsenal u21", "arsenal u21 fc", True),
-    ("real madrid ii", "real madrid", False),
-    ("barcelona b", "barcelona", False),
-    ("jong ajax", "ajax", False),
-    ("dallas mavericks", "mavericks", True),
-])
-def test_squads_and_city_clubs_are_told_apart(pinnacle, polymarket, matches):
-    assert (name_score(pinnacle, polymarket) >= 0.6) is matches
 
 
 def test_unreadable_watermarks_are_detected():

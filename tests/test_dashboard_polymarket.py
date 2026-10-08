@@ -82,7 +82,7 @@ async def test_analytics_by_venue_filter_and_export(reader):
     only = analytics.report(reader, analytics.filters({"start": day, "end": day, "venue": "polymarket"}))
     assert only["summary"]["exit_fills"] == 1 and [r["venue"] for r in only["by_venue"]] == ["polymarket"]
     csv = analytics.export(reader, analytics.filters({"start": day, "end": day}))
-    assert csv.splitlines()[0].endswith(",venue,market") and "polymarket,Mavericks" in csv
+    assert csv.splitlines()[0].endswith(",venue,market,reference_age_seconds") and "polymarket,Mavericks" in csv
     with pytest.raises(ValueError):
         analytics.filters({"venue": "nope"})
 
@@ -112,7 +112,7 @@ def test_polymarket_settings_and_key_validation(tmp_path):
     assert public["connections"]["polymarket"] == ["POLYMARKET_PRIVATE_KEY"]
     assert public["values"]["POLYMARKET_WALLET_ADDRESS"] == ""
     assert public["choices"]["TRADING_VENUES"]["options"] == ["kalshi", "polymarket", "both"]
-    assert public["venue_connections"]["polymarket"] == [["pinnodds"], ["polymarket", "polymarket_session"]]
+    assert public["venue_connections"]["polymarket"] == [["pinnodds"], ["sportsmeld"], ["polymarket", "polymarket_session"]]
     assert public["connections"]["polymarket_session"] == ["POLYMARKET_SESSION_KEY", "POLYMARKET_WALLET_ADDRESS"]
     saved = store.save_credential("polymarket_session", {"POLYMARKET_SESSION_KEY": "0x" + "cd" * 32,
                                                          "POLYMARKET_WALLET_ADDRESS": "0x" + "e" * 40},
@@ -280,5 +280,7 @@ def test_polymarket_connection_fields(tmp_path):
     assert public["optional_connection_fields"]["polymarket"] == [
         "POLYMARKET_WALLET_ADDRESS", "POLYMARKET_API_KEY", "POLYMARKET_API_SECRET", "POLYMARKET_API_PASSPHRASE",
         "POLYMARKET_RELAYER_API_KEY", "POLYMARKET_RELAYER_API_KEY_ADDRESS"]
-    assert public["setting_connection_fields"] == ["POLYMARKET_WALLET_ADDRESS"]
+    assert public["setting_connection_fields"] == [
+        "POLYMARKET_WALLET_ADDRESS", "SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE", "SPORTSMELD_CUSTOM_MAX_SOURCES",
+        "SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND", "SPORTSMELD_PLAN"]
     assert KEY not in store.path.read_text() and session_key not in store.path.read_text()

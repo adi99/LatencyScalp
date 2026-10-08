@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { apiFetch } from "./session";
+import { ProviderErrorCard } from "./ProviderErrors";
+import type { ProviderError } from "./types";
 
 type Settings = {
   revision: string;
@@ -22,12 +24,29 @@ type Settings = {
   // Extra fields a connection may carry, and fields saved as plain settings.
   optional_connection_fields: Record<string, string[]>;
   setting_connection_fields: string[];
+  // SportsMeld plans and their API limits (Custom: entered by the operator).
+  sportsmeld_plans: Record<string, PlanLimits | null>;
   running_venues?: string | null;
   engine_online: boolean;
   trading_mode: string;
   operating_mode: string;
   reasons: string[];
 };
+type PlanLimits = {
+  name: string;
+  requests_per_second: number;
+  max_sources: number;
+  max_events_per_source: number;
+};
+const SPORTSMELD_CUSTOM_FIELDS = [
+  "SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND",
+  "SPORTSMELD_CUSTOM_MAX_SOURCES",
+  "SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE",
+];
+const PLAN_FIELDS = ["SPORTSMELD_PLAN", ...SPORTSMELD_CUSTOM_FIELDS];
+const planLimits = (plan: PlanLimits) =>
+  `${plan.requests_per_second} requests/second, ${plan.max_sources} sources and ` +
+  `${plan.max_events_per_source} events per source per request`;
 const title = (v: string) => v.replaceAll("_", " ");
 const isPolymarket = (key: string) => key.startsWith("POLYMARKET_");
 export const VENUES: Record<string, { name: string; text: string }> = {
@@ -37,7 +56,7 @@ export const VENUES: Record<string, { name: string; text: string }> = {
   },
   polymarket: {
     name: "Polymarket",
-    text: "Trade Polymarket only. No Kalshi or SportsMeld key is needed. Shadow and live modes; Polymarket has no demo exchange.",
+    text: "Trade Polymarket only. No Kalshi key is needed; SportsMeld matches the games. Shadow and live modes; Polymarket has no demo exchange.",
   },
   both: {
     name: "Kalshi + Polymarket",
@@ -62,7 +81,12 @@ const FIELD_LABELS: Record<string, string> = {
   POLYMARKET_API_KEY: "CLOB API key",
   POLYMARKET_API_SECRET: "CLOB API secret",
   POLYMARKET_API_PASSPHRASE: "CLOB API passphrase",
-  POLYMARKET_RELAYER_API_KEY: "Relayer API key (optional, for redemption)",
+  POLYMARKET_RELAYER_API_KEY: "Relayer API key (for redemption)",
+  SPORTSMELD_API_KEY: "API key",
+  SPORTSMELD_PLAN: "Pricing plan",
+  SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND: "Requests per second",
+  SPORTSMELD_CUSTOM_MAX_SOURCES: "Sources per request",
+  SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE: "Events per source",
   POLYMARKET_RELAYER_API_KEY_ADDRESS: "Relayer API key address",
 };
 const groupName = (group: string[]) =>
@@ -104,6 +128,7 @@ function Connection({
   optional = [],
   settingFields = [],
   settingValues = {},
+  plans = {},
 }: {
   name: string;
   fields: string[];
@@ -115,6 +140,7 @@ function Connection({
   optional?: string[];
   settingFields?: string[];
   settingValues?: Record<string, string>;
+  plans?: Record<string, PlanLimits | null>;
 }) {
   // Plain settings (not secrets) start with their saved value.
   const [values, setValues] = useState<Record<string, string>>(() =>
@@ -127,6 +153,7 @@ function Connection({
   const [busy, setBusy] = useState(false);
   const [savedHere, setSavedHere] = useState(false);
   const [message, setMessage] = useState("");
+  const [testError, setTestError] = useState<ProviderError | null>(null);
   const [keyMode, setKeyMode] = useState("upload");
   const [keyFile, setKeyFile] = useState<File | null>(null);
   const [keyPem, setKeyPem] = useState("");
@@ -188,8 +215,50 @@ function Connection({
           </span>
         </span>
       </div>
-      {[...fields, ...optional].map((field) =>
-        field === privateKeyField ? (
+      {[...fields, ...optional]
+        .filter(
+          (field) =>
+            !SPORTSMELD_CUSTOM_FIELDS.includes(field) ||
+            values.SPORTSMELD_PLAN === "custom",
+        )
+        .map((field) =>
+        field === "SPORTSMELD_PLAN" ? (
+          <div key={field}>
+            <label>
+              {FIELD_LABELS[field]}
+              <select
+                required
+                disabled={busy}
+                value={values[field] || "bettor"}
+                onChange={(e) => setValues({ ...values, [field]: e.target.value })}
+              >
+                {Object.entries(plans).map(([key, plan]) => (
+                  <option key={key} value={key}>
+                    {plan ? `${plan.name} — ${plan.requests_per_second} req/s` : "Custom (limits set by SportsMeld)"}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="product-help">
+              {plans[values[field] || "bettor"]
+                ? `The bot uses only this plan's limits: ${planLimits(plans[values[field] || "bettor"] as PlanLimits)}.`
+                : "Enter the limits SportsMeld assigned to your token; the bot uses only these."}
+            </p>
+          </div>
+        ) : SPORTSMELD_CUSTOM_FIELDS.includes(field) ? (
+          <label key={field}>
+            {FIELD_LABELS[field]}
+            <input
+              type="number"
+              required
+              disabled={busy}
+              min={field.endsWith("REQUESTS_PER_SECOND") ? 0.1 : field.endsWith("SOURCES") ? 2 : 1}
+              step={field.endsWith("REQUESTS_PER_SECOND") ? "any" : 1}
+              value={values[field] || ""}
+              onChange={(e) => setValues({ ...values, [field]: e.target.value })}
+            />
+          </label>
+        ) : field === privateKeyField ? (
           <div key={field}>
             <label>
               Private key input
@@ -215,7 +284,7 @@ function Connection({
             </label>
             {keyMode === "upload" ? (
               <label>
-                RSA private-key file
+                Private-key file (RSA or Ed25519)
                 <input
                   key={fileVersion}
                   type="file"
@@ -235,7 +304,7 @@ function Connection({
               </label>
             ) : keyMode === "paste" ? (
               <label>
-                RSA private key (PEM)
+                Private key (PEM, RSA or Ed25519)
                 <textarea
                   rows={7}
                   required
@@ -250,7 +319,7 @@ function Connection({
               </label>
             ) : (
               <label>
-                RSA private-key file — absolute path on this computer
+                Private-key file (RSA or Ed25519) — absolute path on this computer
                 <input
                   type="text"
                   autoComplete="off"
@@ -264,7 +333,7 @@ function Connection({
               </label>
             )}
             <p className="product-help">
-              Use an unencrypted RSA key (2048 bits or larger). Uploaded or
+              Use an unencrypted RSA (2048 bits or larger) or Ed25519 key. Uploaded or
               pasted keys are saved locally as protected .pem files and linked
               to this {name === "kalshi_production" ? "production" : "demo"}{" "}
               connection.{" "}
@@ -289,8 +358,10 @@ function Connection({
               placeholder={
                 settingFields.includes(field)
                   ? "0x…"
-                  : optional.includes(field)
-                    ? "Empty: derived from the key"
+                  : field.startsWith("POLYMARKET_RELAYER_")
+                    ? "Empty: redeem on polymarket.com"
+                    : optional.includes(field)
+                      ? "Empty: derived from the key"
                     : saved
                       ? "Enter replacement value"
                       : "Enter credential"
@@ -339,9 +410,11 @@ function Connection({
           onClick={async () => {
             setBusy(true);
             setMessage("Testing saved credentials…");
+            setTestError(null);
             try {
               const result = await api(`/api/connections/${name}/test`, "POST");
               setMessage(result.message);
+              setTestError(result.error || null);
             } catch (e) {
               setMessage((e as Error).message);
             } finally {
@@ -384,6 +457,7 @@ function Connection({
         Entered values stay on this page until you leave or refresh it.
       </p>
       {message && <p role="status">{message}</p>}
+      {testError && <ProviderErrorCard error={testError} />}
     </form>
   );
 }
@@ -629,7 +703,11 @@ export function Product({ page }: { page: string }) {
                   settingFields={settings.setting_connection_fields}
                   settingValues={{
                     POLYMARKET_WALLET_ADDRESS: String(settings.values.POLYMARKET_WALLET_ADDRESS || ""),
+                    ...Object.fromEntries(
+                      PLAN_FIELDS.map((field) => [field, String(settings.values[field] || "")]),
+                    ),
                   }}
+                  plans={settings.sportsmeld_plans}
                 />
               ))}
           </div>

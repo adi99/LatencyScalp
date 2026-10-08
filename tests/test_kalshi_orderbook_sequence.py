@@ -474,5 +474,26 @@ async def test_websocket_forwards_sequenced_acknowledgements_only():
 
     await websocket._handle_message({"id": 5, "type": "ok", "sid": 2, "seq": 110, "msg": {}})
     await websocket._handle_message({"id": 6, "type": "ok", "msg": {}})
+    # A refused update_subscription can carry a seq on its subscription too.
+    await websocket._handle_message({"id": 7, "type": "error", "sid": 2, "seq": 111,
+                                     "msg": {"code": 27, "msg": "Too many requests"}})
+    await websocket._handle_message({"id": 8, "type": "error", "msg": {"code": 5, "msg": "Unknown command"}})
 
-    assert [ack["seq"] for ack in acks] == [110]
+    assert [ack["seq"] for ack in acks] == [110, 111]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_command_does_not_look_like_a_sequence_gap():
+    manager = KalshiOrderbookManager()
+    resyncs = []
+    manager.set_resync_callback(resyncs.append)
+    websocket = object.__new__(KalshiWebSocket)
+    websocket.channel_sids = {}
+    websocket.sequence_ack_callbacks = [manager.note_sequence_ack]
+
+    manager.update_orderbook(_on(2, _snapshot(seq=109, ticker="A")))
+    await websocket._handle_message({"id": 9, "type": "error", "sid": 2, "seq": 110,
+                                     "msg": {"code": 26, "msg": "Subscription market limit exceeded"}})
+    manager.update_orderbook(_on(2, _delta(seq=111, ticker="A")))
+
+    assert resyncs == [] and manager.is_ready("A")

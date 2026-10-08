@@ -330,9 +330,17 @@ class KalshiMarketIndex:
                     logger.info(f"Indexed {processed} markets from {series_ticker}")
 
             except Exception as e:
-                logger.error(f"Failed to fetch markets for {series_ticker}: {e}")
-                self.metrics["markets_by_series"][series_ticker] = 0
-                self.metrics["series_with_zero_markets"].append(series_ticker)
+                # Keep the series' markets from the previous build: one failed
+                # request must not delist every game of a series until the
+                # next rebuild.
+                carried = self._carry_over_series(series_ticker, event_lookup, market_metadata)
+                logger.error(
+                    f"Failed to fetch markets for {series_ticker}: {e}; "
+                    f"keeping {carried} markets from the previous build"
+                )
+                self.metrics["markets_by_series"][series_ticker] = carried
+                if not carried:
+                    self.metrics["series_with_zero_markets"].append(series_ticker)
                 continue
 
         return {
@@ -341,6 +349,27 @@ class KalshiMarketIndex:
             "fixtures": self._build_fixtures(event_lookup, market_metadata),
         }
     
+    def _carry_over_series(
+        self,
+        series_ticker: str,
+        event_lookup: Dict[str, List[str]],
+        market_metadata: Dict[str, dict],
+    ) -> int:
+        """Copy a series' markets from the active index into a staging build.
+
+        Returns:
+            Number of markets copied
+        """
+        carried = {
+            ticker: metadata for ticker, metadata in self.market_metadata.items()
+            if metadata.get("series_ticker") == series_ticker
+        }
+        market_metadata.update(carried)
+        for event_ticker, tickers in self.event_lookup.items():
+            if tickers and tickers[0] in carried:
+                event_lookup[event_ticker] = list(tickers)
+        return len(carried)
+
     async def _fetch_all_markets_for_series(
         self,
         series_ticker: str,

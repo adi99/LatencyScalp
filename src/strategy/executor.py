@@ -1064,6 +1064,35 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 break
     
     async def _validate_entry_submission(self, order_request: Dict[str, Any], *, submitting: bool = True) -> Optional[str]:
+        """Require current intent and reserved capital; record why an entry was refused.
+
+        The reason is kept once per order in the ledger's strategy decisions,
+        so Analytics can count skips (e.g. ``stale_pinnacle_signal``) next to
+        the trades that were sent.
+        """
+        reason = await self._entry_submission_reason(order_request, submitting=submitting)
+        if reason and order_request.get("action") == "buy":
+            await self._record_entry_skip(order_request, reason)
+        return reason
+
+    async def _record_entry_skip(self, order_request: Dict[str, Any], reason: str) -> None:
+        client_order_id = order_request.get("client_order_id")
+        ledger = getattr(self, "ledger", None)
+        if not client_order_id or ledger is None:
+            return
+        metadata = self.trade_metadata.get(client_order_id) or {}
+        context = metadata.get("execution_context") or {}
+        try:
+            await ledger.record_decision(f"{client_order_id}:entry-skipped", "rejected", reason, {
+                "stage": "submission", "ticker": order_request.get("ticker"),
+                "sport": context.get("sport"), "operating_mode": metadata.get("operating_mode", "unknown"),
+                "pinnacle_reference_age_seconds": context.get("pinnacle_reference_age_seconds"),
+            })
+        except Exception:
+            # Bookkeeping only: never let it change the order's outcome.
+            logger.exception("Could not record skipped entry %s (%s)", client_order_id, reason)
+
+    async def _entry_submission_reason(self, order_request: Dict[str, Any], *, submitting: bool = True) -> Optional[str]:
         """Require current intent and reserved capital, including after token waits."""
         if order_request.get('side') == 'no':
             return 'yes_only_entries' if order_request.get('action') == 'buy' else 'yes_only_orders'

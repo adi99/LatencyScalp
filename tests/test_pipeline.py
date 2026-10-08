@@ -197,31 +197,57 @@ async def test_refresh_rebuilds_the_index_and_retries_unmatched_events(ready):
 
 
 @pytest.mark.asyncio
-async def test_daily_refresh_loop_stops_when_cancelled(ready, monkeypatch):
+async def test_refresh_awaits_the_rebuild_hook_and_survives_its_failure(ready):
+    hook = AsyncMock()
+    ready.on_index_rebuilt = hook
+    await ready.refresh_market_index()
+    hook.assert_awaited_once()
+
+    ready.on_index_rebuilt = AsyncMock(side_effect=RuntimeError("websocket down"))
+    await ready.refresh_market_index()  # logged, not raised
+
+
+@pytest.mark.asyncio
+async def test_index_refresh_loop_stops_when_cancelled(ready, monkeypatch):
     async def cancelled(_delay):
         raise asyncio.CancelledError
 
     monkeypatch.setattr(pipeline_module.asyncio, "sleep", cancelled)
-    await ready._daily_refresh_loop()  # returns instead of raising
+    await ready._index_refresh_loop()  # returns instead of raising
 
 
 @pytest.mark.asyncio
-async def test_daily_refresh_loop_survives_a_failed_refresh_then_waits_an_hour(ready, monkeypatch):
+async def test_index_refresh_loop_rebuilds_every_interval_and_survives_a_failure(ready, monkeypatch):
     waits = []
 
     async def sleep(delay):
         waits.append(delay)
-        if len(waits) == 2:
+        if len(waits) == 3:
             raise asyncio.CancelledError
 
     monkeypatch.setattr(pipeline_module.asyncio, "sleep", sleep)
-    ready.refresh_market_index = AsyncMock(side_effect=RuntimeError("kalshi down"))
+    ready.config.index_refresh_seconds = 120.0
+    ready.refresh_market_index = AsyncMock(side_effect=[RuntimeError("kalshi down"), None])
 
-    with pytest.raises(asyncio.CancelledError):
-        await ready._daily_refresh_loop()
+    await ready._index_refresh_loop()
 
-    assert 0 < waits[0] <= 24 * 3600
-    assert waits[1] == 3600
+    assert waits == [120.0, 120.0, 120.0]
+    assert ready.refresh_market_index.await_count == 2  # the failed rebuild did not stop the loop
+
+
+@pytest.mark.asyncio
+async def test_fair_value_refreshes_are_not_reported_as_new_alerts(ready):
+    seen = []
+    ready.on_normalized = lambda event, normalized: seen.append(event["id"])
+    message = pinnodds_message()
+    await ready.process(message)
+    await ready.matcher.resolve_pending_once()
+    assert seen == [1]
+
+    fair = await ready.get_fresh_fair_prob_for_ticker(message, f"{CHC_SD}-SD")
+
+    assert fair is not None
+    assert seen == [1]  # exit checks and entry validation re-read the same alert
 
 
 @pytest.mark.asyncio

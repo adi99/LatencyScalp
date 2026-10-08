@@ -5,11 +5,13 @@ Pinnacle odds include a small margin (~2% on liquid markets). This must be
 removed before comparing to Kalshi, or you'll think there's edge when there isn't.
 
 Methods implemented:
-- Multiplicative (most common, recommended)
-- Power method
+- Multiplicative
+- Power method (default for two-way books)
 - Additive method
+- Shin method (default for three-way books)
 """
 
+import math
 from typing import List, Optional, Tuple
 from ..utils.logger import get_logger
 
@@ -24,15 +26,21 @@ class VigRemover:
     Without vig removal, you'll see false edges.
     """
     
-    def __init__(self, method: str = "multiplicative"):
+    def __init__(self, method: str = "multiplicative", three_way_method: Optional[str] = None):
         """
         Initialize vig remover.
-        
+
         Args:
-            method: Devig method - "multiplicative", "power", or "additive"
+            method: Devig method - "multiplicative", "power", "additive" or "shin"
+            three_way_method: Method for three-way books (home/draw/away);
+                              None uses ``method``
         """
         self.method = method
-        logger.info(f"Initialized vig remover with {method} method")
+        self.three_way_method = three_way_method or method
+        logger.info(
+            f"Initialized vig remover with {method} method "
+            f"({self.three_way_method} for three-way books)"
+        )
     
     @staticmethod
     def decimal_to_probability(decimal_odds: float) -> float:
@@ -199,6 +207,65 @@ class VigRemover:
         
         return fair_probs
     
+    def remove_vig_shin(
+        self,
+        probabilities: List[float]
+    ) -> List[float]:
+        """
+        Remove vig using Shin's method.
+
+        Shin treats the margin as the bookmaker's protection against a share
+        ``z`` of insider money, which takes relatively more margin from
+        longshots. With two outcomes it gives the same result as the additive
+        method; it differs from additive and power only with three or more.
+
+        Formula: fair_prob_i = (sqrt(z^2 + 4(1 - z) * p_i^2 / S) - z) / (2(1 - z)),
+        where S = sum(p) and z solves sum(fair_prob) = 1.0
+
+        Args:
+            probabilities: List of implied probabilities (with vig)
+
+        Returns:
+            List of fair probabilities (without vig)
+        """
+        if not probabilities or any(not 0 < p < 1 for p in probabilities):
+            logger.warning("Shin devig needs probabilities in (0, 1); using multiplicative")
+            return self.remove_vig_multiplicative(probabilities)
+        if sum(probabilities) <= 1.0:
+            # No margin to attribute to insiders (z would be negative).
+            return self.remove_vig_multiplicative(probabilities)
+        return self._shin_probabilities(probabilities, self._solve_shin_z(probabilities))
+
+    @staticmethod
+    def _shin_probabilities(probabilities: List[float], z: float) -> List[float]:
+        total = sum(probabilities)
+        return [
+            (math.sqrt(z * z + 4 * (1 - z) * p * p / total) - z) / (2 * (1 - z))
+            for p in probabilities
+        ]
+
+    @classmethod
+    def _solve_shin_z(cls, probabilities: List[float], tolerance: float = 1e-12) -> float:
+        """Insider share z with sum(fair_prob) == 1, by bisection.
+
+        For a book summing to S > 1 the fair probabilities sum to sqrt(S) > 1
+        at z = 0 and to sum(p^2) / S < 1 as z approaches 1, so a root lies
+        in (0, 1).
+        """
+        def excess(z: float) -> float:
+            return sum(cls._shin_probabilities(probabilities, z)) - 1.0
+
+        low, high = 0.0, 1.0 - 1e-9
+        for _ in range(200):
+            middle = (low + high) / 2
+            if excess(middle) > 0:
+                low = middle
+            else:
+                high = middle
+            if high - low < tolerance:
+                break
+        return (low + high) / 2
+
     def remove_vig(
         self,
         odds: List[float],
@@ -230,6 +297,8 @@ class VigRemover:
             fair_probs = self.remove_vig_power(probabilities)
         elif method == "additive":
             fair_probs = self.remove_vig_additive(probabilities)
+        elif method == "shin":
+            fair_probs = self.remove_vig_shin(probabilities)
         else:
             logger.warning(f"Unknown method {method}, using multiplicative")
             fair_probs = self.remove_vig_multiplicative(probabilities)
@@ -275,18 +344,19 @@ class VigRemover:
         Remove vig from three-way market (soccer/football).
         
         Three-way markets have Team1 Win, Draw, Team2 Win outcomes.
-        Uses same devig logic as two-way, just with 3 outcomes.
-        
+
         Args:
             odds_team1: Decimal odds for team 1 win
             odds_draw: Decimal odds for draw
             odds_team2: Decimal odds for team 2 win
-            method: Devig method (uses self.method if None)
-            
+            method: Devig method (uses self.three_way_method if None)
+
         Returns:
             Tuple of (fair_odds_team1, fair_odds_draw, fair_odds_team2)
         """
-        fair_odds = self.remove_vig([odds_team1, odds_draw, odds_team2], method)
+        fair_odds = self.remove_vig(
+            [odds_team1, odds_draw, odds_team2], method or self.three_way_method
+        )
         return fair_odds[0], fair_odds[1], fair_odds[2]
     
     def get_fair_probability(

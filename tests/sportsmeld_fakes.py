@@ -20,6 +20,12 @@ ALIASES = {
     "newcastle": "newcastle",
     "coventry city": "coventry",
     "coventry": "coventry",
+    # Polymarket's names vs Pinnacle's.
+    "dallas mavericks": "mavericks",
+    "houston rockets": "rockets",
+    "pacific fc": "pacific",
+    "forge fc hamilton": "forge",
+    "forge fc": "forge",
 }
 
 

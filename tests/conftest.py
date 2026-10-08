@@ -13,4 +13,7 @@ os.environ["LOG_FILE"] = os.path.join(tempfile.mkdtemp(prefix="latencyscalp-test
 # .env out of every test run. CI has no .env, so this matches CI behavior.
 import dotenv  # noqa: E402
 
+# Constructing the bot reads the Pinnodds plan over the network; tests opt in.
+os.environ.setdefault("PINNODDS_PLAN_DETECTION", "false")
+
 dotenv.load_dotenv = lambda *args, **kwargs: False

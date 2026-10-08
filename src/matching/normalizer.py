@@ -86,7 +86,8 @@ class PinnacleNormalizer:
     
     def __init__(
         self,
-        devig_method: str = "multiplicative",
+        devig_method: str = "power",
+        devig_method_three_way: str = "power",
         filter_live_events: bool = False,
         sport_mappings: Optional[Dict[int, str]] = None,
         min_overround: float = 0.98,
@@ -96,8 +97,9 @@ class PinnacleNormalizer:
         Initialize normalizer.
         
         Args:
-            devig_method: Vig removal method (multiplicative, power, additive)
-                         Default "multiplicative" is most accurate for sports betting
+            devig_method: Vig removal method for two-way books
+                         (multiplicative, power, additive, shin)
+            devig_method_three_way: Vig removal method for three-way books
             filter_live_events: If True, filter out live events (liveStatus=1)
                                Default False for latency arbitrage (need live odds)
             sport_mappings: Pinnodds sport_id -> SportsMeld sport name.
@@ -114,9 +116,12 @@ class PinnacleNormalizer:
             >>> normalizer = PinnacleNormalizer(devig_method="power")
             >>> normalizer = PinnacleNormalizer(sport_mappings={3: "basketball"})
         """
-        self.vig_remover = VigRemover(method=devig_method)
+        self.vig_remover = VigRemover(
+            method=devig_method, three_way_method=devig_method_three_way
+        )
         self.filter_live_events = filter_live_events
         self.devig_method = devig_method
+        self.devig_method_three_way = devig_method_three_way
         self.min_overround = min_overround
         self.max_overround = max_overround
 
@@ -202,6 +207,7 @@ class PinnacleNormalizer:
         
         logger.info(
             f"Initialized PinnacleNormalizer with devig_method={devig_method}, "
+            f"devig_method_three_way={devig_method_three_way}, "
             f"filter_live_events={filter_live_events}, "
             f"sport_mappings={len(self.sport_mappings)} sports"
         )

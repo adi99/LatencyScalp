@@ -240,6 +240,7 @@ async def test_alert_handler_contains_polymarket_failures():
 async def test_run_starts_and_shutdown_stops_polymarket(monkeypatch):
     bot = _bot()
     bot.polymarket = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
+    bot.mapping_pipeline.sportsmeld_client = SimpleNamespace(close=AsyncMock())
     bot.load_kalshi_markets = AsyncMock()
     for loop in ("_cache_cleanup_loop", "_stats_logging_loop", "_kill_switch_loop",
                  "_restore_exit_monitor_state"):
@@ -249,3 +250,5 @@ async def test_run_starts_and_shutdown_stops_polymarket(monkeypatch):
     await asyncio.sleep(0)
     bot.polymarket.start.assert_awaited_once()
     bot.polymarket.stop.assert_awaited_once()
+    # The shared SportsMeld client is closed even though the Kalshi pipeline never started.
+    bot.mapping_pipeline.sportsmeld_client.close.assert_awaited_once()

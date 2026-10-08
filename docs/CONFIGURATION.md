@@ -8,20 +8,23 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `INSTANCE_ROLE` | `writer` | `writer` owns the lease; `standby` is exchange-monitoring-only |
 | `SPORTS_TO_MONITOR` | `soccer,tennis,basketball,ice_hockey,american_football,baseball,rugby,volleyball` | All eight SportsMeld sports; comma-separated sports requested from Pinnodds |
 | `SPORTSMELD_API_KEY` | unset | SportsMeld token; required except in replay mode |
-| `SPORTSMELD_REQUESTS_PER_SECOND` | `3` | Set to your plan's limit (Bettor 3, Scout 15) |
-| `SPORTSMELD_MAX_EVENTS_PER_SOURCE` | `50` | Set to your plan's limit (Bettor 50, Scout 500); larger slates are split across requests |
-| `SPORTSMELD_NO_MATCH_RETRY_SECONDS` | `3600` | How long an unmatched event waits before SportsMeld is asked again |
+| `SPORTSMELD_PLAN` | `bettor` | Your SportsMeld plan: `bettor`, `scout` or `custom` (also chosen with the API key in the dashboard). Every SportsMeld limit comes from the plan: Bettor 3 requests/s, 2 sources and 50 events per source; Scout 15, 5 and 500 |
+| `SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND`, `SPORTSMELD_CUSTOM_MAX_SOURCES`, `SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE` | empty | Required with the `custom` plan: the limits SportsMeld assigned to your token |
+| `SPORTSMELD_BATCH_INTERVAL_SECONDS` | `0.5` | How long newly queued events gather into one SportsMeld batch. An event SportsMeld cannot match is asked again only when a rebuild of the venue's market list changes the games it could be, or the event is rescheduled. Events whose request SportsMeld refused (400/422) are retried after 60 seconds |
+| `KALSHI_MARKET_INDEX_REFRESH_SECONDS` | `600` | How often the Kalshi market list is rebuilt (at least 60), so games listed during the day are matched and their order books followed. Mappings whose markets are unchanged survive a rebuild |
 | `PINNACLE_MIN_LIMIT` | `0` | Minimum Pinnacle max stake (the alert's `limit`) for an entry; `0` records limits without filtering |
 | `PINNACLE_MIN_LIMIT_BY_SPORT` | unset | Per-sport overrides such as `soccer:2000,tennis:500` |
 | `PINNACLE_LIMIT_RANK_WEIGHT` | `0.2` | Selective-execution ranking bonus for the largest queued Pinnacle limit; reorders only |
 | `PINNACLE_MIN_NVP_MOVE` | `0` | Minimum rise in the alerted outcome's no-vig probability since its previous alert; `0` records without filtering |
-| `DEVIG_METHOD` | `multiplicative` | `multiplicative`, `power` (takes relatively more margin from longshots; solved exactly so probabilities sum to 1), or `additive` |
+| `PINNODDS_ENTRY_MAX_AGE_SECONDS` | `5` | Oldest Pinnacle price an entry may be priced from, checked at evaluation (`stale_pinnacle_reference`) and before sending (`stale_pinnacle_signal`); at most `PINNODDS_STALENESS_SECONDS`, which still governs exits and feed health. See [STRATEGY.md](STRATEGY.md#pinnacle-price-age) |
+| `DEVIG_METHOD` | `power` | Vig removal for two-way books: `power` (takes relatively more margin from longshots; solved exactly so probabilities sum to 1), `multiplicative`, `additive` or `shin` (identical to `additive` with two outcomes) |
+| `DEVIG_METHOD_THREE_WAY` | `power` | Vig removal for three-way home/draw/away books, same choices. `power` is the method Pinnodds uses for its `nvp`, which three-way alerts are priced from directly, so books from REST snapshots and from alerts get the same fair value. `shin` attributes the margin to insider money and takes more of it from longshots |
 | `MIN_PINNACLE_OVERROUND` | `0.98` | Lowest accepted sum of a book's raw implied probabilities; slightly below 1 allows rebuilt no-vig books |
 | `MAX_PINNACLE_OVERROUND` | `1.10` | Highest accepted sum; books above it are rejected as corrupt or incoherent before vig removal |
 | `MIN_EDGE_THRESHOLD` | `0.05` | Minimum edge per contract after round-trip fees for the sized order |
 | `POLYMARKET_OBSERVER_ENABLED` | `false` | Record Polymarket lag after each alert, read-only (see [POLYMARKET.md](POLYMARKET.md)) |
 | `POLYMARKET_OBSERVER_WINDOW_SECONDS` | `30` | How long each alert's Polymarket books are followed (max 300) |
-| `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both`. With both, each outcome goes to the venue with the better net edge. Polymarket needs shadow or live mode; Polymarket-only needs no Kalshi or SportsMeld key |
+| `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both`. With both, each outcome goes to the venue with the better net edge. Polymarket needs shadow or live mode; Polymarket-only needs no Kalshi key; SportsMeld is always required |
 | `POLYMARKET_PRIVATE_KEY` | unset | Wallet's own key for signing Polymarket orders. Live mode needs this or `POLYMARKET_SESSION_KEY` |
 | `POLYMARKET_SESSION_KEY` | unset | Session key (can trade, never withdraw); signs instead of the private key when both are set. Requires `POLYMARKET_WALLET_ADDRESS` |
 | `POLYMARKET_WALLET_ADDRESS` | unset | Deposit Wallet the session key trades for; ignored when the wallet private key signs |
@@ -32,7 +35,13 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `BREAK_EVEN_MIN_HOLD_SECONDS` | `5.0` | How long a position is held before a break-even exit is allowed |
 | `PENDING_EXIT_STALE_SECONDS` | `15.0` | Release a pending exit this old when no component still tracks its order, so exit checks resume |
 | `MAKER_EXITS_ENABLED` | `false` | Convergence and break-even exits first rest a post-only sell at the ask instead of selling at the bid (see [STRATEGY.md](STRATEGY.md#maker-exits)) |
-| `MAKER_EXIT_TIMEOUT_SECONDS` | `5` | Seconds (1–30) before Kalshi expires a resting maker exit; the remainder then sells at the bid |
+| `MAKER_EXIT_TIMEOUT_SECONDS` | `5` | Seconds (1–30) before a resting maker exit expires (Kalshi) or is cancelled by the bot (Polymarket); the remainder then sells at the bid |
+| `POLYMARKET_MAKER_EXITS_ENABLED` | `true` | Maker exits on Polymarket, independent of `MAKER_EXITS_ENABLED`; `false` always sells at the bid (see [POLYMARKET.md](POLYMARKET.md#trading)) |
+| `PINNODDS_PLAN` | `stream` | Pinnodds plan behind the key: `stream`, `pro_sse` or `scale` (plans with the SSE drop stream). At engine start the plan is read from the key's account (`/panel/api/me`) and used instead, with a warning if this setting disagrees; this value applies only when the account cannot be read or its plan is not recognised. A plan without the SSE stream (Trial) or an expired one stops startup with an upgrade/renew message. Sets the REST budget shared by snapshots, entry verification and `/health`, and how often `/health` is checked (see [SIGNAL_VERIFICATION.md](SIGNAL_VERIFICATION.md#pinnodds-upstream-health)). On `stream`, REST entry verification is never used and volleyball is not monitored (see `PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS`) |
+| `PINNODDS_DATA_SILENCE_SECONDS` | `180` | After this long without an odds data frame on the drop stream, `/health` is checked |
+| `PINNODDS_PLAN_DETECTION` | `true` | Read the plan from the key's account at engine start (one request, not counted against the REST budget's windows the bot tracks); `false` always uses `PINNODDS_PLAN` |
+| `PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS` | `60` | `pro_sse` and `scale` only: how often the live volleyball board (`/kit/v1/markets?sport_id=14`) is fetched. Stream alerts file volleyball and handball together under sport 10 "Other" with no sub-sport label; an alert is treated as volleyball only when its event is on that board, and an alert for an unknown event triggers an early refresh (at most every 10 s). The `stream` plan cannot afford the requests, so volleyball is dropped from `SPORTS_TO_MONITOR` there with a startup warning |
+| `PINNODDS_STREAM_IDLE_SECONDS` | `60` | Reconnect the drop stream after this long without any bytes; the kill switch stops trading if it stays silent for this plus `DISCONNECT_GRACE_SECONDS` |
 | `PINNODDS_SSE_URL` | `https://pinnodds.com/odds-drop` | Live drop stream; streams drops of 5% or more (Pinnodds default). Append `?min_drop=N` (floor 1) to change the threshold |
 | `MAX_POSITION_SIZE` | `100` | Maximum contracts associated with one market |
 | `KELLY_FRACTION` | `0.25` | Fraction of full settlement Kelly used to size entries |

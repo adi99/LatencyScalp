@@ -107,13 +107,17 @@ def test_evaluation_fields_include_limit_outcome_and_minimum(monkeypatch):
     monkeypatch.setattr(main.Config, "PINNACLE_MIN_LIMIT", 250.0)
     monkeypatch.setattr(main.Config, "PINNACLE_MIN_LIMIT_BY_SPORT", "")
     monkeypatch.setattr(main.Config, "PINNACLE_MIN_NVP_MOVE", 0.01)
+    monkeypatch.setattr(main.Config, "PINNODDS_ENTRY_MAX_AGE_SECONDS", 5.0)
+    monkeypatch.setattr(main.Config, "OPPORTUNITY_TTL_SECONDS", 5.0)
     assert main.LatencyBot._pinnacle_signal_fields({**_odds(900), "_pinnacle_nvp_move": 0.02}) == {
         "pinnacle_limit": 900.0, "pinnacle_limit_outcome": "home", "pinnacle_min_limit": 250.0,
         "pinnacle_nvp_move": 0.02, "pinnacle_min_nvp_move": 0.01,
+        "pinnacle_reference_age_seconds": None, "pinnacle_entry_max_age_seconds": 5.0,
     }
     assert main.LatencyBot._pinnacle_signal_fields(None) == {
         "pinnacle_limit": None, "pinnacle_limit_outcome": None, "pinnacle_min_limit": 250.0,
         "pinnacle_nvp_move": None, "pinnacle_min_nvp_move": 0.01,
+        "pinnacle_reference_age_seconds": None, "pinnacle_entry_max_age_seconds": 5.0,
     }
 
 

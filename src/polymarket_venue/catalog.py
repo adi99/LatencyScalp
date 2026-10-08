@@ -12,18 +12,27 @@ Two market shapes carry a game winner:
 Each parsed outcome keeps the market's sports matching delay
 (``secondsDelay``), tick size and fee schedule, since all three decide whether
 a lagging price can actually be taken.
+
+Each game also gets the SportsMeld sport its league plays, so SportsMeld can
+match it against Pinnacle events of that sport (``PolymarketMatcher``). Gamma
+names leagues, not sports: ``/sports`` lists each league with its series ID
+and tags, and a game's event names its series. A league's sport comes from its
+sport tag (Soccer, Basketball, ...), from a major-league tag (NBA, NFL, ...)
+or, for a few untagged leagues, from ``LEAGUE_SPORTS``. A game whose league
+cannot be classified has no sport and is never matched.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
+from zoneinfo import ZoneInfo
 
-from src.matching.normalizer import PinnacleNormalizer
 from src.utils.logger import get_logger
 from src.venues.fees import QuadraticFeeModel, polymarket_fee_model
 
@@ -33,12 +42,28 @@ DEFAULT_GAMMA_URL = "https://gamma-api.polymarket.com"
 # Gamma rejects some default library user agents.
 HTTP_HEADERS = {"User-Agent": "LatencyScalp/1.0 (+market-data)", "Accept": "application/json"}
 PAGE_LIMIT = 100
+# Pinnacle game dates are Eastern Time dates (PinnacleNormalizer); games are
+# grouped the same way for SportsMeld.
+EASTERN = ZoneInfo("America/New_York")
+# Gamma tag slug -> SportsMeld sport. Sport tags, then major leagues that carry
+# only their own league tag.
+SPORT_TAG_SLUGS: Dict[str, str] = {
+    "soccer": "soccer", "basketball": "basketball", "hockey": "ice_hockey", "baseball": "baseball",
+    "tennis": "tennis", "volleyball": "volleyball", "rugby": "rugby", "american-football": "american_football",
+    "nba": "basketball", "wnba": "basketball", "march-madness": "basketball", "ncaab": "basketball",
+    "euroleague": "basketball", "nfl": "american_football", "cfb": "american_football",
+    "mlb": "baseball", "nhl": "ice_hockey",
+}
+# Leagues (Gamma ``/sports`` code) whose tags name no sport.
+LEAGUE_SPORTS: Dict[str, str] = {
+    "euroleague": "basketball", "nbasl": "basketball", "cbb": "basketball",
+    "acn": "soccer", "wbc": "baseball",
+}
 
 
 @dataclass(frozen=True)
 class PolymarketOutcome:
     name: str
-    cleaned: str
     asset_id: str
     condition_id: str
     slug: str
@@ -62,6 +87,13 @@ class PolymarketGame:
     neg_risk: bool
     outcomes: tuple[PolymarketOutcome, ...]
     series: str = ""
+    series_id: str = ""
+    # SportsMeld sport of the game's league (None: unclassified, never matched).
+    sport: Optional[str] = None
+
+    @property
+    def game_date_et(self) -> str:
+        return self.start.astimezone(EASTERN).date().isoformat()
 
     @property
     def has_draw(self) -> bool:
@@ -70,11 +102,6 @@ class PolymarketGame:
     @property
     def teams(self) -> tuple[PolymarketOutcome, ...]:
         return tuple(outcome for outcome in self.outcomes if not outcome.is_draw)
-
-
-def clean_name(name: str) -> str:
-    """Same cleaning the Kalshi matcher applies to Pinnacle names."""
-    return PinnacleNormalizer._clean_team_name(name or "")
 
 
 def parse_start(value: Any) -> Optional[datetime]:
@@ -129,7 +156,7 @@ def _tradeable(market: Mapping[str, Any]) -> bool:
 def _outcome(market: Mapping[str, Any], name: str, asset_id: str, *, is_draw: bool,
              outcome_index: int = 0) -> PolymarketOutcome:
     return PolymarketOutcome(
-        name=name, cleaned=clean_name(name), asset_id=asset_id,
+        name=name, asset_id=asset_id,
         condition_id=str(market.get("conditionId") or ""), slug=str(market.get("slug") or ""),
         seconds_delay=_float(market.get("secondsDelay")) or 0.0,
         tick_size=_float(market.get("orderPriceMinTickSize")),
@@ -137,6 +164,33 @@ def _outcome(market: Mapping[str, Any], name: str, asset_id: str, *, is_draw: bo
         fee=polymarket_fee_model(market), is_draw=is_draw,
         volume_24h_usd=_float(market.get("volume24hr")) or 0.0, outcome_index=outcome_index,
     )
+
+
+def _series_id(event: Mapping[str, Any]) -> str:
+    series = event.get("series")
+    if isinstance(series, list) and series and isinstance(series[0], Mapping):
+        return str(series[0].get("id") or "")
+    return ""
+
+
+def league_sports(leagues: Iterable[Mapping[str, Any]], tag_sports: Mapping[str, str]) -> Dict[str, str]:
+    """Series ID -> SportsMeld sport for each Gamma ``/sports`` league that can be classified.
+
+    ``tag_sports`` maps tag IDs to sports. A league tagged with two different
+    sports is left out rather than guessed.
+    """
+    result: Dict[str, str] = {}
+    for league in leagues:
+        series = str(league.get("series") or "")
+        if not series:
+            continue
+        tags = [tag.strip() for tag in str(league.get("tags") or "").split(",") if tag.strip()]
+        sports = {tag_sports[tag] for tag in tags if tag in tag_sports}
+        if not sports and league.get("sport") in LEAGUE_SPORTS:
+            sports = {LEAGUE_SPORTS[league["sport"]]}
+        if len(sports) == 1:
+            result[series] = sports.pop()
+    return result
 
 
 def parse_games(markets: Iterable[Mapping[str, Any]]) -> List[PolymarketGame]:
@@ -158,6 +212,7 @@ def parse_games(markets: Iterable[Mapping[str, Any]]) -> List[PolymarketGame]:
             "game_id": event.get("gameId"), "start": start,
             "neg_risk": bool(market.get("negRisk")), "outcomes": [],
             "series": str(event.get("seriesSlug") or ""),
+            "series_id": _series_id(event),
         })
         if [name.casefold() for name in names] == ["yes", "no"]:
             title = str(market.get("groupItemTitle") or "").strip()
@@ -182,13 +237,13 @@ def parse_games(markets: Iterable[Mapping[str, Any]]) -> List[PolymarketGame]:
             event_id=event_id, title=game["title"],
             game_id=game_id if isinstance(game_id, int) else None,
             start=game["start"], neg_risk=game["neg_risk"], outcomes=outcomes,
-            series=game["series"],
+            series=game["series"], series_id=game["series_id"],
         ))
     return games
 
 
 class PolymarketCatalog:
-    """Periodically refreshed set of open moneyline games, indexed by start hour."""
+    """Periodically refreshed set of open moneyline games, each with its league's sport."""
 
     def __init__(
         self,
@@ -206,11 +261,19 @@ class PolymarketCatalog:
         self._session = session
         self._owns_session = session is None
         self._task: Optional[asyncio.Task] = None
-        self._by_hour: Dict[datetime, List[PolymarketGame]] = {}
         self.games: List[PolymarketGame] = []
         self.refreshed_at: Optional[datetime] = None
         self.refresh_failures = 0
         self.ready = asyncio.Event()
+        # Series ID -> SportsMeld sport; kept from the last good /sports read.
+        self.league_sport: Dict[str, str] = {}
+        # Gamma tag slug -> tag ID, resolved once (tags do not change).
+        self._tag_ids: Dict[str, str] = {}
+        self._listeners: List[Callable[[], Any]] = []
+
+    def on_refresh(self, callback: Callable[[], Any]) -> None:
+        """Call ``callback`` after every catalog load (fixtures changed)."""
+        self._listeners.append(callback)
 
     async def start(self) -> None:
         if self._task is None:
@@ -272,34 +335,47 @@ class PolymarketCatalog:
             logger.warning("Polymarket catalog stopped at %d pages; some games are missing", self.max_pages)
         return markets
 
+    async def _get_json(self, path: str, params: Optional[Dict[str, str]] = None) -> Any:
+        async with self._http().get(f"{self.base_url}{path}", params=params) as response:
+            response.raise_for_status()
+            return await response.json()
+
+    async def fetch_league_sports(self) -> Dict[str, str]:
+        """Series ID -> SportsMeld sport for every league Gamma lists."""
+        for slug in SPORT_TAG_SLUGS:
+            if slug in self._tag_ids:
+                continue
+            try:
+                tag = await self._get_json(f"/tags/slug/{slug}")
+            except Exception as error:
+                logger.warning("Polymarket tag %s unavailable (retried next refresh): %s", slug, error)
+                continue
+            if isinstance(tag, Mapping) and tag.get("id") is not None:
+                self._tag_ids[slug] = str(tag["id"])
+        tag_sports = {tag_id: SPORT_TAG_SLUGS[slug] for slug, tag_id in self._tag_ids.items()}
+        leagues = await self._get_json("/sports")
+        return league_sports(leagues if isinstance(leagues, list) else [], tag_sports)
+
     async def refresh(self) -> None:
-        games = parse_games(await self.fetch_markets())
+        markets = await self.fetch_markets()
+        try:
+            self.league_sport = await self.fetch_league_sports()
+        except Exception as error:
+            # Keep the last classification; a game without one is never matched.
+            logger.warning("Polymarket league sports unavailable; keeping %d known: %s",
+                           len(self.league_sport), error)
+        games = [dataclasses.replace(game, sport=self.league_sport.get(game.series_id))
+                 for game in parse_games(markets)]
         self.load(games)
-        logger.info("Polymarket catalog: %d moneyline games", len(games))
+        logger.info("Polymarket catalog: %d moneyline games (%d with a known sport)",
+                    len(games), sum(1 for game in games if game.sport))
 
     def load(self, games: Iterable[PolymarketGame]) -> None:
-        by_hour: Dict[datetime, List[PolymarketGame]] = {}
-        games = list(games)
-        for game in games:
-            by_hour.setdefault(self._hour(game.start), []).append(game)
-        self.games, self._by_hour = games, by_hour
+        self.games = list(games)
         self.refreshed_at = datetime.now(timezone.utc)
         self.ready.set()
-
-    @staticmethod
-    def _hour(moment: datetime) -> datetime:
-        return moment.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
-
-    def games_near(self, start: datetime, tolerance: timedelta) -> List[PolymarketGame]:
-        """Games whose scheduled start is within ``tolerance`` of ``start``."""
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-        hour = self._hour(start - tolerance)
-        found = []
-        while hour <= start + tolerance:
-            found.extend(
-                game for game in self._by_hour.get(hour, ())
-                if abs(game.start - start) <= tolerance
-            )
-            hour += timedelta(hours=1)
-        return found
+        for callback in list(self._listeners):
+            try:
+                callback()
+            except Exception:
+                logger.exception("Polymarket catalog listener failed")

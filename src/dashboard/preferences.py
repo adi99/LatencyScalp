@@ -5,11 +5,23 @@ import os
 import uuid
 from pathlib import Path
 from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
+from src.matching.sportsmeld_plans import (
+    CUSTOM as SPORTSMELD_CUSTOM, DEFAULT_PLAN as DEFAULT_SPORTSMELD_PLAN,
+    PLAN_CHOICES as SPORTSMELD_PLAN_CHOICES, describe_plans as describe_sportsmeld_plans,
+    resolve_plan as resolve_sportsmeld_plan,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 PATH = ROOT / 'data' / 'dashboard-settings.json'
 SERVICE = 'latencyscalp-dashboard'
 SPORTS = list(PINNODDS_SPORTSMELD_SPORTS.values())
+
+# Custom plan limits, each mapped to its SportsMeldPlan field.
+SPORTSMELD_CUSTOM_FIELDS = {
+    'SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND': 'requests_per_second',
+    'SPORTSMELD_CUSTOM_MAX_SOURCES': 'max_sources',
+    'SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE': 'max_events_per_source',
+}
 # label, default, minimum, maximum, integer
 FIELDS = {
     'KALSHI_SUBACCOUNT': ('Kalshi subaccount (0 = primary; 1–63 requires group ID)', 0, 0, 63, True),
@@ -22,6 +34,7 @@ FIELDS = {
     'MAX_HOLD_TIME_SECONDS': ('Maximum hold (seconds)', 60, 1, 86400, False),
     'MAX_LOSS_CENTS': ('Stop loss (cents)', 5, 1, 99, True),
     'PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS': ('REST verification timeout (seconds)', 1, .1, 30, False),
+    'PINNODDS_ENTRY_MAX_AGE_SECONDS': ('Oldest Pinnacle price an entry may use (seconds)', 5, .5, 15, False),
     'POLYMARKET_MIN_DAILY_VOLUME_USD': ('Polymarket minimum 24h volume ($)', 1000, 0, 1000000000, False),
     'POLYMARKET_MAX_GAME_HOURS': ('Polymarket entries stop this long after game start (hours)', 5, .5, 48, False),
 }
@@ -35,12 +48,12 @@ VENUES = ['kalshi', 'polymarket', 'both']
 # entry is a group: any one connection in a group satisfies it.
 VENUE_CONNECTIONS = {
     'kalshi': [['pinnodds'], ['sportsmeld'], ['kalshi_production']],
-    'polymarket': [['pinnodds'], ['polymarket', 'polymarket_session']],
+    'polymarket': [['pinnodds'], ['sportsmeld'], ['polymarket', 'polymarket_session']],
     'both': [['pinnodds'], ['sportsmeld'], ['kalshi_production'], ['polymarket', 'polymarket_session']],
 }
 CONNECTIONS = {
     'pinnodds': ['PINNODDS_API_KEY'],
-    'sportsmeld': ['SPORTSMELD_API_KEY'],
+    'sportsmeld': ['SPORTSMELD_API_KEY', 'SPORTSMELD_PLAN'],
     'betfair': ['BETFAIR_ODDS_API_KEY'],
     'kalshi_production': ['KALSHI_PROD_API_KEY_ID', 'KALSHI_PROD_PRIVATE_KEY'],
     'kalshi_demo': ['KALSHI_DEMO_API_KEY_ID', 'KALSHI_DEMO_PRIVATE_KEY'],
@@ -50,6 +63,8 @@ CONNECTIONS = {
 # Fields a connection may also carry; an empty value is left out. The API trio
 # is all-or-none (empty: derived from the key at startup).
 OPTIONAL_CONNECTION_FIELDS = {
+    # Required (all three) only with the Custom plan.
+    'sportsmeld': list(SPORTSMELD_CUSTOM_FIELDS),
     'polymarket': ['POLYMARKET_WALLET_ADDRESS', 'POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET',
                    'POLYMARKET_API_PASSPHRASE', 'POLYMARKET_RELAYER_API_KEY',
                    'POLYMARKET_RELAYER_API_KEY_ADDRESS'],
@@ -58,7 +73,7 @@ POLYMARKET_API_FIELDS = ('POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET', 'POLYMAR
 # Not secret: saved as a setting (the engine reads it from the environment),
 # never in the credential store. A session key needs it; a wallet private key
 # needs it for a legacy Proxy or Safe wallet and otherwise uses its own Deposit Wallet.
-SETTING_CONNECTION_FIELDS = {'POLYMARKET_WALLET_ADDRESS'}
+SETTING_CONNECTION_FIELDS = {'POLYMARKET_WALLET_ADDRESS', 'SPORTSMELD_PLAN', *SPORTSMELD_CUSTOM_FIELDS}
 # Either Polymarket key signs orders; a session key cannot withdraw funds.
 POLYMARKET_KEYS = ['polymarket', 'polymarket_session']
 WALLET_KEY_FIELDS = {'POLYMARKET_PRIVATE_KEY', 'POLYMARKET_SESSION_KEY'}
@@ -71,10 +86,11 @@ CHOICES = {
     'TRADING_VENUES': ('Trading venues', 'kalshi', VENUES),
     'POLYMARKET_OBSERVER_ENABLED': ('Polymarket lag observer', 'false', ['false', 'true']),
     'POLYMARKET_FILL_CONFIRMATION': ('Book Polymarket fills when trades are', 'CONFIRMED', ['CONFIRMED', 'MINED']),
+    'POLYMARKET_MAKER_EXITS_ENABLED': ('Polymarket maker exits (post-only sell at the ask)', 'true', ['true', 'false']),
 }
 
 
-SETTING_NAMES = set(FIELDS) | set(CHOICES) | {'SPORTS_TO_MONITOR', 'KALSHI_ORDER_GROUP_ID', 'POLYMARKET_WALLET_ADDRESS'}
+SETTING_NAMES = set(FIELDS) | set(CHOICES) | {'SPORTS_TO_MONITOR', 'KALSHI_ORDER_GROUP_ID'} | SETTING_CONNECTION_FIELDS
 
 
 def polymarket_private_key(value):
@@ -83,6 +99,13 @@ def polymarket_private_key(value):
     if len(key) != 64 or any(c not in '0123456789abcdefABCDEF' for c in key):
         raise ValueError('Enter the wallet private key as 64 hexadecimal characters (optionally 0x-prefixed)')
     return '0x' + key.lower()
+
+
+def sportsmeld_plan_limits(values):
+    """The SportsMeld plan in ``values`` with its limits; ValueError when unusable."""
+    return resolve_sportsmeld_plan(values.get('SPORTSMELD_PLAN'), **{
+        limit: values.get(field) for field, limit in SPORTSMELD_CUSTOM_FIELDS.items()
+    })
 
 
 def validate(values):
@@ -100,6 +123,15 @@ def validate(values):
                     or any(c not in '0123456789abcdefABCDEF' for c in value[2:]))):
                 raise ValueError('Enter a 0x-prefixed Polygon wallet address, or leave it empty')
             result[name] = value
+        elif name == 'SPORTSMELD_PLAN':
+            if not isinstance(value, str) or value not in SPORTSMELD_PLAN_CHOICES:
+                raise ValueError('Choose your SportsMeld plan: Bettor, Scout or Custom')
+            result[name] = value
+        elif name in SPORTSMELD_CUSTOM_FIELDS:
+            # Range-checked with the plan below; empty clears it.
+            if not isinstance(value, str) or len(value) > 16:
+                raise ValueError('Enter the Custom plan limits as numbers')
+            result[name] = value.strip()
         elif name == 'SPORTS_TO_MONITOR':
             if not isinstance(value, list) or not value or any(not isinstance(s, str) or s not in SPORTS for s in value):
                 raise ValueError('Select at least one supported sport')
@@ -227,22 +259,27 @@ class Preferences:
             raise ValueError('Enter the relayer API key and its address together, or leave both empty')
         settings = {k: values.pop(k) for k in list(values) if k in SETTING_CONNECTION_FIELDS}
         settings = validate(settings)
+        if 'SPORTSMELD_PLAN' in settings:
+            if settings['SPORTSMELD_PLAN'] != SPORTSMELD_CUSTOM:
+                # Bettor and Scout limits are fixed by the plan; stale custom values go.
+                settings.update({field: '' for field in SPORTSMELD_CUSTOM_FIELDS})
+            sportsmeld_plan_limits(settings)
         previous = data['credentials'].get(name)
         for field, value in values.items():
             if field in WALLET_KEY_FIELDS:
                 values[field] = polymarket_private_key(value)
             elif field in KEY_FILE_FIELDS:
                 from src.utils.secrets import SecretResolver
-                from src.kalshi.auth import KalshiAuth
-                from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+                from src.kalshi.auth import KalshiAuth, is_supported_private_key
                 path = Path(value).expanduser().resolve()
                 try:
                     SecretResolver.validate_file(path)
                     auth = KalshiAuth('validation', str(path))
-                    if not isinstance(auth.private_key, RSAPrivateKey) or auth.private_key.key_size < 2048:
+                    if not is_supported_private_key(auth.private_key):
                         raise ValueError()
                 except Exception:
-                    raise ValueError('Select a readable RSA private-key file (2048 bits or larger)') from None
+                    raise ValueError('Select a readable RSA (2048 bits or larger) or Ed25519 '
+                                     'private-key file') from None
                 values[field] = str(path)
         reference = uuid.uuid4().hex
         vault = self.keyring()
@@ -314,6 +351,12 @@ class Preferences:
         defaults['SPORTS_TO_MONITOR'] = os.getenv('SPORTS_TO_MONITOR', ','.join(SPORTS)).split(',')
         defaults['KALSHI_ORDER_GROUP_ID'] = os.getenv('KALSHI_ORDER_GROUP_ID', '')
         defaults['POLYMARKET_WALLET_ADDRESS'] = os.getenv('POLYMARKET_WALLET_ADDRESS', '')
+        defaults['SPORTSMELD_PLAN'] = os.getenv('SPORTSMELD_PLAN', DEFAULT_SPORTSMELD_PLAN).strip().lower()
+        if defaults['SPORTSMELD_PLAN'] not in SPORTSMELD_PLAN_CHOICES:
+            defaults['SPORTSMELD_PLAN'] = DEFAULT_SPORTSMELD_PLAN
+            environment_errors.append('SPORTSMELD_PLAN')
+        for field in SPORTSMELD_CUSTOM_FIELDS:
+            defaults[field] = os.getenv(field, '')
         return {**data, 'values': {**defaults, **saved},
                 'environment_values': defaults, 'overrides': sorted(data['values']),
                 'invalid_overrides': invalid, 'environment_errors': sorted(environment_errors),
@@ -323,6 +366,7 @@ class Preferences:
                 'choices': {k: {'label': v[0], 'options': v[2]} for k, v in CHOICES.items()},
                 'sports': SPORTS, 'connections': CONNECTIONS, 'venue_connections': VENUE_CONNECTIONS,
                 'optional_connection_fields': OPTIONAL_CONNECTION_FIELDS,
+                'sportsmeld_plans': describe_sportsmeld_plans(),
                 'setting_connection_fields': sorted(SETTING_CONNECTION_FIELDS)}
 
 

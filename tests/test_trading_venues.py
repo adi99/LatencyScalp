@@ -27,14 +27,21 @@ def test_trading_venues_resolution(requested, legacy, expected):
     assert config._trading_venues(requested, legacy) == expected
 
 
-def test_polymarket_only_needs_no_kalshi_or_sportsmeld_credentials():
+def test_polymarket_only_needs_sportsmeld_but_no_kalshi_credentials():
     polymarket_only = _variant(
         TRADING_VENUES="polymarket", KALSHI_TRADING_ENABLED=False, POLYMARKET_TRADING_ENABLED=True,
         OPERATING_MODE="shadow", KALSHI_API_KEY_ID=None, KALSHI_PRIVATE_KEY_PATH_RAW=None,
         SPORTSMELD_API_KEY=None, PINNODDS_API_KEY="real-pinnodds-key",
     )
     errors = polymarket_only.validate()
-    assert not any("KALSHI" in e or "SPORTSMELD" in e for e in errors), errors
+    assert not any("KALSHI" in e for e in errors), errors
+    assert "SPORTSMELD_API_KEY is required" in errors  # SportsMeld matches Polymarket games too
+    observer_only = _variant(TRADING_VENUES="kalshi", KALSHI_TRADING_ENABLED=False, POLYMARKET_TRADING_ENABLED=False,
+                             POLYMARKET_OBSERVER_ENABLED=True, OPERATING_MODE="shadow", SPORTSMELD_API_KEY=None)
+    assert "SPORTSMELD_API_KEY is required" in observer_only.validate()
+    replay = _variant(TRADING_VENUES="polymarket", KALSHI_TRADING_ENABLED=False, POLYMARKET_TRADING_ENABLED=True,
+                      OPERATING_MODE="replay", SPORTSMELD_API_KEY=None)
+    assert "SPORTSMELD_API_KEY is required" not in replay.validate()
     kalshi = _variant(TRADING_VENUES="kalshi", KALSHI_TRADING_ENABLED=True, OPERATING_MODE="shadow",
                       KALSHI_API_KEY_ID=None, SPORTSMELD_API_KEY=None)
     assert {"KALSHI_API_KEY_ID is required", "SPORTSMELD_API_KEY is required"} <= set(kalshi.validate())
@@ -186,7 +193,7 @@ def test_live_venue_builds_gateway_with_api_credentials():
 
     config = SimpleNamespace(
         POLYMARKET_GAMMA_URL="https://gamma.example", POLYMARKET_CATALOG_REFRESH_SECONDS=900,
-        POLYMARKET_MARKET_WS_URL="wss://ws.example", POLYMARKET_START_TOLERANCE_MINUTES=30,
+        POLYMARKET_MARKET_WS_URL="wss://ws.example", SPORTSMELD_API_KEY="sm-key", SPORTSMELD_BASE_URL="https://sportsmeld.example", SPORTSMELD_REQUESTS_PER_SECOND=3, SPORTSMELD_TIMEOUT_SECONDS=10, SPORTSMELD_MAX_EVENTS_PER_SOURCE=50, SPORTSMELD_BATCH_INTERVAL_SECONDS=1,
         POLYMARKET_MAX_GAME_HOURS=5, POLYMARKET_MIN_DAILY_VOLUME_USD=1000, MIN_DAILY_VOLUME=10,
         SUBMISSIONS_ENABLED=True, POLYMARKET_PRIVATE_KEY="0x" + "1" * 64, POLYMARKET_WALLET_ADDRESS=None,
         POLYMARKET_API_KEY="k", POLYMARKET_API_SECRET="s", POLYMARKET_API_PASSPHRASE="p",
@@ -296,7 +303,7 @@ def test_live_gateway_trades_for_the_saved_wallet_with_either_key():
 
     config = SimpleNamespace(
         POLYMARKET_GAMMA_URL="https://gamma.example", POLYMARKET_CATALOG_REFRESH_SECONDS=900,
-        POLYMARKET_MARKET_WS_URL="wss://ws.example", POLYMARKET_START_TOLERANCE_MINUTES=30,
+        POLYMARKET_MARKET_WS_URL="wss://ws.example", SPORTSMELD_API_KEY="sm-key", SPORTSMELD_BASE_URL="https://sportsmeld.example", SPORTSMELD_REQUESTS_PER_SECOND=3, SPORTSMELD_TIMEOUT_SECONDS=10, SPORTSMELD_MAX_EVENTS_PER_SOURCE=50, SPORTSMELD_BATCH_INTERVAL_SECONDS=1,
         POLYMARKET_MAX_GAME_HOURS=5, POLYMARKET_MIN_DAILY_VOLUME_USD=1000, MIN_DAILY_VOLUME=10,
         SUBMISSIONS_ENABLED=True, POLYMARKET_PRIVATE_KEY=KEY_A, POLYMARKET_SESSION_KEY=None,
         POLYMARKET_WALLET_ADDRESS=WALLET, POLYMARKET_API_KEY=None, POLYMARKET_API_SECRET=None,

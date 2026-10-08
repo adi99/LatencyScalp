@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -12,7 +12,7 @@ from src.polymarket_venue import catalog as catalog_module
 from src.polymarket_venue import observer as observer_module
 from src.polymarket_venue.catalog import PolymarketCatalog, parse_games, parse_start
 from src.polymarket_venue.market_stream import PolymarketBooks, PolymarketMarketStream
-from src.polymarket_venue.matcher import PolymarketMatcher, name_score
+from src.polymarket_venue.matcher import PolymarketMatch
 from src.polymarket_venue.observer import PolymarketLagObserver
 from src.venues import BookTop, KalshiVenue, OrderRequest, net_scalp_edge
 from src.venues.fees import FREE, QuadraticFeeModel, polymarket_fee_model
@@ -64,6 +64,35 @@ def loaded_catalog(markets):
     return catalog
 
 
+class StubMatcher:
+    """Stands in for the SportsMeld matcher (tested in test_polymarket_sportsmeld_matching).
+
+    The observer only consumes ``match()``; here a team matches the outcome
+    whose name it contains, which is enough to drive the recording logic.
+    """
+
+    def __init__(self, catalog):
+        self.catalog = catalog
+        self.start, self.stop = AsyncMock(), AsyncMock()
+
+    def match(self, data):
+        if not self.catalog.ready.is_set():
+            return None, "catalog_not_ready"
+        for game in self.catalog.games:
+            def find(name):
+                return next((o for o in game.teams if o.name.lower() in str(name).lower()), None)
+            home, away = find(data["home_name_original"]), find(data["away_name_original"])
+            if home is None or away is None or home is away:
+                continue
+            if game.has_draw != bool(data.get("is_three_way_market")):
+                return None, "market_type_mismatch"
+            outcomes = {"home": home, "away": away}
+            if game.has_draw:
+                outcomes["draw"] = next(o for o in game.outcomes if o.is_draw)
+            return PolymarketMatch(game=game, outcomes=outcomes), "matched"
+        return None, "no_match"
+
+
 # --------------------------------------------------------------------------- catalog
 def test_parse_games_reads_two_way_and_three_way_shapes():
     games = {game.event_id: game for game in parse_games([two_way(), *SOCCER])}
@@ -100,13 +129,6 @@ def test_parse_start_formats(value, expected):
     assert parse_start(value) == expected
 
 
-def test_games_near_respects_tolerance_across_hours():
-    catalog = loaded_catalog([two_way(), two_way("late", start="2026-10-12 02:00:00+00")])
-    assert [g.event_id for g in catalog.games_near(START + timedelta(minutes=20), timedelta(minutes=30))] == ["e1"]
-    assert catalog.games_near(START.replace(tzinfo=None), timedelta(minutes=5))[0].event_id == "e1"
-    assert catalog.games_near(START + timedelta(hours=1), timedelta(minutes=30)) == []
-
-
 class FakeResponse:
     def __init__(self, payload):
         self.payload = payload
@@ -126,13 +148,21 @@ class FakeResponse:
 
 @pytest.mark.asyncio
 async def test_catalog_pages_through_gamma_and_refreshes():
-    pages = [{"markets": [two_way()], "next_cursor": "abc"}, {"markets": [two_way("e2")], "next_cursor": None}]
-    session = SimpleNamespace(get=Mock(side_effect=[FakeResponse(page) for page in pages]), close=AsyncMock())
+    pages = iter([{"markets": [two_way()], "next_cursor": "abc"}, {"markets": [two_way("e2")], "next_cursor": None}])
+
+    def gamma(url, params=None):
+        if url.endswith("/markets/keyset"):
+            return FakeResponse(next(pages))
+        if "/tags/slug/" in url:
+            return FakeResponse({"id": url.rsplit("/", 1)[1]})
+        return FakeResponse([])  # /sports: no leagues
+
+    session = SimpleNamespace(get=Mock(side_effect=gamma), close=AsyncMock())
     catalog = PolymarketCatalog(session=session)
     await catalog.refresh()
     assert {game.event_id for game in catalog.games} == {"e1", "e2"}
     assert catalog.ready.is_set()
-    first, second = session.get.call_args_list
+    first, second = [call for call in session.get.call_args_list if call.args[0].endswith("/markets/keyset")]
     assert first.kwargs["params"]["sports_market_types"] == "moneyline"
     assert "after_cursor" not in first.kwargs["params"]
     assert second.kwargs["params"]["after_cursor"] == "abc"
@@ -205,57 +235,6 @@ def test_net_scalp_edge_mirrors_entry_rule():
     assert BookTop(bid=0.4, ask=0.45).spread == pytest.approx(0.05)
     assert BookTop(bid=None, ask=0.45).spread is None
     assert BookTop(bid=0.4, ask=0.45).as_dict()["ask"] == 0.45
-
-
-# --------------------------------------------------------------------------- matcher
-def test_name_score_tokens():
-    assert name_score("dallas mavericks", "dallas mavericks") == 1.0
-    assert name_score("dallas mavericks", "mavericks") == 0.9
-    assert name_score("pacific fc", "fc") == 0.0  # a generic token alone never identifies a team
-    assert name_score("fc", "fc united") == 0.9
-    assert name_score("", "x") == 0.0
-    assert name_score("real madrid", "real sociedad") == pytest.approx(1 / 3)
-
-
-def test_matcher_assigns_roles_even_when_polymarket_lists_away_first():
-    catalog = loaded_catalog([two_way(teams=("Rockets", "Mavericks"), tokens=("t-hou", "t-mav"))])
-    match, reason = PolymarketMatcher(catalog).match(normalized())
-    assert reason == "matched"
-    assert match.outcomes["home"].asset_id == "t-mav" and match.outcomes["away"].asset_id == "t-hou"
-
-
-def test_matcher_three_way_includes_draw():
-    catalog = loaded_catalog(SOCCER)
-    match, reason = PolymarketMatcher(catalog).match(
-        normalized("Pacific FC", "Forge FC Hamilton", three_way=True, fair_draw_prob=0.25))
-    assert reason == "matched" and match.outcomes["draw"].asset_id == "t-draw"
-
-
-@pytest.mark.parametrize("markets,data,reason", [
-    ([two_way()], normalized("Boston Celtics", "Miami Heat"), "no_match"),
-    ([two_way(), two_way("dup")], normalized(), "ambiguous_match"),
-    ([two_way()], normalized(three_way=True), "outcome_structure_mismatch"),
-    ([two_way()], {**normalized(), "starts_utc": None}, "missing_start_time"),
-    ([two_way()], {**normalized(), "starts_utc": "2026-10-11T23:00:00Z"}, "matched"),
-    ([two_way()], {**normalized(), "starts_utc": START.replace(tzinfo=None)}, "matched"),
-    ([two_way(teams=("Mavericks", "Mavericks"), tokens=("a", "b"))], normalized("Mavericks", "Mavericks"), "no_match"),
-])
-def test_matcher_fails_closed(markets, data, reason):
-    assert PolymarketMatcher(loaded_catalog(markets)).match(data)[1] == reason
-
-
-def test_matcher_waits_for_catalog_and_caches_per_refresh(monkeypatch):
-    catalog = PolymarketCatalog()
-    matcher = PolymarketMatcher(catalog)
-    assert matcher.match(normalized()) == (None, "catalog_not_ready")
-    catalog.load(parse_games([two_way()]))
-    first = matcher.match(normalized())
-    monkeypatch.setattr(matcher, "_resolve", Mock(side_effect=AssertionError("cached")))
-    assert matcher.match(normalized()) == first
-    monkeypatch.setattr("src.polymarket_venue.matcher.len", lambda _: 20001, raising=False)
-    matcher._resolve = Mock(return_value=(None, "no_match"))
-    assert matcher.match(normalized(event_id="other")) == (None, "no_match")
-    assert "p1" not in matcher._cache
 
 
 # --------------------------------------------------------------------------- books and stream
@@ -412,7 +391,7 @@ def make_observer(tmp_path, markets, kalshi_quote=None, **kwargs):
     catalog.start, catalog.stop = AsyncMock(), AsyncMock()
     stream = FakeStream()
     observer = PolymarketLagObserver(
-        catalog, stream, PolymarketMatcher(catalog), output_path=tmp_path / "obs" / "out.jsonl",
+        catalog, stream, StubMatcher(catalog), output_path=tmp_path / "obs" / "out.jsonl",
         min_edge=0.05, max_spread=0.03, convergence=0.02, window_seconds=0.2, reference_size=10,
         kalshi_quote=kalshi_quote, **kwargs,
     )
@@ -494,6 +473,30 @@ async def test_observer_skips_unmatched_and_limits_capacity(tmp_path):
     observer.matcher.match = Mock(side_effect=RuntimeError("boom"))
     observer.on_normalized({}, normalized())
     assert observer.stats["observer_errors"] == 1
+
+
+@pytest.mark.asyncio
+async def test_observer_observes_each_alert_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(observer_module, "MAX_REMEMBERED_ALERTS", 2)
+    observer, stream = make_observer(tmp_path, [two_way()])
+    observer._observe = AsyncMock()
+
+    def alert(alert_id):
+        return {"_latency_alert": {"alert_id": alert_id}}
+
+    observer.on_normalized(alert("a1"), normalized())
+    observer.on_normalized(alert("a1"), normalized())  # re-processed: e.g. re-evaluated after its match
+    assert observer._observe.await_count + len(observer._active) == 1
+    assert observer.stats["duplicate_alert"] == 1
+
+    observer.on_normalized(alert("a2"), normalized())
+    observer.on_normalized(alert("a3"), normalized())  # evicts a1 from the bounded memory
+    observer.on_normalized(alert("a1"), normalized())
+    observer.on_normalized({}, normalized())  # no alert id: never de-duplicated
+    observer.on_normalized({}, normalized())
+    await asyncio.gather(*observer._active)
+    assert observer._observe.await_count == 6
+    assert list(observer._observed_alerts) == [("a3", "p1"), ("a1", "p1")]
 
 
 @pytest.mark.asyncio
@@ -630,7 +633,9 @@ def test_build_lag_observer_uses_config(tmp_path):
     from src.polymarket_venue import build_lag_observer
 
     quote = Mock()
-    observer = build_lag_observer(Config, kalshi_quote=quote)
+    client = SimpleNamespace(stats={})
+    observer = build_lag_observer(Config, kalshi_quote=quote, sportsmeld_client=client)
+    assert observer.matcher.client is client  # shares the Kalshi pipeline's SportsMeld client
     assert observer.kalshi_quote is quote
     assert observer.min_edge == Config.MIN_EDGE_THRESHOLD
     assert observer.convergence == Config.CONVERGENCE_THRESHOLD_CENTS / 100

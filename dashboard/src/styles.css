@@ -1443,3 +1443,84 @@ dd {
   font-size: 18px;
   margin: 0 0 4px;
 }
+
+/* Provider failures with their documented cause (ProviderErrors.tsx). */
+.provider-errors {
+  margin-bottom: 20px;
+}
+.provider-error {
+  background: #fbf2e6;
+  border: 1px solid #efdfc3;
+  border-radius: 7px;
+  padding: 12px 14px;
+  color: #5f4a1f;
+  font-size: 12px;
+  margin-top: 10px;
+}
+.provider-error-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: #8b692c;
+}
+.provider-error-head strong {
+  font-size: 13px;
+  color: #5f4a1f;
+}
+.provider-error-head code {
+  margin-left: auto;
+  font-size: 11px;
+  background: #fff8ee;
+  border: 1px solid #efdfc3;
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+.provider-error-meta {
+  margin: 4px 0 0 23px;
+  color: #8b692c;
+  font-size: 11px;
+}
+.provider-error dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 12px;
+  margin: 10px 0 8px;
+}
+.provider-error dt {
+  font-weight: 600;
+  color: #8b692c;
+}
+.provider-error dd {
+  margin: 0;
+  line-height: 1.45;
+}
+.provider-error-detail {
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.provider-error a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #7a5a1f;
+  font-size: 11px;
+}
+@media (max-width: 600px) {
+  .provider-error dl {
+    grid-template-columns: 1fr;
+  }
+  .provider-error dt {
+    margin-top: 4px;
+  }
+  .provider-error-head code {
+    margin-left: 0;
+  }
+}
+.provider-errors .panel-heading {
+  padding-bottom: 4px;
+}
+.provider-errors .provider-error {
+  margin: 0 22px 14px;
+}

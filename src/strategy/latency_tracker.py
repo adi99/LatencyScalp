@@ -11,6 +11,7 @@ from collections import OrderedDict, defaultdict, deque
 from copy import deepcopy
 import hashlib
 import json
+import math
 import time
 import uuid
 from functools import wraps
@@ -49,6 +50,26 @@ def ask_depth(books, ticker, side, ask):
     return books.get_depth(ticker, 'no' if side == 'yes' else 'yes', round(100 - ask, 2))
 
 
+def drop_stamp_seconds(odds: dict, field: str):
+    """A Pinnodds drop's millisecond stamp (``dispatched_ms``/``flushed_ms``) in
+    seconds, or None when absent or not a plausible epoch-milliseconds value.
+
+    ``alerted`` has whole-second resolution; these carry milliseconds.
+    """
+    drop = odds.get('pinnodds_drop')
+    value = drop.get(field) if isinstance(drop, dict) else None
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    # Epoch milliseconds; a seconds value would otherwise read as 1970.
+    if not math.isfinite(value) or value < 1e11:
+        return None
+    return value / 1000.0
+
+
 def alert_context(odds: dict) -> dict:
     """Preserve feed receipt identity; missing/replayed clocks are explicit."""
     return {
@@ -64,6 +85,10 @@ def alert_context(odds: dict) -> dict:
         # source_updated_at is its oldest outcome, which may be an earlier alert.
         'alert_source_updated_at': (odds['pinnodds_drop'].get('source_updated_at')
                                     if isinstance(odds.get('pinnodds_drop'), dict) else None),
+        # Millisecond Pinnodds server stamps of the triggering drop; None for
+        # REST snapshot books or alerts without them.
+        'alert_flushed_at': drop_stamp_seconds(odds, 'flushed_ms'),
+        'alert_dispatched_at': drop_stamp_seconds(odds, 'dispatched_ms'),
         # Pinnacle's max stake on the alerted selection; None when unknown.
         'pinnacle_limit': pinnacle_stake_limit(odds),
         # No-vig probability move since the previous alert on this outcome.

@@ -12,7 +12,23 @@ from src.strategy.latency_report import build_latency_report, distribution, elap
 LIMIT = 50000
 MODES = ('all', 'unknown', 'shadow', 'demo', 'live', 'replay')
 EXPORT_COLUMNS = ('id', 'time', 'ticker', 'sport', 'mode', 'side', 'quantity', 'exit_price',
-                  'entry_cost', 'entry_fees', 'exit_fees', 'net_pnl', 'reason', 'status', 'venue', 'market')
+                  'entry_cost', 'entry_fees', 'exit_fees', 'net_pnl', 'reason', 'status', 'venue', 'market',
+                  'reference_age_seconds')
+# Age of the oldest Pinnacle price an entry was sent on (upper bound, label).
+# 2.5 s is the cut-off Pinnodds uses as an example; the bot's entry limit
+# defaults to 5 s; exits and feed health allow 15 s.
+# https://pinnodds.com/blog/why-do-positive-ev-bets-disappear-when-i-click-them
+REFERENCE_AGE_BUCKETS = ((1.0, 'Under 1 s'), (2.5, '1–2.5 s'), (5.0, '2.5–5 s'), (15.0, '5–15 s'))
+REFERENCE_AGE_ORDER = [label for _, label in REFERENCE_AGE_BUCKETS] + ['15 s or more', 'Unknown']
+
+
+def reference_age_bucket(age):
+    """The bucket of an entry's Pinnacle price age; 'Unknown' for entries before it was recorded."""
+    try:
+        age = float(age)
+    except (TypeError, ValueError):
+        return 'Unknown'
+    return next((label for limit, label in REFERENCE_AGE_BUCKETS if age < limit), '15 s or more')
 
 
 def filters(query):
@@ -43,7 +59,7 @@ def clause(f, time_column, mode_column, sport_column, ticker_column=None):
 
 
 def summarize(rows):
-    groups, days, venues = {}, {}, {}
+    groups, days, venues, ages = {}, {}, {}, {}
     def blank():
         return {'exit_fills': 0, 'accounted_fills': 0, 'wins': 0, 'losses': 0, 'breakeven': 0,
                 'net_pnl': Decimal(0), 'exit_fees': Decimal(0), 'quantity': Decimal(0)}
@@ -52,7 +68,8 @@ def summarize(rows):
         group = groups.setdefault((row['sport'], row['mode']), blank())
         day = days.setdefault(row['time'][:10], blank())
         venue = venues.setdefault(row.get('venue') or venue_of(row.get('ticker')), blank())
-        for target in (total, group, day, venue):
+        age = ages.setdefault(reference_age_bucket(row.get('reference_age_seconds')), blank())
+        for target in (total, group, day, venue, age):
             target['exit_fills'] += 1
             target['quantity'] += Decimal(str(row['quantity']))
             if row['exit_fees'] is not None:
@@ -70,7 +87,9 @@ def summarize(rows):
     return {'summary': finish(total),
             'by_sport': [{'sport': sport, 'mode': mode, **finish(row)} for (sport, mode), row in sorted(groups.items())],
             'daily': [{'date': day, **finish(row)} for day, row in sorted(days.items())],
-            'by_venue': [{'venue': venue, **finish(row)} for venue, row in sorted(venues.items())]}
+            'by_venue': [{'venue': venue, **finish(row)} for venue, row in sorted(venues.items())],
+            'by_reference_age': [{'bucket': bucket, **finish(ages[bucket])}
+                                 for bucket in REFERENCE_AGE_ORDER if bucket in ages]}
 
 
 def exits(db, f):
@@ -93,8 +112,33 @@ def exits(db, f):
             'exit_fees': str(row['fee']) if row['fee'] is not None else None, 'net_pnl': accounting.get('net_pnl'),
             'reason': accounting.get('reason', 'Unknown'),
             'status': ('Closed' if accounting['position_closed'] else 'Partial exit') if 'position_closed' in accounting else 'Executed exit',
-            'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], details)})
+            'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], details),
+            'reference_age_seconds': details.get('pinnacle_reference_age_seconds')})
     return result
+
+
+def skips(db, f, tables):
+    """Entries skipped, by stage and reason, most frequent first.
+
+    Submission skips (the check just before an order is sent) are always kept
+    in the ledger; evaluation skips only while event capture records them.
+    """
+    counts = []
+    if 'strategy_decisions' in tables:
+        where, args = clause(f, 'created_at', "json_extract(details,'$.operating_mode')",
+                             "json_extract(details,'$.sport')", "json_extract(details,'$.ticker')")
+        counts += [('submission', r[0], r[1]) for r in db.execute(
+            f"SELECT reason, count(*) FROM strategy_decisions WHERE decision='rejected' "
+            f"AND json_extract(details,'$.stage')='submission' AND {where} GROUP BY reason", args)]
+    if 'captured_events' in tables:
+        where, args = clause(f, 'wall_time', "json_extract(normalized,'$.operating_mode')",
+                             "json_extract(normalized,'$.sport')", "json_extract(normalized,'$.ticker')")
+        counts += [('evaluation', r[0], r[1]) for r in db.execute(
+            f"SELECT json_extract(normalized,'$.reason'), count(*) FROM captured_events "
+            f"WHERE event_type='strategy_evaluation' AND json_extract(normalized,'$.decision')='rejected' "
+            f"AND {where} GROUP BY 1", args)]
+    return [{'stage': stage, 'reason': reason or 'unknown', 'count': count}
+            for stage, reason, count in sorted(counts, key=lambda c: (-c[2], c[0], c[1] or ''))]
 
 
 def competition(signals, events, reduced, recent_limit=20):
@@ -177,7 +221,7 @@ def report(reader, f):
         result = summarize(exits(db, f))
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         result.update(filters=f, generated_at=datetime.now(timezone.utc).isoformat(), latency=None,
-                      verification=None, competition=None)
+                      verification=None, competition=None, skips=skips(db, f, tables))
         if {'latency_signals', 'latency_observations'} <= tables:
             where, args = clause(f, 'created_at', "json_extract(context,'$.mode')", "json_extract(context,'$.sport')",
                                  "json_extract(context,'$.ticker')")

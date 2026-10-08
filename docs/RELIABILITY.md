@@ -88,7 +88,7 @@ curl -X POST http://127.0.0.1:9090/kill \
   -H "Authorization: Bearer $CONTROL_PLANE_TOKEN"
 ```
 
-Prometheus gauges and `/status` alerts cover reconciliation drift, unmanaged positions, fill conflicts, sequence gaps, feed age, repeated API errors, rejection spikes, daily-loss utilization, pipeline/order-ack P95 and P99 latency, unresolved exit-only exposure, persistence failures, and disk space. Newly active alerts are also logged at critical level. Logs include the process `strategy_run_id` and add order/fill/event correlation fields on the corresponding execution paths.
+Prometheus gauges and `/status` alerts cover reconciliation drift, unmanaged positions, fill conflicts, sequence gaps, feed age, repeated API errors, rejection spikes, daily-loss utilization, pipeline/order-ack P95 and P99 latency, unresolved exit-only exposure, persistence failures, and disk space. Newly active alerts are also logged at critical level. Logs include the process `strategy_run_id` and add order/fill/event correlation fields on the corresponding execution paths. The Pinnodds alert is `pinnodds_stream_silent`: no bytes of any kind for `PINNODDS_STREAM_IDLE_SECONDS`. The age of the last usable odds update (`pinnodds_age_seconds`, the dashboard's Signal age, and `latency_scalp_feed_age_seconds`) is reported but raises no alert, because Pinnodds sends drops only when a price moves 5% or more, so it grows on a healthy stream whenever no monitored game moves. Stale upstream data raises `pinnodds_upstream_degraded`, from `/health`.
 
 `OPERATING_MODE` is the only execution switch.
 
@@ -111,7 +111,7 @@ The bot can stop admitting new positions when it detects conditions such as:
 - Too many unmapped events.
 - A high stale-order-book rate.
 - Excessive mapping latency.
-- Pinnodds disconnection or stale messages.
+- Pinnodds disconnection (longer than `DISCONNECT_GRACE_SECONDS`) or a silent stream: no bytes at all, keep-alives included, for `PINNODDS_STREAM_IDLE_SECONDS` plus `DISCONNECT_GRACE_SECONDS` (75 s by default). A stream that sends nothing for `PINNODDS_STREAM_IDLE_SECONDS` is reconnected first, so this trips only if reconnecting does not help. A quiet stream with no odds updates is not a trip; stale upstream data is caught by `/health` (entries are blocked while it reports degraded) and by the per-alert age limit.
 - Loss of position-exit management.
 - A disagreement between expected and reported fill direction.
 

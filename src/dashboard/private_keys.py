@@ -10,17 +10,18 @@ MAX_PEM_BYTES = 16384
 
 def validate_pem(value):
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+    from src.kalshi.auth import is_supported_private_key
     try:
         if not isinstance(value, str) or len(value.encode('utf-8')) > MAX_PEM_BYTES:
             raise ValueError()
         key = serialization.load_pem_private_key(value.strip().encode('utf-8'), password=None)
-        if not isinstance(key, RSAPrivateKey) or key.key_size < 2048:
+        if not is_supported_private_key(key):
             raise ValueError()
         return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                  serialization.NoEncryption())
     except Exception:
-        raise ValueError('Supply an unencrypted RSA private key in PEM format (2048 bits or larger)') from None
+        raise ValueError('Supply an unencrypted RSA (2048 bits or larger) or Ed25519 private key '
+                         'in PEM format') from None
 
 
 def protect_directory(directory):

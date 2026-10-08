@@ -77,9 +77,10 @@ async def test_rest_policy_follows_the_events_own_sport(client):
 
 # --- REST entry verification default -------------------------------------
 
-def _config(mode, requested=None):
-    enabled = config._rest_verification_enabled(requested, mode)
+def _config(mode, requested=None, plan="pro_sse"):
+    enabled = config._rest_verification_enabled(requested, mode, plan)
     return type("TestConfig", (config.Config,), {
+        "PINNODDS_PLAN": plan,
         "BETFAIR_ODDS_VERIFICATION_MODE": mode,
         "PINNODDS_REST_VERIFICATION_REQUESTED": requested,
         "PINNODDS_REST_VERIFICATION_ENABLED": enabled,
@@ -97,6 +98,15 @@ def _config(mode, requested=None):
 ])
 def test_rest_verification_covers_sports_betfair_odds_cannot(mode, requested, covered, expected):
     assert _config(mode, requested).pinnodds_rest_verification_for(covered) is expected
+
+
+@pytest.mark.parametrize("mode", ["enforce", "observe", "off"])
+@pytest.mark.parametrize("requested", [None, "", "true", "false"])
+@pytest.mark.parametrize("covered", [True, False])
+def test_rest_verification_is_never_used_on_the_stream_plan(mode, requested, covered):
+    stream = _config(mode, requested, plan="stream")
+    assert stream.PINNODDS_REST_VERIFICATION_ENABLED is False
+    assert stream.pinnodds_rest_verification_for(covered) is False
 
 
 # --- enforcement and refresh policy in the bot ---------------------------

@@ -1,5 +1,5 @@
 import asyncio
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -62,6 +62,9 @@ def _bot():
     bot._unmapped_event_count = 0
     bot._ticker_pinnacle_event = {}
     bot._ticker_pinnacle_role = {}
+    bot._pending_alerts = OrderedDict()
+    bot._reevaluation_tasks = set()
+    bot._resolved_venues = {}
     bot._staleness_rejection_count = 0
     bot._orderbook_staleness_rejection_count = 0
     bot._active_alert_codes = set()
@@ -85,7 +88,7 @@ def _bot():
     )
     bot.mapping_pipeline = SimpleNamespace(
         market_index=index, initialize=AsyncMock(), start=AsyncMock(), stop=AsyncMock(),
-        process=AsyncMock(), is_match_pending=Mock(return_value=False),
+        process=AsyncMock(), is_match_pending=Mock(return_value=False), duplicate_of=Mock(return_value=None),
         get_stats=AsyncMock(return_value={
             "market_index": {"total_markets": 2, "metrics": {"markets_by_series": {"x": 2}}},
             "matcher": {
@@ -264,7 +267,7 @@ async def test_handle_odds_update_happy_path_evaluates_both_teams():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode",
-    ["circuit", "unmapped", "pending", "missing_ticker", "metadata", "stale", "closing", "home_guard", "away_guard", "home_price", "away_price", "exception"],
+    ["circuit", "unmapped", "pending", "duplicate", "missing_ticker", "metadata", "stale", "closing", "home_guard", "away_guard", "home_price", "away_price", "exception"],
 )
 async def test_handle_odds_update_rejection_paths(monkeypatch, mode):
     bot = _bot()
@@ -281,6 +284,9 @@ async def test_handle_odds_update_rejection_paths(monkeypatch, mode):
     elif mode == "pending":
         bot.circuit_breaker.call.return_value = None
         bot.mapping_pipeline.is_match_pending.return_value = True
+    elif mode == "duplicate":
+        bot.circuit_breaker.call.return_value = None
+        bot.mapping_pipeline.duplicate_of.return_value = "e0"
     elif mode == "missing_ticker":
         assignment["team_assignments"]["H"]["ticker"] = ""
     elif mode == "metadata":
@@ -307,6 +313,12 @@ async def test_handle_odds_update_rejection_paths(monkeypatch, mode):
     if mode == "pending":
         # An event SportsMeld has not answered yet is not an unmapped event.
         assert bot._capture_rejection.await_args.args[0] == "match_pending"
+        assert bot._unmapped_event_count == 0
+        bot.kill_switch.record_unmapped_event.assert_not_called()
+    elif mode == "duplicate":
+        # A second Pinnodds listing of a mapped game is not an unmapped event.
+        assert bot._capture_rejection.await_args.args[0] == "duplicate_listing"
+        assert bot._capture_rejection.await_args.kwargs["held_by"] == "e0"
         assert bot._unmapped_event_count == 0
         bot.kill_switch.record_unmapped_event.assert_not_called()
     elif mode == "unmapped":
@@ -668,6 +680,9 @@ async def test_position_kill_switch_restore_and_percentiles():
     bot.pinnodds_feed.connected = False
     state = await bot._kill_switch_state()
     assert not state["pinnodds_connected"]
+    # Stream liveness is any bytes (keep-alives included), not odds updates.
+    bot.pinnodds_feed.last_message_at, bot.pinnodds_feed.last_odds_message_at = 200.0, 100.0
+    assert (await bot._kill_switch_state())["pinnodds_last_message_at"] == 200.0
     bot.position_manager.get_pending_orders.return_value = [{"id": 1}]
     await bot._restore_exit_monitor_state()
     assert LatencyBot._nearest_percentile([], .95) == 0
@@ -922,3 +937,43 @@ async def test_shutdown_releases_writer_lease_even_if_capture_drain_fails():
     finally:
         monkeypatch.undo()
     bot.writer_lease.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_quiet_pinnodds_stream_is_not_an_alert_but_a_silent_one_is(monkeypatch):
+    bot = _bot()
+    now = main.time.time()
+    monkeypatch.setattr(main.Config, "PINNODDS_STREAM_IDLE_SECONDS", 60)
+    bot.pinnodds_feed.connected = True
+    # No monitored game moved for 100 s, but keep-alives arrived 5 s ago.
+    bot.pinnodds_feed.last_odds_message_at = now - 100
+    bot.pinnodds_feed.last_message_at = now - 5
+    status = await bot._control_plane_status()
+    codes = {item["code"] for item in status["alerts"]}
+    assert "pinnodds_stream_silent" not in codes and "feed_staleness" not in codes
+    # Signal age is still reported, for information.
+    assert status["feeds"]["pinnodds_age_seconds"] == pytest.approx(100, abs=1)
+    assert status["metric_values"]["latency_scalp_pinnodds_stream_age_seconds"] == pytest.approx(5, abs=1)
+
+    # Nothing at all for longer than the idle limit: the stream is silent.
+    bot.pinnodds_feed.last_message_at = now - 90
+    status = await bot._control_plane_status()
+    silent = [item for item in status["alerts"] if item["code"] == "pinnodds_stream_silent"]
+    assert silent and silent[0]["details"] == pytest.approx(90, abs=1)
+
+
+@pytest.mark.asyncio
+async def test_stream_silence_counts_from_feed_start_until_the_first_bytes(monkeypatch):
+    bot = _bot()
+    now = main.time.time()
+    monkeypatch.setattr(main.Config, "PINNODDS_STREAM_IDLE_SECONDS", 60)
+    bot.pinnodds_feed.last_message_at = None
+    bot._pinnodds_started_at = None
+    codes = {item["code"] for item in (await bot._control_plane_status())["alerts"]}
+    assert "pinnodds_stream_silent" not in codes  # feed not started yet
+    bot._pinnodds_started_at = now - 2
+    codes = {item["code"] for item in (await bot._control_plane_status())["alerts"]}
+    assert "pinnodds_stream_silent" not in codes  # just started
+    bot._pinnodds_started_at = now - 61
+    codes = {item["code"] for item in (await bot._control_plane_status())["alerts"]}
+    assert "pinnodds_stream_silent" in codes  # started, never heard anything

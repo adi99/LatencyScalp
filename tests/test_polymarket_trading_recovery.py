@@ -146,8 +146,11 @@ async def test_order_guards_and_uncertain_submissions():
     assert (await trading.create_order(PM, "no", "buy", 10, yes_price=48))["error"] == "yes_only_entries"
     assert (await trading.create_order(PM, "no", "sell", 10, yes_price=48))["error"] == "yes_only_orders"
     assert (await trading.create_order(PM, "yes", "hold", 10, yes_price=48))["not_submitted"]
-    assert (await trading.create_order(PM, "yes", "buy", 10, yes_price=48, post_only=True))["error"] == \
-        "polymarket_maker_orders_unsupported"
+    # Only maker exits rest: post-only buys and non-expiring post-only sells are refused.
+    assert (await trading.create_order(PM, "yes", "buy", 10, yes_price=48, post_only=True,
+                                       expiration_ts=1))["error"] == "polymarket_post_only_must_be_expiring_sell"
+    assert (await trading.create_order(PM, "yes", "sell", 10, yes_price=48, post_only=True))["error"] == \
+        "polymarket_post_only_must_be_expiring_sell"
     assert (await trading.create_order(PM, "yes", "buy", 10.001, yes_price=48))["not_submitted"]
     assert (await trading.create_order(PM, "yes", "buy", 10, yes_price=48.5))["error"].startswith("polymarket_price_off_tick")
     assert (await trading.create_order(PM, "yes", "buy", 10, no_price=100))["error"] == "polymarket_price_out_of_range"

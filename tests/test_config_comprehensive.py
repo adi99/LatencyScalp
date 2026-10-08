@@ -58,11 +58,13 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         PINNODDS_API_KEY=None,
         SPORTSMELD_API_KEY=None,
         SPORTSMELD_BASE_URL="not-a-url",
-        SPORTSMELD_REQUESTS_PER_SECOND=0,
-        SPORTSMELD_MAX_EVENTS_PER_SOURCE=0,
+        SPORTSMELD_PLAN_ERROR="SportsMeld plan must be one of bettor, scout, custom",
         SPORTSMELD_TIMEOUT_SECONDS=0,
         SPORTSMELD_BATCH_INTERVAL_SECONDS=-1,
-        SPORTSMELD_NO_MATCH_RETRY_SECONDS=0,
+        KALSHI_MARKET_INDEX_REFRESH_SECONDS=59,
+        PINNODDS_PLAN="trial",
+        PINNODDS_DATA_SILENCE_SECONDS=0,
+        PINNODDS_STREAM_IDLE_SECONDS=0,
         PINNODDS_SSE_URL="not-a-url",
         PINNODDS_DROP_BOOK_COHERENCE_SECONDS=0,
         MIN_EDGE_THRESHOLD=2,
@@ -163,6 +165,7 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         MARKET_STALENESS_BUFFER_SECONDS=-1,
         ORDERBOOK_STALENESS_SECONDS=0,
         DEVIG_METHOD="invalid",
+        DEVIG_METHOD_THREE_WAY="invalid",
         SPORTS_TO_MONITOR=[],
     )
 
@@ -174,15 +177,19 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
     assert any("Python 3.13" in error for error in errors)
     assert any("must point to a file" in error for error in errors)
     assert any("SPORTS_TO_MONITOR" in error for error in errors)
+    assert any(error.startswith("PINNODDS_PLAN must be one of stream, pro_sse, scale") for error in errors)
+    assert any(error.startswith("DEVIG_METHOD must be one of") for error in errors)
+    assert any(error.startswith("DEVIG_METHOD_THREE_WAY must be one of") for error in errors)
     assert any("MARKET_VOLUME_REFRESH_SECONDS must be positive" in error for error in errors)
     for expected in (
         "SPORTSMELD_API_KEY is required",
         "SPORTSMELD_BASE_URL must be an HTTP(S) URL",
-        "SPORTSMELD_REQUESTS_PER_SECOND must be positive",
-        "SPORTSMELD_MAX_EVENTS_PER_SOURCE must be positive",
+        "SportsMeld plan must be one of bettor, scout, custom",
         "SPORTSMELD_TIMEOUT_SECONDS must be positive",
         "SPORTSMELD_BATCH_INTERVAL_SECONDS must be non-negative",
-        "SPORTSMELD_NO_MATCH_RETRY_SECONDS must be positive",
+        "KALSHI_MARKET_INDEX_REFRESH_SECONDS must be at least 60",
+        "PINNODDS_DATA_SILENCE_SECONDS must be finite and positive",
+        "PINNODDS_STREAM_IDLE_SECONDS must be finite and positive",
     ):
         assert expected in errors
 

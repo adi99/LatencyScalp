@@ -35,10 +35,16 @@ except ImportError as exc:
     ) from exc
 
 from ..utils.logger import get_logger
+from ..utils.provider_errors import ProviderErrorLog
 from ..utils.cache import MarketMetadataCache, OrderbookCache
 from ..utils.retry import RateLimiter, exponential_backoff
 from ..utils.timestamps import parse_timestamp
+from .auth import KalshiAuth
 from .websocket import KalshiWebSocket, KalshiOrderbookManager
+
+# Streaming WebSocket reconnect backoff: doubles from the base to the cap.
+STREAM_RECONNECT_BASE_SECONDS = 2.0
+STREAM_RECONNECT_MAX_SECONDS = 30.0
 
 logger = get_logger(__name__)
 
@@ -87,18 +93,24 @@ class KalshiAsyncClient:
         # Load private key
         with open(private_key_path, 'r') as f:
             self.private_key_pem = f.read()
-        
+        signer = KalshiAuth(key_id, private_key_path)
+
         # Configure SDK with persistent connection settings
         self.config = Configuration(host=base_url)
         self.config.api_key_id = key_id
-        self.config.private_key_pem = self.private_key_pem
-        
+        if not signer.is_ed25519:
+            # The SDK signs with RSA keys itself; it refuses Ed25519 keys.
+            self.config.private_key_pem = self.private_key_pem
+
         # Connection pooling settings
         self.config.connection_pool_maxsize = 100  # Max connections in pool
         self.config.retries = 0  # Retries are centralized below so every attempt is token-limited.
-        
+
         # Initialize client (maintains persistent connection)
         self.client = KalshiClient(self.config)
+        if signer.is_ed25519:
+            # Same hook the SDK uses for its own RSA signer.
+            self.client.kalshi_auth = signer
         self.exchange_api = ExchangeApi(self.client)
 
         # Streaming WebSocket for orderbook/order/fill data. REST/SDK methods are
@@ -109,6 +121,8 @@ class KalshiAsyncClient:
             private_key_path=private_key_path
         )
         self.stream_ws_task: Optional[asyncio.Task] = None
+        # One Kalshi error log for the stream and REST calls (dashboard).
+        self.errors = getattr(self.stream_ws, "errors", None) or ProviderErrorLog("kalshi")
         self._orders_subscribed = False
         self._fills_subscribed = False
         self._market_lifecycle_subscribed = False
@@ -207,7 +221,7 @@ class KalshiAsyncClient:
             bucket="read",
             endpoint="get_account_api_limits",
             method="GET",
-            path="/account/api_limits",
+            path="/account/limits",
             max_retries=2,
             initial_delay=1.0,
             max_delay=10.0,
@@ -299,52 +313,61 @@ class KalshiAsyncClient:
                 logger.error(f"Failed to connect to Kalshi: {e}")
                 raise
 
+    async def _connect_and_resubscribe(self):
+        """Open the streaming WebSocket and replay every earlier subscription."""
+        subscribed_tickers = list(self.stream_ws.subscribed_tickers)
+        await self.stream_ws.connect()
+        if subscribed_tickers:
+            await self.stream_ws.subscribe_orderbook(subscribed_tickers)
+        if self._orders_subscribed:
+            await self.stream_ws.subscribe_orders()
+        if self._fills_subscribed:
+            await self.stream_ws.subscribe_fills()
+        if getattr(self, "_market_lifecycle_subscribed", False):
+            await self.stream_ws.subscribe_market_lifecycle()
+
     async def _stream_ws_loop(self):
-        """Keep the Kalshi streaming WebSocket alive and resubscribe on reconnect."""
+        """Keep the Kalshi streaming WebSocket alive and resubscribe on reconnect.
+
+        Reconnects retry until the client closes, with exponential backoff
+        (STREAM_RECONNECT_BASE_SECONDS doubling to STREAM_RECONNECT_MAX_SECONDS)
+        that a successful reconnect resets, as Kalshi recommends:
+        https://docs.kalshi.com/getting_started/quick_start_websockets
+        """
+        delay = STREAM_RECONNECT_BASE_SECONDS
         while self.connected:
             try:
                 await self.stream_ws.listen()
                 if not self.connected:
                     break
-
-                subscribed_tickers = list(self.stream_ws.subscribed_tickers)
-                logger.warning("Kalshi streaming WebSocket listener ended; reconnecting in 2 seconds...")
-                await asyncio.sleep(2)
-                await self.stream_ws.connect()
-                if subscribed_tickers:
-                    await self.stream_ws.subscribe_orderbook(subscribed_tickers)
-                if self._orders_subscribed:
-                    await self.stream_ws.subscribe_orders()
-                if self._fills_subscribed:
-                    await self.stream_ws.subscribe_fills()
-                if getattr(self, "_market_lifecycle_subscribed", False):
-                    await self.stream_ws.subscribe_market_lifecycle()
+                logger.warning(
+                    "Kalshi streaming WebSocket listener ended; reconnecting in %.0f seconds...", delay,
+                )
             except asyncio.CancelledError:
                 logger.info("Kalshi streaming WebSocket loop cancelled")
                 break
             except Exception as e:
                 if not self.connected:
                     break
-
-                subscribed_tickers = list(self.stream_ws.subscribed_tickers)
                 logger.error(f"Kalshi streaming WebSocket disconnected: {e}")
-                logger.info("Reconnecting Kalshi streaming WebSocket in 2 seconds...")
-                await asyncio.sleep(2)
+                logger.info("Reconnecting Kalshi streaming WebSocket in %.0f seconds...", delay)
 
-                try:
-                    await self.stream_ws.connect()
-                    if subscribed_tickers:
-                        await self.stream_ws.subscribe_orderbook(subscribed_tickers)
-                    if self._orders_subscribed:
-                        await self.stream_ws.subscribe_orders()
-                    if self._fills_subscribed:
-                        await self.stream_ws.subscribe_fills()
-                    if getattr(self, "_market_lifecycle_subscribed", False):
-                        await self.stream_ws.subscribe_market_lifecycle()
-                    logger.info("Kalshi streaming WebSocket reconnected")
-                except Exception as reconnect_error:
-                    logger.error(f"Kalshi streaming WebSocket reconnect failed: {reconnect_error}")
-                    await asyncio.sleep(5)
+            try:
+                await asyncio.sleep(delay)
+                if not self.connected:
+                    break
+                await self._connect_and_resubscribe()
+                delay = STREAM_RECONNECT_BASE_SECONDS
+                logger.info("Kalshi streaming WebSocket reconnected")
+            except asyncio.CancelledError:
+                logger.info("Kalshi streaming WebSocket loop cancelled")
+                break
+            except Exception as reconnect_error:
+                delay = min(delay * 2, STREAM_RECONNECT_MAX_SECONDS)
+                logger.error(
+                    "Kalshi streaming WebSocket reconnect failed: %s; next attempt in %.0f seconds",
+                    reconnect_error, delay,
+                )
     
     async def _heartbeat_loop(self):
         """
@@ -404,15 +427,8 @@ class KalshiAsyncClient:
                     await asyncio.sleep(2 ** attempt)  # Exponential backoff
 
                     # Restore streaming channel and replay prior subscriptions.
-                    await self.stream_ws.connect()
-                    if subscribed_tickers:
-                        await self.stream_ws.subscribe_orderbook(subscribed_tickers)
-                    if self._orders_subscribed:
-                        await self.stream_ws.subscribe_orders()
-                    if self._fills_subscribed:
-                        await self.stream_ws.subscribe_fills()
-                    if getattr(self, "_market_lifecycle_subscribed", False):
-                        await self.stream_ws.subscribe_market_lifecycle()
+                    self.stream_ws.subscribed_tickers.update(subscribed_tickers)
+                    await self._connect_and_resubscribe()
 
                     self.connected = True
                     self.stream_ws_task = asyncio.create_task(self._stream_ws_loop())
@@ -426,7 +442,15 @@ class KalshiAsyncClient:
                     except Exception:
                         pass
 
-            logger.error("Failed to reconnect after 3 attempts")
+            if self._closing:
+                return
+            # Never leave the feed down: the stream loop keeps retrying with
+            # backoff until it reconnects or the client closes. Until then
+            # books age out, so no entry trades on a stale book.
+            logger.error("Failed to reconnect after 3 attempts; retrying in the background with backoff")
+            self.stream_ws.subscribed_tickers.update(subscribed_tickers)
+            self.connected = True
+            self.stream_ws_task = asyncio.create_task(self._stream_ws_loop())
 
     def _update_activity(self):
         """Update last activity timestamp."""
@@ -436,8 +460,42 @@ class KalshiAsyncClient:
         """Register callback for authenticated REST API failures."""
         self.api_error_callbacks.append(callback)
 
+    @staticmethod
+    def _error_detail(error: Exception) -> tuple:
+        """(HTTP status, error code, message) from an SDK exception, where it has them.
+
+        Kalshi REST errors look like {"error": {"code": ..., "message": ..., "details": ...}}.
+        The retry helper wraps the last failure (RetryExhaustedError), so the cause
+        chain is followed to the SDK exception that carries the status.
+        """
+        seen = 0
+        while getattr(error, "status", None) is None and error.__cause__ is not None and seen < 5:
+            error, seen = error.__cause__, seen + 1
+        status = getattr(error, "status", None)
+        status = status if isinstance(status, int) and not isinstance(status, bool) else None
+        body = getattr(error, "body", None)
+        if isinstance(body, (bytes, bytearray)):
+            body = body.decode("utf-8", errors="replace")
+        code = message = None
+        if isinstance(body, str):
+            try:
+                import json
+                parsed = json.loads(body)
+            except ValueError:
+                parsed = None
+            inner = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(inner, dict):
+                code = inner.get("code") if isinstance(inner.get("code"), str) else None
+                message = inner.get("message") or inner.get("details")
+            message = message or body
+        return status, code, str(message or error)
+
     def _notify_api_error(self, endpoint: str, error: Exception):
         """Notify observers about a REST API failure."""
+        status, code, message = self._error_detail(error)
+        errors = getattr(self, "errors", None)
+        if errors is not None:
+            errors.record(endpoint, status, code, message)
         normalized = str(error).lower()
         if any(marker in normalized for marker in ("401", "403", "unauthorized", "forbidden", "signature", "authentication")):
             self.auth_error_count = getattr(self, "auth_error_count", 0) + 1
@@ -485,7 +543,7 @@ class KalshiAsyncClient:
             return await operation()
 
         try:
-            return await exponential_backoff(
+            result = await exponential_backoff(
                 _attempt,
                 max_retries=max_retries,
                 initial_delay=initial_delay,
@@ -495,6 +553,10 @@ class KalshiAsyncClient:
         except Exception as e:
             self._notify_api_error(endpoint, e)
             raise
+        errors = getattr(self, "errors", None)
+        if errors is not None:
+            errors.clear(endpoint)
+        return result
 
     @staticmethod
     def _ws_payload(message: Any) -> Dict[str, Any]:

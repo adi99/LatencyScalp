@@ -12,6 +12,7 @@ import pytest
 
 from src.pinnacle.sports import resolve_pinnodds_sports
 from src.pinnacle.sse import PinnoddsSSEClient
+from src.strategy.latency_tracker import alert_context
 
 
 @pytest.fixture
@@ -478,7 +479,8 @@ async def test_documented_sse_drop_with_nvp_dispatches_single_two_way_alert(ws_c
         '"to_price": 2.7, "outcome": "Home", "period": 0, '
         '"sect": "Moneyline", "id": 1629729400, "sport": "Basketball", '
         '"interval": 25, "alerted": 1777625196, "sport_id": 3, '
-        '"nvp": 3.04, "age_s": 0, "starts": 1777624200}]'
+        '"nvp": 3.04, "age_s": 0, "starts": 1777624200, '
+        '"dispatched_ms": 1777625196234, "flushed_ms": 1777625196201}]'
     )
     await asyncio.gather(*ws_client.active_tasks)
 
@@ -487,6 +489,10 @@ async def test_documented_sse_drop_with_nvp_dispatches_single_two_way_alert(ws_c
     assert calls[0]["sport_id"] == 3
     assert calls[0]["moneyline"] == {"home": 204, "away": -204}
     assert calls[0]["pinnodds_nvp_side"] == "home"
+    # The millisecond stamps survive to the latency context.
+    context = alert_context(calls[0])
+    assert context["alert_flushed_at"] == pytest.approx(1777625196.201)
+    assert context["alert_dispatched_at"] == pytest.approx(1777625196.234)
 
 
 @pytest.mark.asyncio

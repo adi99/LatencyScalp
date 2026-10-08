@@ -496,6 +496,30 @@ class TestKalshiMarketIndexRefreshSafety:
         assert index.get_fixtures("baseball", "2026-09-30")
 
     @pytest.mark.asyncio
+    async def test_a_series_that_fails_on_rebuild_keeps_its_previous_markets(self, monkeypatch):
+        monkeypatch.setattr(market_index_module, "SUPPORTED_SERIES", ["KXMLBGAME", "KXEPLGAME"])
+        failing = set()
+
+        class Client:
+            async def get_markets(self, series_ticker=None, **kwargs):
+                if series_ticker in failing:
+                    raise RuntimeError("timeout")
+                markets = mlb_game() if series_ticker == "KXMLBGAME" else epl_game()
+                return {"markets": markets, "cursor": None}
+
+        index = KalshiMarketIndex(Client())
+        await index.build_index()
+        failing.add("KXMLBGAME")
+
+        await index.build_index()
+
+        assert index.metrics["markets_by_series"] == {"KXMLBGAME": 2, "KXEPLGAME": 3}
+        assert index.metrics["series_with_zero_markets"] == []
+        assert index.get_market_metadata("KXMLBGAME-26SEP302200CHCSD-SD") is not None
+        assert index.get_fixtures("baseball", "2026-09-30")
+        assert index.get_fixtures("soccer", "2026-10-12")
+
+    @pytest.mark.asyncio
     async def test_refresh_close_times_skips_during_rebuild(self):
         index = KalshiMarketIndex(kalshi_client=object())
         index.refresh_in_progress = True

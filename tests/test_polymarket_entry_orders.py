@@ -84,6 +84,62 @@ async def test_the_poll_cancels_a_resting_entry_the_stream_did_not_report():
 
 
 @pytest.mark.asyncio
+async def test_an_entry_unmatched_after_its_delay_rests_and_is_cancelled():
+    # UNMATCHED: the delay ended without a match and the GTD order was placed on the book.
+    trading, gateway, now, _, updates, _ = _client()
+    await _buy(trading, gateway, accepted("o1", status="delayed", making="0", taking="0", trade_ids=()))
+    gateway.get_order = AsyncMock(return_value={"status": "CANCELED", "size_matched": "0"})
+    trading.handle_user_event({"type": "order", "payload": {"id": "o1", "status": "UNMATCHED", "size_matched": "0"}})
+    assert not trading.orders["o1"]["finished"]  # still resting until the cancel lands
+    await _drain(trading)
+    assert gateway.cancelled == ["o1"]
+    assert updates[-1]["msg"]["status"] == "canceled" and updates[-1]["msg"]["fill_count_fp"] == "0.00"
+
+
+@pytest.mark.asyncio
+async def test_the_poll_cancels_an_unmatched_entry_the_stream_did_not_report():
+    trading, gateway, now, _, _, _ = _client()
+    await _buy(trading, gateway, accepted("o1", status="delayed", making="0", taking="0", trade_ids=()))
+    now[0] += 1.6  # delay (1s) + 0.5s
+    gateway.get_order = AsyncMock(return_value={"status": "UNMATCHED", "size_matched": "0"})
+    await trading.poll_once()
+    await _drain(trading)
+    assert gateway.cancelled == ["o1"]
+
+
+@pytest.mark.asyncio
+async def test_an_unmatched_fak_exit_is_killed_not_cancelled():
+    trading, gateway, now, _, updates, _ = _client()
+    gateway.responses.append(accepted("o2", status="delayed", making="0", taking="0", trade_ids=()))
+    await trading.create_order(PM, "yes", "sell", 10, yes_price=48)
+    trading.handle_user_event({"type": "order", "payload": {"id": "o2", "status": "UNMATCHED", "size_matched": "0"}})
+    await _drain(trading)
+    assert gateway.cancelled == []
+    assert updates[-1]["msg"]["status"] == "canceled" and updates[-1]["msg"]["fill_count_fp"] == "0.00"
+
+
+@pytest.mark.asyncio
+async def test_a_recovered_unmatched_gtd_order_is_reported_open():
+    trading, gateway, _, _, _, _ = _client()
+    gateway.get_order = AsyncMock(return_value={"id": "o9", "asset_id": "t-mav", "side": "BUY", "price": "0.48",
+                                                "original_size": "10", "size_matched": "0",
+                                                "status": "UNMATCHED", "order_type": "GTD"})
+    assert (await trading.get_order("o9"))["order"]["status"] == "resting"
+
+
+@pytest.mark.asyncio
+async def test_orders_follow_the_streamed_tick_size():
+    trading, gateway, _, _, _, _ = _client()
+    trading.tick_sizes["t-mav"] = 0.1  # tick_size_change after the catalog was read
+    placed = await trading.create_order(PM, "yes", "buy", 10, yes_price=48, client_order_id="c1")
+    assert placed == {"error": "polymarket_price_off_tick_0.1", "not_submitted": True} and gateway.posted == []
+
+    trading.tick_sizes["t-mav"] = 0.001
+    await _buy(trading, gateway, accepted("o1"))
+    assert len(gateway.posted) == 1
+
+
+@pytest.mark.asyncio
 async def test_failed_or_refused_cancels_are_retried_and_reported():
     trading, gateway, now, _, updates, errors = _client()
     gateway.cancel_order = AsyncMock(side_effect=RuntimeError("network"))

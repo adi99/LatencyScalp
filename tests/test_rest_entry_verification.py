@@ -50,6 +50,7 @@ async def test_rest_verification_rejects_unusable_response(client, kind):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['valid', 'reversal', 'unavailable', 'changed', 'expired', 'mapping'])
 async def test_submission_uses_rest_probability_and_rechecks_signal(monkeypatch, kind):
+    monkeypatch.setattr(main.Config, 'PINNODDS_PLAN', 'pro_sse')
     monkeypatch.setattr(main.Config, 'PINNODDS_REST_VERIFICATION_ENABLED', True)
     monkeypatch.setattr(main.Config, 'OPERATING_MODE', 'shadow')
     monkeypatch.setattr(main.Config, 'BETFAIR_ODDS_VERIFICATION_MODE', 'off')

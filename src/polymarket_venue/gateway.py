@@ -111,18 +111,22 @@ class SdkPolymarketGateway:
         return bool(await self._client.get_closed_only_mode())
 
     async def place_order(self, *, asset_id: str, side: str, price: Decimal, size: Decimal,
-                          order_type: str = "FAK", expiration: Optional[int] = None) -> Dict[str, Any]:
+                          order_type: str = "FAK", expiration: Optional[int] = None,
+                          post_only: bool = False) -> Dict[str, Any]:
         """Sign a share-sized limit order and post it as ``order_type``.
 
         Sizing depends on the order type: GTC/GTD BUYs target shares, while
         FAK/FOK BUYs target collateral (``price × size``) and can fill more
         than ``size`` shares at better prices. Entries therefore post GTD
         (``expiration`` set) and cancel the remainder; SELLs target shares
-        either way and post FAK.
+        either way and post FAK, or GTD when ``post_only`` (a maker exit,
+        which the CLOB rejects with ``post_only_would_cross`` if it would take).
         https://docs.polymarket.com/migrate/polymarket-v2/api-integrations
+        https://docs.polymarket.com/trading/place-orders#post-only-orders
         """
         signed = await self._client.create_limit_order(
             asset_id=asset_id, price=price, size=size, side=side, expiration=expiration,
+            post_only=post_only,
         )
         if order_type != signed.order_type:
             signed = dataclasses.replace(signed, order_type=order_type)

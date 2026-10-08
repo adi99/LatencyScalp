@@ -94,11 +94,13 @@ def test_latency_bot_passes_configured_devig_method_to_pipeline(monkeypatch):
     monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
     monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
     monkeypatch.setattr(main.Config, "DEVIG_METHOD", "power")
+    monkeypatch.setattr(main.Config, "DEVIG_METHOD_THREE_WAY", "multiplicative")
 
     main.LatencyBot()
 
     pipeline_config = main.MarketMappingPipeline.call_args.kwargs["config"]
     assert pipeline_config.devig_method == "power"
+    assert pipeline_config.devig_method_three_way == "multiplicative"
 
 
 def test_latency_bot_exits_on_invalid_configuration(monkeypatch):

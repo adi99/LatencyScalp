@@ -343,7 +343,7 @@ class TestSideAssignment:
         client.name_error = SportsMeldRequestError("bad")
         state, _ = await resolve(matcher)
         assert state == NO_MATCH
-        assert matcher.get_stats()["rejections"] == {"side_assignment": 1}
+        assert matcher.get_stats()["rejections"] == {"side_request_rejected": 1}
 
 
 class TestNamesAndRequests:
@@ -500,18 +500,31 @@ class TestCachingAndLifecycle:
         assert matcher.lookup(event)[0] == PENDING
 
     @pytest.mark.asyncio
-    async def test_rejected_event_is_not_retried_until_its_delay_passes(self):
-        matcher, client, _, clock = make_matcher(no_match_retry_seconds=60)
+    async def test_rejected_event_is_never_retried_by_time(self):
+        matcher, client, _, clock = make_matcher()
         event = normalized(home="Boston Red Sox", away="New York Yankees")
         await resolve(matcher, event)
         calls = len(client.event_calls)
 
         assert matcher.lookup(event)[0] == NO_MATCH
         assert matcher.get_stats()["no_match_returned"] == 2  # including resolve()'s own lookup
+
+        clock.advance(7 * 24 * 3600)
+        await matcher.resolve_pending_once()
+        assert matcher.lookup(event)[0] == NO_MATCH
         assert len(client.event_calls) == calls
 
-        clock.advance(61)
-        assert matcher.lookup(event)[0] == PENDING
+    @pytest.mark.asyncio
+    async def test_rejected_event_stays_rejected_across_a_rebuild_that_lists_nothing_new(self):
+        matcher, client, _, _ = make_matcher()
+        event = normalized(home="Boston Red Sox", away="New York Yankees")
+        await resolve(matcher, event)
+        calls = len(client.event_calls)
+
+        matcher.on_index_refreshed()
+
+        assert matcher.lookup(event)[0] == NO_MATCH
+        assert len(client.event_calls) == calls
 
     @pytest.mark.asyncio
     async def test_rejection_of_an_older_version_of_an_event_does_not_stick(self):
@@ -520,14 +533,23 @@ class TestCachingAndLifecycle:
         assert matcher.lookup(normalized())[0] == PENDING
 
     @pytest.mark.asyncio
-    async def test_index_refresh_lets_rejected_events_retry(self):
-        matcher, _, _, _ = make_matcher()
+    async def test_rejected_event_is_retried_and_matched_once_its_game_is_listed(self):
+        matcher, _, index, _ = make_matcher()
         event = normalized(home="Boston Red Sox", away="New York Yankees")
         await resolve(matcher, event)
+        rebuilt = build_index({"KXMLBGAME": mlb_game() + mlb_game(
+            event="KXMLBGAME-26SEP302200NYYBOS", first="NYY", second="BOS", names=("New York Y", "Boston"),
+        )})
+        index.market_metadata = rebuilt.market_metadata
+        index.fixtures = rebuilt.fixtures
 
         matcher.on_index_refreshed()
 
         assert matcher.lookup(event)[0] == PENDING
+        await matcher.resolve_pending_once()
+        state, resolution = matcher.lookup(event)
+        assert state == MATCHED
+        assert resolution.home_ticker == "KXMLBGAME-26SEP302200NYYBOS-BOS"
 
     @pytest.mark.asyncio
     async def test_index_refresh_rejects_a_previously_matched_ambiguous_game(self):
@@ -589,8 +611,8 @@ class TestCachingAndLifecycle:
         assert matcher.lookup(normalized())[0] == MATCHED
 
     @pytest.mark.asyncio
-    async def test_pruning_forgets_expired_state(self):
-        matcher, _, _, clock = make_matcher(mapping_ttl_seconds=100, no_match_retry_seconds=100)
+    async def test_pruning_forgets_expired_mappings_but_keeps_rejections(self):
+        matcher, _, _, clock = make_matcher(mapping_ttl_seconds=100)
         await resolve(matcher)
         await resolve(matcher, normalized("2", home="Boston Red Sox", away="New York Yankees"))
         assert matcher.get_stats()["mapped_events"] == 1
@@ -600,7 +622,7 @@ class TestCachingAndLifecycle:
         await matcher.resolve_pending_once()
 
         stats = matcher.get_stats()
-        assert (stats["mapped_events"], stats["unmatched_events"]) == (0, 0)
+        assert (stats["mapped_events"], stats["unmatched_events"]) == (0, 1)
 
     @pytest.mark.asyncio
     async def test_a_newer_update_survives_resolution_of_an_older_one(self):
@@ -642,7 +664,7 @@ class TestApiFailures:
         assert matcher.get_stats()["consecutive_failures"] == 0
 
     @pytest.mark.asyncio
-    async def test_an_outage_stops_the_pass_after_the_first_failing_group(self):
+    async def test_an_outage_counts_once_per_pass_and_keeps_every_group_queued(self):
         markets = {"KXMLBGAME": mlb_game(), "KXEPLGAME": epl_game()}
         matcher, client, _, _ = make_matcher(markets)
         client.event_error = SportsMeldError("down")
@@ -652,7 +674,10 @@ class TestApiFailures:
 
         await matcher.resolve_pending_once()
 
-        assert len(client.event_calls) == 1
+        assert len(client.event_calls) == 2  # groups are sent concurrently
+        stats = matcher.get_stats()
+        assert stats["api_failures"] == 1 and stats["consecutive_failures"] == 1
+        assert matcher.is_pending(1) and matcher.is_pending(2)
 
     @pytest.mark.parametrize("failures", [10, 1024, 1000000])
     @pytest.mark.parametrize("cap", [0.5, 5.0, 60.0])

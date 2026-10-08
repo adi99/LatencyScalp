@@ -19,7 +19,7 @@ contract, durable state, and operational metrics.
 
 Not every Pinnodds event has a corresponding Kalshi market. A new game is not traded on its first update while SportsMeld resolves it, which normally takes a second or two.
 
-If matches are missing, check the log for `No Kalshi market for ... : <reason>`. The reasons are `no_kalshi_fixture` (Kalshi lists no game for that sport and date), `no_match` (SportsMeld found no counterpart), `ambiguous_event`, `ambiguous_doubleheader`, `side_assignment`, `market_type_mismatch` (a two-way feed against a three-way Kalshi market or the reverse), and `unusable_name`. `python scripts/test_sportsmeld.py` verifies your key and plan against the live API; a 401/403 means the token is wrong or has no active plan.
+If matches are missing, check the log for `No Kalshi market for ... : <reason>`. The reasons are `no_kalshi_fixture` (Kalshi lists no game for that sport and date), `no_match` (SportsMeld found no counterpart), `ambiguous_event`, `ambiguous_doubleheader`, `side_assignment`, `request_rejected` and `side_request_rejected` (SportsMeld refused the request; retried after 60 seconds), `duplicate_listing` (Pinnodds lists the game twice; the other listing trades it), `venue_game_taken` (two different Pinnacle games claimed one venue game), `market_type_mismatch` (a two-way feed against a three-way Kalshi market or the reverse), and `unusable_name`. `python scripts/test_sportsmeld.py` verifies your key and plan against the live API; a 401/403 means the token is wrong or has no active plan.
 
 ## Order book is not ready or is stale
 

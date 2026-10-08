@@ -68,11 +68,11 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 
 | Tab | Purpose |
 | --- | --- |
-| **Overview** | Today's net P&L, open cost, estimated unrealized P&L, recent exits, and engine and feed health. Updates live every 2 seconds. |
+| **Overview** | Today's net P&L, open cost, estimated unrealized P&L, recent exits, and engine and feed health. Updates live every 2 seconds. A **Provider problems** panel lists current Pinnodds, SportsMeld, Kalshi and Polymarket errors with the HTTP status or error code, the cause from each provider's error reference, and what to do. Routine order outcomes (an unmatched fill-and-kill order, a post-only order that would cross) are not shown. |
 | **Active positions** | Contracts held, entry price, current bid, target and lot age, with a confirmed per-position **Exit** button. |
 | **Orders** | Every recorded order with limit, requested and filled size, fees, status, mode and venue (Kalshi or Polymarket); searchable and paginated. |
 | **Trade history** | One row per executed sell fill, including partial exits and their realized P&L. |
-| **Connections** | Save and test Pinnodds, SportsMeld, Betfair, Kalshi (demo and production) and Polymarket credentials. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. |
+| **Connections** | Save and test Pinnodds, SportsMeld, Betfair, Kalshi (demo and production) and Polymarket credentials. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. A failed Pinnodds, SportsMeld, Kalshi or Polymarket test shows the provider's error code, its cause and the fix. |
 | **Settings** | Trading venues (Kalshi, Polymarket, or both), sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. Only values you change are saved; everything else follows `.env`, and each saved value can be reset to `.env`. |
 | **Operations** | Start the engine in shadow, demo or live mode (live asks for confirmation in a dialog), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. |
 | **Analytics** | Performance by date, sport, mode and venue, CSV export, execution-timing percentiles, competition (how often someone else bought the target ask before our order, and how that affects fills) and verification outcomes. |
@@ -89,7 +89,7 @@ See [dashboard/README.md](dashboard/README.md) for setup, accounting rules and A
 
 ## Running from the command line
 
-Requirements: Python 3.13+, a Kalshi API key ID and RSA private key, a Pinnodds API key with SSE access, and a SportsMeld key on an active plan.
+Requirements: Python 3.13+, a Kalshi API key ID and its RSA or Ed25519 private key, a Pinnodds API key with SSE access, and a SportsMeld key on an active plan.
 
 ```bash
 python -m venv .venv

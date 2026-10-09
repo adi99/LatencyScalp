@@ -38,7 +38,7 @@ Fees depend on the venue. Kalshi charges takers `M × 0.07 × P × (1 − P)` pe
 - Exits have their own order queue, so a stop loss never waits behind entries; each position is checked independently.
 - Every fill is committed to a transactional SQLite ledger and continuously reconciled with both venues. Polymarket fills are booked only once their on-chain trade is confirmed.
 - One venue per game: an open position or pending order on either venue keeps that game's new entries there.
-- Kill switches, circuit breakers, a dedicated Kalshi subaccount and order group, Polymarket geoblock and close-only checks at startup, and an exit-only safe shutdown ([docs/RELIABILITY.md](docs/RELIABILITY.md)).
+- Kill switches, circuit breakers, an optional dedicated Kalshi subaccount and order group, Polymarket geoblock and close-only checks at startup, and an exit-only safe shutdown ([docs/RELIABILITY.md](docs/RELIABILITY.md)).
 
 ## Trading venues
 
@@ -97,7 +97,7 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 | **Connections** | Save and test Pinnodds, SportsMeld, Betfair, Kalshi (demo and production) and Polymarket (wallet private key or session key) credentials. Connections the chosen venues need are marked and listed first. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. A failed Pinnodds, SportsMeld, Kalshi or Polymarket test shows the provider's error code, its cause and the fix. |
 | **Settings** | Trading venues (Kalshi, Polymarket, or both), Polymarket options (lag observer, fill confirmation, maker exits, minimum volume, entry cut-off), sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. Only values you change are saved; everything else follows `.env`, and each saved value can be reset to `.env`. |
 | **Operations** | Start the engine in shadow, demo (Kalshi only) or live mode (live asks for confirmation and names every real-money account), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. |
-| **Analytics** | Performance by date, sport, mode and venue, CSV export, execution-timing percentiles, competition (how often someone else bought the target ask before our order, and how that affects fills) and verification outcomes. |
+| **Analytics** | Performance by date, sport, mode, venue and Pinnacle price age, skipped-entry reasons, CSV export, execution-timing percentiles, competition (how often someone else bought the target ask before our order, and how that affects fills) and verification outcomes. |
 
 **Things to know**
 

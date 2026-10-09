@@ -1,11 +1,13 @@
 # Market Matching Module
 
-This module maps Pinnacle/Pinnodds odds events to Kalshi sports markets. Deciding which Kalshi game an event is, and which Kalshi outcome each team is, is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API.
+This module maps Pinnacle/Pinnodds odds events to Kalshi sports markets, and supplies the matcher that `src/polymarket_venue/` uses for Polymarket games. Deciding which Kalshi game an event is, and which Kalshi outcome each team is, is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API.
 
 Pinnacle and Kalshi describe the same game differently:
 
 ```python
-# Pinnacle/Pinnodds
+# Pinnacle event as the normalizer receives it. Pinnodds prices are decimal;
+# the SSE client converts them to American odds for this message (a decimal
+# longshot of 101.0 becomes +10000, never +101).
 {
     "id": 12345,
     "sport_id": 6,
@@ -49,7 +51,7 @@ Pinnodds update ──► Normalizer ──► SportsMeldMatcher.lookup() ──
 | --- | --- |
 | `MATCHED` | A validated mapping exists; the assignment is built from it with the update's fresh probabilities |
 | `NO_MATCH` | SportsMeld could not match the event; it is not asked again until a rebuild changes the venue games it could be, or the event's identity (start time, names, sport, market type) changes. A refused request is retried after 60 seconds |
-| `PENDING` | The event is new; it was queued and this update is skipped |
+| `PENDING` | The event is new; it was queued. The engine holds this alert and evaluates it as soon as the match lands, against fresh books and the latest fair value |
 
 A background task wakes when events are queued, waits `SPORTSMELD_BATCH_INTERVAL_SECONDS` so a burst becomes one batch, and resolves everything queued, grouped by sport and game date. Groups are resolved concurrently, and an event's home and away side requests are sent together (`/api/match` takes one reference per request). The client paces every request at the plan's rate, so concurrency never exceeds it, but one slow or timed-out request no longer holds up the others.
 
@@ -60,6 +62,12 @@ A background task wakes when events are queued, waits `SPORTSMELD_BATCH_INTERVAL
 3. **Doubleheaders.** Two same-day games between identically named sides are offered as one candidate and separated by start time. The chosen game must start within 90 minutes of Pinnacle's start and at least 30 minutes closer than the other, and both start times must be exact (read from the Kalshi ticker). Otherwise the event is rejected.
 4. **Market type.** A three-way feed (with a draw price) only matches a Kalshi game that has a tie market, and a two-way feed only one without.
 5. **Side assignment** (`POST /api/match`). Pinnacle's home name and away name are each compared against the two Kalshi outcome names. Each must match exactly one outcome, not be flagged ambiguous, and the two must be different outcomes. The away side is never inferred by elimination.
+
+## Polymarket
+
+`src/polymarket_venue/matcher.py` presents the Polymarket Gamma catalog to the same `SportsMeldMatcher` as fixtures per sport and Eastern-time game date, so every safeguard above applies: background batches only, exactly one candidate game, doubleheaders separated by start time, draw structure must agree, and each team must resolve to one outcome. Each game's sport comes from its league tags, a major-league tag, or a short override list; leagues that cannot be classified are never matched. Rejections are logged with the same reasons.
+
+With both venues active, `joint_resolver.py` drives one resolution loop. Each venue still sends its own two-source request (Pinnacle + that venue) concurrently and validates its own pairings, since SportsMeld does not merge three sources into one cluster. A reschedule seen by one venue applies to both, and a game matched on both venues in the same pass is announced once both have finished, so its waiting alert is routed by comparing edges. See [POLYMARKET.md](../../docs/POLYMARKET.md#what-is-recorded).
 
 ## Market volume
 
@@ -101,6 +109,8 @@ src/matching/
 |-- normalizer.py            # Pinnodds event normalization and vig removal
 |-- sportsmeld_matcher.py    # Background resolution and validation
 |-- sportsmeld_client.py     # SportsMeld HTTP client (rate limit, retries)
+|-- sportsmeld_plans.py      # SportsMeld plans and their API limits
+|-- joint_resolver.py        # One resolution loop for Kalshi and Polymarket
 |-- sports.py                # Pinnodds/Kalshi -> SportsMeld sport vocabulary
 |-- ticker_utils.py          # Kalshi event ticker date/time parsing
 `-- README.md                # This file
@@ -115,8 +125,8 @@ config = PipelineConfig(
     devig_method="power",               # two-way books
     devig_method_three_way="shin",      # home/draw/away books
     sportsmeld_api_key="sportsmeld_...",
-    sportsmeld_requests_per_second=3,      # your plan's limit
-    sportsmeld_max_events_per_source=50,   # your plan's limit
+    sportsmeld_requests_per_second=3,      # from your plan (Config.SPORTSMELD_REQUESTS_PER_SECOND)
+    sportsmeld_max_events_per_source=50,   # from your plan (Config.SPORTSMELD_MAX_EVENTS_PER_SOURCE)
 )
 
 pipeline = MarketMappingPipeline(kalshi_client, config)
@@ -155,7 +165,7 @@ Only game-winner series are matched; see `HEAD_TO_HEAD_SERIES` in `sports.py`. S
 
 All eight SportsMeld sports are enabled by default: soccer, tennis, basketball, ice hockey, American football, baseball, rugby, and volleyball. Volleyball uses Pinnodds ID 14 and Kalshi `KXVOLLEYBALLMATCH` / `KXNCAAWVMATCH`. SSE drops using combined ID 10 are accepted as volleyball only when their `sport` or `sport_name` explicitly says Volleyball; handball and unlabelled Other events remain filtered. IDs 14 and 15 cannot be used to subscribe to Pinnodds' separate raw WebSocket service; this bot consumes SSE.
 
-See [SPORTS_COVERAGE.md](../../SPORTS_COVERAGE.md) for the public Kalshi verification and feed references.
+On the Pinnodds `stream` plan volleyball is not monitored; see `PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS` in [CONFIGURATION.md](../../docs/CONFIGURATION.md).
 
 ## Configuration
 
@@ -163,8 +173,8 @@ See [SPORTS_COVERAGE.md](../../SPORTS_COVERAGE.md) for the public Kalshi verific
 | --- | ---: | --- |
 | `SPORTSMELD_API_KEY` | unset | Token; required except in replay mode |
 | `SPORTSMELD_BASE_URL` | `https://sportsmeld.arbitragex.pro` | API origin |
-| `SPORTSMELD_REQUESTS_PER_SECOND` | `3` | Request spacing; set to your plan's limit |
-| `SPORTSMELD_MAX_EVENTS_PER_SOURCE` | `50` | Batch size; set to your plan's limit |
+| `SPORTSMELD_PLAN` | `bettor` | Your plan: `bettor` (3 requests/s, 2 sources, 50 events per source), `scout` (15, 5, 500) or `custom`. Request pacing and batch size come from the plan (`sportsmeld_plans.py`), never from separate settings |
+| `SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND`, `SPORTSMELD_CUSTOM_MAX_SOURCES`, `SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE` | empty | Required with `custom`: the limits SportsMeld assigned to your token |
 | `SPORTSMELD_TIMEOUT_SECONDS` | `10` | Per-request timeout |
 | `SPORTSMELD_BATCH_INTERVAL_SECONDS` | `0.5` | How long new events accumulate into one batch |
 
@@ -182,5 +192,5 @@ stats["sportsmeld"]  # requests, rate_limited, retries, failures
 
 1. Never turn a doubtful SportsMeld answer into a trade. A wrong mapping is a wrong-direction trade; rejecting costs one missed opportunity.
 2. Keep Kalshi ticker parsing in `ticker_utils.py`.
-3. Report wrong matches to SportsMeld through its feedback form; they feed its retraining.
+3. Report wrong matches to SportsMeld with `python scripts/sportsmeld_feedback.py` (for example `fp --sport soccer --event "A" "B" --event "C" "D"`); reports feed its retraining.
 4. Wrong or missing matches for a specific sport usually mean the Kalshi series is not in `HEAD_TO_HEAD_SERIES`, or Kalshi's outcome names for it are unusual.

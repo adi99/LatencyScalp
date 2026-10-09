@@ -52,7 +52,10 @@ without a mode are explicitly labelled `unknown`, never relabelled as the curren
   oldest remaining lot age, and pending exits. Entry targets are recorded targets,
   not a claim that the current signal remains valid.
 - Orders: paginated recorded orders with limit, requested and filled quantities,
-  fees, raw exchange/ledger status, operating mode and record details.
+  fees, raw exchange/ledger status, operating mode, venue and record details.
+- Positions, orders and trades carry a venue tag (Kalshi or Polymarket) and can be filtered
+  by venue. Polymarket rows show the outcome and game instead of the `PM-` asset ID, and
+  search matches those market names.
 - Trade history: one row per **executed sell fill**, including partial exits.
   Rows distinguish partial exits, fully closed positions, and older exits whose
   closure state is unknown. An accepted order is not a completed trade.
@@ -93,7 +96,8 @@ package-lock.json is committed for reproducible installation.
 
 Read APIs: `GET /api/snapshot`, `GET /api/orders`, `GET /api/trades`,
 `GET /api/stream` (WebSocket). History accepts `limit` (1–100), `offset`,
-`search` (literal ticker substring), and `mode`.
+`search` (literal ticker or market-name substring), `mode`, and `venue`
+(`all`, `kalshi` or `polymarket`).
 Session endpoints: `POST /api/session` with `{ "token": "..." }` and
 `DELETE /api/session`. Logout invalidates the session and its WebSocket connections.
 
@@ -109,13 +113,14 @@ Both the dashboard and engine must use the same CONTROL_PLANE_TOKEN and port. Th
 must have CONTROL_PLANE_ENABLED=true. An offline engine does not prevent configuration
 or history access. Engine start/stop and process supervision are provided by milestone 3.
 
-- **Connections:** save Pinnodds, SportsMeld, Betfair Odds, and separate Kalshi demo/production
-  credentials. Saved values never return from the server to the browser. Entered values
+- **Connections:** save Pinnodds, SportsMeld, Betfair Odds, separate Kalshi demo/production,
+  and Polymarket credentials. Connections the chosen trading venues need are marked and
+  listed first. Saved values never return from the server to the browser. Entered values
   remain in page memory after saving until navigation or refresh; testing uses the saved
   copy, so save edits before testing. The dashboard uses Windows Credential
   Manager, macOS Keychain, or Secret Service via keyring; unsupported/plaintext backends fail
   closed. Both Kalshi connections accept an uploaded PEM file, a pasted PEM private key,
-  or an existing local file path. Imported unencrypted RSA keys (2048+ bits) are validated,
+  or an existing local file path. Imported unencrypted RSA (2048+ bits) or Ed25519 keys are validated,
   saved under `data/private-keys` with restricted permissions and linked automatically.
   Only the API key ID and local key-file reference go into keyring; private-key contents
   are never returned to the browser or recorded in settings or audit history.
@@ -131,8 +136,15 @@ or history access. Engine start/stop and process supervision are provided by mil
   Older saved demo routing values are ignored. Settings shows the minimum net edge as a
   percentage (5 = 5%) and stores it as a fraction (`MIN_EDGE_THRESHOLD=0.05`).
   Group verification supports exchange shard zero, matching the engine's controls.
+  Polymarket offers two cards, and either key is enough: **Polymarket session key**
+  (recommended; needs the Deposit Wallet address it was authorized for) and **Polymarket
+  private key** (the wallet's own key, with an optional wallet address for legacy Proxy or
+  Safe wallets and optional CLOB API key, secret and passphrase). Keys and API credentials
+  go to the OS credential store; the wallet address is saved as a plain setting. See
+  [docs/POLYMARKET.md](../docs/POLYMARKET.md#signing-keys).
 - **Tests:** bounded, explicitly requested provider requests; they never place an order.
-  Kalshi reads balance, Pinnodds reads live markets and `/panel/api/me` SSE entitlement,
+  Kalshi reads balance, Polymarket checks region access (geoblock), authenticates the wallet,
+  reads its pUSD balance and reports close-only mode, Pinnodds reads live markets and `/panel/api/me` SSE entitlement,
   SportsMeld checks a sample fixture pair through the always-authenticated `/api/match-events`,
   and Betfair reads account entitlement (https://betfair-odds.com/docs). A successful test
   does not guarantee healthy live feeds. Tests use standard provider origins, not custom
@@ -141,7 +153,9 @@ or history access. Engine start/stop and process supervision are provided by mil
   be verified. It never opens a competing SSE stream (a second connection evicts the engine).
   SportsMeld HTTP 401 means invalid/expired token; 403 means inactive plan or missing
   event-matching permission, which must be resolved with SportsMeld.
-- **Sports and settings:** entry edge, position size, total/event/sport exposure, daily loss,
+- **Sports and settings:** trading venues (Kalshi, Polymarket or both, with the connections each
+  needs), Polymarket options (lag observer, fill confirmation, maker exits, minimum 24-hour
+  volume, entry cut-off after game start), entry edge, position size, total/event/sport exposure, daily loss,
   exit hold/stop limits and Betfair/REST verification settings are validated and saved atomically in
   data/dashboard-settings.json. Concurrent edits from another session are rejected by
   revision checks. This file contains settings and opaque credential references, not keys.
@@ -181,7 +195,7 @@ Configuration and operator regression tests:
 ## Milestones 3 and 4
 
 Operations shows process status, durable command history and a paginated operator audit.
-Analytics provides UTC date, sport and operating-mode filters, recorded exit-fill performance,
-CSV export, execution timing percentiles, competition (who traded the target ask before us)
+Analytics provides UTC date, sport, operating-mode and venue filters, recorded exit-fill performance
+(including by venue and by Pinnacle price age), skipped-entry reasons, CSV export, execution timing percentiles, competition (who traded the target ask before us)
 and captured verification outcomes. Missing historical
 accounting or timing stays unavailable. See [OPERATIONS.md](OPERATIONS.md) for scope and limits.

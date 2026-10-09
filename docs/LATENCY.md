@@ -2,6 +2,8 @@
 
 Expected latency, how each stage is measured, and how to validate latency changes before promotion.
 
+The latency tracker follows Kalshi books and orders only. Polymarket entries get no timing milestones; measure Polymarket's lag, including its sports matching delay, with the lag observer described in [POLYMARKET.md](POLYMARKET.md#running-the-observer).
+
 ## Latency from Pinnacle price change to Kalshi buy result
 
 [Pinnodds' comparison page](https://pinnodds.com/#compare) advertises **30–150 ms typical push latency** from a Pinnacle price change. This is a provider claim, not a measurement of this deployment or a guaranteed total execution time. The [Kalshi Create Order V2 reference](https://docs.kalshi.com/api-reference/orders/create-order-v2) documents order results but does not give a fixed request/response latency.

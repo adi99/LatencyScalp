@@ -53,8 +53,10 @@ failed trading process. Engine crashes require inspection and an explicit start.
 
 1. Configure Connections and Settings. Other advanced engine settings remain in
    `.env` (copy `.env.example` if needed). Credentials never go into the release ZIP.
-2. Open Operations and select shadow, demo or live. A live start opens a confirmation
-   dialog; only **Start production** sends the request (the supervisor still rejects a
+2. Open Operations and select shadow, demo or live. Shadow is selected initially. Demo is
+   offered only when Kalshi alone is chosen under Settings → Trading venues, because
+   Polymarket has no demo exchange. A live start opens a confirmation dialog that names
+   every real-money account; only **Start production** sends the request (the supervisor still rejects a
    live start without its `START LIVE` confirmation field, which the dialog supplies).
    All starts use a writer instance with entries paused.
    Existing engine configuration validation, account restrictions and writer leases
@@ -95,7 +97,7 @@ operation in progress; the superseded command is marked as needing attention.
 ## Production setup and individual exits
 
 Kalshi production and demo each offer Upload, Paste, and Existing file path options.
-Upload and Paste accept unencrypted RSA PEM keys (2048+ bits, up to 16 KB). Save connection
+Upload and Paste accept unencrypted RSA (2048+ bits) or Ed25519 PEM keys, up to 16 KB. Save connection
 creates a uniquely named `.pem` under `data/private-keys` and stores its reference with
 the API key ID in the OS credential store. Windows permissions restrict the managed
 directory to the current account and SYSTEM; POSIX uses 0700 directories and 0600 files.
@@ -104,12 +106,12 @@ because an already running engine may still use them. Include these files in sec
 they are excluded from source releases. Saved credentials apply on the next engine restart.
 
 Run `scripts/start-local.ps1` for the dashboard and supervisor.
-In Connections, save Kalshi **production**, Pinnodds and SportsMeld credentials (and
-Betfair if required). In Settings, choose `keyring` for UI-stored credentials or `file`
+In Connections, save Pinnodds and SportsMeld credentials, Kalshi **production** and/or a
+Polymarket session key or private key for the venues chosen in Settings, and Betfair if required. In Settings, choose `keyring` for UI-stored credentials or `file`
 for mounted secrets. Optionally set both a dedicated Kalshi subaccount (1–63) and its
 existing order group. If either is missing, trading uses primary account 0 without a
 group. Reconciliation and emergency cancellation then cover the primary account.
-In Operations, Production is selected initially and asks for confirmation in a dialog before starting.
+In Operations, select live; it asks for confirmation in a dialog before starting.
 The engine starts paused. Startup configuration failures appear in command history;
 Resume still requires reconciliation, feeds, books and risk checks to be ready.
 
@@ -130,13 +132,15 @@ disabled Exit buttons. Do not restart an engine with unresolved exposure merely 
 ## Analytics and exports
 
 Analytics reads the existing trading ledger in read-only mode. Dates are inclusive
-UTC calendar dates. Select operating mode and sport; the sport table always separates
+UTC calendar dates. Select operating mode, sport and venue; a Performance by venue table
+and a Performance by Pinnacle price age table group the same exits, and Skipped entries
+counts why entries were not sent; the sport table always separates
 modes. Exits and their allocated fees are grouped by **exit fill**, including partial
 exits. Positive-fill rate is not a per-trade win rate. Missing cost basis stays missing
 and is excluded from known P&L; the accounting coverage is displayed. Daily known exit
 P&L is not account equity or the ledger's daily P&L (entry fees can be charged earlier).
 
-CSV contains the matching exit fills with IDs, UTC timestamps, sport, mode, quantity,
+CSV contains the matching exit fills with IDs, UTC timestamps, sport, mode, venue, market name, quantity,
 prices, allocated costs, fees, known P&L, exit reason and partial/full closure status.
 Text cells that could execute spreadsheet formulas are escaped. No raw JSON blobs,
 account keys or provider payloads are exported. Export and report queries reject more
@@ -149,7 +153,7 @@ offset; negative/skewed observations are counted separately. Reduction is bounde
 evidence. Narrow filters if a limit is reached. Signal date refers to signal receipt;
 the report can include later lifecycle evidence for that signal.
 
-Competition uses the same bounded evidence. It counts signals where a public Kalshi trade
+Competition uses the same bounded evidence and covers Kalshi only. It counts signals where a public Kalshi trade
 bought the same contract at or below the entry limit before our order was sent
 (`competing_trade`), the time from alert receipt to that trade, our fill rate on orders
 sent after such a trade versus orders sent with none, a per-sport breakdown, and the 20
@@ -169,7 +173,8 @@ unavailable, never evidence that every check passed.
 
 Retain `data/ledger.db` (or your configured ledger), `data/operator.db`,
 `data/dashboard-settings.json`, `.env` and the private-key files referenced by the
-credential store. Use the existing `scripts/backup_ledger.py` SQLite backup utility
+credential store. Polymarket keys live only in the OS credential store (or the file named by
+`POLYMARKET_SESSION_KEY_FILE`); back them up with the wallet's own recovery process. Use the existing `scripts/backup_ledger.py` SQLite backup utility
 for a consistent ledger snapshot, including WAL commits. Credentials in the OS store
 require the OS's own secure backup process; they are deliberately excluded from ZIPs
 and CSVs. Dashboard settings contain opaque keyring references, not the credentials.

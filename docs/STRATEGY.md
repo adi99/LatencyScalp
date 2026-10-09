@@ -11,6 +11,8 @@ net edge        = realizable edge − entry fee − exit fee     (per contract)
 enter only if     net edge ≥ MIN_EDGE_THRESHOLD  and  ask − bid ≤ MAX_BID_ASK_SPREAD
 ```
 
+The formulas apply to both venues; only the fee model differs. Polymarket charges takers `rate × P × (1 − P)` per share from each market's fee schedule (5% for sports), rounded to 5 decimals, and charges makers nothing. The bot's fee calculator rounds each Polymarket order's fee up to the cent, which is slightly conservative. The rest of this section describes Kalshi.
+
 Kalshi's taker fee for an order is `M × 0.07 × contracts × P × (1 − P)`, where M is the series' fee multiplier (1 for most markets). The bot reads each series' `fee_type` and `fee_multiplier` from Kalshi when it builds the market index, and applies any event-level override. `quadratic` series charge makers nothing, `quadratic_with_maker_fees` charges makers 0.25 of the taker rate, and `quadratic_with_combo_maker_fees` 0.5. Markets with `flat` fees are priced from a table the API does not expose, so they are not entered. If a series' fees cannot be read, its markets use the configured `KALSHI_FEE_COEFFICIENT`. Entries and exits are both priced as taker orders. Fees are rounded up per order to the account's balance precision (1¢, or $0.0001 for direct members; see [Kalshi fee rounding](https://docs.kalshi.com/getting_started/fee_rounding)). The fee peaks at 50 cents (1.75¢ per contract each way) and falls toward the extremes (0.63¢ at 10 or 90 cents).
 
 ### Worked example
@@ -43,7 +45,7 @@ The strategy is long-only and all new entries buy YES contracts at the ask, incl
 
 ## Market-mapping pipeline
 
-Pinnodds and Kalshi name the same game differently: Pinnodds says "San Diego Padres" where Kalshi says "San Diego". Matching is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API.
+Pinnodds and the venues name the same game differently: Pinnodds says "San Diego Padres" where Kalshi says "San Diego". Matching is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API.
 
 The mapping pipeline performs three stages:
 
@@ -51,9 +53,11 @@ The mapping pipeline performs three stages:
 2. Validate and normalize the Pinnodds event, convert its start time, check that the book is coherent, and remove vig.
 3. Ask SportsMeld which Kalshi game the event is, then which Kalshi outcome each team is.
 
+Polymarket games are matched the same way: the Gamma catalog is presented to SportsMeld as fixtures, with each game's sport taken from its league tags. With both venues on, one resolution loop sends a Pinnacle + Kalshi request and a Pinnacle + Polymarket request concurrently ([POLYMARKET.md](POLYMARKET.md#what-is-recorded)).
+
 Pinnodds prices are decimal odds, including longshots above 100 (decimal `101.0` is about a 1% outcome). They are never interpreted as American odds based on their size. Before removing vig, the bot adds up the book's raw implied probabilities and rejects books outside `MIN_PINNACLE_OVERROUND`–`MAX_PINNACLE_OVERROUND` (default 0.98–1.10) with the filtering reason `overround_out_of_range`. This check has to happen first: vig removal rescales every book to sum to 1, which would hide a corrupt book or one that mixes a stale side with a fresh one. Normal Pinnacle books sum to roughly 1.02–1.06. If small in-play markets you want to trade run higher, raise the upper bound after checking the counter in shadow mode.
 
-SportsMeld is a remote, rate-limited service, so it is never called while an odds update is being processed. The first update for a new game is queued and skipped. A background task batches queued events, asks SportsMeld, and stores the ticker mapping; later updates for that game use the stored mapping and rebuild probabilities from the fresh odds. Every doubtful answer is rejected rather than guessed: no match, more than one candidate game, a same-day doubleheader that start times cannot separate, or a team that does not resolve to exactly one distinct outcome.
+SportsMeld is a remote, rate-limited service, so it is never called while an odds update is being processed. The first update for a new game is queued and held. A background task batches queued events, asks SportsMeld, and stores the ticker mapping. As soon as the match lands, the held alert is evaluated against fresh books and the latest fair value, with the usual staleness checks. A game matched on both venues in the same pass is evaluated once across both, so it is routed by comparing edges. Later updates use the stored mapping and rebuild probabilities from the fresh odds. Every doubtful answer is rejected rather than guessed: no match, more than one candidate game, a same-day doubleheader that start times cannot separate, or a team that does not resolve to exactly one distinct outcome.
 
 Only game-winner series are matched (Kalshi spread, total, prop, and futures markets cannot be priced from a moneyline). Pinnodds sports SportsMeld does not support (MMA, boxing, golf, esports) are filtered out.
 
@@ -85,6 +89,10 @@ The age is recorded on every strategy evaluation (`pinnacle_reference_age_second
 
 See `src/matching/README.md` for the matching model and maintenance guidance.
 
+## Venue routing
+
+With `TRADING_VENUES=both`, each alerted outcome is evaluated on both venues and entered only on the one with the higher net edge after spread and fees; ties go to Kalshi. A game is traded on one venue at a time: an open position or pending order on either venue keeps that game's new entries there. Games without a usable Kalshi market (unmapped, closing, or with a bad book) are evaluated on Polymarket alone. See [POLYMARKET.md](POLYMARKET.md#routing-between-venues).
+
 ## Entry path
 
 Before an entry is queued, the bot requires:
@@ -98,13 +106,15 @@ Before an entry is queued, the bot requires:
 - Available per-position, total, and correlated exposure capacity.
 - A passing opportunity score when selective execution is enabled.
 
+Kalshi entries are IOC limit buys at the ask. Polymarket entries are share-sized GTD limit buys whose unfilled remainder is cancelled immediately (after the market's sports delay when the order is delayed); see [POLYMARKET.md](POLYMARKET.md#trading).
+
 The Kelly size then shrinks to the book's liquidity rather than being rejected for it: to the contracts offered at the ask, which is the most an IOC buy can fill, and to `MAX_ENTRY_TO_BID_DEPTH_RATIO` times the contracts at the bid, since stop-loss and timeout exits sell only the visible bid. The edge is checked again at the smaller size, where per-order fee rounding is worse, and `MIN_ORDERBOOK_DEPTH` still applies as a market-quality floor. An entry with no bid to exit into is rejected as `no_executable_liquidity`. Evaluations record `kelly_size`, `ask_depth`, `bid_depth` and `size_limited_by`.
 
 Queued orders reserve risk capacity before they fill. This prevents concurrent signals from sizing against the same available exposure.
 
 ## Exit path
 
-Open positions are checked immediately after Kalshi WebSocket order-book snapshots and deltas, with `EXIT_MONITOR_INTERVAL` as a periodic fallback for timeouts and recovery. Updates wake a single exit-monitoring task rather than submitting orders from the WebSocket callback; bursts are coalesced and pending exits suppress duplicate sells. Each position is checked independently, so an error on one position is logged without skipping the stop-loss and timeout checks of the others. Sell orders go to a dedicated exit queue with its own submission worker, so they are never delayed by entry validation, which can include a REST verification of up to `PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS`. This follows Kalshi's [snapshot-then-delta stream](https://docs.kalshi.com/websockets/orderbook-updates). Exit triggers are evaluated in this order:
+Open positions are checked immediately after Kalshi or Polymarket WebSocket order-book snapshots and deltas, with `EXIT_MONITOR_INTERVAL` as a periodic fallback for timeouts and recovery. Updates wake a single exit-monitoring task rather than submitting orders from the WebSocket callback; bursts are coalesced and pending exits suppress duplicate sells. Each position is checked independently, so an error on one position is logged without skipping the stop-loss and timeout checks of the others. Sell orders go to a dedicated exit queue with its own submission worker, so they are never delayed by entry validation, which can include a REST verification of up to `PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS`. This follows Kalshi's [snapshot-then-delta stream](https://docs.kalshi.com/websockets/orderbook-updates). Exit triggers are evaluated in this order:
 
 1. Stop loss: the executable bid fell `MAX_LOSS_CENTS` below the bid recorded at entry (or below the entry price, if lower). The spread paid on entry is not counted as a loss. Positions restored from the exchange have no recorded entry bid and are measured from the entry price.
 2. Timeout: contracts held for `MAX_HOLD_TIME_SECONDS`. Each add to a position is tracked as its own lot, so only lots that reached the limit are sold; contracts added later keep their full hold window.

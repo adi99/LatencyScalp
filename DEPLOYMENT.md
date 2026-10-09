@@ -23,6 +23,14 @@ standbys select `KALSHI_PROD_READ_ONLY_*` and must set `KALSHI_KEY_ACCESS=read_o
 writers set `KALSHI_KEY_ACCESS=trading`. Apply the narrowest account/subaccount
 permissions the exchange supports.
 
+For Polymarket, prefer a session key over the wallet's owner key: it can place and
+cancel CLOB orders but never withdraw, and it can be revoked. Create it with
+`python scripts/polymarket_session_key.py create`, which stores it in the OS credential
+store (or with `--store file` under `data/private-keys/`, used with `SECRET_PROVIDER=file`
+and `POLYMARKET_SESSION_KEY_FILE`), then remove the owner key from the trading machine.
+Session keys expire after 180 days: create a replacement and revoke the old one with
+`revoke --address 0x…` before expiry. Trade from a dedicated wallet.
+
 Rotate an API key as follows:
 
 1. Create a replacement in the same environment with the minimum required access.
@@ -45,7 +53,8 @@ Install only from the hashed lock:
 python -m pip install --require-hashes -r requirements.lock
 ```
 
-The Kalshi SDK is deliberately fixed at `3.30.0`. To upgrade, change the exact version
+The Kalshi SDK is deliberately fixed at `3.30.0` (`kalshi-python-async`) and the Polymarket
+SDK at `0.12.0` (`polymarket-client`). To upgrade either, change the exact version
 in `requirements.txt`, regenerate `requirements.lock` with the documented `uv pip
 compile` command in its header, run all tests plus replay/shadow qualification, and
 review the generated client diff before merging.
@@ -103,7 +112,7 @@ The backup API includes committed records still in the WAL. Do not copy only the
 live `.db` file or remove its `-wal`/`-shm` companions. Copy completed snapshots to
 separate storage. To restore, stop all instances, preserve the current database
 and its companion files, put the verified backup at the configured path, migrate
-if necessary, and let startup reconcile with Kalshi before entries resume.
+if necessary, and let startup reconcile with the exchanges before entries resume.
 
 Old PostgreSQL deployments must export and verify their history before switching
 the URL; changing configuration alone does not transfer records. The application

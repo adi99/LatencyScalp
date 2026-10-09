@@ -15,7 +15,7 @@ Current coverage is automatically measured and reported by [Codecov](https://app
 **Coverage Details:**
 - **Repository threshold**: 66% enforced by CI
 - **Enforced component thresholds**: `config.py` 100%, `main.py` 100%
-- **Next component target**: raise `src/` from 81% to above 90%
+- **Next component target**: raise `src/` from 86% to above 90%
 - **Patch coverage target**: 70% for new changes
 - **Excluded from metrics**: `tests/` and `scripts/` directories
 

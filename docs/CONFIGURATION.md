@@ -27,7 +27,7 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both`. With both, each outcome goes to the venue with the better net edge. Polymarket needs shadow or live mode; Polymarket-only needs no Kalshi key; SportsMeld is always required |
 | `POLYMARKET_PRIVATE_KEY` | unset | Wallet's own key for signing Polymarket orders. Live mode needs this or `POLYMARKET_SESSION_KEY` |
 | `POLYMARKET_SESSION_KEY` | unset | Session key (can trade, never withdraw); signs instead of the private key when both are set. Requires `POLYMARKET_WALLET_ADDRESS` |
-| `POLYMARKET_WALLET_ADDRESS` | unset | Deposit Wallet the session key trades for; ignored when the wallet private key signs |
+| `POLYMARKET_WALLET_ADDRESS` | unset | Wallet the bot trades for. Required with a session key (its Deposit Wallet). With the wallet private key: required for a legacy Proxy or Safe wallet (accounts created before May 4, 2026); empty means the key's own Deposit Wallet |
 | `POLYMARKET_FILL_CONFIRMATION` | `CONFIRMED` | Book Polymarket fills once on-chain trades are `CONFIRMED` (final) or `MINED` (faster) |
 | `POLYMARKET_MAX_GAME_HOURS` | `5` | Polymarket entries stop this long after the scheduled start |
 | `POLYMARKET_MIN_DAILY_VOLUME_USD` | `1000` | Minimum 24-hour Polymarket volume for entries |
@@ -49,8 +49,8 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `MAX_TOTAL_EXPOSURE` | `1000` | Maximum filled plus reserved buy exposure in dollars |
 | `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
 | `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |
-| `KALSHI_SUBACCOUNT` | `0` in code | Dedicated strategy subaccount; live mode requires `1`-`63` |
-| `KALSHI_ORDER_GROUP_ID` | unset | Existing Kalshi order group attached to every live strategy order |
+| `KALSHI_SUBACCOUNT` | `0` | Optional dedicated subaccount (`1`–`63`). Used only together with `KALSHI_ORDER_GROUP_ID`; if either is missing, orders go to primary account 0 without a group |
+| `KALSHI_ORDER_GROUP_ID` | unset | Existing order group in that subaccount, attached to every strategy order and checked at startup and during reconciliation |
 | `KALSHI_ORDER_GROUP_CONTRACT_LIMIT` | `100` | Expected exchange-side rolling 15-second matched-contract limit |
 | `MAX_OPEN_ORDER_NOTIONAL` | `500` | Maximum reserved entry-order notional in dollars |
 | `MAX_OPEN_ORDER_COUNT` | `10` | Maximum concurrent entry orders |
@@ -63,7 +63,7 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `EVENT_CAPTURE_ENABLED` | `true` | Persist normalized inputs, calculations, decisions, clocks, config hash, and code SHA |
 | `RECONCILIATION_INTERVAL_SECONDS` | `5` | Interval between live ledger/exchange reconciliation cycles |
 | `RECONCILIATION_LAG_TIMEOUT_SECONDS` | `5` | Time to wait for Kalshi's user-data view to catch up before classifying expected lag |
-| `MIN_DAILY_VOLUME` | `10000` | Minimum contracts traded on the market in the last 24 hours (Kalshi's `volume_24h_fp`) |
+| `MIN_DAILY_VOLUME` | `10000` | Kalshi: minimum contracts traded on the market in the last 24 hours (`volume_24h_fp`). Polymarket uses `POLYMARKET_MIN_DAILY_VOLUME_USD` |
 | `MARKET_VOLUME_REFRESH_SECONDS` | `300` | How often each market's rolling 24h volume is re-read from Kalshi |
 | `MIN_ORDERBOOK_DEPTH` | `50` | Minimum required depth for ordinary entries and exits |
 | `MAX_BID_ASK_SPREAD` | `0.03` | Maximum accepted spread in dollars for entries and convergence/break-even exits; stop-loss, timeout and edge-gone exits ignore it |
@@ -77,5 +77,35 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `CONTROL_PLANE_HOST` | `127.0.0.1` | Bind locally unless a trusted authenticated reverse proxy is used |
 | `CONTROL_PLANE_PORT` | `9090` | Control-plane HTTP port |
 | `CONTROL_PLANE_TOKEN` | unset | Bearer token required by `/pause`, `/resume`, and `/kill` |
+
+## Portfolio risk
+
+`PositionManager` passes every entry through the portfolio engine (`src/strategy/portfolio_risk.py`) while holding its reservation lock, counting filled positions and pending orders on both venues. The engine can approve, shrink or reject an entry:
+
+1. Rejects it during a loss cooldown (`consecutive_loss_cooldown`).
+2. Scales the size by a capital multiplier: the lower of a volatility factor (`VOLATILITY_TARGET` ÷ observed volatility) and a drawdown factor (1 − drawdown ÷ `MAX_PORTFOLIO_DRAWDOWN`, floored at `DRAWDOWN_FLOOR_MULTIPLIER`), never below `MIN_POSITION_SIZE_MULTIPLIER`.
+3. Caps the size to the room left under each exposure limit below, the turnover window and the fee budget. An entry with no room left is rejected as `portfolio_limit` or `fee_budget`.
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `MAX_EVENT_EXPOSURE` | `300` | Gross dollars per event |
+| `MAX_SPORT_EXPOSURE` | `800` | Gross dollars per sport |
+| `MAX_LEAGUE_EXPOSURE` | `600` | Gross dollars per league |
+| `MAX_START_BUCKET_EXPOSURE` | `750` | Gross dollars on games in the same start bucket: started, 0–1 h, 1–6 h, 6–24 h or 24 h+ |
+| `MAX_LIQUIDITY_ADJUSTED_LOSS` | `1500` | Exposure weighted 1–5× by thin books and wide spreads |
+| `MAX_SETTLEMENT_EXPOSURE` | `300` | Exposure in markets awaiting settlement |
+| `MAX_UNRESOLVED_EXPOSURE` | `200` | Exposure with unresolved order or fill state |
+| `TURNOVER_WINDOW_SECONDS` | `86400` | Window for `MAX_TURNOVER_DOLLARS` and `MAX_FEE_BUDGET_DOLLARS` |
+| `MAX_FEE_BUDGET_DOLLARS` | `100` | Fees that may be spent within the turnover window |
+| `VOLATILITY_TARGET` | `0.20` | Volatility above which sizes shrink proportionally |
+| `MIN_POSITION_SIZE_MULTIPLIER` | `0.10` | Smallest capital multiplier applied |
+| `MAX_PORTFOLIO_DRAWDOWN` | `500` | Drawdown from the equity peak at which the drawdown factor reaches its floor |
+| `DRAWDOWN_FLOOR_MULTIPLIER` | `0.25` | Smallest drawdown factor |
+| `CONSECUTIVE_LOSS_LIMIT` | `3` | Losing exits in a row that start a cooldown |
+| `CONSECUTIVE_LOSS_COOLDOWN_SECONDS` | `300` | Cooldown length; exits keep running |
+| `DEFAULT_STRATEGY_CAPITAL_BUDGET` | `500` | Gross dollars for a strategy without its own budget |
+| `STRATEGY_CAPITAL_BUDGETS_JSON` | `{"latency_scalp": 500}` | Per-strategy budgets |
+
+`MAX_CORRELATED_EXPOSURE` (above) is the sixth exposure cap. Exposure for a Polymarket entry is grouped under the game's Kalshi event when it has one, otherwise under the Pinnacle event, so the same game on both venues shares one limit.
 
 See `.env.example` and `config.py` for the complete list, validation rules, endpoint settings, rate limits, fee assumptions, and kill-switch thresholds.

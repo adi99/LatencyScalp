@@ -4,7 +4,7 @@
 [![coverage](coverage.svg)](https://app.codecov.io/gh/adi99/LatencyScalp)
 [![Python](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
 
-LatencyScalp is an asynchronous Python bot for in-play sports latency arbitrage on Kalshi. When Pinnacle's odds move, Kalshi's order book often takes a few seconds to catch up. The bot reads Pinnacle-derived moneyline alerts from the Pinnodds SSE feed, maps each game to its Kalshi markets, and buys YES contracts when the remaining edge survives the spread and fees. It then sells into the bid once Kalshi reprices.
+LatencyScalp is an asynchronous Python bot for in-play sports latency arbitrage on the prediction markets Kalshi and Polymarket. When Pinnacle's odds move, the prediction-market order books often take a few seconds to catch up. The bot reads Pinnacle-derived moneyline alerts from the Pinnodds SSE feed and maps each game to its Kalshi or Polymarket markets. It buys YES contracts when the remaining edge survives the spread and fees, then sells into the bid once the market reprices. It trades Kalshi, Polymarket, or both; with both, each outcome goes to whichever venue offers the better net edge.
 
 It is built to fail conservatively: ambiguous matches, stale or thin order books, incoherent odds, markets near close and breached risk limits are rejected rather than guessed through. A local web dashboard runs and monitors it.
 
@@ -14,13 +14,13 @@ It is built to fail conservatively: ambiguous matches, stale or thin order books
 ## How it works
 
 ```text
-Pinnodds alert ─► normalize, check book, remove vig ─► match to Kalshi (SportsMeld)
-   ─► fresh Kalshi WebSocket book ─► edge after spread and fees ─► risk checks
-   ─► IOC limit buy at the ask ─► exit at the bid: stop loss, timeout,
-                                   convergence, break-even, or edge gone
+Pinnodds alert ─► normalize, check book, remove vig ─► match to Kalshi / Polymarket (SportsMeld)
+   ─► fresh venue WebSocket book ─► edge after spread and fees ─► route to the better venue
+   ─► risk checks ─► limit buy at the ask ─► exit at the bid: stop loss, timeout,
+                                              convergence, break-even, or edge gone
 ```
 
-Positions are scalped, not held to settlement, so the bot buys at the ask and models selling at the bid after Kalshi reprices:
+Positions are scalped, not held to settlement, so the bot buys at the ask and models selling at the bid after the market reprices:
 
 ```text
 realizable edge = fair probability − ask − (ask − bid)
@@ -28,7 +28,7 @@ net edge        = realizable edge − entry fee − exit fee     (per contract)
 enter only if     net edge ≥ MIN_EDGE_THRESHOLD  and  ask − bid ≤ MAX_BID_ASK_SPREAD
 ```
 
-Near 50¢ that means Kalshi's ask must lag Pinnacle's fair value by roughly 9.5–11.5¢. The strategy is long-only: every entry buys YES and every exit sells YES. [docs/STRATEGY.md](docs/STRATEGY.md) covers fees, a worked example, matching, and the full entry and exit rules.
+Fees depend on the venue. Kalshi charges takers `M × 0.07 × P × (1 − P)` per contract (M is the series' fee multiplier, usually 1); Polymarket charges takers `rate × P × (1 − P)` per share (5% for sports) and makers nothing. Near 50¢ that means Kalshi's ask must lag Pinnacle's fair value by roughly 9.5–11.5¢. The strategy is long-only: every entry buys YES and every exit sells YES. [docs/STRATEGY.md](docs/STRATEGY.md) covers fees, a worked example, matching, and the full entry and exit rules.
 
 **Safety highlights**
 
@@ -36,8 +36,30 @@ Near 50¢ that means Kalshi's ask must lag Pinnacle's fair value by roughly 9.5�
 - Optional cross-checks against Pinnodds REST snapshots and Betfair exchange prices ([docs/SIGNAL_VERIFICATION.md](docs/SIGNAL_VERIFICATION.md)).
 - Fractional-Kelly sizing capped by book depth and by per-market, event, total and daily-loss limits.
 - Exits have their own order queue, so a stop loss never waits behind entries; each position is checked independently.
-- Every fill is committed to a transactional SQLite ledger and continuously reconciled with Kalshi.
-- Kill switches, circuit breakers, a dedicated subaccount and order group, and an exit-only safe shutdown ([docs/RELIABILITY.md](docs/RELIABILITY.md)).
+- Every fill is committed to a transactional SQLite ledger and continuously reconciled with both venues. Polymarket fills are booked only once their on-chain trade is confirmed.
+- One venue per game: an open position or pending order on either venue keeps that game's new entries there.
+- Kill switches, circuit breakers, a dedicated Kalshi subaccount and order group, Polymarket geoblock and close-only checks at startup, and an exit-only safe shutdown ([docs/RELIABILITY.md](docs/RELIABILITY.md)).
+
+## Trading venues
+
+Choose the venues with `TRADING_VENUES` (`kalshi` by default) or in the dashboard under **Settings → Trading venues**.
+
+| Choice | What it trades | Needs | Modes |
+| --- | --- | --- | --- |
+| `kalshi` | Kalshi markets | Pinnodds, SportsMeld, Kalshi keys | shadow, demo, live |
+| `polymarket` | Polymarket markets only; Kalshi is never contacted | Pinnodds and SportsMeld keys, plus a Polymarket wallet private key or session key for live | shadow, live |
+| `both` | Each outcome on the venue with the better net edge (ties go to Kalshi), one venue per game | All of the above | shadow, live |
+
+Polymarket outcomes use tickers of the form `PM-<asset_id>`, and they go through the same executor, ledger, position manager, exit monitor, kill switches and reconciliation as Kalshi tickers. Differences to know before trading Polymarket:
+
+- **No demo exchange.** Use shadow mode, which records Polymarket decisions without a key, then go live.
+- **Sports matching delay.** Polymarket holds marketable sports orders for the market's `secondsDelay` (usually 1 s) before matching them, which can consume a lag of a few seconds. Measure it first with the read-only lag observer (`POLYMARKET_OBSERVER_ENABLED=true`, then `python scripts/polymarket_lag_report.py`).
+- **Orders.** Entries are share-sized GTD limit orders whose unfilled remainder is cancelled right away; exits sell as fill-and-kill. Orders below a market's minimum size are not sent. With `POLYMARKET_MAKER_EXITS_ENABLED` (on by default), convergence and break-even exits first rest a post-only sell at the ask.
+- **Settlement.** Fills are booked at `POLYMARKET_FILL_CONFIRMATION` (`CONFIRMED` by default). Positions held to resolution are booked at the payout and, with the wallet private key and a relayer key, redeemed automatically.
+- **Signing keys.** A session key (`python scripts/polymarket_session_key.py create`) is recommended: it can trade but never withdraw. The wallet's own private key also works. Use a dedicated wallet, since other activity on it shows up as reconciliation divergence.
+- **Jurisdiction.** Polymarket blocks opening positions from several countries, including the United States and the United Kingdom. The bot checks the geoblock at startup and blocks Polymarket entries if it applies.
+
+[docs/POLYMARKET.md](docs/POLYMARKET.md) covers the observer report, routing, order handling, signing keys and known limits.
 
 ## Web dashboard
 
@@ -69,12 +91,12 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 | Tab | Purpose |
 | --- | --- |
 | **Overview** | Today's net P&L, open cost, estimated unrealized P&L, recent exits, and engine and feed health. Updates live every 2 seconds. A **Provider problems** panel lists current Pinnodds, SportsMeld, Kalshi and Polymarket errors with the HTTP status or error code, the cause from each provider's error reference, and what to do. Routine order outcomes (an unmatched fill-and-kill order, a post-only order that would cross) are not shown. |
-| **Active positions** | Contracts held, entry price, current bid, target and lot age, with a confirmed per-position **Exit** button. |
+| **Active positions** | Contracts held, entry price, current bid, target and lot age, with a venue filter and a confirmed per-position **Exit** button. Polymarket rows show the outcome and game instead of the asset ID. |
 | **Orders** | Every recorded order with limit, requested and filled size, fees, status, mode and venue (Kalshi or Polymarket); searchable and paginated. |
-| **Trade history** | One row per executed sell fill, including partial exits and their realized P&L. |
-| **Connections** | Save and test Pinnodds, SportsMeld, Betfair, Kalshi (demo and production) and Polymarket credentials. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. A failed Pinnodds, SportsMeld, Kalshi or Polymarket test shows the provider's error code, its cause and the fix. |
-| **Settings** | Trading venues (Kalshi, Polymarket, or both), sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. Only values you change are saved; everything else follows `.env`, and each saved value can be reset to `.env`. |
-| **Operations** | Start the engine in shadow, demo or live mode (live asks for confirmation in a dialog), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. |
+| **Trade history** | One row per executed sell fill, including partial exits, positions booked at market resolution, and their realized P&L, with a venue filter. |
+| **Connections** | Save and test Pinnodds, SportsMeld, Betfair, Kalshi (demo and production) and Polymarket (wallet private key or session key) credentials. Connections the chosen venues need are marked and listed first. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. A failed Pinnodds, SportsMeld, Kalshi or Polymarket test shows the provider's error code, its cause and the fix. |
+| **Settings** | Trading venues (Kalshi, Polymarket, or both), Polymarket options (lag observer, fill confirmation, maker exits, minimum volume, entry cut-off), sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. Only values you change are saved; everything else follows `.env`, and each saved value can be reset to `.env`. |
+| **Operations** | Start the engine in shadow, demo (Kalshi only) or live mode (live asks for confirmation and names every real-money account), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. |
 | **Analytics** | Performance by date, sport, mode and venue, CSV export, execution-timing percentiles, competition (how often someone else bought the target ask before our order, and how that affects fills) and verification outcomes. |
 
 **Things to know**
@@ -89,7 +111,7 @@ See [dashboard/README.md](dashboard/README.md) for setup, accounting rules and A
 
 ## Running from the command line
 
-Requirements: Python 3.13+, a Kalshi API key ID and its RSA or Ed25519 private key, a Pinnodds API key with SSE access, and a SportsMeld key on an active plan.
+Requirements: Python 3.13+, a Pinnodds API key with SSE access, and a SportsMeld key on an active plan, plus credentials for each venue you trade: a Kalshi API key ID and its RSA or Ed25519 private key, and for live Polymarket trading a wallet private key or session key.
 
 ```bash
 python -m venv .venv
@@ -98,7 +120,7 @@ python -m pip install -r requirements.txt
 cp .env.example .env                # PowerShell: Copy-Item .env.example .env
 ```
 
-Minimum `.env`:
+Minimum `.env` for Kalshi:
 
 ```env
 KALSHI_DEMO_API_KEY_ID=your-demo-key-id
@@ -107,6 +129,8 @@ PINNODDS_API_KEY=your-pinnodds-key
 SPORTSMELD_API_KEY=your-sportsmeld-key
 OPERATING_MODE=shadow
 ```
+
+To add Polymarket in shadow mode, set `TRADING_VENUES=both` (or `polymarket` to skip Kalshi). Shadow mode needs no Polymarket key. For live Polymarket trading, store `POLYMARKET_SESSION_KEY` and `POLYMARKET_WALLET_ADDRESS` (or `POLYMARKET_PRIVATE_KEY`) in the dashboard's Connections tab or with `SECRET_PROVIDER=keyring` or `file`, not in `.env`.
 
 ```bash
 python config.py   # validate configuration
@@ -118,8 +142,8 @@ python main.py     # run; logs go to logs/bot.log
 | Mode | Behavior |
 | --- | --- |
 | `shadow` | Live feeds and full strategy; orders are recorded, never sent |
-| `demo` | Submits to Kalshi's demo exchange |
-| `live` | Real money; requires the control plane and risk validations |
+| `demo` | Submits to Kalshi's demo exchange; Kalshi only, since Polymarket has no demo |
+| `live` | Real money on the configured venues; requires the control plane and risk validations |
 | `replay` | Replays a captured session deterministically |
 
 Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain orders are resolved, so don't force-kill it. Docker: `docker compose up --build`.
@@ -128,6 +152,7 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
+| `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both` |
 | `MIN_EDGE_THRESHOLD` | `0.05` | Minimum net edge per contract after spread and fees |
 | `MAX_BID_ASK_SPREAD` | `0.03` | Widest spread accepted for entries |
 | `KELLY_FRACTION` | `0.25` | Fraction of the Kelly size used |
@@ -136,7 +161,12 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | `MAX_DAILY_LOSS` | `500` | Stop new entries after this UTC-day loss |
 | `MAX_HOLD_TIME_SECONDS` | `60` | Sell after this long |
 | `MAX_LOSS_CENTS` | `5` | Stop-loss distance per contract |
-| `MAKER_EXITS_ENABLED` | `false` | Rest a post-only sell at the ask for convergence and break-even exits before falling back to the bid |
+| `MAKER_EXITS_ENABLED` | `false` | Kalshi: rest a post-only sell at the ask for convergence and break-even exits before falling back to the bid |
+| `POLYMARKET_MAKER_EXITS_ENABLED` | `true` | The same for Polymarket |
+| `POLYMARKET_FILL_CONFIRMATION` | `CONFIRMED` | Book Polymarket fills once trades are `CONFIRMED` (final) or `MINED` (faster) on-chain |
+| `POLYMARKET_MIN_DAILY_VOLUME_USD` | `1000` | Skip Polymarket markets with less 24-hour volume |
+| `POLYMARKET_MAX_GAME_HOURS` | `5` | Stop Polymarket entries this many hours after the scheduled start |
+| `POLYMARKET_OBSERVER_ENABLED` | `false` | Record the read-only Polymarket lag observer |
 | `MAX_PINNACLE_OVERROUND` | `1.10` | Reject Pinnacle books whose implied probabilities sum higher |
 | `BETFAIR_ODDS_VERIFICATION_MODE` | `observe` with a key | `off`, `observe` or `enforce` Betfair cross-checks |
 | `SPORTS_TO_MONITOR` | all eight | Soccer, tennis, basketball, ice hockey, American football, baseball, rugby, volleyball |
@@ -154,7 +184,9 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | Strategy, execution, positions and exits | `src/strategy/` |
 | Guards, fees, kill switches and logging | `src/utils/` |
 | Ledger and replay | `src/storage/`, `src/replay/` |
-| Venue interface; Polymarket market data and lag observer | `src/venues/`, `src/polymarket_venue/` |
+| Venue interface, fee models and Kalshi/Polymarket routing | `src/venues/` |
+| Polymarket catalog, market stream, matching, trading client, SDK gateway and lag observer | `src/polymarket_venue/` |
+| Operator scripts (migration, backups, latency and Polymarket lag reports, Polymarket session keys) | `scripts/` |
 | Dashboard backend and frontend | `src/dashboard/`, `dashboard/src/` |
 
 ## Testing
@@ -176,10 +208,9 @@ CI runs the full suite on every push and pull request to `main`. It requires 100
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Settings reference |
 | [docs/TESTING.md](docs/TESTING.md) | CI, coverage and focused checks |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common problems |
-| [docs/POLYMARKET.md](docs/POLYMARKET.md) | Polymarket trading, venue routing, lag observer and dashboard support |
+| [docs/POLYMARKET.md](docs/POLYMARKET.md) | Polymarket trading, venue routing, signing keys, lag observer and dashboard support |
 | [dashboard/README.md](dashboard/README.md), [dashboard/OPERATIONS.md](dashboard/OPERATIONS.md) | Dashboard setup, APIs and operations |
-| [DEPLOYMENT.md](DEPLOYMENT.md), [PORTFOLIO_RISK.md](PORTFOLIO_RISK.md) | Production deployment and portfolio risk rules |
+| [DEPLOYMENT.md](DEPLOYMENT.md) | Production deployment |
 | [src/matching/README.md](src/matching/README.md) | Matching pipeline design |
-| [SETUP_GUIDE.md](SETUP_GUIDE.md), [RUN_BOT_GUIDE.md](RUN_BOT_GUIDE.md), [GETTING_STARTED.md](GETTING_STARTED.md), [KALSHI_COMPLIANCE.md](KALSHI_COMPLIANCE.md) | Older setup and operating guides (may lag the code) and exchange considerations |
 
 Documentation and example figures are not guarantees of profitability or future results.

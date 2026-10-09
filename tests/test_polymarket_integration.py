@@ -60,7 +60,9 @@ def test_bot_wires_observer_only_when_enabled(monkeypatch, enabled, mode, wired)
     monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
     monkeypatch.setattr(main.Config, "OPERATING_MODE", mode)
     monkeypatch.setattr(main.Config, "POLYMARKET_OBSERVER_ENABLED", enabled)
-    observer = SimpleNamespace(on_normalized=Mock())
+    monkeypatch.setattr(main.Config, "KALSHI_TRADING_ENABLED", True)
+    sportsmeld = Mock()
+    observer = SimpleNamespace(on_normalized=Mock(), matcher=SimpleNamespace(sportsmeld=sportsmeld))
     build = Mock(return_value=observer)
     monkeypatch.setattr(main, "build_lag_observer", build)
     bot = main.LatencyBot()
@@ -73,6 +75,9 @@ def test_bot_wires_observer_only_when_enabled(monkeypatch, enabled, mode, wired)
         bot._on_normalized({"id": "e"}, {"event_id": "e"})
         observer.on_normalized.assert_called_once_with({"id": "e"}, {"event_id": "e"})
         assert bot._normalized_events["e"] == {"event_id": "e"}
+        # With Kalshi also trading, one SportsMeld loop drives both venues' matchers.
+        assert bot.sportsmeld_resolver._matchers == [bot.mapping_pipeline.matcher, sportsmeld]
+        sportsmeld.drive_externally.assert_called_once()
 
 
 def test_kalshi_quote_finds_the_mapped_ticker_for_a_role(monkeypatch):

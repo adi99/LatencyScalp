@@ -153,8 +153,8 @@ offset; negative/skewed observations are counted separately. Reduction is bounde
 evidence. Narrow filters if a limit is reached. Signal date refers to signal receipt;
 the report can include later lifecycle evidence for that signal.
 
-Competition uses the same bounded evidence and covers Kalshi only. It counts signals where a public Kalshi trade
-bought the same contract at or below the entry limit before our order was sent
+Competition uses the same bounded evidence and covers both venues. It counts signals where a public
+Kalshi or Polymarket trade bought the same contract at or below the entry limit before our order was sent
 (`competing_trade`), the time from alert receipt to that trade, our fill rate on orders
 sent after such a trade versus orders sent with none, a per-sport breakdown, and the 20
 most recent competing trades. Orders that were never sent or have incomplete evidence are

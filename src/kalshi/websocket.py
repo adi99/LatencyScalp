@@ -1016,6 +1016,10 @@ class KalshiOrderbookManager:
             # Total depth across all levels
             return sum(levels.values())
     
+    def book_version(self, ticker: str) -> int:
+        """Accepted snapshots/deltas for ``ticker``; rejected messages never count."""
+        return self.applied_updates.get(ticker, 0)
+
     def is_ready(self, ticker: str) -> bool:
         """
         Check if orderbook has received initial snapshot.

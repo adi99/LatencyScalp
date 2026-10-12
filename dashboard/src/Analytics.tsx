@@ -694,8 +694,9 @@ export function Analytics() {
           <section className="product-card">
             <h2>Competition</h2>
             <p>
-              Public Kalshi trades that bought the same contract at or below our
-              entry limit after a Pinnacle alert, before our order was sent:
+              Public Kalshi and Polymarket trades that bought the same contract
+              at or below our entry limit after a Pinnacle alert, before our
+              order was sent:
               someone else acted on the same mispricing first. Watched from the
               decision until submission; measurement only, never a trading
               input. Fill comparisons use only sent orders with complete

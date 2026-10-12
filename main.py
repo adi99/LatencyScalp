@@ -467,6 +467,10 @@ class LatencyBot:
             # Public trades show when someone else takes the target ask first.
             self.kalshi_client.stream_ws.trade_stream = True
             self.kalshi_client.on_trade(self.latency_tracker.on_trade)
+            if self.polymarket:
+                # Polymarket book milestones and competing trades, from its market channel.
+                self.polymarket.stream.books.on_update(self.latency_tracker.on_polymarket_book_update)
+                self.polymarket.stream.books.on_trade(self.latency_tracker.on_polymarket_trade)
 
         self.kill_switch = KillSwitchManager(
             KillSwitchConfig(

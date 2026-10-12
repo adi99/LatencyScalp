@@ -39,6 +39,18 @@ class PolymarketOrderbookView:
             return {to_cents(round(1 - price, 6)): size for price, size in (self.books.asks.get(asset) or {}).items()}
         return {}
 
+    def book_version(self, ticker: str) -> int:
+        """Applied updates to this outcome's book; grows with every change."""
+        if not is_polymarket_ticker(ticker):
+            return 0
+        return self.books.versions.get(asset_id_for(ticker), 0)
+
+    def exchange_ts_ms(self, ticker: str) -> Any:
+        """Polymarket's timestamp of the latest book update, in epoch milliseconds."""
+        if not is_polymarket_ticker(ticker):
+            return None
+        return self.books.exchange_ts_ms.get(asset_id_for(ticker))
+
     def is_ready(self, ticker: str) -> bool:
         return is_polymarket_ticker(ticker) and asset_id_for(ticker) in self.books.ready
 

@@ -19,6 +19,7 @@ from functools import wraps
 from src.pinnacle.limits import pinnacle_stake_limit
 from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
 from src.utils.logger import get_logger
+from src.venues.tickers import is_polymarket_ticker, polymarket_ticker
 
 logger = get_logger(__name__)
 
@@ -39,11 +40,16 @@ def timestamp() -> dict:
     return {'wall_time': time.time(), 'monotonic_ns': time.monotonic_ns()}
 
 
+def venue_of(ticker) -> str:
+    return 'polymarket' if is_polymarket_ticker(ticker) else 'kalshi'
+
+
 def ask_depth(books, ticker, side, ask):
     """Contracts offered at ``ask`` for ``side``; 0 when there is no ask.
 
     Kalshi lists only bids: the YES ask at A is the NO bid at 100 - A. This is
-    the same depth the entry guard requires before a buy.
+    the same depth the entry guard requires before a buy. Polymarket books are
+    read through the same interface (``PolymarketOrderbookView``).
     """
     if ask is None:
         return 0
@@ -132,6 +138,21 @@ class LatencyTracker:
         self.book_history = deque(maxlen=max_events)
         self.history_evicted_through_ns = 0
         self.last_book_versions = OrderedDict()
+
+    def _version(self, ticker):
+        """Accepted updates to ``ticker``'s book on whichever venue owns it."""
+        reader = getattr(self.books, 'book_version', None)
+        version = (reader(ticker) if callable(reader)
+                   else getattr(self.books, 'applied_updates', {}).get(ticker, 0))
+        return version if isinstance(version, int) else 0
+
+    @staticmethod
+    def _covers(sample, ticker):
+        """A history sample applies to its own ticker, or to every ticker of
+        its venue when it records a venue-wide event such as a disconnect."""
+        if sample['ticker'] is not None:
+            return sample['ticker'] == ticker
+        return sample.get('venue') in (None, venue_of(ticker))
 
     async def start(self):
         if self.worker is None:
@@ -295,7 +316,7 @@ class LatencyTracker:
                  'milestone_events': {},
                  'telemetry_incomplete': False,
                  'book_updates': deque(maxlen=64),
-                 'version': getattr(self.books, 'applied_updates', {}).get(ticker, 0)}
+                 'version': self._version(ticker)}
         self.signals[signal_id] = state
         self.contexts[signal_id] = deepcopy(context)
         while len(self.contexts) > self.max_signals:
@@ -314,7 +335,7 @@ class LatencyTracker:
             self.invalidate(ticker, 'pre_decision_history_evicted')
         elif start_ns:
             for sample in self.book_history:
-                if sample['ticker'] in (None, ticker) and sample['boundary']['monotonic_ns'] >= start_ns:
+                if self._covers(sample, ticker) and sample['boundary']['monotonic_ns'] >= start_ns:
                     if sample.get('uncertain_reason'):
                         self.invalidate(ticker, sample['uncertain_reason'])
                         break
@@ -359,8 +380,12 @@ class LatencyTracker:
             self._emit(signal_id, 'signal_verified', verified_alert=refreshed,
                        verified_fair_probability=fair_prob)
 
-    def invalidate(self, ticker=None, reason='stream_disconnected'):
-        ids = tuple(self.by_ticker.get(ticker, ())) if ticker else tuple(self.signals)
+    def invalidate(self, ticker=None, reason='stream_disconnected', *, venue=None):
+        if ticker:
+            ids = tuple(self.by_ticker.get(ticker, ()))
+        else:
+            ids = tuple(signal_id for signal_id, state in self.signals.items()
+                        if venue is None or venue_of(state['context']['ticker']) == venue)
         for signal_id in ids:
             state = self.signals[signal_id]
             if not state['uncertain']:
@@ -369,9 +394,15 @@ class LatencyTracker:
 
     @observational
     def on_disconnect(self):
-        self._remember({'ticker': None, 'boundary': timestamp(),
+        """Kalshi's stream ended: its books may have missed updates.
+
+        Polymarket books are on their own connection; a Polymarket disconnect
+        marks each of its books unready, which ``on_polymarket_book_update``
+        records per ticker.
+        """
+        self._remember({'ticker': None, 'venue': 'kalshi', 'boundary': timestamp(),
                         'uncertain_reason': 'stream_disconnected'})
-        self.invalidate()
+        self.invalidate(venue='kalshi')
 
     def _remember(self, sample):
         if len(self.book_history) == self.book_history.maxlen:
@@ -384,7 +415,7 @@ class LatencyTracker:
         if received_ns is None or received_ns <= self.history_evicted_through_ns:
             return None
         for sample in reversed(self.book_history):
-            if sample['ticker'] not in (ticker, None):
+            if not self._covers(sample, ticker):
                 continue
             if sample['boundary']['monotonic_ns'] > received_ns:
                 continue
@@ -406,15 +437,48 @@ class LatencyTracker:
         ticker = msg.get('market_ticker') or msg.get('ticker')
         if not ticker or update.get('type') not in ('orderbook_snapshot', 'orderbook_delta'):
             return
-        ids = tuple(self.by_ticker.get(ticker, ()))
         if not self.books.is_ready(ticker):
-            self._remember({'ticker': ticker, 'boundary': timestamp(),
-                            'uncertain_reason': 'book_unready_or_sequence_gap'})
-            self.invalidate(ticker, 'book_unready_or_sequence_gap')
+            self._mark_unready(ticker, 'book_unready_or_sequence_gap')
             return
         if not getattr(self.books, 'last_update_applied', False):
             return
-        version = getattr(self.books, 'applied_updates', {}).get(ticker, 0)
+        self._observe(ticker, {
+            'boundary': timestamp(), 'seq': update.get('seq'), 'sid': update.get('sid'),
+            'exchange_ts_ms': msg.get('ts_ms'), 'exchange_ts': msg.get('ts'),
+            'sending_ts_ms': update.get('sending_ts_ms'),
+            'message_type': update.get('type'),
+        })
+
+    @observational
+    def on_polymarket_book_update(self, asset_id):
+        """A Polymarket book changed (``PolymarketBooks.on_update``).
+
+        Polymarket's market channel has no sequence numbers: a book is trusted
+        from its snapshot until the connection drops, when every book is marked
+        unready. Each applied snapshot or price change bumps the asset's version.
+        https://docs.polymarket.com/market-data/realtime-data
+        """
+        self.expire()
+        ticker = polymarket_ticker(asset_id)
+        if not self.books.is_ready(ticker):
+            self._mark_unready(ticker, 'book_unready_or_stream_disconnected')
+            return
+        reader = getattr(self.books, 'polymarket', None)
+        exchange_ts = getattr(reader, 'exchange_ts_ms', None)
+        self._observe(ticker, {
+            'boundary': timestamp(), 'seq': None, 'sid': None,
+            'exchange_ts_ms': exchange_ts(ticker) if callable(exchange_ts) else None,
+            'exchange_ts': None, 'sending_ts_ms': None,
+            'message_type': 'polymarket_book',
+        })
+
+    def _mark_unready(self, ticker, reason):
+        self._remember({'ticker': ticker, 'boundary': timestamp(), 'uncertain_reason': reason})
+        self.invalidate(ticker, reason)
+
+    def _observe(self, ticker, event):
+        """Record an accepted book update and evaluate the signals on ``ticker``."""
+        version = self._version(ticker)
         # Only accepted updates produce observations, including before a
         # candidate is registered. Invalid deltas leave this version unchanged.
         if version <= self.last_book_versions.get(ticker, 0):
@@ -423,12 +487,7 @@ class LatencyTracker:
         self.last_book_versions.move_to_end(ticker)
         if len(self.last_book_versions) > self.book_history.maxlen:
             self.last_book_versions.popitem(last=False)
-        event = {
-            'boundary': timestamp(), 'seq': update.get('seq'), 'sid': update.get('sid'),
-            'exchange_ts_ms': msg.get('ts_ms'), 'exchange_ts': msg.get('ts'),
-            'sending_ts_ms': update.get('sending_ts_ms'),
-            'message_type': update.get('type'),
-        }
+        ids = tuple(self.by_ticker.get(ticker, ()))
         quotes = {side: self.books.get_best_bid_ask(ticker, side) for side in ('yes', 'no')}
         ask_depths = {side: ask_depth(self.books, ticker, side, ask) for side, (_bid, ask) in quotes.items()}
         depths = {side: self.books.get_depth(ticker, side, bid) if bid is not None else 0
@@ -459,15 +518,44 @@ class LatencyTracker:
         if update.get('type') != 'trade':
             return
         msg = update.get('msg') if isinstance(update.get('msg'), dict) else update
-        ids = tuple(self.by_ticker.get(msg.get('market_ticker'), ()))
-        if not ids or msg.get('is_block_trade'):
+        if msg.get('is_block_trade'):
             return
-        taker_side = msg.get('taker_outcome_side') or msg.get('taker_side')
         try:
             quantity = float(msg['count_fp'])
             yes_price = float(msg['yes_price_dollars']) * 100
         except (KeyError, TypeError, ValueError):
             return
+        self._competing_trade(msg.get('market_ticker'), msg.get('taker_outcome_side') or msg.get('taker_side'),
+                              yes_price, quantity, trade_id=msg.get('trade_id'),
+                              exchange_ts_ms=msg.get('ts_ms'), sending_ts_ms=update.get('sending_ts_ms'))
+
+    @observational
+    def on_polymarket_trade(self, message):
+        """The same milestone from Polymarket's public ``last_trade_price`` events.
+
+        https://docs.polymarket.com/market-data/realtime-data
+        A ``PM-`` ticker's YES contract is the outcome token itself, so a taker
+        BUY of the token at or below the approved price takes our target ask.
+        A taker SELL buys the complement (NO) at 1 - price.
+        """
+        if message.get('event_type') != 'last_trade_price':
+            return
+        side = str(message.get('side') or '').upper()
+        if side not in ('BUY', 'SELL') or not message.get('asset_id'):
+            return
+        try:
+            quantity = float(message['size'])
+            yes_price = float(message['price']) * 100
+        except (KeyError, TypeError, ValueError):
+            return
+        self._competing_trade(polymarket_ticker(str(message['asset_id'])), 'yes' if side == 'BUY' else 'no',
+                              yes_price, quantity, trade_id=message.get('transaction_hash'),
+                              exchange_ts_ms=message.get('timestamp'), sending_ts_ms=None)
+
+    def _competing_trade(self, ticker, taker_side, yes_price, quantity, *,
+                         trade_id, exchange_ts_ms, sending_ts_ms):
+        """First public trade taking a signal's contract at or below its approved price."""
+        ids = tuple(self.by_ticker.get(ticker, ()))
         for signal_id in ids:
             state = self.signals[signal_id]
             context = state['context']
@@ -480,9 +568,9 @@ class LatencyTracker:
             observed = timestamp()
             state['milestones']['competing_trade'] = observed
             event = self._emit(signal_id, 'competing_trade', boundary=observed,
-                               trade_id=msg.get('trade_id'), price_cents=round(price, 4),
-                               quantity=quantity, exchange_ts_ms=msg.get('ts_ms'),
-                               sending_ts_ms=update.get('sending_ts_ms'))
+                               trade_id=trade_id, price_cents=round(price, 4),
+                               quantity=quantity, exchange_ts_ms=exchange_ts_ms,
+                               sending_ts_ms=sending_ts_ms)
             state['milestone_events']['competing_trade'] = deepcopy(event)
 
     def _evaluate(self, signal_id, bid, ask, book_event):

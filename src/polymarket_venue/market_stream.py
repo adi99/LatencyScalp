@@ -4,7 +4,8 @@ https://docs.polymarket.com/market-data/realtime-data
 
 The market channel needs no credentials. After subscribing to asset IDs the
 server sends a ``book`` snapshot per asset, then ``price_change`` events whose
-``size`` is the new total at that price level (0 removes it). The client must
+``size`` is the new total at that price level (0 removes it), and a
+``last_trade_price`` event for every public trade. The client must
 send the text frame ``PING`` every 10 seconds. Books are only trusted between
 a snapshot and the next disconnect.
 """
@@ -45,7 +46,12 @@ class PolymarketBooks:
         self.updated_at: Dict[str, float] = {}
         self.tick_size: Dict[str, float] = {}
         self.listeners: List[Callable[[str], Any]] = []
+        self.trade_listeners: List[Callable[[Mapping[str, Any]], Any]] = []
         self.applied_updates = 0
+        # Applied updates per asset, so observers can tell a new book from a
+        # repeat; and the exchange's millisecond timestamp of the latest one.
+        self.versions: Dict[str, int] = {}
+        self.exchange_ts_ms: Dict[str, Any] = {}
         # Last frame of any kind on the live connection. Frames arrive in
         # order, so a later frame shows no update for a quiet book was missed.
         self.feed_alive_at: Optional[float] = None
@@ -53,8 +59,13 @@ class PolymarketBooks:
     def on_update(self, callback: Callable[[str], Any]) -> None:
         self.listeners.append(callback)
 
+    def on_trade(self, callback: Callable[[Mapping[str, Any]], Any]) -> None:
+        """Called with each ``last_trade_price`` message (a public trade)."""
+        self.trade_listeners.append(callback)
+
     def _notify(self, asset_id: str) -> None:
         self.applied_updates += 1
+        self.versions[asset_id] = self.versions.get(asset_id, 0) + 1
         for callback in self.listeners:
             try:
                 callback(asset_id)
@@ -82,6 +93,7 @@ class PolymarketBooks:
             self.asks[asset_id] = self._levels(message.get("asks"))
             self.ready.add(asset_id)
             self.updated_at[asset_id] = self.clock()
+            self.exchange_ts_ms[asset_id] = message.get("timestamp")
             self._notify(asset_id)
         elif kind == "price_change":
             touched = []
@@ -100,7 +112,14 @@ class PolymarketBooks:
                 if asset_id not in touched:
                     touched.append(asset_id)
             for asset_id in touched:
+                self.exchange_ts_ms[asset_id] = message.get("timestamp")
                 self._notify(asset_id)
+        elif kind == "last_trade_price":
+            for callback in self.trade_listeners:
+                try:
+                    callback(message)
+                except Exception:
+                    logger.exception("Polymarket trade listener failed")
         elif kind == "tick_size_change":
             tick = _level(message.get("new_tick_size"))
             if tick and message.get("asset_id"):

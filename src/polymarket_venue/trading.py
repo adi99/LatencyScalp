@@ -487,6 +487,13 @@ class PolymarketTradingClient:
             "cancel_rest": poly_side == "BUY", "cancel_sent": False, "post_only": post_only,
         }
         logger.info("Polymarket order %s %s %s %s @ %s: %s", order_id, poly_side, size, ticker, price, status)
+        if status == "delayed":
+            # Held for the market's sports delay before matching; timed until it resolves.
+            self.orders[order_id]["delayed"] = True
+            if tracker is not None:
+                metadata = self.market_index.get_market_metadata(ticker) if self.market_index else None
+                delay = (metadata or {}).get("seconds_delay")
+                tracker.stage(client_order_id, "order_delayed", attempt=1, seconds_delay=delay)
         self._maybe_finish(order_id)
         if status != "delayed":
             self._request_cancel_rest(order_id)
@@ -545,6 +552,20 @@ class PolymarketTradingClient:
             payload["fill_count_fp"] = _amount(order["delivered"])
             payload["ts_ms"] = int(order["finished_at"] * 1000)
         return payload
+
+    def _note_delay_resolved(self, order: Optional[Dict[str, Any]], status: str, observed_by: str) -> None:
+        """Time the end of a sports delay: the order matched, rested or was killed.
+
+        ``observed_by`` says how it was seen: ``user_stream`` is the moment the
+        event arrived; ``poll`` can trail the real end by the poll interval.
+        """
+        if order is None or not order.get("delayed") or order.get("delay_resolved"):
+            return
+        order["delay_resolved"] = True
+        tracker = self.latency_tracker
+        if tracker is not None and order.get("client_order_id"):
+            tracker.stage(order["client_order_id"], "delay_resolved", status=status.lower(),
+                          observed_by=observed_by)
 
     async def cancel_order(self, order_id: str) -> Dict[str, Any]:
         result = await self.gateway.cancel_order(str(order_id))
@@ -660,13 +681,18 @@ class PolymarketTradingClient:
                 })
         return [fill for fill in fills if fill["size"] is not None and fill["price"] is not None]
 
-    def record_trade(self, trade: Dict[str, Any], *, deliver: bool = True) -> None:
+    def record_trade(self, trade: Dict[str, Any], *, deliver: bool = True, observed_by: str = "poll") -> None:
         status = str(trade.get("status") or "").upper()
         for fill in self._fills_in_trade(trade):
             if fill["key"] in self._pruned:
                 continue  # settled and forgotten; already delivered if it ever was going to be
-            state = self.trades.setdefault(fill["key"], {**fill, "status": None, "delivered": False,
-                                                         "failed": False, "first_seen": self.clock()})
+            state = self.trades.setdefault(fill["key"], {
+                **fill, "status": None, "delivered": False, "failed": False, "first_seen": self.clock(),
+                # When this process first learned of the match. Only a user-stream
+                # event is a receipt time; a trade found by polling is not given one.
+                "received": ({"wall_time": time.time(), "monotonic_ns": time.monotonic_ns()}
+                             if observed_by == "user_stream" else None),
+            })
             self._order_trades.setdefault(state["order_id"], set()).add(fill["key"])
             state["status"] = status or state["status"]
             state["updated"] = self.clock()
@@ -674,6 +700,7 @@ class PolymarketTradingClient:
             order = self.orders.get(state["order_id"])
             if order is not None:
                 order["trade_ids"].add(str(trade.get("id")))
+                self._note_delay_resolved(order, "matched", observed_by)
             if status == "FAILED" and not state["failed"]:
                 state["failed"] = True
                 if state["delivered"]:
@@ -756,7 +783,12 @@ class PolymarketTradingClient:
         state["delivered"] = True
         state["delivered_at"] = self.clock()
         self.stats["fills_delivered"] += 1
-        self._emit(self._fill_callbacks, {"type": "fill", "msg": self._fill_payload(state)})
+        update = {"type": "fill", "msg": self._fill_payload(state)}
+        if state.get("received"):
+            # Latency evidence: the fill counts from when its match arrived, not
+            # from on-chain confirmation (that wait shows in fill_to_confirmation).
+            update["_latency_received"] = dict(state["received"])
+        self._emit(self._fill_callbacks, update)
 
     def _maybe_finish(self, order_id: str) -> None:
         order = self.orders.get(order_id)
@@ -775,7 +807,7 @@ class PolymarketTradingClient:
     def handle_user_event(self, event: Dict[str, Any]) -> None:
         payload = event.get("payload") or {}
         if event.get("type") == "trade":
-            self.record_trade(payload)
+            self.record_trade(payload, observed_by="user_stream")
             return
         if event.get("type") != "order":
             return
@@ -784,6 +816,8 @@ class PolymarketTradingClient:
             return
         matched = _decimal(payload.get("size_matched"))
         status = str(payload.get("status") or "").upper()
+        if status and status != "DELAYED":
+            self._note_delay_resolved(order, status, "user_stream")
         if matched is not None:
             order["matched"] = matched if order["matched"] is None else max(order["matched"], matched)
         if (payload.get("order_event_type") == "CANCELLATION" or status == "CANCELED"
@@ -917,6 +951,8 @@ class PolymarketTradingClient:
                 continue
             remote = await self.gateway.get_order(order["order_id"])
             status = str((remote or {}).get("status") or "").upper()
+            if status and status != "DELAYED":
+                self._note_delay_resolved(order, status, "poll")
             if remote is not None and _rests(status, order.get("order_type") or remote.get("order_type")):
                 if status != "DELAYED":
                     self._request_cancel_rest(order["order_id"])

@@ -14,6 +14,7 @@ from .tickers import is_polymarket_ticker
 _BOOK_METHODS = frozenset({
     "is_ready", "get_best_bid", "get_best_ask", "get_best_bid_ask", "get_spread",
     "get_depth", "get_age_seconds", "get_quiet_seconds", "is_stale", "get_orderbook_snapshot",
+    "book_version",
 })
 _INDEX_METHODS = frozenset({
     "get_market_metadata", "get_market_fee", "is_market_closing_soon", "check_market_closing_soon",

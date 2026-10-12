@@ -237,7 +237,7 @@ def report(reader, f):
                 else:
                     contexts = [{'signal_id': r['signal_id'], 'context': obj(r['context'])} for r in signals]
                     events = [obj(r['details']) for r in observations]
-                    reduced = build_latency_report(contexts, events)
+                    reduced = build_latency_report(contexts, events, by_venue=False)
                     result['latency'] = {k: reduced[k] for k in ('signal_count', 'incomplete_signals', 'latency_ms', 'outcomes', 'clock_basis', 'clock_skew_samples')}
                     result['competition'] = competition(contexts, events, reduced)
         if 'captured_events' in tables:

@@ -60,6 +60,9 @@ def test_trading_wires_polymarket_into_books_index_executor_and_kill_switch(monk
     assert bot.polymarket.trading.latency_tracker is bot.latency_tracker
     assert bot.mapping_pipeline.on_normalized == bot._on_normalized
     assert bot._on_polymarket_book_update in bot.polymarket.stream.books.listeners
+    # Latency milestones and competing trades follow Polymarket's market channel too.
+    assert bot.latency_tracker.on_polymarket_book_update in bot.polymarket.stream.books.listeners
+    assert bot.latency_tracker.on_polymarket_trade in bot.polymarket.stream.books.trade_listeners
     bot.polymarket.trading._api_error("x")
     instances["KillSwitchManager"].record_api_error.assert_called_once()
 

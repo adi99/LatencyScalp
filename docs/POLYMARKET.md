@@ -138,7 +138,7 @@ With a session key, `POLYMARKET_WALLET_ADDRESS` must be your Deposit Wallet (the
 ### Known limits
 
 - **Crash during submission.** Polymarket has no client order ID. If the bot crashes after posting an order but before recording the exchange's order ID, the resulting fill cannot be linked. Reconciliation flags it as unrecoverable and blocks entries until you review it.
-- **Latency telemetry.** The latency tracker follows Kalshi books only. Polymarket entries do not get timing milestones; use the lag observer instead.
+- **Latency telemetry.** Polymarket's market channel has no sequence numbers, so a missed update cannot be detected the way a Kalshi sequence gap is; books are trusted from their snapshot until the connection drops. Fill timing counts from when a trade arrives on the user stream; fills found only by polling get no receipt time. See [LATENCY.md](LATENCY.md#polymarket).
 - **Windows App Control.** The SDK depends on `pycryptodome`, whose native files some Windows policies (Smart App Control) block. The dashboard's connection test reports this. Allow the files in Windows Security, or run the bot in Docker or WSL.
 
 ## Dashboard

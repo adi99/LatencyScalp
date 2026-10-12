@@ -23,6 +23,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
 import src.kalshi.async_client as client_module
 from src.kalshi.async_client import KalshiAsyncClient
 from src.utils.retry import RateLimiter, exponential_backoff
+from tests.factories import make_kalshi_client
 
 
 class _Request:
@@ -57,7 +58,7 @@ def client(monkeypatch):
         return await exponential_backoff(operation, **kwargs)
 
     monkeypatch.setattr(client_module, "exponential_backoff", fast_backoff)
-    instance = object.__new__(KalshiAsyncClient)
+    instance = make_kalshi_client()
     instance._entries_blocked = False
     instance._closing = False
     instance.connected = True

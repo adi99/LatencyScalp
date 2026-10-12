@@ -130,7 +130,7 @@ def check_files():
         "src/matching/sportsmeld_client.py",
         "src/matching/sportsmeld_matcher.py",
         "src/storage/ledger.py",
-        "scripts/test_sports_expansion.py",
+        "scripts/check_sports_expansion.py",
         "tests/test_transactional_ledger.py",
     ]
     
@@ -278,7 +278,7 @@ def main():
         print("Your implementation and transactional ledger are ready for testing!")
         print()
         print("Next steps:")
-        print("1. Run: python scripts/test_sports_expansion.py")
+        print("1. Run: python scripts/check_sports_expansion.py")
         print("2. Review test output")
         print("3. Confirm LEDGER_DATABASE_URL points to durable storage")
         print("4. Start 24-hour dry-run: python main.py")

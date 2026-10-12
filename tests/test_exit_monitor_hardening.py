@@ -102,7 +102,7 @@ def test_guard_flags_only_a_known_stale_age(age, stale):
 # --- #5: exit state kept across restarts -----------------------------------
 
 def _position_manager():
-    return PositionManager(max_position_size=100, max_total_exposure=1000, max_correlated_exposure=1000)
+    return PositionManager(max_total_exposure=1000, max_correlated_exposure=1000)
 
 
 def _exchange_row(size=10, cost_cents=500):
@@ -332,3 +332,79 @@ async def test_cancel_bookkeeping_is_forgotten_when_the_exit_ends():
     monitor.clear_pending_exit("TEST", "exit-1", side="yes")
 
     assert "exit-1" not in monitor.maker_cancel_failures
+
+
+# --- A falling bid cancels a resting maker exit -----------------------------
+
+async def _placed_maker_exit(caplog=None):
+    """Converged at bid 58 / ask 61; a post-only sell rests at 60."""
+    monitor = _maker_monitor(58, 61)
+    monitor.executor = SimpleNamespace(
+        execute_trade=AsyncMock(return_value="exit-1"),
+        cancel_resting_order=AsyncMock(return_value=True),
+    )
+    position = _maker_position(52)
+    condition = await monitor._check_exit_conditions(position)
+    assert condition.maker and condition.exit_price == 60
+    await monitor._execute_exit(position, condition)
+    return monitor, position, monitor.pending_exit_orders["TEST:yes"]
+
+
+@pytest.mark.asyncio
+async def test_maker_exit_records_the_bid_it_gave_up():
+    monitor, _position, _pending = await _placed_maker_exit()
+    assert monitor.position_targets["TEST:yes"]["maker_exit_bid"] == 58
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bid,ask", [(58, 61), (59, 61), (60, 62)])
+async def test_maker_exit_keeps_resting_while_the_bid_holds(bid, ask):
+    monitor, position, pending = await _placed_maker_exit()
+    monitor.orderbook_manager.bid, monitor.orderbook_manager.ask = bid, ask
+
+    await monitor._supervise_maker_exit(position, "TEST:yes", pending)
+
+    monitor.executor.cancel_resting_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_falling_bid_cancels_the_maker_exit_and_sells_at_the_bid(caplog):
+    monitor, position, pending = await _placed_maker_exit()
+    monitor.orderbook_manager.bid, monitor.orderbook_manager.ask = 57, 60
+
+    with caplog.at_level(logging.INFO):
+        await monitor._supervise_maker_exit(position, "TEST:yes", pending)
+
+    # Cancelled on the first tick down, well before the 5s timeout.
+    monitor.executor.cancel_resting_order.assert_awaited_once_with("exit-1")
+    assert "bid fell from 58¢ to 57¢" in caplog.text
+
+    # The cancellation's terminal update releases the position, and the next
+    # check sells at the bid instead of trying another maker exit.
+    monitor.clear_pending_exit("TEST", "exit-1", side="yes")
+    condition = await monitor._check_exit_conditions(position)
+    assert condition.should_exit and not condition.maker
+    assert (condition.reason, condition.exit_price) == ("convergence", 57)
+
+
+@pytest.mark.asyncio
+async def test_a_stale_book_does_not_cancel_a_maker_exit_on_its_bid():
+    monitor, position, pending = await _placed_maker_exit()
+    monitor.orderbook_manager.bid, monitor.orderbook_manager.ask = 57, 60
+    monitor.orderbook_manager.get_age_seconds = lambda ticker: 10.0
+
+    await monitor._supervise_maker_exit(position, "TEST:yes", pending)
+
+    monitor.executor.cancel_resting_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_maker_exit_without_a_recorded_bid_is_left_to_the_timeout():
+    # E.g. restored after a restart: no placement bid to compare against.
+    monitor, position, pending = await _placed_maker_exit()
+    monitor.position_targets["TEST:yes"].pop("maker_exit_bid")
+    monitor.orderbook_manager.bid, monitor.orderbook_manager.ask = 57, 60
+
+    await monitor._supervise_maker_exit(position, "TEST:yes", pending)
+
+    monitor.executor.cancel_resting_order.assert_not_awaited()

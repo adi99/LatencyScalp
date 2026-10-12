@@ -75,6 +75,13 @@ def test_alert_annotation_handles_missing_bid_and_telemetry_failures():
     assert "_latency_alert" not in bot._annotate_latency_alert(PINNACLE)
 
 
+def test_alerts_pass_through_unannotated_without_a_latency_tracker():
+    bot = _bot()
+    bot.latency_tracker = None
+    annotated = bot._annotate_latency_alert(PINNACLE)
+    assert annotated == PINNACLE and annotated is not PINNACLE
+
+
 async def _evaluate(bot, monkeypatch, *, side="yes", odds_data=PINNACLE):
     monkeypatch.setattr("src.utils.liquidity_filter.check_market_liquidity_and_fees",
                         lambda **_: (True, None))

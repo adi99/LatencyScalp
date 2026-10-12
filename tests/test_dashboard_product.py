@@ -8,6 +8,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from src.dashboard.preferences import Preferences, validate, load_startup_preferences
 from src.dashboard.server import create_app
 from tests.dashboard_session import login
+from tests.factories import make_bot
 
 
 class Vault:
@@ -18,8 +19,8 @@ class Vault:
 
 
 @pytest.mark.parametrize('values', [
-    {'MAX_DAILY_LOSS': float('nan')}, {'MAX_POSITION_SIZE': 1.2},
-    {'MAX_POSITION_SIZE': True}, {'MAX_DAILY_LOSS': -1},
+    {'MAX_DAILY_LOSS': float('nan')}, {'MAX_LOSS_CENTS': 1.2},
+    {'MAX_LOSS_CENTS': True}, {'MAX_DAILY_LOSS': -1},
     {'SPORTS_TO_MONITOR': []}, {'SPORTS_TO_MONITOR': ['golf']},
     {'SECRET_PROVIDER': 'plaintext'}, {'OPERATING_MODE': 'live'},
     {'MIN_EDGE_THRESHOLD': '0.1'}, [], None,
@@ -149,7 +150,7 @@ async def test_resume_does_not_clear_risk_or_readiness_blocks(monkeypatch):
     from config import Config
     monkeypatch.setattr(Config, 'DASHBOARD_REVISION', '')
     monkeypatch.setattr(Preferences, 'read', lambda self: {'revision': ''})
-    bot = object.__new__(LatencyBot)
+    bot = make_bot()
     bot.exchange_lifecycle = SimpleNamespace(operator_resume=AsyncMock(return_value={'mode': 'active'}))
     bot.executor = SimpleNamespace(get_execution_quality_summary=lambda: {'suspended': True})
     bot._control_plane_status = AsyncMock(return_value={'not_ready_reasons': ['trading_paused']})
@@ -202,13 +203,13 @@ def test_saved_configuration_starts_paused():
 def test_save_stores_only_supplied_overrides_and_reset_restores_environment(tmp_path, monkeypatch):
     monkeypatch.setenv('MAX_DAILY_LOSS', '250')
     store = Preferences(tmp_path/'settings.json', vault=Vault())
-    saved = store.save({'MAX_POSITION_SIZE': 40}, '')
+    saved = store.save({'MAX_LOSS_CENTS': 40}, '')
     public = store.public()
-    assert public['overrides'] == ['MAX_POSITION_SIZE']
+    assert public['overrides'] == ['MAX_LOSS_CENTS']
     assert public['values']['MAX_DAILY_LOSS'] == 250 and public['environment_values']['MAX_DAILY_LOSS'] == 250
     monkeypatch.setenv('MAX_DAILY_LOSS', '300')
     assert store.public()['values']['MAX_DAILY_LOSS'] == 300
-    saved = store.save({'MAX_DAILY_LOSS': 100}, saved['revision'], ['MAX_POSITION_SIZE'])
+    saved = store.save({'MAX_DAILY_LOSS': 100}, saved['revision'], ['MAX_LOSS_CENTS'])
     assert store.read()['values'] == {'MAX_DAILY_LOSS': 100}
     for bad in (['OPERATING_MODE'], 'MAX_DAILY_LOSS', [1]):
         with pytest.raises(ValueError):

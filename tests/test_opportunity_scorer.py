@@ -64,3 +64,19 @@ def test_pop_best_opportunities_removes_highest_ranked_only():
 
     assert popped == [high]
     assert scorer.get_best_opportunities(limit=10) == [low]
+
+
+def test_spread_is_read_from_the_requested_side():
+    """The YES spread comes from the YES levels, not the NO ones."""
+    scorer = OpportunityScorer(min_edge_threshold=0.02, min_total_score=0.3)
+    orderbook = {
+        'yes': [
+            {'type': 'bid', 'price': 48, 'size': 100},
+            {'type': 'ask', 'price': 52, 'size': 100},  # YES spread = 4 cents
+        ],
+        'no': [
+            {'type': 'bid', 'price': 46, 'size': 100},
+            {'type': 'ask', 'price': 54, 'size': 100},  # NO spread = 8 cents
+        ],
+    }
+    assert scorer._get_bid_ask_spread(orderbook, 'yes') == 0.04

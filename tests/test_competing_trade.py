@@ -12,6 +12,7 @@ from src.kalshi.websocket import KalshiWebSocket
 from src.strategy.latency_report import CLOCK_BASIS, LATENCIES, build_latency_report
 from tests.test_depth_pulled import _attempt, _context, _row
 from tests.test_latency_tracker import begin, tracker
+from tests.factories import make_kalshi_websocket
 
 
 def _trade(price=52, side='yes', count='4.00', ticker='TEST', block=False):
@@ -98,7 +99,7 @@ def test_each_order_records_whether_someone_traded_first(events, expected):
 # --- subscription --------------------------------------------------------
 
 def _socket(trade_stream):
-    ws = object.__new__(KalshiWebSocket)
+    ws = make_kalshi_websocket()
     ws.websocket = AsyncMock()
     ws.channel_sids = {}
     ws.subscribed_tickers = set()

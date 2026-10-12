@@ -14,7 +14,7 @@ Every fill is committed in one database transaction. Polymarket outcomes are sto
 
 The ledger is mandatory: there is no JSON P&L store or in-memory-only fill-processing fallback. Startup discards process-local caches, restores SQL state, and then verifies it against the exchanges. Position reconciliation accepts only the current `ticker`, signed `position_fp`, and `market_exposure_dollars` schema; legacy position fields fail closed.
 
-Startup creates the current schema for a new database and validates existing databases. To upgrade an older ledger, stop the bot and run `python scripts/migrate.py`. The command creates an integrity-checked backup in `data/backups/`, upgrades legacy integer contract quantities and the older accounting schema in a transaction, and preserves existing rows. Unknown schema changes are rejected. Do not delete a ledger to bypass validation.
+Startup creates the current schema for a new database and validates existing databases. `python scripts/migrate.py` (with the bot stopped) creates an integrity-checked backup in `data/backups/` and adds any missing tables. Ledgers from older versions, such as ones with integer contract quantities or the older accounting schema, are not converted: they are rejected, unchanged. Do not delete a ledger to bypass validation.
 
 SQLite is the storage backend for every mode, including live. No database server is required. For a process launched outside Docker, configure:
 

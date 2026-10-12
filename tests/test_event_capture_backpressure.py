@@ -102,7 +102,6 @@ async def test_batch_write_skips_duplicates_and_keeps_order(database_url):
 
     assert await ledger.append_captured_events([event("a", 1), event("b", 2), event("a", 3)]) == 2
     assert await ledger.append_captured_events([event("b", 4), event("c", 5)]) == 1
-    assert await ledger.append_captured_event(event("c", 6)) is False
     assert await ledger.append_captured_events([]) == 0
     assert [e["event_id"] for e in await ledger.list_captured_events("s")] == ["a", "b", "c"]
     await ledger.close()

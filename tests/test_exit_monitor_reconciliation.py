@@ -1,13 +1,14 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from src.strategy.exit_monitor import PositionExitMonitor
+from tests.factories import make_exit_monitor
 
 
 def _monitor():
-    monitor = object.__new__(PositionExitMonitor)
+    monitor = make_exit_monitor()
     monitor.position_targets = {}
     monitor.pending_exit_orders = {}
     return monitor
@@ -15,7 +16,7 @@ def _monitor():
 
 def test_reconciled_positions_are_registered_for_exit_monitoring():
     monitor = _monitor()
-    entry_time = datetime.now() - timedelta(seconds=30)
+    entry_time = datetime.now(timezone.utc) - timedelta(seconds=30)
 
     summary = monitor.register_reconciled_state([
         {
@@ -98,14 +99,14 @@ class _StaleOrderbookManager:
 
 
 def _exit_monitor_for_stale_bid(bid):
-    monitor = object.__new__(PositionExitMonitor)
+    monitor = make_exit_monitor()
     monitor.position_targets = {
         "TEST:yes": {
             "ticker": "TEST",
             "side": "yes",
             "entry_price": 50,
             "target_price": 50,
-            "entry_time": datetime.now() - timedelta(seconds=30),
+            "entry_time": datetime.now(timezone.utc) - timedelta(seconds=30),
             "client_order_id": "entry-1",
         }
     }
@@ -138,7 +139,7 @@ async def test_timeout_can_exit_using_stale_last_known_bid():
         "side": "yes",
         "size": 10,
         "entry_price": 50,
-        "entry_time": datetime.now() - timedelta(seconds=30),
+        "entry_time": datetime.now(timezone.utc) - timedelta(seconds=30),
     }
 
     result = await monitor._check_exit_conditions(position)
@@ -156,7 +157,7 @@ async def test_stop_loss_can_exit_using_stale_last_known_bid():
         "side": "yes",
         "size": 10,
         "entry_price": 50,
-        "entry_time": datetime.now() - timedelta(seconds=3),
+        "entry_time": datetime.now(timezone.utc) - timedelta(seconds=3),
     }
 
     result = await monitor._check_exit_conditions(position)

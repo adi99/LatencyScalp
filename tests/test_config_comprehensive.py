@@ -69,7 +69,6 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         PINNODDS_DROP_BOOK_COHERENCE_SECONDS=0,
         MIN_EDGE_THRESHOLD=2,
         MIN_OPPORTUNITY_SCORE=-1,
-        MAX_POSITION_SIZE=0,
         MAX_TOTAL_EXPOSURE=0,
         MAX_TRACKED_OPPORTUNITIES=0,
         MIN_DAILY_VOLUME=-1,
@@ -330,7 +329,6 @@ def test_validate_secret_access_and_deployment_stage_guards():
 
 def test_tiny_production_effective_limits_are_bounded():
     assert config.Config.DEPLOYMENT_ALLOCATION_MULTIPLIER in {0.01, 1.0}
-    assert config.Config.EFFECTIVE_MAX_POSITION_SIZE >= 1
     assert config.Config.EFFECTIVE_MAX_TOTAL_EXPOSURE >= 1
 
 

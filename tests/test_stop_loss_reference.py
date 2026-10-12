@@ -1,6 +1,6 @@
 """The stop-loss measures adverse bid movement, not the spread paid on entry."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,7 +14,7 @@ def _monitor(side, *, entry_bid, entry_ask=55, max_loss=5, depth=100):
     monitor, position, book, _index = _emergency_setup(side, "stop_loss", size=10, depth=depth)
     monitor.config.MAX_LOSS_CENTS = max_loss
     position["entry_price"] = entry_ask
-    position["entry_time"] = datetime.now() - timedelta(seconds=1)
+    position["entry_time"] = datetime.now(timezone.utc) - timedelta(seconds=1)
     book.bid, book.ask = entry_bid, entry_ask
     monitor.position_targets.clear()
     monitor.register_position("TEST", side, entry_ask, 70, "entry-1")

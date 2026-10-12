@@ -2,7 +2,6 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -17,7 +16,7 @@ from src.polymarket_venue.trading import PolymarketTradingClient
 from src.venues.composite import VenueMarketIndex, VenueOrderbookManager
 from src.venues.fees import QuadraticFeeModel
 from src.venues.router import VenueRoutingClient
-from src.venues.tickers import asset_id_for, is_polymarket_ticker, polymarket_ticker, venue_for_ticker
+from src.venues.tickers import asset_id_for, is_polymarket_ticker, polymarket_ticker
 from tests.test_polymarket_trading_e2e import market
 
 PM = "PM-t-mav"
@@ -26,7 +25,6 @@ PM = "PM-t-mav"
 def test_tickers():
     assert polymarket_ticker(" a ") == "PM-a" and asset_id_for("PM-a") == "a"
     assert is_polymarket_ticker("PM-a") and not is_polymarket_ticker("PM-") and not is_polymarket_ticker(5)
-    assert venue_for_ticker("PM-a") == "polymarket" and venue_for_ticker("KX") == "kalshi"
     with pytest.raises(ValueError):
         polymarket_ticker("")
     with pytest.raises(ValueError):

@@ -213,7 +213,7 @@ def test_zero_fee_orders_still_blocked_once_budget_is_overspent():
 @pytest.mark.asyncio
 async def test_executor_records_fee_for_the_approved_size():
     executor = await _real_executor()
-    executor.position_manager.max_position_size = 3
+    executor.position_manager.max_total_exposure = 1.5   # 3 contracts at 50c
 
     assert await executor.execute_trade(
         ticker="KXNBA-26SEP28LALBOS-LAL", side="yes", action="buy", price=50, size=100,

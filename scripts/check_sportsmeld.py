@@ -5,7 +5,7 @@ Sends one small name-matching request to the real API, so it needs a working
 SPORTSMELD_API_KEY (from the environment or .env). It places no orders and
 touches no exchange.
 
-    python scripts/test_sportsmeld.py
+    python scripts/check_sportsmeld.py
 """
 
 import asyncio

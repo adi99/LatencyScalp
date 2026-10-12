@@ -16,6 +16,7 @@ from src.utils.liquidity_filter import FeeCalculator
 from tests.test_terminal_order_reconciliation import _executor, _fill
 from tests.test_main_orchestration import _bot
 from tests.test_unsent_order_cleanup import _executor as _queue_executor
+from tests.factories import make_kalshi_client
 
 
 def snapshot(seq=1, yes=50, no=48):
@@ -170,7 +171,7 @@ async def test_actual_http_attempts_are_after_waits_and_validation_and_include_r
     t = tracker()
     context = begin(t)
     t.bind_order(context, 'order', quantity=10, price=52)
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.latency_tracker = t
     client._blocked_order_result = Mock(return_value=None)
     client._update_activity = Mock()

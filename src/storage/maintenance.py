@@ -7,8 +7,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from sqlalchemy import MetaData, inspect
-from sqlalchemy.schema import CreateTable
+from sqlalchemy import inspect
 
 from .ledger import TransactionalLedger, metadata
 from .sqlite import sqlite_database_path
@@ -35,58 +34,18 @@ def backup_database(source: Path, destination: Path) -> Path:
     return destination
 
 
-def _upgrade_schema(connection) -> None:
-    """Upgrade known integer-quantity schemas; refuse unknown column changes."""
-    inspector = inspect(connection)
-    existing = set(inspector.get_table_names())
-    for name, quantities in {
-        "orders": ("quantity", "filled_quantity"),
-        "fills": ("size",),
-        "position_cost_lots": ("size",),
-        "capital_reservations": ("size",),
-    }.items():
-        if name not in existing:
-            continue
-        columns = {c["name"]: c for c in inspector.get_columns(name)}
-        expected = metadata.tables[name]
-        if set(columns) != set(expected.columns.keys()):
-            raise RuntimeError(f"Unsupported ledger schema: {name} columns differ")
-        if not any(str(columns[q]["type"]).upper() == "INTEGER" for q in quantities):
-            continue
-        # Save user-created indexes/triggers as well as every row. Unique
-        # constraints are recreated from the current table definition.
-        extras = connection.exec_driver_sql(
-            "SELECT sql FROM sqlite_master WHERE tbl_name=? "
-            "AND type IN ('index', 'trigger') AND sql IS NOT NULL", (name,),
-        ).scalars().all()
-        temporary = expected.to_metadata(MetaData(), name=f"_upgrade_{name}")
-        connection.execute(CreateTable(temporary))
-        names = ", ".join(f'"{c}"' for c in expected.columns.keys())
-        connection.exec_driver_sql(
-            f'INSERT INTO "{temporary.name}" ({names}) SELECT {names} FROM "{name}"'
-        )
-        # SQLite type affinity preserves existing numeric values; verify every
-        # column before replacing the old table. The surrounding transaction
-        # rolls back the entire upgrade on any error.
-        different = connection.exec_driver_sql(
-            f'SELECT {names} FROM "{name}" EXCEPT SELECT {names} FROM "{temporary.name}"'
-        ).first()
-        if different is not None:
-            raise RuntimeError(f"Migration changed records in {name}")
-        connection.exec_driver_sql(f'DROP TABLE "{name}"')
-        connection.exec_driver_sql(f'ALTER TABLE "{temporary.name}" RENAME TO "{name}"')
-        for sql in extras:
-            connection.exec_driver_sql(sql)
-    if "daily_accounting" in existing:
-        columns = {c["name"] for c in inspector.get_columns("daily_accounting")}
-        if columns == set(metadata.tables["daily_accounting"].columns.keys()) - {"portfolio_state"}:
-            connection.exec_driver_sql("ALTER TABLE daily_accounting ADD COLUMN portfolio_state JSON")
+def _create_schema(connection) -> None:
+    """Create missing tables; refuse a ledger whose schema is not current."""
     metadata.create_all(connection)
     TransactionalLedger._validate_schema(connection)
 
 
 async def migrate_database(database_url: str) -> Path | None:
-    """Back up and migrate while holding the SQLite write lock; require no writer."""
+    """Back up, then create missing tables, while holding the SQLite write lock.
+
+    Requires no active writer. A ledger in an older schema is refused, not
+    converted.
+    """
     path = Path(sqlite_database_path(database_url))
     existed = path.is_file()
     backup = None
@@ -106,7 +65,7 @@ async def migrate_database(database_url: str) -> Path | None:
                     backup_database, path,
                     path.parent / "backups" / f"{path.stem}-{stamp}-{uuid.uuid4().hex[:8]}.db",
                 )
-            await connection.run_sync(_upgrade_schema)
+            await connection.run_sync(_create_schema)
     finally:
         await ledger.close()
     return backup

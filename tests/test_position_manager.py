@@ -6,7 +6,6 @@ from src.strategy.position_manager import PositionManager
 @pytest.mark.asyncio
 async def test_binary_kelly_uses_probability_edge_without_low_price_overbet():
     manager = PositionManager(
-        max_position_size=1000,
         max_total_exposure=100,
         max_correlated_exposure=100,
     )
@@ -17,18 +16,18 @@ async def test_binary_kelly_uses_probability_edge_without_low_price_overbet():
         ticker="KXTEST-KELLY",
         edge=0.05,
         price=10,
-        kelly_fraction=0.25,
     )
 
     assert size == 13
 
 
 @pytest.mark.asyncio
-async def test_pending_buy_reservation_blocks_same_ticker_overbuy():
+async def test_pending_buy_reservation_blocks_overspending():
+    # $100 bankroll but only $5 of exposure allowed: 10 contracts at 50c.
     manager = PositionManager(
-        max_position_size=10,
-        max_total_exposure=100,
+        max_total_exposure=5,
         max_correlated_exposure=100,
+        bankroll=100,
     )
 
     approved = await manager.reserve_pending_order(
@@ -40,7 +39,6 @@ async def test_pending_buy_reservation_blocks_same_ticker_overbuy():
         price=50,
         edge=1.0,
         max_pending_orders=10,
-        kelly_fraction=1.0,
     )
 
     assert approved == 10
@@ -48,15 +46,13 @@ async def test_pending_buy_reservation_blocks_same_ticker_overbuy():
         ticker="KXNBA-26MAY11GSWLAL-GSW",
         edge=1.0,
         price=50,
-        kelly_fraction=1.0,
     ) == 0
-    assert await manager.get_total_exposure() == 5
+    assert manager._total_exposure_unlocked() == 5
 
 
 @pytest.mark.asyncio
 async def test_pending_buy_reservation_counts_against_correlated_exposure():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=100,
         max_correlated_exposure=5,
     )
@@ -70,7 +66,6 @@ async def test_pending_buy_reservation_counts_against_correlated_exposure():
         price=50,
         edge=1.0,
         max_pending_orders=10,
-        kelly_fraction=1.0,
     )
 
     assert approved == 10
@@ -78,14 +73,12 @@ async def test_pending_buy_reservation_counts_against_correlated_exposure():
         ticker="KXNBA-26MAY11GSWLAL-LAL",
         edge=1.0,
         price=50,
-        kelly_fraction=1.0,
     ) == 0
 
 
 @pytest.mark.asyncio
 async def test_max_pending_buy_orders_is_enforced():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=100,
         max_correlated_exposure=100,
     )
@@ -99,7 +92,6 @@ async def test_max_pending_buy_orders_is_enforced():
         price=50,
         edge=1.0,
         max_pending_orders=1,
-        kelly_fraction=1.0,
     )
     second = await manager.reserve_pending_order(
         client_order_id="order-2",
@@ -110,7 +102,6 @@ async def test_max_pending_buy_orders_is_enforced():
         price=50,
         edge=1.0,
         max_pending_orders=1,
-        kelly_fraction=1.0,
     )
 
     assert first == 1
@@ -120,7 +111,6 @@ async def test_max_pending_buy_orders_is_enforced():
 @pytest.mark.asyncio
 async def test_partial_fill_reduces_pending_exposure():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=100,
         max_correlated_exposure=100,
     )
@@ -134,7 +124,6 @@ async def test_partial_fill_reduces_pending_exposure():
         price=50,
         edge=1.0,
         max_pending_orders=10,
-        kelly_fraction=1.0,
     )
 
     await manager.release_pending_order("order-1", filled_size=4)
@@ -142,13 +131,12 @@ async def test_partial_fill_reduces_pending_exposure():
     pending = await manager.get_pending_orders()
     assert pending[0]["size"] == 6
     assert pending[0]["exposure"] == 3
-    assert await manager.get_total_exposure() == 3
+    assert manager._total_exposure_unlocked() == 3
 
 
 @pytest.mark.asyncio
 async def test_sell_reservation_cannot_exceed_held_side_position():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=100,
         max_correlated_exposure=100,
     )
@@ -179,7 +167,6 @@ async def test_sell_reservation_cannot_exceed_held_side_position():
 @pytest.mark.asyncio
 async def test_second_pending_sell_is_rejected_after_position_fully_reserved():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=100,
         max_correlated_exposure=100,
     )
@@ -217,7 +204,6 @@ async def test_second_pending_sell_is_rejected_after_position_fully_reserved():
 @pytest.mark.asyncio
 async def test_opposite_sides_same_ticker_are_tracked_separately():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=100,
         max_correlated_exposure=100,
     )
@@ -251,7 +237,6 @@ async def test_opposite_sides_same_ticker_are_tracked_separately():
 @pytest.mark.asyncio
 async def test_oversized_close_is_capped_to_held_size():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=100,
         max_correlated_exposure=100,
     )
@@ -279,7 +264,6 @@ async def test_oversized_close_is_capped_to_held_size():
 @pytest.mark.asyncio
 async def test_partial_close_pnl_not_double_counted_in_statistics():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=100,
         max_correlated_exposure=100,
     )

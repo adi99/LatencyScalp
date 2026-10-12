@@ -10,6 +10,7 @@ from src.kalshi.async_client import KalshiAsyncClient
 from src.storage.ledger import TransactionalLedger
 from src.strategy.executor import TradeExecutor
 from src.strategy.position_manager import PositionManager
+from tests.factories import make_kalshi_client
 
 
 def _as_of(seconds_from_now=0):
@@ -41,7 +42,7 @@ async def _executor(*, positions=None, orders=None, fills=None, balance=None):
     )
     ledger = TransactionalLedger("sqlite+aiosqlite:///:memory:")
     await ledger.initialize()
-    manager = PositionManager(100, 1000, 300)
+    manager = PositionManager(1000, 300)
     executor = TradeExecutor(
         client, manager, ledger, submissions_enabled=True,
         metrics_file=".ledger-test-data/reconciliation-metrics.json",
@@ -52,7 +53,7 @@ async def _executor(*, positions=None, orders=None, fills=None, balance=None):
 
 @pytest.mark.asyncio
 async def test_client_exposes_user_data_timestamp_through_rate_limiter():
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.client = SimpleNamespace(
         get_user_data_timestamp=AsyncMock(return_value=SimpleNamespace(
             to_dict=lambda: {"as_of_time": "2026-09-23T12:00:00Z"}

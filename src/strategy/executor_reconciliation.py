@@ -138,6 +138,7 @@ class ReconciliationMixin:
             )
 
         self.account_balance = balance_response if isinstance(balance_response, dict) else None
+        self._update_bankroll(self.account_balance)
 
         if hasattr(self.position_manager, "replace_positions"):
             await self.position_manager.replace_positions(normalized_positions)
@@ -236,7 +237,7 @@ class ReconciliationMixin:
         """Advance the watermark that REST reconciliation must catch up to."""
         event_ts = self._event_timestamp_seconds(update) or time.time()
         self._latest_user_event_ts = max(
-            getattr(self, '_latest_user_event_ts', 0.0), event_ts
+            self._latest_user_event_ts, event_ts
         )
 
     @staticmethod
@@ -301,7 +302,7 @@ class ReconciliationMixin:
         ledger legitimately disagree about the position. An unreadable status
         is not proof of settlement: the mismatch stays a divergence.
         """
-        probe = getattr(self, 'settlement_probe', None)
+        probe = self.settlement_probe
         if probe is None:
             return False
         try:
@@ -325,6 +326,60 @@ class ReconciliationMixin:
                     self._track_background_task(task)
             except Exception:
                 logger.exception("Reconciliation operator alert callback failed")
+
+    def _update_bankroll(self, balance: Any) -> Optional[float]:
+        """Set the sizing bankroll to the accounts' equity; return it in dollars.
+
+        Equity is cash plus the marked value of open positions, summed over
+        every trading venue (the routing client merges Kalshi and Polymarket).
+        Each venue's cash is recorded too, so no order spends more than the
+        venue it is sent to holds.
+        With order submission enabled (demo, live) it is authoritative, even
+        at zero, which stops new entries. Without it (shadow, replay) an
+        unfunded account keeps MAX_TOTAL_EXPOSURE as a paper bankroll so
+        decisions can still be sized. An unreadable balance changes nothing.
+        """
+        if not isinstance(balance, dict):
+            return None
+        try:
+            equity_cents = Decimal(str(balance["balance"])) + Decimal(str(balance["portfolio_value"]))
+        except (KeyError, InvalidOperation, ValueError, TypeError):
+            return None
+        if not equity_cents.is_finite() or equity_cents < 0:
+            return None
+        if equity_cents == 0 and not self.submissions_enabled:
+            return None
+        setter = getattr(self.position_manager, "set_bankroll", None)
+        if setter is None:
+            return None
+        multiplier = float(self._config_value("DEPLOYMENT_ALLOCATION_MULTIPLIER", 1.0))
+        dollars = float(equity_cents) / 100 * multiplier
+        setter(dollars)
+        cash_setter = getattr(self.position_manager, "set_venue_cash", None)
+        cash = self._venue_cash_dollars(balance)
+        if cash_setter is not None and cash is not None:
+            cash_setter(cash)
+        return dollars
+
+    @staticmethod
+    def _venue_cash_dollars(balance: Dict[str, Any]) -> Optional[Dict[str, float]]:
+        """Cash per venue, in dollars, from a (possibly merged) balance in cents.
+
+        The routing client reports each venue under ``venues``; a single
+        Kalshi client reports only its own. None when any amount is unusable.
+        """
+        venues = balance.get("venues")
+        rows = venues if isinstance(venues, dict) else {"kalshi": balance}
+        cash = {}
+        for venue, row in rows.items():
+            try:
+                cents = Decimal(str((row or {})["balance"]))
+            except (KeyError, InvalidOperation, ValueError, TypeError):
+                return None
+            if not cents.is_finite() or cents < 0:
+                return None
+            cash[venue] = float(cents) / 100
+        return cash
 
     def _account_equity_summary(
         self, balance: Any, local_positions: List[Dict[str, Any]]
@@ -478,7 +533,7 @@ class ReconciliationMixin:
         }
         snapshot["caught_up"] = (
             snapshot["caught_up"]
-            and getattr(self, '_latest_user_event_ts', 0.0) <= snapshot["as_of_timestamp"]
+            and self._latest_user_event_ts <= snapshot["as_of_timestamp"]
         )
         snapshot_classification = (
             "unsafe_divergence" if snapshot["caught_up"] else "expected_lag"
@@ -602,6 +657,7 @@ class ReconciliationMixin:
             "submissions_enabled": True,
         }
         self.account_balance = snapshot["balance"]
+        self._update_bankroll(self.account_balance)
         self.last_reconciliation = summary
         await self.ledger.record_reconciliation(summary, discrepancies)
         if status == "unsafe_divergence":
@@ -667,6 +723,7 @@ class ReconciliationMixin:
                 await self.position_manager.replace_positions(positions)
                 await self.position_manager.replace_pending_orders(orders)
                 self.account_balance = balance
+                self._update_bankroll(balance)
                 self.last_reconciliation = {
                     "timestamp": datetime.now(timezone.utc),
                     "status": "standby_read_only", "positions": len(positions),

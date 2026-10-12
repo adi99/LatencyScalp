@@ -4,7 +4,7 @@
 [![coverage](coverage.svg)](https://app.codecov.io/gh/adi99/LatencyScalp)
 [![Python](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
 
-LatencyScalp is an asynchronous Python bot for in-play sports latency arbitrage on the prediction markets Kalshi and Polymarket. When Pinnacle's odds move, the prediction-market order books often take a few seconds to catch up. The bot reads Pinnacle-derived moneyline alerts from the Pinnodds SSE feed and maps each game to its Kalshi or Polymarket markets. It buys YES contracts when the remaining edge survives the spread and fees, then sells into the bid once the market reprices. It trades Kalshi, Polymarket, or both; with both, each outcome goes to whichever venue offers the better net edge.
+LatencyScalp is an asynchronous Python bot for in-play sports latency arbitrage on the prediction markets Kalshi and Polymarket. When Pinnacle's odds move, the prediction-market order books often take a few seconds to catch up. The bot reads Pinnacle-derived moneyline alerts from the Pinnodds SSE feed and maps each game to its Kalshi or Polymarket markets. It buys YES contracts when the remaining edge survives the spread and fees, then sells into the bid once the market reprices. It trades Kalshi, Polymarket, or both; with both, each outcome is traded on every venue whose own net edge clears the threshold.
 
 It is built to fail conservatively: ambiguous matches, stale or thin order books, incoherent odds, markets near close and breached risk limits are rejected rather than guessed through. A local web dashboard runs and monitors it.
 
@@ -34,7 +34,7 @@ Fees depend on the venue. Kalshi charges takers `M × 0.07 × P × (1 − P)` pe
 
 - Odds are validated before use: prices are parsed as decimal, and books whose implied probabilities don't sum to a plausible range are rejected.
 - Optional cross-checks against Pinnodds REST snapshots and Betfair exchange prices ([docs/SIGNAL_VERIFICATION.md](docs/SIGNAL_VERIFICATION.md)).
-- Fractional-Kelly sizing capped by book depth and by per-market, event, total and daily-loss limits.
+- Quarter-Kelly sizing (`KELLY_FRACTION`) against the accounts' equity, read from Kalshi and Polymarket automatically; no order costs more than the cash on its venue, and sizes are then capped by book depth and by per-market, event, total and daily-loss limits.
 - Exits have their own order queue, so a stop loss never waits behind entries; each position is checked independently.
 - Every fill is committed to a transactional SQLite ledger and continuously reconciled with both venues. Polymarket fills are booked only once their on-chain trade is confirmed.
 - One venue per game: an open position or pending order on either venue keeps that game's new entries there.
@@ -48,7 +48,7 @@ Choose the venues with `TRADING_VENUES` (`kalshi` by default) or in the dashboar
 | --- | --- | --- | --- |
 | `kalshi` | Kalshi markets | Pinnodds, SportsMeld, Kalshi keys | shadow, demo, live |
 | `polymarket` | Polymarket markets only; Kalshi is never contacted | Pinnodds and SportsMeld keys, plus a Polymarket wallet private key or session key for live | shadow, live |
-| `both` | Each outcome on the venue with the better net edge (ties go to Kalshi), one venue per game | All of the above | shadow, live |
+| `both` | Each outcome on every venue whose own net edge clears the threshold; the venues are not compared | All of the above | shadow, live |
 
 Polymarket outcomes use tickers of the form `PM-<asset_id>`, and they go through the same executor, ledger, position manager, exit monitor, kill switches and reconciliation as Kalshi tickers. Differences to know before trading Polymarket:
 
@@ -155,9 +155,8 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both` |
 | `MIN_EDGE_THRESHOLD` | `0.05` | Minimum net edge per contract after spread and fees |
 | `MAX_BID_ASK_SPREAD` | `0.03` | Widest spread accepted for entries |
-| `KELLY_FRACTION` | `0.25` | Fraction of the Kelly size used |
-| `MAX_POSITION_SIZE` | `100` | Contracts per market |
-| `MAX_TOTAL_EXPOSURE` | `1000` | Filled plus reserved buy exposure, in dollars |
+| `KELLY_FRACTION` | `0.25` | Fraction of full Kelly staked. The bankroll is the accounts' equity, read from Kalshi and Polymarket automatically |
+| `MAX_TOTAL_EXPOSURE` | `1000` | Paper bankroll for shadow mode when the accounts hold nothing; demo and live use the measured equity |
 | `MAX_DAILY_LOSS` | `500` | Stop new entries after this UTC-day loss |
 | `MAX_HOLD_TIME_SECONDS` | `60` | Sell after this long |
 | `MAX_LOSS_CENTS` | `5` | Stop-loss distance per contract |

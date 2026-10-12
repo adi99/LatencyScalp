@@ -17,7 +17,7 @@ async def _executor(*, ledger=None, max_queue_size=10):
         await ledger.initialize()
     client = SimpleNamespace(block_new_entries=Mock())
     executor = TradeExecutor(
-        client, PositionManager(100, 1000, 300), ledger,
+        client, PositionManager(1000, 300), ledger,
         submissions_enabled=False, simulate_fills=False,
         metrics_file=".ledger-test-data/unsent-order-metrics.json",
         max_queue_size=max_queue_size,

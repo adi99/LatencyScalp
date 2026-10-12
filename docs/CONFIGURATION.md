@@ -24,7 +24,7 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `MIN_EDGE_THRESHOLD` | `0.05` | Minimum edge per contract after round-trip fees for the sized order |
 | `POLYMARKET_OBSERVER_ENABLED` | `false` | Record Polymarket lag after each alert, read-only (see [POLYMARKET.md](POLYMARKET.md)) |
 | `POLYMARKET_OBSERVER_WINDOW_SECONDS` | `30` | How long each alert's Polymarket books are followed (max 300) |
-| `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both`. With both, each outcome goes to the venue with the better net edge. Polymarket needs shadow or live mode; Polymarket-only needs no Kalshi key; SportsMeld is always required |
+| `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both`. With both, each outcome trades on every venue whose own net edge clears `MIN_EDGE_THRESHOLD`. Polymarket needs shadow or live mode; Polymarket-only needs no Kalshi key; SportsMeld is always required |
 | `POLYMARKET_PRIVATE_KEY` | unset | Wallet's own key for signing Polymarket orders. Live mode needs this or `POLYMARKET_SESSION_KEY` |
 | `POLYMARKET_SESSION_KEY` | unset | Session key (can trade, never withdraw); signs instead of the private key when both are set. Requires `POLYMARKET_WALLET_ADDRESS` |
 | `POLYMARKET_WALLET_ADDRESS` | unset | Wallet the bot trades for. Required with a session key (its Deposit Wallet). With the wallet private key: required for a legacy Proxy or Safe wallet (accounts created before May 4, 2026); empty means the key's own Deposit Wallet |
@@ -44,10 +44,9 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS` | `60` | `pro_sse` and `scale` only: how often the live volleyball board (`/kit/v1/markets?sport_id=14`) is fetched. Stream alerts file volleyball and handball together under sport 10 "Other" with no sub-sport label; an alert is treated as volleyball only when its event is on that board, and an alert for an unknown event triggers an early refresh (at most every 10 s). The `stream` plan cannot afford the requests, so volleyball is dropped from `SPORTS_TO_MONITOR` there with a startup warning |
 | `PINNODDS_STREAM_IDLE_SECONDS` | `60` | Reconnect the drop stream after this long without any bytes; the kill switch stops trading if it stays silent for this plus `DISCONNECT_GRACE_SECONDS` |
 | `PINNODDS_SSE_URL` | `https://pinnodds.com/odds-drop` | Live drop stream; streams drops of 5% or more (Pinnodds default). Append `?min_drop=N` (floor 1) to change the threshold |
-| `MAX_POSITION_SIZE` | `100` | Maximum contracts associated with one market |
-| `KELLY_FRACTION` | `0.25` | Fraction of full settlement Kelly used to size entries |
+| `KELLY_FRACTION` | `0.25` | Fraction of full settlement Kelly used to size entries, in (0, 1]. The bankroll is read from the accounts (see `MAX_TOTAL_EXPOSURE`) |
 | `MAX_ENTRY_TO_BID_DEPTH_RATIO` | `1.0` | Largest entry relative to the contracts resting at the current bid |
-| `MAX_TOTAL_EXPOSURE` | `1000` | Maximum filled plus reserved buy exposure in dollars |
+| `MAX_TOTAL_EXPOSURE` | `1000` | Not a limit you set for live trading. The bankroll and total-exposure cap are the trading accounts' equity (cash plus open positions, summed over Kalshi and Polymarket), read at startup and on every reconciliation (`RECONCILIATION_INTERVAL_SECONDS`). This value is used only until the first read and, in shadow or replay mode, as a paper bankroll when the accounts hold nothing |
 | `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
 | `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |
 | `KALSHI_SUBACCOUNT` | `0` | Optional dedicated subaccount (`1`–`63`). Used only together with `KALSHI_ORDER_GROUP_ID`; if either is missing, orders go to primary account 0 without a group |

@@ -48,10 +48,10 @@ python -m pytest
 Useful focused checks include:
 
 ```bash
-python scripts/test_connection.py
-python scripts/test_kalshi_websocket.py
-python scripts/test_sportsmeld.py
-python scripts/test_sse_integration.py
+python scripts/check_connection.py
+python scripts/check_kalshi_websocket.py
+python scripts/check_sportsmeld.py
+python scripts/check_sse_integration.py
 python scripts/verify_implementation.py
 ```
 

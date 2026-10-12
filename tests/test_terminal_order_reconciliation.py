@@ -11,13 +11,14 @@ from src.strategy.executor import TradeExecutor
 from tests.ledger_stub import LedgerStub
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.position_manager import PositionManager
+from tests.factories import make_executor
 
 
 async def _executor(action='buy', side='yes'):
-    e = object.__new__(TradeExecutor)
+    e = make_executor()
     e.ledger = LedgerStub()
     e._fill_effect_states = {}
-    e.position_manager = PositionManager(100, 1000, 300)
+    e.position_manager = PositionManager(1000, 300)
     e.kalshi_client = SimpleNamespace()
     e.pending_lock = asyncio.Lock()
     e.pending_client_order_ids = {'client-1': (time.time(), 0)}
@@ -78,7 +79,7 @@ async def test_terminal_before_fill_retains_identity_and_exposure(status, side):
     e, monitor, metadata = await _executor(side=side)
     await _terminal(e, status, fill_count_fp='5.00')
     assert e.order_metadata_by_order_id['exchange-1'] is metadata
-    assert await e.position_manager.get_total_exposure() == 5.0
+    assert e.position_manager._total_exposure_unlocked() == 5.0
     assert await e.position_manager.get_all_positions() == []
 
     fill = _fill(metadata)
@@ -133,7 +134,7 @@ async def test_missing_or_invalid_terminal_count_never_means_no_fills(count):
     await e._drop_order_state('client-1')
     e._remove_order_metadata('client-1')
     assert 'client-1' in e.trade_metadata
-    assert await e.position_manager.get_total_exposure() == 5.0
+    assert e.position_manager._total_exposure_unlocked() == 5.0
     await e.handle_fill_update(_fill(metadata))
     assert (await e.position_manager.get_position('TEST', 'yes'))['size'] == 5
     assert not metadata.get('terminal_reconciled')
@@ -172,7 +173,7 @@ async def test_failed_read_keeps_risk_until_later_reconciliation():
     e.kalshi_client.get_order = AsyncMock(side_effect=OSError('offline'))
     await _terminal(e)
     assert not metadata.get('terminal_reconciled')
-    assert await e.position_manager.get_total_exposure() == 5.0
+    assert e.position_manager._total_exposure_unlocked() == 5.0
     e.kalshi_client.get_order = AsyncMock(return_value={
         'order_id': 'exchange-1', 'status': 'canceled', 'fill_count_fp': '0.00',
     })
@@ -209,7 +210,7 @@ async def test_terminal_cleanup_waits_for_fill_transaction():
     await entered.wait()
     await _terminal(e, fill_count_fp='5.00')
     assert await e.position_manager.get_all_positions() == []
-    assert await e.position_manager.get_total_exposure() == 5.0
+    assert e.position_manager._total_exposure_unlocked() == 5.0
     assert not metadata.get('terminal_reconciled')
     resume.set()
     await task
@@ -295,7 +296,7 @@ async def test_expired_terminal_client_id_cannot_be_reused():
             client_order_id='client-1',
     ) is None
     assert e.trade_metadata['client-1'] is metadata
-    assert await e.position_manager.get_total_exposure() == 5.0
+    assert e.position_manager._total_exposure_unlocked() == 5.0
 
 
 @pytest.mark.asyncio
@@ -312,4 +313,4 @@ async def test_capacity_rejection_rolls_back_only_new_reservation():
     ) is None
     assert set(e.pending_client_order_ids) == {'client-1'}
     assert e.trade_metadata == {'client-1': metadata}
-    assert await e.position_manager.get_total_exposure() == 5.0
+    assert e.position_manager._total_exposure_unlocked() == 5.0

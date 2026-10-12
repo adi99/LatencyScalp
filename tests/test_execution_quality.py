@@ -10,6 +10,7 @@ from src.strategy.execution_quality import (
     ExecutionQualityConfig,
     ExecutionQualityEngine,
 )
+from tests.factories import make_kalshi_client
 
 
 @pytest.mark.asyncio
@@ -147,7 +148,7 @@ def test_low_queue_fill_probability_suspends_entries():
 
 @pytest.mark.asyncio
 async def test_kalshi_queue_position_api_uses_documented_filters():
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.subaccount = 3
     client._update_activity = lambda: None
     client.client = SimpleNamespace(

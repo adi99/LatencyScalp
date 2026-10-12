@@ -119,19 +119,13 @@ async def test_fresh_fair_prob_by_venue():
 
 
 @pytest.mark.asyncio
-async def test_event_key_and_held_venues():
+async def test_cross_venue_event_key():
     bot = _bot()
     bot._ticker_pinnacle_event = {"KX-A": "ev", PM: "ev", "KX-B": "other"}
     bot.mapping_pipeline.market_index.get_market_metadata = Mock(
         side_effect=lambda t: {"event_ticker": "KXEV"} if t == "KX-A" else {})
     assert bot._cross_venue_event_key("ev") == "KXEV"
     assert bot._cross_venue_event_key("other") == "PIN-other"
-    bot.position_manager = SimpleNamespace(
-        get_all_positions=AsyncMock(return_value=[{"ticker": PM}, {"ticker": "KX-B"}]),
-        get_pending_orders=AsyncMock(return_value=[{"ticker": "KX-A"}]),
-    )
-    assert await bot._event_venues("ev") == {"kalshi", "polymarket"}
-    assert await bot._event_venues(None) == set()
 
 
 def _venue(match_result, *, register=PM):
@@ -180,29 +174,31 @@ POLY = dict(ticker=PM, fair_prob=.6, kalshi_yes_ask=40, kalshi_yes_bid=39)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("candidate,held,edges,expected", [
-    (None, set(), {}, "KX"),
-    (POLY, {"kalshi"}, {"KX": .01, PM: .2}, "KX"),
-    (POLY, {"polymarket"}, {"KX": .2, PM: .01}, PM),
-    (POLY, set(), {"KX": .05, PM: .1}, PM),
-    (POLY, set(), {"KX": None, PM: .1}, PM),
-    (POLY, set(), {"KX": .1, PM: .1}, "KX"),
-    (POLY, set(), {"KX": .1, PM: None}, "KX"),
+@pytest.mark.parametrize("candidate,edges,expected", [
+    (None, {}, ["KX"]),
+    # Every venue is evaluated on its own; edges are recorded, not compared.
+    (POLY, {"KX": .08, PM: .08}, ["KX", PM]),
+    (POLY, {"KX": .05, PM: .1}, ["KX", PM]),
+    (POLY, {"KX": .1, PM: .05}, ["KX", PM]),
+    (POLY, {"KX": None, PM: .1}, ["KX", PM]),
+    (POLY, {"KX": .1, PM: None}, ["KX", PM]),
 ])
-async def test_routing_picks_one_venue(candidate, held, edges, expected):
+async def test_routing_evaluates_every_venue(candidate, edges, expected):
     bot = _bot()
     bot._polymarket_candidate = AsyncMock(return_value=candidate)
-    bot._event_venues = AsyncMock(return_value=held)
     bot._candidate_edge = lambda c: edges.get(c["ticker"])
     bot._evaluate_opportunity = AsyncMock()
     bot._capture_strategy_evaluation = AsyncMock()
     routed = set()
     await bot._evaluate_routed("home", routed, ODDS, KALSHI)
     assert routed == {"home"}
-    assert bot._evaluate_opportunity.call_args.kwargs["ticker"] == expected
+    assert [call.kwargs["ticker"] for call in bot._evaluate_opportunity.await_args_list] == expected
     if candidate:
         recorded = bot._capture_strategy_evaluation.call_args.args[0]
-        assert recorded["venue"] == ("polymarket" if expected == PM else "kalshi")
+        assert (recorded["kalshi_edge"], recorded["polymarket_edge"]) == (edges["KX"], edges[PM])
+        assert "venue" not in recorded
+    else:
+        bot._capture_strategy_evaluation.assert_not_awaited()
 
 
 def test_candidate_edge_uses_fee_adjusted_exit_edge():
@@ -218,14 +214,10 @@ async def test_polymarket_only_evaluation():
     bot.polymarket = None
     await bot._evaluate_polymarket_only(ODDS, set())
     bot.polymarket = object()
-    bot._polymarket_candidate = AsyncMock(side_effect=[None, POLY, POLY])
-    bot._event_venues = AsyncMock(side_effect=[{"kalshi"}, set()])
-    bot._capture_rejection = AsyncMock()
+    bot._polymarket_candidate = AsyncMock(side_effect=[None, POLY])
     bot._evaluate_opportunity = AsyncMock()
     await bot._evaluate_polymarket_only(ODDS, {"home"})  # away: no candidate
-    await bot._evaluate_polymarket_only(ODDS, {"home"})  # away: game held on Kalshi
-    assert bot._capture_rejection.call_args.args[0] == "game_held_on_kalshi"
-    await bot._evaluate_polymarket_only(ODDS, {"home"})
+    await bot._evaluate_polymarket_only(ODDS, {"home"})  # a Kalshi position on the game does not block it
     bot._evaluate_opportunity.assert_awaited_once_with(**POLY)
 
 

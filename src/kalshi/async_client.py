@@ -147,6 +147,11 @@ class KalshiAsyncClient:
         
         # External orderbook manager (REQUIRED - will be updated with WebSocket data)
         self.orderbook_manager = orderbook_manager or KalshiOrderbookManager()
+        # Wired in by the bot and the executor after construction.
+        self.latency_tracker = None
+        self.order_submission_validator = None
+        # Tickers awaiting a resync, by orderbook subscription id.
+        self._pending_resyncs: Dict[Any, set] = {}
         if hasattr(self.orderbook_manager, "set_resync_callback"):
             self.orderbook_manager.set_resync_callback(self._request_orderbook_resync)
         
@@ -323,7 +328,7 @@ class KalshiAsyncClient:
             await self.stream_ws.subscribe_orders()
         if self._fills_subscribed:
             await self.stream_ws.subscribe_fills()
-        if getattr(self, "_market_lifecycle_subscribed", False):
+        if self._market_lifecycle_subscribed:
             await self.stream_ws.subscribe_market_lifecycle()
 
     async def _stream_ws_loop(self):
@@ -493,12 +498,12 @@ class KalshiAsyncClient:
     def _notify_api_error(self, endpoint: str, error: Exception):
         """Notify observers about a REST API failure."""
         status, code, message = self._error_detail(error)
-        errors = getattr(self, "errors", None)
+        errors = self.errors
         if errors is not None:
             errors.record(endpoint, status, code, message)
         normalized = str(error).lower()
         if any(marker in normalized for marker in ("401", "403", "unauthorized", "forbidden", "signature", "authentication")):
-            self.auth_error_count = getattr(self, "auth_error_count", 0) + 1
+            self.auth_error_count = self.auth_error_count + 1
         for callback in self.api_error_callbacks:
             try:
                 callback({
@@ -553,7 +558,7 @@ class KalshiAsyncClient:
         except Exception as e:
             self._notify_api_error(endpoint, e)
             raise
-        errors = getattr(self, "errors", None)
+        errors = self.errors
         if errors is not None:
             errors.clear(endpoint)
         return result
@@ -860,9 +865,9 @@ class KalshiAsyncClient:
         self, action: Optional[str], *, submission_attempted: bool = False
     ) -> Optional[Dict[str, Any]]:
         """Distinguish an unsent order from a blocked retry of an uncertain send."""
-        if getattr(self, "_closing", False):
+        if self._closing:
             reason = "Kalshi client is closing; order submission blocked"
-        elif action == "buy" and getattr(self, "_entries_blocked", False):
+        elif action == "buy" and self._entries_blocked:
             reason = "New entries are blocked; buy order submission blocked"
         else:
             return None
@@ -982,8 +987,8 @@ class KalshiAsyncClient:
             post_only=post_only,
             reduce_only=False,
             cancel_order_on_pause=True,  # Cancel if trading paused
-            subaccount=getattr(self, "subaccount", 0),
-            order_group_id=getattr(self, "order_group_id", None),
+            subaccount=self.subaccount,
+            order_group_id=self.order_group_id,
             exchange_index=0
         )
         
@@ -1000,7 +1005,7 @@ class KalshiAsyncClient:
             )
             if blocked is not None:
                 return blocked
-            tracker = getattr(self, 'latency_tracker', None)
+            tracker = self.latency_tracker
             if tracker:
                 try:
                     await tracker.prepare_attempt(client_order_id, attempt_number + 1)
@@ -1008,7 +1013,7 @@ class KalshiAsyncClient:
                     logger.exception('Cannot persist submission timing intent')
                     return {'error': 'latency_intent_persistence_failed',
                             'not_submitted': not submission_attempted}
-            validator = getattr(self, "order_submission_validator", None)
+            validator = self.order_submission_validator
             if validator is not None and action == "buy":
                 reason = await validator({
                     "client_order_id": client_order_id, "ticker": ticker,
@@ -1023,7 +1028,7 @@ class KalshiAsyncClient:
             submission_attempted = True
             attempt_number += 1
             request_payload = order_request.to_dict()
-            tracker = getattr(self, 'latency_tracker', None)
+            tracker = self.latency_tracker
             if tracker:
                 tracker.stage(client_order_id, 'http_attempt_started', attempt=attempt_number)
             try:
@@ -1084,7 +1089,7 @@ class KalshiAsyncClient:
         self._update_activity()
 
         async def _cancel_order():
-            return await self.client.cancel_order_v2(order_id=order_id, subaccount=getattr(self, "subaccount", 0))
+            return await self.client.cancel_order_v2(order_id=order_id, subaccount=self.subaccount)
         
         try:
             response = await self._execute_with_rate_limit(
@@ -1119,7 +1124,7 @@ class KalshiAsyncClient:
                     ticker=ticker,
                     status=status,
                     limit=limit,
-                    **({"subaccount": self.subaccount} if hasattr(self, "subaccount") else {}),
+                    subaccount=self.subaccount,
                 )
 
             response = await self._execute_with_rate_limit(
@@ -1184,7 +1189,7 @@ class KalshiAsyncClient:
             return await self.client.get_order_queue_positions(
                 market_tickers=ticker_filter,
                 event_ticker=event_ticker,
-                subaccount=getattr(self, "subaccount", 0),
+                subaccount=self.subaccount,
             )
 
         try:
@@ -1246,7 +1251,7 @@ class KalshiAsyncClient:
         try:
             async def _get_balance():
                 return await self.client.get_balance(
-                    **({"subaccount": self.subaccount} if hasattr(self, "subaccount") else {})
+                    subaccount=self.subaccount
                 )
 
             response = await self._execute_with_rate_limit(
@@ -1279,7 +1284,7 @@ class KalshiAsyncClient:
             async def _get_positions():
                 return await self.client.get_positions(
                     cursor=cursor,
-                    **({"subaccount": self.subaccount} if hasattr(self, "subaccount") else {}),
+                    subaccount=self.subaccount,
                 )
 
             while True:
@@ -1364,7 +1369,7 @@ class KalshiAsyncClient:
                     ticker=ticker,
                     order_id=order_id,
                     limit=limit,
-                    **({"subaccount": self.subaccount} if hasattr(self, "subaccount") else {}),
+                    subaccount=self.subaccount,
                 )
 
             response = await self._execute_with_rate_limit(
@@ -1485,10 +1490,8 @@ class KalshiAsyncClient:
         One gap resyncs every book on its subscription, so requests are
         coalesced into one get_snapshot message per subscription.
         """
-        manager = getattr(self, "orderbook_manager", None)
+        manager = self.orderbook_manager
         sid = manager.sid_for(ticker) if hasattr(manager, "sid_for") else None
-        if not hasattr(self, "_pending_resyncs"):
-            self._pending_resyncs = {}
         pending = self._pending_resyncs.setdefault(sid, set())
         first = not pending
         pending.add(ticker)

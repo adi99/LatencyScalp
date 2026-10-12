@@ -1,6 +1,6 @@
 """Offline emergency-exit liquidity and pending-order safety regressions."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -69,7 +69,7 @@ def setup(side="yes", reason="stop_loss", size=8, depth=2):
     )
     position = {
         "ticker": "TEST", "side": side, "size": size, "entry_price": 50,
-        "entry_time": datetime.now() - timedelta(seconds=1 if reason == "stop_loss" else 120),
+        "entry_time": datetime.now(timezone.utc) - timedelta(seconds=1 if reason == "stop_loss" else 120),
     }
     executor = SimpleNamespace(execute_trade=AsyncMock(return_value="exit-1"))
     manager = SimpleNamespace(get_all_positions=AsyncMock(return_value=[position]))
@@ -206,7 +206,7 @@ async def test_existing_stale_structured_policy_keeps_emergency_partial_exits(si
 @pytest.mark.parametrize("profit_reason", ["convergence", "break_even"])
 async def test_ordinary_profit_taking_keeps_filters_and_full_position_size(side, failure, profit_reason):
     monitor, position, book, index = setup(side, depth=100)
-    position["entry_time"] = datetime.now() - timedelta(seconds=20)
+    position["entry_time"] = datetime.now(timezone.utc) - timedelta(seconds=20)
     book.bid, book.ask = 65, 67
     if profit_reason == "break_even":
         monitor.position_targets[f"TEST:{side}"]["target_price"] = 80
@@ -219,7 +219,7 @@ async def test_ordinary_profit_taking_keeps_filters_and_full_position_size(side,
     elif failure == "stale":
         book.age = 10
     elif failure == "min_hold":
-        position["entry_time"] = datetime.now()
+        position["entry_time"] = datetime.now(timezone.utc)
     condition = await monitor._check_exit_conditions(position)
     if failure == "none" or (failure == "min_hold" and profit_reason == "convergence"):
         assert condition.should_exit
@@ -355,7 +355,7 @@ async def test_fractional_reconciled_target_is_not_rounded_into_convergence(side
     monitor, position, book, _ = setup(side, depth=100)
     position.update(
         entry_price=50.625, pinnacle_target_price=65.5,
-        entry_time=datetime.now() - timedelta(seconds=20),
+        entry_time=datetime.now(timezone.utc) - timedelta(seconds=20),
     )
     monitor.register_reconciled_position(position)
     monitor.config.CONVERGENCE_THRESHOLD_CENTS = 0.25
@@ -427,7 +427,7 @@ async def test_stale_bid_only_book_does_not_relax_existing_structure_policy(side
 @pytest.mark.parametrize("side", ["yes"])
 async def test_bid_only_book_does_not_enable_ordinary_profit_taking(side):
     monitor, position, book, _ = setup(side, depth=100)
-    position["entry_time"] = datetime.now() - timedelta(seconds=20)
+    position["entry_time"] = datetime.now(timezone.utc) - timedelta(seconds=20)
     book.bid, book.ask = 65, None
     condition = await monitor._check_exit_conditions(position)
     assert not condition.should_exit
@@ -447,7 +447,7 @@ async def test_monitor_warns_when_urgent_exit_is_deferred(monkeypatch, caplog, s
     else:
         book.bid = None
         # With no bid a stop cannot be inferred, but timeout remains known.
-        position["entry_time"] = datetime.now() - timedelta(seconds=120)
+        position["entry_time"] = datetime.now(timezone.utc) - timedelta(seconds=120)
         reason = "timeout"
     monitor.running = True
 

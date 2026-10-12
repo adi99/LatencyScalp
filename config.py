@@ -81,10 +81,9 @@ def _rest_verification_enabled(requested: Optional[str], betfair_mode: str, plan
 TRADING_VENUE_CHOICES = ("kalshi", "polymarket", "both")
 
 
-def _trading_venues(requested: Optional[str], polymarket_enabled: bool) -> str:
-    """Venues the bot trades. ``POLYMARKET_TRADING_ENABLED=true`` alone means both."""
-    requested = (requested or "").strip().lower()
-    return requested or ("both" if polymarket_enabled else "kalshi")
+def _trading_venues(requested: Optional[str]) -> str:
+    """Venues the bot trades; Kalshi when unset."""
+    return (requested or "").strip().lower() or "kalshi"
 
 
 def _secret_file(name: str) -> Optional[str]:
@@ -270,7 +269,6 @@ class Config:
         _SPORTSMELD_LIMITS = SPORTSMELD_PLANS[DEFAULT_SPORTSMELD_PLAN]
         SPORTSMELD_PLAN_ERROR = str(_plan_error)
     SPORTSMELD_REQUESTS_PER_SECOND = _SPORTSMELD_LIMITS.requests_per_second
-    SPORTSMELD_MAX_SOURCES_PER_REQUEST = _SPORTSMELD_LIMITS.max_sources
     SPORTSMELD_MAX_EVENTS_PER_SOURCE = _SPORTSMELD_LIMITS.max_events_per_source
     SPORTSMELD_TIMEOUT_SECONDS = float(os.getenv("SPORTSMELD_TIMEOUT_SECONDS", "10"))
     SPORTSMELD_BATCH_INTERVAL_SECONDS = float(os.getenv("SPORTSMELD_BATCH_INTERVAL_SECONDS", "0.5"))
@@ -336,10 +334,7 @@ class Config:
     # signs FAK orders with this wallet key. Polymarket has no demo exchange.
     # Which venues the bot trades: kalshi, polymarket, or both. Polymarket-only
     # needs no Kalshi credentials; SportsMeld matches games for every venue.
-    # POLYMARKET_TRADING_ENABLED=true without TRADING_VENUES means both.
-    TRADING_VENUES = _trading_venues(
-        os.getenv("TRADING_VENUES"), os.getenv("POLYMARKET_TRADING_ENABLED", "false").lower() == "true",
-    )
+    TRADING_VENUES = _trading_venues(os.getenv("TRADING_VENUES"))
     POLYMARKET_TRADING_ENABLED = TRADING_VENUES in {"polymarket", "both"}
     KALSHI_TRADING_ENABLED = TRADING_VENUES in {"kalshi", "both"}
     # Polymarket orders are signed by one of two keys; either is enough to trade.
@@ -391,13 +386,16 @@ class Config:
     # CRITICAL: Set conservatively! Round-trip fees at 50¢ = 8% of cost
     # Recommended: Start at 5-8% minimum edge, adjust based on results
     MIN_EDGE_THRESHOLD = float(os.getenv("MIN_EDGE_THRESHOLD", "0.05"))  # 5% minimum edge
-    MAX_POSITION_SIZE = int(os.getenv("MAX_POSITION_SIZE", "100"))
     # Fraction of full Kelly used to size entries (settlement Kelly; see
-    # PositionManager). Lower it for early live stages.
+    # PositionManager), against the bankroll: the accounts' equity read from
+    # the exchanges (see ReconciliationMixin._update_bankroll).
     KELLY_FRACTION = float(os.getenv("KELLY_FRACTION", "0.25"))
     # Largest entry relative to the contracts resting at the current bid, so
     # stop-loss and timeout exits, which sell only the visible bid, can get out.
     MAX_ENTRY_TO_BID_DEPTH_RATIO = float(os.getenv("MAX_ENTRY_TO_BID_DEPTH_RATIO", "1.0"))
+    # Bankroll and total-exposure cap until the account balances are read,
+    # and the paper bankroll in shadow or replay mode when the accounts hold
+    # nothing. Demo and live always size against the measured equity.
     MAX_TOTAL_EXPOSURE = int(os.getenv("MAX_TOTAL_EXPOSURE", "1000"))
     # User-friendly aliases are resolved to Pinnodds dropping-odds sport_id values.
     SPORTS_TO_MONITOR = os.getenv("SPORTS_TO_MONITOR", DEFAULT_SPORTS_TO_MONITOR).split(",")
@@ -611,9 +609,6 @@ class Config:
     )
     DEPLOYMENT_ALLOCATION_MULTIPLIER = (
         PRODUCTION_ALLOCATION_FRACTION if DEPLOYMENT_STAGE == "tiny_production" else 1.0
-    )
-    EFFECTIVE_MAX_POSITION_SIZE = max(
-        1, int(MAX_POSITION_SIZE * DEPLOYMENT_ALLOCATION_MULTIPLIER)
     )
     EFFECTIVE_MAX_TOTAL_EXPOSURE = max(
         1.0, MAX_TOTAL_EXPOSURE * DEPLOYMENT_ALLOCATION_MULTIPLIER
@@ -983,8 +978,6 @@ class Config:
             errors.append(f"MIN_OPPORTUNITY_SCORE must be between 0 and 1, got {cls.MIN_OPPORTUNITY_SCORE}")
         
         # Position sizes (must be positive)
-        if cls.MAX_POSITION_SIZE <= 0:
-            errors.append(f"MAX_POSITION_SIZE must be positive, got {cls.MAX_POSITION_SIZE}")
         
         if not 0 < cls.KELLY_FRACTION <= 1:
             errors.append(f"KELLY_FRACTION must be in (0, 1], got {cls.KELLY_FRACTION}")
@@ -1397,7 +1390,6 @@ class Config:
         print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")
         print(f"Pinnodds Plan: {cls.PINNODDS_PLAN} ({cls.PINNODDS_PLAN_SOURCE})")
         print(f"Min Edge Threshold: {cls.MIN_EDGE_THRESHOLD * 100}%")
-        print(f"Max Position Size: {cls.EFFECTIVE_MAX_POSITION_SIZE} contracts")
         print(f"Max Total Exposure: ${cls.EFFECTIVE_MAX_TOTAL_EXPOSURE}")
         print(f"Sports Monitored: {', '.join(cls.SPORTS_TO_MONITOR)}")
         print(f"Operating Mode: {cls.OPERATING_MODE.upper()} ({cls.INSTANCE_ROLE})")

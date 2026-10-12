@@ -180,7 +180,7 @@ class FillProcessingMixin:
         if expected is None or metadata.get('applied_fill_size', metadata.get('filled_size', 0)) != expected:
             return False
         metadata['terminal_reconciled'] = True
-        tracker = getattr(self, 'latency_tracker', None)
+        tracker = self.latency_tracker
         context = (metadata.get('execution_context') or {}).get('latency_signal')
         event = tracker.event_for_context(context, metadata['client_order_id'], 'order_terminal',
             terminal_reconciled=True, filled_quantity=metadata.get('filled_size', 0),
@@ -216,7 +216,7 @@ class FillProcessingMixin:
     async def _reconcile_terminal_order(self, client_order_id: str):
         """Read missing terminal counts/fills without discarding uncertain risk."""
         metadata = self.trade_metadata.get(client_order_id)
-        client = getattr(self, 'kalshi_client', None)
+        client = self.kalshi_client
         if not metadata or metadata.get('terminal_reconciled') or not client:
             return
         if metadata.get('terminal_reconciling'):
@@ -371,7 +371,7 @@ class FillProcessingMixin:
                     fill_price, applied_size, self._fill_is_maker(payload), ticker=fill_ticker,
                 )
                 runtime_state = await self.position_manager.export_durable_state()
-                tracker = getattr(self, 'latency_tracker', None)
+                tracker = self.latency_tracker
                 context = (metadata.get('execution_context') or {}).get('latency_signal')
                 latency_event = tracker.event_for_context(
                     context, metadata.get('client_order_id'), 'fill_processed',
@@ -440,7 +440,7 @@ class FillProcessingMixin:
                     self.processed_fill_ids.add(fill_key)
                     return
             except Exception:
-                self.persistence_failure_count = getattr(self, 'persistence_failure_count', 0) + 1
+                self.persistence_failure_count = self.persistence_failure_count + 1
                 await self._rollback_fill_effects(checkpoint)
                 raise
 
@@ -455,8 +455,6 @@ class FillProcessingMixin:
             self.processed_fill_ids.add(fill_key)
             self.unmatched_fill_ids.discard(fill_key)
             self._fill_effect_states.pop(fill_key, None)
-            if not hasattr(self, '_committed_fill_work'):
-                self._committed_fill_work = {}
             self._committed_fill_work[fill_key] = {
                 'metadata': metadata, 'payload': payload, 'tracker': tracker,
                 'latency_event': latency_event, 'confirmed_event': confirmed_event,
@@ -471,11 +469,11 @@ class FillProcessingMixin:
     async def _retry_committed_fill_work(self) -> None:
         """Retry downstream work without replaying committed position effects."""
         async with self._fill_state_lock():
-            for fill_key in list(getattr(self, '_committed_fill_work', {})):
+            for fill_key in list(self._committed_fill_work):
                 await self._retry_committed_fill_unlocked(fill_key)
 
     async def _retry_committed_fill_unlocked(self, fill_key: str) -> None:
-        work = getattr(self, '_committed_fill_work', {}).get(fill_key)
+        work = self._committed_fill_work.get(fill_key)
         if work is None:
             return
         metadata, payload = work['metadata'], work['payload']
@@ -485,7 +483,7 @@ class FillProcessingMixin:
             if step in work['completed']:
                 continue
             try:
-                if step == 'risk' and hasattr(self, 'hard_risk'):
+                if step == 'risk':
                     self.hard_risk.record_fill(
                         fill_key, work['applied_size'], Decimal(str(work['fill_price'])),
                         work['timestamp'],

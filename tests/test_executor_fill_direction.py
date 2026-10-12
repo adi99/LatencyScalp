@@ -27,6 +27,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
 
 from src.strategy.executor import TradeExecutor
 from tests.ledger_stub import LedgerStub
+from tests.factories import make_executor
 
 
 async def _noop_close_trade(**kwargs):
@@ -101,7 +102,7 @@ class _MetricsTracker:
 
 
 def _executor(metadata):
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.ledger = LedgerStub()
     executor._fill_effect_states = {}
     executor.position_manager = _PositionManager()

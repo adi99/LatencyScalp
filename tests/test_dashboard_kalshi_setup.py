@@ -89,20 +89,20 @@ def test_startup_routes_separate_environments(tmp_path, monkeypatch, mode, expec
     assert (os.environ['KALSHI_SUBACCOUNT'], os.environ['KALSHI_ORDER_GROUP_ID']) == expected
 
 
-def test_retired_demo_routing_fields_are_dropped_from_old_settings(tmp_path):
+@pytest.mark.parametrize('name', [
+    'KALSHI_DEMO_SUBACCOUNT', 'KALSHI_DEMO_ORDER_GROUP_ID', 'POLYMARKET_TRADING_ENABLED', 'MAX_POSITION_SIZE',
+])
+def test_settings_that_no_longer_exist_are_rejected(tmp_path, name):
     import json
     path = tmp_path / 'settings.json'
     path.write_text(json.dumps({'revision': 'r1', 'credentials': {}, 'values': {
-        'KALSHI_SUBACCOUNT': 3, 'KALSHI_DEMO_SUBACCOUNT': 1, 'KALSHI_DEMO_ORDER_GROUP_ID': 'old-demo'}}))
+        'KALSHI_SUBACCOUNT': 3, name: 1}}))
     store = Preferences(path)
-    assert store.read()['values'] == {'KALSHI_SUBACCOUNT': 3}
-    public = store.public()
-    assert 'KALSHI_DEMO_SUBACCOUNT' not in public['fields']
-    assert 'KALSHI_DEMO_ORDER_GROUP_ID' not in public['values']
     with pytest.raises(ValueError, match='Unknown settings'):
-        store.save({'KALSHI_DEMO_ORDER_GROUP_ID': 'demo'}, 'r1')
-    saved = store.save({'KALSHI_SUBACCOUNT': 4}, 'r1')
-    assert json.loads(path.read_text())['values'] == {'KALSHI_SUBACCOUNT': 4} and saved['revision'] != 'r1'
+        store.read()  # The engine does not start until the file is fixed.
+    with pytest.raises(ValueError, match='Unknown settings'):
+        store.save({name: 1}, 'r1')
+    assert 'KALSHI_DEMO_SUBACCOUNT' not in store.public()['fields']
 
 
 def test_minimum_edge_is_flagged_for_percent_entry(tmp_path):
@@ -110,4 +110,4 @@ def test_minimum_edge_is_flagged_for_percent_entry(tmp_path):
     assert fields['MIN_EDGE_THRESHOLD']['percent'] is True
     assert fields['MIN_EDGE_THRESHOLD']['label'] == 'Minimum net edge (%)'
     assert (fields['MIN_EDGE_THRESHOLD']['min'], fields['MIN_EDGE_THRESHOLD']['max']) == (0, 1)
-    assert fields['MAX_POSITION_SIZE']['percent'] is False
+    assert fields['MAX_LOSS_CENTS']['percent'] is False

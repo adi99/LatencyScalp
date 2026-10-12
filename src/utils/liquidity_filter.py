@@ -368,7 +368,7 @@ class FeeCalculator:
 
     def market_fee(self, ticker: Optional[str]) -> Optional[MarketFee]:
         """The market's fee structure, or None when it is unknown."""
-        return lookup_market_fee(getattr(self, "fee_lookup", None), ticker)
+        return lookup_market_fee(self.fee_lookup, ticker)
 
     def _fee_params(self, ticker: Optional[str], is_maker: bool) -> Tuple[float, Optional[float]]:
         """Coefficient and per-contract cap for one order in a market.

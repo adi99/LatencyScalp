@@ -149,7 +149,7 @@ def test_time_buckets_and_invalid_orders():
 @pytest.mark.asyncio
 async def test_position_manager_enforces_and_persists_portfolio_context():
     engine = PortfolioRiskEngine(limits(max_event_exposure=5, max_correlated_exposure=5))
-    manager = PositionManager(100, 100, 100, portfolio_risk=engine)
+    manager = PositionManager(100, 100, portfolio_risk=engine)
     approved = await manager.reserve_pending_order(
         client_order_id="order-1", ticker="KXNBA-GAME-LAL", side="yes",
         action="buy", size=50, price=50, edge=0.20,
@@ -170,7 +170,7 @@ async def test_position_manager_enforces_and_persists_portfolio_context():
 
     durable = await manager.export_durable_state()
     restored_engine = PortfolioRiskEngine(limits())
-    restored = PositionManager(100, 100, 100, portfolio_risk=restored_engine)
+    restored = PositionManager(100, 100, portfolio_risk=restored_engine)
     await restored.restore_durable_state(durable)
     assert (await restored.get_portfolio_risk_snapshot())["gross"] == snapshot["gross"]
 

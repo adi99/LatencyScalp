@@ -1,7 +1,7 @@
 """Added lots tighten the stop, profit exits sell what the bid holds, and a
 breached stop without an executable bid is reported as an urgent exit."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -176,7 +176,7 @@ async def test_partial_profit_exit_must_clear_the_minimum_on_its_own():
 @pytest.mark.asyncio
 async def test_break_even_sells_what_a_thin_bid_holds():
     monitor, position, _book = _converged(depth=12, bid=56, ask=58)
-    position["entry_time"] = datetime.now() - timedelta(seconds=20)  # past MIN_HOLD (10s)
+    position["entry_time"] = datetime.now(timezone.utc) - timedelta(seconds=20)  # past MIN_HOLD (10s)
 
     condition = await monitor._check_exit_conditions(position)
 

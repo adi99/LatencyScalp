@@ -95,9 +95,9 @@ network shares and file-sync folders are unsupported.
 Before upgrading an existing schema, stop/drain the writer and wait for its lease
 release or expiry, then run `python scripts/migrate.py` (or run that command in a
 one-off bot container). It refuses an active writer, saves an integrity-checked
-snapshot under `data/backups`, and upgrades known older schemas transactionally.
-Existing fills, positions, accounting, and event history are retained. Unknown
-schema changes fail without replacing records. The deployment controller's
+snapshot under `data/backups`, and creates any missing tables. Existing fills,
+positions, accounting, and event history are retained. A ledger in an older or
+unknown schema is rejected without replacing records; it is not converted. The deployment controller's
 migration step also requires the old writer to have been stopped first.
 
 For routine online backups:

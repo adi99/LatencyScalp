@@ -26,6 +26,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
 
 from src.strategy.executor import TradeExecutor
 from tests.ledger_stub import LedgerStub
+from tests.factories import make_executor
 
 
 class _PositionManager:
@@ -56,7 +57,7 @@ class _ExitMonitor:
 
 
 def _executor_with_exit_metadata(filled_size=0):
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.ledger = LedgerStub()
     executor._fill_effect_states = {}
     executor.pending_lock = asyncio.Lock()

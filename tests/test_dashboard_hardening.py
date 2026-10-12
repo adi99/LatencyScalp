@@ -103,20 +103,20 @@ def test_pending_exit_is_read_in_one_query(reader):
 def test_invalid_saved_value_is_shown_and_must_be_resolved(tmp_path, monkeypatch):
     store = Preferences(tmp_path / 'settings.json')
     store.write({'revision': '', 'credentials': {},
-                 'values': {'MAX_DAILY_LOSS': -5, 'MAX_POSITION_SIZE': 40}})
+                 'values': {'MAX_DAILY_LOSS': -5, 'MAX_LOSS_CENTS': 40}})
     with pytest.raises(ValueError):
         store.read()  # The engine refuses to start with it.
     monkeypatch.setenv('MAX_TOTAL_EXPOSURE', 'not-a-number')
     public = store.public()
     assert public['invalid_overrides'] == ['MAX_DAILY_LOSS']
     assert public['environment_errors'] == ['MAX_TOTAL_EXPOSURE']
-    assert public['values']['MAX_POSITION_SIZE'] == 40
+    assert public['values']['MAX_LOSS_CENTS'] == 40
     assert public['values']['MAX_TOTAL_EXPOSURE'] == 1000
     revision = public['revision']
     with pytest.raises(ValueError, match='MAX_DAILY_LOSS'):
-        store.save({'MAX_POSITION_SIZE': 50}, revision)
+        store.save({'MAX_LOSS_CENTS': 50}, revision)
     store.save({'MAX_DAILY_LOSS': 100}, revision)
-    assert store.read()['values'] == {'MAX_DAILY_LOSS': 100, 'MAX_POSITION_SIZE': 40}
+    assert store.read()['values'] == {'MAX_DAILY_LOSS': 100, 'MAX_LOSS_CENTS': 40}
     store.write({**store._load(), 'values': {'MAX_DAILY_LOSS': -5}})
     store.save({}, store.revision(), ['MAX_DAILY_LOSS'])
     assert store.read()['values'] == {}

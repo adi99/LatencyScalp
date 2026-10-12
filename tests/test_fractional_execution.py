@@ -14,6 +14,7 @@ from src.kalshi.async_client import KalshiAsyncClient
 from tests.test_aggregate_position_metrics import setup
 from tests.test_terminal_order_reconciliation import _fill
 from tests.test_emergency_exits import setup as exit_setup
+from tests.factories import make_executor, make_kalshi_client
 
 
 @pytest.mark.parametrize('count', ['0.01', '0.50', '1.50', '278.00'])
@@ -24,7 +25,7 @@ def test_fill_and_terminal_quantities(count):
 
 @pytest.mark.parametrize('price,cents', [('0.5050', 50.5), ('0.0001', .01), ('0.9999', 99.99)])
 def test_fill_prices_preserve_subcent_ticks(price, cents):
-    parser = object.__new__(TradeExecutor)
+    parser = make_executor()
     assert parser._extract_fill_price({'yes_price_dollars': price}, 'yes') == cents
     assert KalshiOrderbookManager._price_to_cents(price) == cents
 
@@ -56,7 +57,7 @@ async def test_fractional_fills_recover_and_exit_with_exact_cost_and_fees():
         async with e._fill_state_lock():
             assert await e._finalize_terminal_order(first)
         state = await e.ledger.load_runtime_state()
-        restored = PositionManager(100, 1000, 300)
+        restored = PositionManager(1000, 300)
         await restored.restore_durable_state(state)
         e.position_manager = restored
         position = await restored.get_position('TEST', 'yes')
@@ -110,7 +111,7 @@ def test_orderbook_keeps_distinct_ticks_and_fractional_deltas():
 
 @pytest.mark.asyncio
 async def test_sdk_receives_fractional_exit_and_four_decimal_price():
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client._closing = False
     client._update_activity = lambda: None
     client.client = SimpleNamespace(create_order_v2=AsyncMock(

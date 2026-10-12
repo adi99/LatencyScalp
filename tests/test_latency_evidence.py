@@ -17,6 +17,7 @@ from tests.test_latency_tracker import tracker, begin, apply, snapshot
 from tests.test_main_orchestration import _bot
 from tests.test_unsent_order_cleanup import _executor
 from src.strategy.latency_tracker import alert_context, timestamp
+from tests.factories import make_kalshi_client
 
 
 def clock(ms):
@@ -146,7 +147,7 @@ async def test_prepare_intent_is_durable_before_validation_and_preserves_price_o
     t = tracker(ledger=SimpleNamespace(record_latency=AsyncMock()))
     ctx = begin(t)
     t.bind_order(ctx, 'order', quantity=10, price=52)
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.latency_tracker = t
     client._blocked_order_result = Mock(return_value=None)
     client._update_activity = Mock()
@@ -280,7 +281,7 @@ async def test_prepare_persistence_failure_prevents_unrecorded_sdk_submission():
     t = tracker(ledger=SimpleNamespace(record_latency=AsyncMock(side_effect=RuntimeError('disk unavailable'))))
     ctx = begin(t)
     t.bind_order(ctx, 'order', quantity=10, price=52)
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.latency_tracker = t
     client._blocked_order_result = Mock(return_value=None)
     client._update_activity = Mock()

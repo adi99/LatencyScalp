@@ -531,10 +531,6 @@ class TransactionalLedger:
                         fencing_token=self.fencing_token,
                     ))
 
-    async def append_captured_event(self, event: Dict[str, Any]) -> bool:
-        """Append one normalized event to the deterministic replay log."""
-        return await self.append_captured_events([event]) == 1
-
     async def append_captured_events(self, events: List[Dict[str, Any]]) -> int:
         """Append events in order in one transaction; return how many were new.
 

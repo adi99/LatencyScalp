@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -20,11 +20,11 @@ def _variant(**values):
     return type("TestConfig", (config.Config,), values)
 
 
-@pytest.mark.parametrize("requested,legacy,expected", [
-    (None, False, "kalshi"), ("", True, "both"), (" Polymarket ", False, "polymarket"), ("both", False, "both"),
+@pytest.mark.parametrize("requested,expected", [
+    (None, "kalshi"), ("", "kalshi"), (" Polymarket ", "polymarket"), ("both", "both"),
 ])
-def test_trading_venues_resolution(requested, legacy, expected):
-    assert config._trading_venues(requested, legacy) == expected
+def test_trading_venues_resolution(requested, expected):
+    assert config._trading_venues(requested) == expected
 
 
 def test_polymarket_only_needs_sportsmeld_but_no_kalshi_credentials():
@@ -132,21 +132,16 @@ async def test_disabled_kalshi_client_is_an_idle_empty_account():
         await client.cancel_order("o")
 
 
-def test_dashboard_venue_setting_and_legacy_default(tmp_path, monkeypatch):
+def test_dashboard_venue_setting(tmp_path, monkeypatch):
     store = Preferences(tmp_path / "settings.json", vault=Vault())
     monkeypatch.delenv("TRADING_VENUES", raising=False)
+    # The old on/off switch is not read: unset means Kalshi.
     monkeypatch.setenv("POLYMARKET_TRADING_ENABLED", "true")
-    assert store.public()["values"]["TRADING_VENUES"] == "both"
-    monkeypatch.setenv("POLYMARKET_TRADING_ENABLED", "false")
     assert store.public()["values"]["TRADING_VENUES"] == "kalshi"
     saved = store.save({"TRADING_VENUES": "polymarket"}, "")
     assert store.public()["values"]["TRADING_VENUES"] == "polymarket"
     with pytest.raises(ValueError):
         store.save({"TRADING_VENUES": "betfair"}, saved["revision"])
-    # A settings file with the retired on/off switch still loads.
-    data = store.read()
-    store.write({**data, "values": {**data["values"], "POLYMARKET_TRADING_ENABLED": "true"}})
-    assert "POLYMARKET_TRADING_ENABLED" not in store.read()["values"]
 
 
 def test_polymarket_api_credentials_must_be_complete():

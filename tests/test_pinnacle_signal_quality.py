@@ -91,6 +91,7 @@ def test_history_is_bounded_oldest_selection_first():
 
 def test_bot_attaches_the_move_before_evaluation_and_latency_context():
     bot = _bot()
+    bot.nvp_tracker = None
     assert bot._observe_nvp_move(_alert(2.0, "a1")) == _alert(2.0, "a1")  # no tracker configured
     bot.nvp_tracker = NvpMoveTracker()
     assert bot._observe_nvp_move(_alert(2.0, "a1"))["_pinnacle_nvp_move"] is None

@@ -11,6 +11,7 @@ from src.replay import DeterministicEventRecorder, ReplayRunner, SimulatedClock
 from src.storage import DatabaseLeaderLease, LeaseUnavailable, TransactionalLedger
 from src.storage.ledger import writer_leases
 from src.strategy.executor import TradeExecutor
+from tests.factories import make_executor
 
 
 @pytest.fixture
@@ -111,7 +112,7 @@ async def test_replay_rejects_clock_moving_backwards():
 
 @pytest.mark.asyncio
 async def test_read_only_standby_never_submits_an_order():
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.read_only = True
     executor._replay_context = None
     executor.kalshi_client = SimpleNamespace(create_order=AsyncMock())

@@ -5,7 +5,7 @@ This script verifies the WebSocket connection and subscription functionality
 according to the official Kalshi WebSocket API v2 documentation.
 
 Usage:
-    python scripts/test_kalshi_websocket.py
+    python scripts/check_kalshi_websocket.py
 """
 
 import asyncio

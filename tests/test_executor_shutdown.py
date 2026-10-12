@@ -27,10 +27,11 @@ if importlib.util.find_spec("kalshi_python_async") is None:
 from src.strategy.executor import TradeExecutor
 from tests.ledger_stub import LedgerStub
 from src.strategy.position_manager import PositionManager
+from tests.factories import make_executor
 
 
 def _bare_executor():
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.ledger = LedgerStub()
     executor._fill_effect_states = {}
     executor.running = True
@@ -38,7 +39,6 @@ def _bare_executor():
     executor.pending_lock = asyncio.Lock()
     executor.pending_client_order_ids = {}
     executor.position_manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=1000,
     )
@@ -98,7 +98,6 @@ async def test_shutdown_does_not_hang_after_worker_processing_error():
 @pytest.mark.asyncio
 async def test_position_statistics_does_not_reenter_exposure_lock():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=1000,
     )

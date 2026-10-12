@@ -54,7 +54,7 @@ async def test_partial_exit_additional_entry_and_durable_fee_recovery():
         await fill_order(e, monitor, 'entry-b', 'buy', 5, price=60)
         await fill_order(e, monitor, 'exit-a', 'sell', 5, fee='.10')
         state = await e.ledger.load_runtime_state()
-        restored = PositionManager(100, 1000, 300)
+        restored = PositionManager(1000, 300)
         await restored.restore_durable_state(state)
         e.position_manager = restored
         monitor.position_manager = restored

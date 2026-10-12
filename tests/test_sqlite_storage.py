@@ -102,18 +102,8 @@ def test_backup_includes_wal_and_never_overwrites(tmp_path):
 async def test_migration_preserves_existing_fills_and_backups(tmp_path):
     path = tmp_path / "ledger.db"
     ledger = TransactionalLedger(url(path))
-    old = MetaData()
-    for table in metadata.sorted_tables:
-        table.to_metadata(old)
-    for name, columns in {
-        "orders": ("quantity", "filled_quantity"), "fills": ("size",),
-        "position_cost_lots": ("size",), "capital_reservations": ("size",),
-    }.items():
-        for column in columns:
-            old.tables[name].c[column].type = Integer()
     try:
-        async with ledger.engine.begin() as connection:
-            await connection.run_sync(old.create_all)
+        await ledger.initialize()
         await ledger.commit_fill(**fill_arguments())
         before = await ledger.load_runtime_state()
     finally:
@@ -122,7 +112,6 @@ async def test_migration_preserves_existing_fills_and_backups(tmp_path):
     assert backup.is_file()
     with sqlite3.connect(backup) as reader:
         assert reader.execute("SELECT count(*) FROM fills").fetchone()[0] == 1
-        assert dict((row[1], row[2]) for row in reader.execute("PRAGMA table_info(fills)"))["size"] == "INTEGER"
     restored = TransactionalLedger(url(path))
     try:
         await restored.initialize()
@@ -132,6 +121,26 @@ async def test_migration_preserves_existing_fills_and_backups(tmp_path):
         await restored.close()
     second_backup = await migrate_database(url(path))
     assert second_backup != backup
+
+
+@pytest.mark.asyncio
+async def test_migration_refuses_old_integer_quantity_ledgers(tmp_path):
+    # Old ledgers stored contract quantities as INTEGER; they are not converted.
+    path = tmp_path / "ledger.db"
+    ledger = TransactionalLedger(url(path))
+    old = MetaData()
+    for table in metadata.sorted_tables:
+        table.to_metadata(old)
+    old.tables["fills"].c["size"].type = Integer()
+    try:
+        async with ledger.engine.begin() as connection:
+            await connection.run_sync(old.create_all)
+    finally:
+        await ledger.close()
+    with pytest.raises(RuntimeError, match="fills.size requires NUMERIC"):
+        await migrate_database(url(path))
+    with sqlite3.connect(path) as reader:
+        assert dict((row[1], row[2]) for row in reader.execute("PRAGMA table_info(fills)"))["size"] == "INTEGER"
 
 
 @pytest.mark.asyncio
@@ -154,7 +163,7 @@ async def test_migration_rolls_back_unknown_schema(tmp_path):
     with sqlite3.connect(path) as connection:
         connection.execute("CREATE TABLE orders (client_order_id TEXT PRIMARY KEY, custom_history TEXT)")
         connection.execute("INSERT INTO orders VALUES ('original', 'retain this')")
-    with pytest.raises(RuntimeError, match="columns differ"):
+    with pytest.raises(RuntimeError, match="Unsupported ledger schema: orders missing"):
         await migrate_database(url(path))
     with sqlite3.connect(path) as connection:
         assert connection.execute("SELECT * FROM orders").fetchall() == [("original", "retain this")]

@@ -60,7 +60,7 @@ export const VENUES: Record<string, { name: string; text: string }> = {
   },
   both: {
     name: "Kalshi + Polymarket",
-    text: "Each outcome goes to the venue with the better edge after fees, one venue per game. Shadow and live modes.",
+    text: "Each outcome trades on every venue whose own edge after fees clears the minimum. Shadow and live modes.",
   },
 };
 export const venueName = (value?: string | null) =>

@@ -8,6 +8,7 @@ import pytest
 from src.kalshi.async_client import KalshiAsyncClient
 from tests.test_main_orchestration import _bot
 from tests.test_unsent_order_cleanup import _executor
+from tests.factories import make_exit_monitor, make_kalshi_client
 
 
 @pytest.mark.asyncio
@@ -56,7 +57,7 @@ async def test_executor_submission_validator_rejects_old_no_intent():
 @pytest.mark.asyncio
 @pytest.mark.parametrize('action,reason', [('buy', 'yes_only_entries'), ('sell', 'yes_only_orders')])
 async def test_sdk_boundary_rejects_no_orders_without_token_wait_or_submission(action, reason):
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client._execute_with_rate_limit = AsyncMock()
     client.client = SimpleNamespace(create_order_v2=AsyncMock())
     result = await client.create_order(ticker='TEST', side='no', action=action,
@@ -85,7 +86,7 @@ async def test_existing_no_holding_cannot_be_sold_through_executor():
 @pytest.mark.asyncio
 async def test_no_exit_registration_decision_and_submission_disabled():
     from src.strategy.exit_monitor import PositionExitMonitor, ExitCondition
-    monitor = object.__new__(PositionExitMonitor)
+    monitor = make_exit_monitor()
     monitor.position_targets = {}
     monitor.pending_exit_orders = {}
     monitor.executor = SimpleNamespace(execute_trade=AsyncMock())

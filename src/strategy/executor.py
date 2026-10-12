@@ -154,6 +154,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self._stopped = False
         self._active_batch_flush = None
         self._background_tasks = set()
+        # Serializes fill side effects, reservation cleanup and state writes.
+        self._fill_transaction_lock = _TaskReentrantLock()
         
         # Track client_order_ids to prevent duplicates
         # Format: {client_order_id: (timestamp, retry_count)}
@@ -183,6 +185,13 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self._reconciliation_failures = 0
         self.order_rejection_count = 0
         self.persistence_failure_count = 0
+        # Wired in by the bot after construction; None until then.
+        self.latency_tracker = None
+        self.fee_lookup = None
+        self.settlement_probe = None
+        self._execution_quality_suspension_reason = None
+        # Fill work committed to the ledger whose follow-up steps are pending.
+        self._committed_fill_work: Dict[str, Dict[str, Any]] = {}
         from collections import deque
         self.order_ack_latencies_ms = deque(maxlen=1000)
         self.order_rejection_times = deque(maxlen=1000)
@@ -247,8 +256,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self.reconciliation_alert_callbacks.append(callback)
 
     def _record_order_rejection(self) -> None:
-        self.order_rejection_count = getattr(self, 'order_rejection_count', 0) + 1
-        rejection_times = getattr(self, 'order_rejection_times', None)
+        self.order_rejection_count = self.order_rejection_count + 1
+        rejection_times = self.order_rejection_times
         if rejection_times is not None:
             rejection_times.append(time.time())
 
@@ -290,7 +299,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
     def _quality_engine(self) -> ExecutionQualityEngine:
         """Provide a disabled engine for narrowly constructed test/recovery objects."""
-        engine = getattr(self, "execution_quality", None)
+        engine = self.execution_quality
         if engine is None:
             engine = ExecutionQualityEngine(ExecutionQualityConfig(enabled=False))
             self.execution_quality = engine
@@ -348,13 +357,13 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         
     async def start(self):
         """Start executor background tasks from inside a running event loop."""
-        if getattr(self, '_entries_blocked', False):
+        if self._entries_blocked:
             raise RuntimeError("Cannot restart an executor after emergency shutdown; reconcile a new instance")
         if self.running:
             logger.warning("Trade executor already running")
             return
 
-        if getattr(self, "read_only", False):
+        if self.read_only:
             self._entries_blocked = True
             self._entry_block_reason = "read_only_standby"
             if hasattr(self.kalshi_client, "block_new_entries"):
@@ -382,14 +391,6 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
         await self.ledger.initialize()
         restored = await self.ledger.load_runtime_state()
-        if not hasattr(self, "hard_risk"):
-            self.hard_risk = HardRiskController(HardRiskLimits(
-                max_open_order_notional=Decimal(str(self._config_value("EFFECTIVE_MAX_OPEN_ORDER_NOTIONAL", 500))),
-                max_open_order_count=int(self._config_value("EFFECTIVE_MAX_OPEN_ORDER_COUNT", 10)),
-                max_contracts_per_minute=int(self._config_value("EFFECTIVE_MAX_CONTRACTS_PER_MINUTE", 250)),
-                max_turnover=Decimal(str(self._config_value("EFFECTIVE_MAX_TURNOVER_DOLLARS", 5000))),
-                turnover_window_seconds=float(self._config_value("TURNOVER_WINDOW_SECONDS", 86400)),
-            ))
         activity_since = datetime.now(timezone.utc) - timedelta(
             seconds=max(60.0, self.hard_risk.limits.turnover_window_seconds)
         )
@@ -436,7 +437,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
         self.running = True
         self.order_worker_task = asyncio.create_task(self._order_worker_loop())
-        if getattr(self, 'exit_queue', None) is not None:
+        if self.exit_queue is not None:
             self.exit_worker_task = asyncio.create_task(self._order_worker_loop(self.exit_queue))
         self.cleanup_task = asyncio.create_task(self._cleanup_expired_orders_loop())
 
@@ -497,8 +498,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             client_order_id: Optional client order ID (UUID4 generated if not provided)
             exit_monitor: Optional PositionExitMonitor for registering exits
             close_reason: Optional reason for exit orders
-            sizing_edge: Raw fair-probability minus market-probability edge used
-                exclusively for Kelly sizing. Required for buy orders.
+            sizing_edge: Fee-adjusted edge used for Kelly sizing. Required
+                for buy orders.
             execution_context: Optional sport and event start-time metadata
             post_only: Maker exit: rest a post-only sell instead of taking
                 liquidity immediately. Sells only.
@@ -541,11 +542,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 self._calculate_estimated_fill_fee(price, size, False, ticker=ticker) / size,
             )
 
-        if getattr(self, "read_only", False):
+        if self.read_only:
             logger.info("Read-only standby observed order candidate %s; submission denied", client_order_id)
             return None
 
-        if action == "buy" and getattr(self, "submission_guard", None) is not None:
+        if action == "buy" and self.submission_guard is not None:
             try:
                 await self.submission_guard()
             except Exception as exc:
@@ -553,8 +554,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 logger.critical("Writer lease check failed; entries suspended: %s", exc)
                 return None
 
-        if getattr(self, '_stopped', False) or (
-            action == 'buy' and (getattr(self, '_entries_blocked', False) or getattr(self, '_operator_paused', False))
+        if self._stopped or (
+            action == 'buy' and (self._entries_blocked or self._operator_paused)
         ):
             logger.warning("Order rejected during shutdown: %s %s", action, ticker)
             self._record_order_rejection()
@@ -574,7 +575,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             )
             return None
 
-        if action == "buy" and hasattr(self, "hard_risk"):
+        if action == "buy":
             pending_orders = await self.position_manager.get_pending_orders()
             risk_reason = self.hard_risk.reject_reason(
                 size=size, price_cents=price, pending_orders=pending_orders
@@ -643,15 +644,14 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 price=price,
                 edge=sizing_edge if action == "buy" else edge,
                 max_pending_orders=self.max_concurrent_orders,
-                max_pending_notional=float(self.hard_risk.limits.max_open_order_notional)
-                if hasattr(self, "hard_risk") else None,
+                max_pending_notional=float(self.hard_risk.limits.max_open_order_notional),
                 risk_context=risk_context,
-                hard_risk=getattr(self, 'hard_risk', None),
+                hard_risk=self.hard_risk,
             )
         # Admission may have been suspended while waiting on the risk lock.
-        if getattr(self, '_stopped', False) or (
+        if self._stopped or (
             action == 'buy' and (
-                getattr(self, '_entries_blocked', False) or getattr(self, '_operator_paused', False)
+                self._entries_blocked or self._operator_paused
                 or self.market_block_reason(ticker)
             )
         ):
@@ -765,7 +765,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # Put order in queue (non-blocking for WebSocket handler)
         try:
             order_queue.put_nowait(order_request)
-            tracker = getattr(self, 'latency_tracker', None)
+            tracker = self.latency_tracker
             if tracker and action == 'buy':
                 tracker.bind_order(risk_context.get('latency_signal'), client_order_id,
                                    quantity=size, price=price)
@@ -844,7 +844,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             raise RuntimeError("Trade metadata capacity reached; refusing to evict unreconciled order intent")
 
         self.trade_metadata[client_order_id] = metadata
-        tracker = getattr(self, 'latency_tracker', None)
+        tracker = self.latency_tracker
         context = (metadata.get('execution_context') or {}).get('latency_signal')
         if tracker and context:
             tracker.register_order(context, client_order_id)
@@ -858,7 +858,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self._replay_order_counter = 0
 
     def _new_client_order_id(self) -> str:
-        if getattr(self, "_replay_context", None):
+        if self._replay_context:
             self._replay_order_counter += 1
             session_id, sequence = self._replay_context
             return str(uuid.uuid5(
@@ -902,13 +902,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         await self._persist_runtime_state([metadata] if metadata else [])
 
     async def _clear_pending_client_order_id(self, client_order_id: str):
-        """Clear duplicate/pending tracking when available."""
-        if not hasattr(self, 'pending_client_order_ids'):
-            return
-        if hasattr(self, 'pending_lock'):
-            async with self.pending_lock:
-                self.pending_client_order_ids.pop(client_order_id, None)
-        else:
+        """Clear duplicate/pending tracking for an order."""
+        async with self.pending_lock:
             self.pending_client_order_ids.pop(client_order_id, None)
 
     async def _mark_order_fully_filled(
@@ -971,16 +966,12 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             logger.error(f"Background fill handler failed: {e}", exc_info=True)
 
     def _track_background_task(self, task: asyncio.Task):
-        if not hasattr(self, '_background_tasks'):
-            self._background_tasks = set()
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
         task.add_done_callback(self._log_background_task_result)
 
     def _fill_state_lock(self) -> _TaskReentrantLock:
         """Serialize fill side effects, reservation cleanup, and state writes."""
-        if not hasattr(self, '_fill_transaction_lock'):
-            self._fill_transaction_lock = _TaskReentrantLock()
         return self._fill_transaction_lock
 
     async def _persist_runtime_state(self, order_rows: List[Dict[str, Any]]) -> None:
@@ -998,12 +989,12 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
     def _queue_for(self, action: str) -> Optional[asyncio.Queue]:
         """Exits use the dedicated exit queue when the executor has one."""
-        if action == 'sell' and getattr(self, 'exit_queue', None) is not None:
+        if action == 'sell' and self.exit_queue is not None:
             return self.exit_queue
-        return getattr(self, 'order_queue', None)
+        return self.order_queue
 
     def _order_queues(self) -> List[asyncio.Queue]:
-        return [q for q in (getattr(self, 'order_queue', None), getattr(self, 'exit_queue', None))
+        return [q for q in (self.order_queue, self.exit_queue)
                 if q is not None]
 
     async def _order_worker_loop(self, queue: Optional[asyncio.Queue] = None):
@@ -1032,7 +1023,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 try:
                     # Recheck here as well as at admission: shutdown can begin
                     # after enqueueing but before this worker takes the item.
-                    if getattr(self, '_entries_blocked', False) and order_request.get('action') != 'sell':
+                    if self._entries_blocked and order_request.get('action') != 'sell':
                         await self._discard_unsent_order(order_request['client_order_id'])
                     else:
                         await self._process_order(order_request)
@@ -1077,7 +1068,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
     async def _record_entry_skip(self, order_request: Dict[str, Any], reason: str) -> None:
         client_order_id = order_request.get("client_order_id")
-        ledger = getattr(self, "ledger", None)
+        ledger = self.ledger
         if not client_order_id or ledger is None:
             return
         metadata = self.trade_metadata.get(client_order_id) or {}
@@ -1104,15 +1095,15 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         metadata = self.trade_metadata.get(client_order_id)
         if not metadata or metadata.get("discarded") or metadata.get("terminal_status"):
             return "entry_intent_missing"
-        if getattr(self, "_entries_blocked", False) or getattr(self, "_operator_paused", False) or getattr(self, "_stopped", False):
+        if self._entries_blocked or self._operator_paused or self._stopped:
             return "entries_blocked"
         if self.market_block_reason(order_request.get("ticker")):
             return "market_blocked"
         try:
-            guard = getattr(self, "submission_guard", None)
+            guard = self.submission_guard
             if guard:
                 await guard()
-            validator = getattr(self, "entry_validator", None)
+            validator = self.entry_validator
             if validator:
                 reason = await validator(metadata)
                 if reason:
@@ -1126,11 +1117,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         pending = self.pending_client_order_ids.get(client_order_id)
         if not metadata or metadata.get("discarded") or metadata.get("terminal_status") or not pending:
             return "entry_intent_missing"
-        if getattr(self, "_entries_blocked", False) or getattr(self, "_operator_paused", False) or getattr(self, "_stopped", False):
+        if self._entries_blocked or self._operator_paused or self._stopped:
             return "entries_blocked"
         if self.market_block_reason(order_request.get("ticker")):
             return "market_blocked"
-        if time.time() - pending[0] > getattr(self, "entry_max_age_seconds", 5.0):
+        if time.time() - pending[0] > self.entry_max_age_seconds:
             return "entry_expired"
         if metadata.get("order_id") or metadata.get("filled_size", 0):
             return "entry_already_accepted"
@@ -1142,16 +1133,15 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return "entry_intent_mismatch"
         if size != metadata["quantity"] or order_request.get("price") != metadata["price"]:
             return "entry_intent_mismatch"
-        if hasattr(self, 'hard_risk'):
-            async with self._fill_state_lock():
-                current_pending = await self.position_manager.get_pending_orders()
-                reason = self.hard_risk.reject_reason(
-                    size=size, price_cents=metadata['price'],
-                    pending_orders=[row for row in current_pending
-                                    if row.get('client_order_id') != client_order_id],
-                )
-                if reason:
-                    return reason
+        async with self._fill_state_lock():
+            current_pending = await self.position_manager.get_pending_orders()
+            reason = self.hard_risk.reject_reason(
+                size=size, price_cents=metadata['price'],
+                pending_orders=[row for row in current_pending
+                                if row.get('client_order_id') != client_order_id],
+            )
+            if reason:
+                return reason
         if submitting:
             metadata["submission_started"] = True
         return None
@@ -1167,11 +1157,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             order_request: Order parameters from queue
         """
         if (
-            getattr(self, '_entries_blocked', False) or getattr(self, '_operator_paused', False)
+            self._entries_blocked or self._operator_paused
         ) and order_request.get('action') != 'sell':
             await self._discard_unsent_order(order_request['client_order_id'])
             return
-        if getattr(self, "read_only", False):
+        if self.read_only:
             await self._discard_unsent_order(order_request['client_order_id'])
             return
         reason = await self._validate_entry_submission(order_request, submitting=False)
@@ -1196,8 +1186,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             f"(client_order_id: {client_order_id})"
         )
         
-        if not self.submissions_enabled and not getattr(self, "simulate_fills", True):
-            tracker = getattr(self, 'latency_tracker', None)
+        if not self.submissions_enabled and not self.simulate_fills:
+            tracker = self.latency_tracker
             if tracker:
                 event = tracker.stage(client_order_id, 'shadow_order')
                 if event:
@@ -1206,9 +1196,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 key: value for key, value in order_request.items()
                 if key != "exit_monitor"
             }
-            if hasattr(self, "deterministic_orders"):
-                self.deterministic_orders.append(shadow_order)
-            if getattr(self, "event_recorder", None):
+            self.deterministic_orders.append(shadow_order)
+            if self.event_recorder:
                 await self.event_recorder.capture(
                     "deterministic_order", source="strategy",
                     payload=shadow_order, normalized=shadow_order,
@@ -1249,7 +1238,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # own time-in-force and expiry, so they are always submitted directly.
         if (
             self.use_batch and not post_only
-            and not getattr(self, '_entries_blocked', False) and not getattr(self, '_operator_paused', False)
+            and not self._entries_blocked and not self._operator_paused
         ):
             order_params = {
                 'ticker': ticker,
@@ -1264,7 +1253,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             }
             
             try:
-                if getattr(self, "submission_guard", None) is not None:
+                if self.submission_guard is not None:
                     try:
                         await self.submission_guard()
                     except Exception as exc:
@@ -1290,7 +1279,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return
         
         # Otherwise, execute immediately (HTTP call here)
-        if getattr(self, "submission_guard", None) is not None:
+        if self.submission_guard is not None:
             try:
                 await self.submission_guard()
             except Exception as exc:
@@ -1337,14 +1326,14 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             
             order_payload = self._order_response_payload(order_response)
             order_id = order_payload.get('order_id') or order_payload.get('id')
-            tracker = getattr(self, 'latency_tracker', None)
+            tracker = self.latency_tracker
             if tracker:
                 tracker.stage(client_order_id, 'order_result', exchange_order_id=order_id,
                               status=order_payload.get('status'))
             
             if order_id:
                 if metadata and metadata.get('submission_started_at'):
-                    latencies = getattr(self, 'order_ack_latencies_ms', None)
+                    latencies = self.order_ack_latencies_ms
                     if latencies is not None:
                         ack_latency_ms = (
                             time.perf_counter() - metadata['submission_started_at']
@@ -1354,7 +1343,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                             client_order_id, str(order_id), latency_ms=ack_latency_ms
                         )
                 self._latest_user_event_ts = max(
-                    getattr(self, '_latest_user_event_ts', 0.0),
+                    self._latest_user_event_ts,
                     self._event_timestamp_seconds(order_payload) or time.time(),
                 )
                 logger.info(
@@ -1398,11 +1387,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             try:
                 await asyncio.sleep(self.batch_flush_interval)
 
-                if getattr(self, '_entries_blocked', False):
+                if self._entries_blocked:
                     break
                 
                 # Flush pending orders
-                if getattr(self, "submission_guard", None) is not None:
+                if self.submission_guard is not None:
                     try:
                         await self.submission_guard()
                     except Exception as exc:
@@ -1449,7 +1438,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                                     if metadata:
                                         metadata['submission_uncertain'] = True
                 self._active_batch_flush = None
-                if getattr(self, '_entries_blocked', False):
+                if self._entries_blocked:
                     break
             
             except asyncio.CancelledError:
@@ -1531,7 +1520,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         """Synchronous admission barrier, before shutdown's first await."""
         self._entries_blocked = True
         self._entry_block_reason = reason
-        client = getattr(self, 'kalshi_client', None)
+        client = self.kalshi_client
         if client is not None and hasattr(client, 'block_new_entries'):
             client.block_new_entries()
 
@@ -1546,7 +1535,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             logger.info("Entries unblocked on %s", ticker)
 
     def market_block_reason(self, ticker: Optional[str]) -> Optional[str]:
-        return getattr(self, "_blocked_markets", {}).get(ticker) if ticker else None
+        return self._blocked_markets.get(ticker) if ticker else None
 
     async def pause_entries(self) -> Dict[str, Any]:
         """Reversibly pause new entries without disrupting exit management."""
@@ -1556,7 +1545,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
     def resume_entries(self) -> Dict[str, Any]:
         """Resume a reversible pause, refusing to override a hard halt."""
-        if getattr(self, "read_only", False):
+        if self.read_only:
             raise RuntimeError("Read-only standby cannot be resumed for trading")
         if self._entries_blocked or self._order_group_triggered:
             raise RuntimeError(
@@ -1568,11 +1557,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         return {"mode": self.trading_mode()}
 
     def trading_mode(self) -> str:
-        if getattr(self, "read_only", False):
+        if self.read_only:
             return "standby_read_only"
         if self._entries_blocked or self._order_group_triggered:
             return "exit_only"
-        if getattr(self, '_operator_paused', False):
+        if self._operator_paused:
             return "paused"
         return "active"
 
@@ -1581,7 +1570,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self.block_new_entries("operator_kill")
         await self._discard_queued_entries()
         errors = []
-        if self.submissions_enabled and not getattr(self, "read_only", False):
+        if self.submissions_enabled and not self.read_only:
             if getattr(self.kalshi_client, "order_group_id", None):
                 try:
                     await self.kalshi_client.trigger_order_group()
@@ -1603,11 +1592,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         snapshot.update({
             "mode": self.trading_mode(),
             "block_reason": self._entry_block_reason,
-            "blocked_markets": len(getattr(self, "_blocked_markets", {})),
+            "blocked_markets": len(self._blocked_markets),
             "order_group_triggered": self._order_group_triggered,
-            "execution_quality_suspension_reason": getattr(
-                self, "_execution_quality_suspension_reason", None
-            ),
+            "execution_quality_suspension_reason": self._execution_quality_suspension_reason,
         })
         return snapshot
 
@@ -1618,7 +1605,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             or metadata.get('submission_uncertain') or metadata.get('filled_size', 0)
         ):
             return
-        tracker = getattr(self, 'latency_tracker', None)
+        tracker = self.latency_tracker
         if tracker and metadata:
             event = tracker.stage(client_order_id, 'entry_rejected', reason='unsent_order_discarded')
             if event:
@@ -1638,7 +1625,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             (exits if order.get('action') == 'sell' else discarded).append(order)
         for order in exits:
             self.order_queue.put_nowait(order)
-        client = getattr(self, 'kalshi_client', None)
+        client = self.kalshi_client
         if client is not None and hasattr(client, 'discard_queued_entries'):
             discarded.extend(await client.discard_queued_entries())
         for order in discarded:
@@ -1648,7 +1635,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
     async def _resolve_unknown_submission(self, client_order_id: str, metadata: Dict[str, Any]):
         """Look up an uncertain submission; a missing page/result is NOT zero risk."""
-        client = getattr(self, 'kalshi_client', None)
+        client = self.kalshi_client
         if client is None or not hasattr(client, 'get_orders'):
             return
         try:
@@ -1664,7 +1651,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         positions = await self.position_manager.get_all_positions()
         reservations = await self.position_manager.get_pending_orders()
         pending = list(self.pending_client_order_ids)
-        busy = busy or bool(getattr(self, '_background_tasks', set()))
+        busy = busy or bool(self._background_tasks)
         return {
             'safe_to_disconnect': not (busy or positions or reservations or pending),
             'busy': busy,
@@ -1682,8 +1669,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         """
         self.block_new_entries()
         await self._discard_queued_entries()
-        for queue, name in ((getattr(self, 'order_queue', None), 'order_worker_task'),
-                            (getattr(self, 'exit_queue', None), 'exit_worker_task')):
+        for queue, name in ((self.order_queue, 'order_worker_task'),
+                            (self.exit_queue, 'exit_worker_task')):
             worker = getattr(self, name, None)
             if queue is not None and not queue.empty() and (worker is None or worker.done()):
                 # A stopped/missing worker must still be able to execute queued exits.
@@ -1697,8 +1684,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         except asyncio.TimeoutError:
             return await self._shutdown_risk_report(busy=True)
 
-        if getattr(self, '_active_batch_flush', None) is not None:
-            batch_task = getattr(self, 'batch_task', None)
+        if self._active_batch_flush is not None:
+            batch_task = self.batch_task
             if batch_task is not None:
                 _, pending = await asyncio.wait({batch_task}, timeout=timeout)
                 if pending:
@@ -1706,7 +1693,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
         # Client-queued exits predate the barrier; process them via the existing
         # batch result handler, not an untracked final flush.
-        client = getattr(self, 'kalshi_client', None)
+        client = self.kalshi_client
         if self.use_batch and client is not None and getattr(client, 'order_queue', []):
             # Entries have been discarded. Let one tracked flush handle exits.
             await self._flush_shutdown_exits()
@@ -1723,7 +1710,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             elif metadata.get('order_id'):
                 await self._cancel_timed_out_order(client_order_id, metadata)
 
-        tasks = set(getattr(self, '_background_tasks', set()))
+        tasks = set(self._background_tasks)
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=timeout)
             if pending:
@@ -1802,7 +1789,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
     
     async def stop(self):
         """Stop safely; a false safe_to_disconnect result requires continued tracking."""
-        if getattr(self, "read_only", False):
+        if self.read_only:
             self.running = False
             if self.reconciliation_task:
                 self.reconciliation_task.cancel()

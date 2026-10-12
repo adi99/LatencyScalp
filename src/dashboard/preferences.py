@@ -26,8 +26,7 @@ SPORTSMELD_CUSTOM_FIELDS = {
 FIELDS = {
     'KALSHI_SUBACCOUNT': ('Kalshi subaccount (0 = primary; 1–63 requires group ID)', 0, 0, 63, True),
     'MIN_EDGE_THRESHOLD': ('Minimum net edge (%)', .05, 0, 1, False),
-    'MAX_POSITION_SIZE': ('Maximum position (contracts)', 100, 1, 100000, True),
-    'MAX_TOTAL_EXPOSURE': ('Total exposure limit ($)', 1000, 1, 1000000, True),
+    'MAX_TOTAL_EXPOSURE': ('Paper bankroll for shadow mode ($)', 1000, 1, 1000000, True),
     'MAX_DAILY_LOSS': ('Daily loss limit ($)', 500, .01, 1000000, False),
     'MAX_EVENT_EXPOSURE': ('Event exposure limit ($)', 300, .01, 1000000, False),
     'MAX_SPORT_EXPOSURE': ('Sport exposure limit ($)', 800, .01, 1000000, False),
@@ -42,7 +41,6 @@ FIELDS = {
 PERCENT_FIELDS = {'MIN_EDGE_THRESHOLD'}
 # Demo always trades the primary account without an order group; older
 # settings files may still carry these and are read without them.
-RETIRED_FIELDS = ('KALSHI_DEMO_SUBACCOUNT', 'KALSHI_DEMO_ORDER_GROUP_ID', 'POLYMARKET_TRADING_ENABLED')
 VENUES = ['kalshi', 'polymarket', 'both']
 # Connections each venue choice needs to trade live (Pinnodds always). Each
 # entry is a group: any one connection in a group satisfies it.
@@ -155,8 +153,7 @@ class Preferences:
         self.memory = {'revision': '', 'values': {}, 'credentials': {}}
 
     def _load(self):
-        data = json.loads(self.path.read_text()) if self.path.exists() else self.memory
-        return {**data, 'values': {k: v for k, v in data['values'].items() if k not in RETIRED_FIELDS}}
+        return json.loads(self.path.read_text()) if self.path.exists() else self.memory
 
     def read(self):
         """Strict: an invalid saved value fails here, so the engine never starts with it."""
@@ -341,10 +338,6 @@ class Preferences:
                 environment_errors.append(name)
         for name, spec in CHOICES.items():
             defaults[name] = os.getenv(name, spec[1])
-            if name == 'TRADING_VENUES' and not os.getenv(name):
-                # Older .env files enable Polymarket alongside Kalshi with a flag.
-                legacy = os.getenv('POLYMARKET_TRADING_ENABLED', 'false').lower() == 'true'
-                defaults[name] = 'both' if legacy else 'kalshi'
             if defaults[name] not in spec[2]:
                 defaults[name] = spec[1]
                 environment_errors.append(name)

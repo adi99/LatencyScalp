@@ -109,6 +109,9 @@ class PositionExitMonitor:
         # Maker exits whose cancel was requested (logged once each).
         self.maker_cancel_requested: set = set()
         self.operator_exit_positions = set()
+        self.emergency_requested = False
+        # (position_key, client_order_id) pairs already warned about.
+        self._stale_pending_exit_warned: set = set()
 
         # Async (ticker, side) -> live fair probability of that contract, or
         # None when no fresh Pinnacle price is available.
@@ -143,7 +146,7 @@ class PositionExitMonitor:
         Without a fresh value the last known target is kept, since it is still
         the latest Pinnacle price the bot has seen.
         """
-        provider = getattr(self, "fair_value_provider", None)
+        provider = self.fair_value_provider
         if provider is None:
             return None
         try:
@@ -247,7 +250,7 @@ class PositionExitMonitor:
         restores the stop this position was actually using and does not
         retry a maker exit that was already tried.
         """
-        setter = getattr(getattr(self, "position_manager", None), "set_exit_state", None)
+        setter = getattr(self.position_manager, "set_exit_state", None)
         if setter is None:
             return
         try:
@@ -420,8 +423,8 @@ class PositionExitMonitor:
             pending = self.pending_exit_orders.pop(key, None)
             if pending:
                 self._forget_maker_cancel(pending[0] if isinstance(pending, tuple) else pending)
-            getattr(self, 'maker_exit_orders', {}).pop(key, None)
-            getattr(self, 'operator_exit_positions', set()).discard(key)
+            self.maker_exit_orders.pop(key, None)
+            self.operator_exit_positions.discard(key)
         logger.debug(f"Unregistered position: {ticker}")
 
     def clear_pending_exit(
@@ -447,7 +450,7 @@ class PositionExitMonitor:
                 if client_order_id is None or existing_order_id == client_order_id:
                     self.pending_exit_orders.pop(key, None)
                     self._forget_maker_cancel(existing_order_id)
-                    makers = getattr(self, 'maker_exit_orders', {})
+                    makers = self.maker_exit_orders
                     if makers.pop(key, None) == existing_order_id:
                         # Expected after an expired or cancelled maker exit.
                         logger.info(f"Maker exit for {ticker} ended; immediate exits resume")
@@ -478,7 +481,7 @@ class PositionExitMonitor:
         if not registries:
             return False  # Cannot prove the order is gone.
         if any(client_order_id in registry for registry in registries):
-            warned = self.__dict__.setdefault("_stale_pending_exit_warned", set())
+            warned = self._stale_pending_exit_warned
             if (position_key, client_order_id) not in warned:
                 warned.add((position_key, client_order_id))
                 logger.warning(
@@ -646,20 +649,26 @@ class PositionExitMonitor:
                 await asyncio.sleep(1.0)  # Back off on error
     
     def _forget_maker_cancel(self, client_order_id: Any) -> None:
-        self.__dict__.get("maker_cancel_failures", {}).pop(client_order_id, None)
-        self.__dict__.get("maker_cancel_requested", set()).discard(client_order_id)
+        self.maker_cancel_failures.pop(client_order_id, None)
+        self.maker_cancel_requested.discard(client_order_id)
 
     def _is_maker_exit(self, position_key: str, pending: Any) -> bool:
         client_order_id = pending[0] if isinstance(pending, tuple) else pending
-        return getattr(self, 'maker_exit_orders', {}).get(position_key) == client_order_id
+        return self.maker_exit_orders.get(position_key) == client_order_id
 
     async def _supervise_maker_exit(
         self, position: Dict[str, Any], position_key: str, pending: Any,
     ) -> None:
-        """Cancel a resting maker exit once an urgent exit applies or it is overdue.
+        """Cancel a resting maker exit once an urgent exit applies, the bid
+        falls, or it is overdue.
 
-        Cancellation only clears the way: the terminal update releases the
-        pending exit, and the next pass sells the remainder at the bid.
+        A maker exit gives up an immediate sale at the bid in the hope of a
+        better price. Once the bid drops below where it stood when the order
+        was placed, waiting is already costing money, so the order is
+        cancelled at once rather than left to its timeout. Cancellation only
+        clears the way: the terminal update releases the pending exit, and the
+        next pass sells at the bid (or holds, if the sale no longer pays and
+        no urgent exit applies).
         """
         client_order_id, created_at = pending if isinstance(pending, tuple) else (pending, None)
         condition = await self._check_exit_conditions(position)
@@ -667,13 +676,14 @@ class PositionExitMonitor:
         overdue = created_at is not None and time.time() - created_at > (
             getattr(self.config, "MAKER_EXIT_TIMEOUT_SECONDS", 5) + MAKER_EXIT_CANCEL_GRACE_SECONDS
         )
-        if not (urgent or overdue):
+        bid_fell = self._maker_exit_bid_fell(position, position_key)
+        if not (urgent or overdue or bid_fell):
             return
         cancel = getattr(self.executor, "cancel_resting_order", None)
         if cancel is None:
             return
-        failures = self.__dict__.setdefault("maker_cancel_failures", {})
-        requested = self.__dict__.setdefault("maker_cancel_requested", set())
+        failures = self.maker_cancel_failures
+        requested = self.maker_cancel_requested
         failed, retry_at = failures.get(client_order_id, (0, 0.0))
         if time.time() < retry_at:
             return
@@ -683,7 +693,7 @@ class PositionExitMonitor:
                 requested.add(client_order_id)
                 logger.info(
                     "Cancelling maker exit %s for %s: %s", client_order_id, position_key,
-                    condition.reason if urgent else "past expiry",
+                    condition.reason if urgent else bid_fell or "past expiry",
                 )
             return
         failed += 1
@@ -696,13 +706,29 @@ class PositionExitMonitor:
                 "Maker exit %s for %s could not be cancelled after %d attempts (%s); "
                 "retrying every %.0fs until it ends or reconciliation resolves it",
                 client_order_id, position_key, failed,
-                condition.reason if urgent else "past expiry", MAKER_EXIT_CANCEL_RETRY_MAX_SECONDS,
+                condition.reason if urgent else bid_fell or "past expiry",
+                MAKER_EXIT_CANCEL_RETRY_MAX_SECONDS,
             )
         else:
             logger.warning(
                 "Cancel of maker exit %s for %s not requested (attempt %d); retrying in %.0fs",
                 client_order_id, position_key, failed, delay,
             )
+
+    def _maker_exit_bid_fell(self, position: Dict[str, Any], position_key: str) -> Optional[str]:
+        """Describe a bid below the one a resting maker exit was placed at, else None.
+
+        Only a fresh, executable bid counts: a stale or one-sided book is left
+        to the urgent exits, which already handle it.
+        """
+        target_info = self.position_targets.get(position_key) or {}
+        placed_bid = target_info.get('maker_exit_bid')
+        if placed_bid is None:
+            return None
+        validation = self._validate_emergency_exit_orderbook(position)
+        if not validation.ok or validation.best_bid >= placed_bid:
+            return None
+        return f"bid fell from {placed_bid}¢ to {validation.best_bid}¢"
 
     def _maker_exit(
         self, target_info: Dict[str, Any], bid: int, ask: Optional[int],
@@ -816,8 +842,8 @@ class PositionExitMonitor:
         if not target_info:
             return ExitCondition(False, None, "no_target", "Position not registered")
 
-        individual_exit = self._position_key(ticker, side) in getattr(self, 'operator_exit_positions', set())
-        emergency = bool(getattr(self, 'emergency_requested', False)) or individual_exit
+        individual_exit = self._position_key(ticker, side) in self.operator_exit_positions
+        emergency = bool(self.emergency_requested) or individual_exit
         live_fair = None if emergency else await self._refresh_target(ticker, side, target_info)
         target_price = target_info['target_price']
         
@@ -825,7 +851,7 @@ class PositionExitMonitor:
         # jump. The limit applies per entry lot, so contracts added later get
         # their full hold window.
         now = datetime.now(timezone.utc)
-        hold_time = (now - self._as_utc(entry_time)).total_seconds()
+        hold_time = (now - entry_time).total_seconds()
         expired_size = self._expired_size(position, now)
         timed_out = expired_size > 0
 
@@ -1031,11 +1057,6 @@ class PositionExitMonitor:
             # Exception text must not accidentally activate the stale fallback.
             return OrderbookValidation(False, "Exit orderbook unavailable")
 
-    @staticmethod
-    def _as_utc(value: datetime) -> datetime:
-        """Treat naive times as local wall-clock times, as earlier versions wrote."""
-        return value.astimezone(timezone.utc)
-
     def _expired_size(self, position: Dict[str, Any], now: datetime) -> int:
         """Contracts whose own entry lot has reached MAX_HOLD_TIME_SECONDS."""
         lots = position.get('lots') or [
@@ -1043,7 +1064,7 @@ class PositionExitMonitor:
         ]
         expired = sum(
             lot['size'] for lot in lots
-            if (now - self._as_utc(lot['entry_time'])).total_seconds()
+            if (now - lot['entry_time']).total_seconds()
             >= self.config.MAX_HOLD_TIME_SECONDS
         )
         return min(expired, position['size'])
@@ -1247,7 +1268,7 @@ class PositionExitMonitor:
         from ..utils.fee_schedule import fee_coefficient, lookup_market_fee
         from ..utils.liquidity_filter import kalshi_order_fee
 
-        market_index = getattr(self, "market_index", None)
+        market_index = self.market_index
         market_fee = lookup_market_fee(getattr(market_index, "get_market_fee", None), ticker)
         coefficient = fee_coefficient(
             market_fee,
@@ -1324,6 +1345,8 @@ class PositionExitMonitor:
             if target_info is not None:
                 # One attempt per position, even if this submission fails.
                 target_info['maker_exit_attempted'] = True
+                # The bid given up for this order; a lower one cancels it.
+                target_info['maker_exit_bid'] = self._current_bid(ticker, side)
                 self._persist_exit_state(ticker, side, maker_exit_attempted=True)
         
         logger.info(

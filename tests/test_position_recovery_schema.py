@@ -10,6 +10,7 @@ from src.strategy.executor import TradeExecutor
 from tests.ledger_stub import LedgerStub
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.position_manager import PositionManager
+from tests.factories import make_executor
 
 
 def _position(**changes):
@@ -23,7 +24,7 @@ def _position(**changes):
 
 
 def _executor(response):
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.ledger = LedgerStub()
     executor._fill_effect_states = {}
     executor.kalshi_client = SimpleNamespace(
@@ -32,7 +33,7 @@ def _executor(response):
         get_fills=AsyncMock(return_value={'fills': []}),
         get_balance=AsyncMock(return_value={'balance': 10000}),
     )
-    executor.position_manager = PositionManager(100, 1000, 300)
+    executor.position_manager = PositionManager(1000, 300)
     executor.submissions_enabled = True
     executor.running = False
     executor.pending_lock = asyncio.Lock()
@@ -118,7 +119,7 @@ async def test_recovery_keeps_exchange_visibility_but_only_monitors_yes_exits():
     assert set(monitor.position_targets) == {'YES-MARKET:yes'}
     assert positions[0]['entry_price'] == 50.5
     assert positions[1]['entry_price'] == 30.5
-    assert await executor.position_manager.get_total_exposure() == pytest.approx(8.10)
+    assert executor.position_manager._total_exposure_unlocked() == pytest.approx(8.10)
 
 
 @pytest.mark.parametrize('response', [

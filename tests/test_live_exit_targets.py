@@ -1,9 +1,10 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from src.strategy.exit_monitor import PositionExitMonitor
+from tests.factories import make_exit_monitor
 
 
 class _FreshOrderbookManager:
@@ -25,7 +26,7 @@ class _FreshOrderbookManager:
 
 
 def _monitor(bid, ask, *, entry_price, target_price, fair_prob=None, min_hold=0.0):
-    monitor = object.__new__(PositionExitMonitor)
+    monitor = make_exit_monitor()
     monitor.position_targets = {
         "TEST:yes": {
             "ticker": "TEST",
@@ -33,7 +34,7 @@ def _monitor(bid, ask, *, entry_price, target_price, fair_prob=None, min_hold=0.
             "entry_price": entry_price,
             "entry_bid": entry_price - 1,
             "target_price": target_price,
-            "entry_time": datetime.now() - timedelta(seconds=3),
+            "entry_time": datetime.now(timezone.utc) - timedelta(seconds=3),
             "client_order_id": "entry-1",
         }
     }
@@ -72,7 +73,7 @@ def _position(entry_price):
         "side": "yes",
         "size": 10,
         "entry_price": entry_price,
-        "entry_time": datetime.now() - timedelta(seconds=3),
+        "entry_time": datetime.now(timezone.utc) - timedelta(seconds=3),
     }
 
 

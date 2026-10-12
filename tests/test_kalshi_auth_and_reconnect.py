@@ -15,6 +15,7 @@ from src.kalshi.async_client import (
     STREAM_RECONNECT_BASE_SECONDS, STREAM_RECONNECT_MAX_SECONDS, KalshiAsyncClient,
 )
 from src.kalshi.auth import KalshiAuth, is_supported_private_key
+from tests.factories import make_kalshi_client
 
 
 def _key_file(tmp_path, key, name):
@@ -104,7 +105,7 @@ class FlakyStream:
 
 
 def _client(stream):
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.stream_ws = stream
     client.connected = True
     client._closing = False

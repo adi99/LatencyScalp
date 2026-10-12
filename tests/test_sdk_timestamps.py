@@ -11,6 +11,7 @@ import pytest
 from src.kalshi.async_client import KalshiAsyncClient
 from src.strategy.executor import TradeExecutor
 from src.utils.timestamps import parse_timestamp
+from tests.factories import make_kalshi_client
 
 models = pytest.importorskip("kalshi_python_async.models")
 
@@ -46,7 +47,7 @@ class TestParseTimestamp:
 
 def _client_returning(response):
     """A client whose SDK call returns ``response``, with everything else inert."""
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client._update_activity = lambda: None
 
     async def execute(_call, **_kwargs):

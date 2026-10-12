@@ -13,7 +13,7 @@ KEY = "TEST:yes"
 
 
 async def _two_lot_position(old_age=70, new_age=10, old_size=4, new_size=6):
-    pm = PositionManager(100, 10_000, 10_000)
+    pm = PositionManager(10_000, 10_000)
     await pm.add_position("TEST", "yes", old_size, 50, .1)
     await pm.add_position("TEST", "yes", new_size, 54, .1)
     now = datetime.now(timezone.utc)
@@ -52,7 +52,7 @@ async def test_lots_survive_a_durable_round_trip():
     pm = await _two_lot_position()
     durable = json.loads(json.dumps((await pm.export_durable_state())["positions"]))
 
-    restored = PositionManager(100, 10_000, 10_000)
+    restored = PositionManager(10_000, 10_000)
     await restored.replace_positions(durable)
 
     assert restored.positions[KEY]["lots"] == pm.positions[KEY]["lots"]
@@ -61,26 +61,26 @@ async def test_lots_survive_a_durable_round_trip():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lots", [
     None,
-    [{"size": 3, "entry_time": "2026-09-28T10:00:00"}],  # sizes do not sum
+    [{"size": 3, "entry_time": "2026-09-28T10:00:00Z"}],  # sizes do not sum
     [{"size": 10, "entry_time": "not a time"}],
-    [{"size": 0, "entry_time": "2026-09-28T10:00:00"}],
+    [{"size": 10, "entry_time": "2026-09-28T10:00:00"}],  # no timezone
+    [{"size": 0, "entry_time": "2026-09-28T10:00:00Z"}],
     ["junk"],
 ])
 async def test_unusable_lots_fall_back_to_one_lot(lots):
-    pm = PositionManager(100, 10_000, 10_000)
+    pm = PositionManager(10_000, 10_000)
     await pm.replace_positions([{
         "ticker": "TEST", "side": "yes", "size": 10, "total_cost_cents": "500",
-        "entry_time": "2026-09-28T10:00:00", "lots": lots,
+        "entry_time": "2026-09-28T10:00:00Z", "lots": lots,
     }])
-    # Naive stored times were written in local time by earlier versions.
     assert pm.positions[KEY]["lots"] == [
-        {"size": 10, "entry_time": datetime(2026, 9, 28, 10, 0).astimezone(timezone.utc)}
+        {"size": 10, "entry_time": datetime(2026, 9, 28, 10, 0, tzinfo=timezone.utc)}
     ]
 
 
 @pytest.mark.asyncio
 async def test_entry_times_are_restored_as_utc():
-    pm = PositionManager(100, 10_000, 10_000)
+    pm = PositionManager(10_000, 10_000)
     await pm.replace_positions([{
         "ticker": "TEST", "side": "yes", "size": 2, "total_cost_cents": "100",
         "entry_time": "2026-09-28T10:00:00Z",
@@ -88,6 +88,13 @@ async def test_entry_times_are_restored_as_utc():
     entry_time = pm.positions[KEY]["entry_time"]
     assert entry_time == datetime(2026, 9, 28, 10, 0, tzinfo=timezone.utc)
     assert entry_time.tzinfo is timezone.utc
+
+
+def test_entry_times_without_a_timezone_are_not_guessed():
+    assert PositionManager._parse_entry_time("2026-09-28T10:00:00") is None
+    assert PositionManager._parse_entry_time(datetime(2026, 9, 28, 10, 0)) is None
+    assert PositionManager._parse_entry_time("2026-09-28T15:30:00+05:30") == datetime(
+        2026, 9, 28, 10, 0, tzinfo=timezone.utc)
 
 
 def _monitor_for(position):

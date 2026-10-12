@@ -14,7 +14,7 @@ OTHER = "KXTEST-GAME-AWAY"
 
 
 def manager():
-    return PositionManager(10000, 10000, 10000)
+    return PositionManager(10000, 10000)
 
 
 async def buy_fills(pm, side="yes", prices=(50, 51, 51)):
@@ -31,11 +31,11 @@ async def test_three_fills_sell_at_51_produces_one_cent_not_three(side):
     assert position['size'] == 3
     assert position['entry_price'] == pytest.approx(152 / 3)
     assert Decimal(position['total_cost_cents']) == 152
-    assert await pm.get_total_exposure() == 1.52
+    assert pm._total_exposure_unlocked() == 1.52
 
     assert await pm.close_position(TICKER, 51, side=side) == 0.01
     assert pm.daily_pnl == 0.01
-    assert await pm.get_total_exposure() == 0.0
+    assert pm._total_exposure_unlocked() == 0.0
     assert await pm.get_position(TICKER, side) is None
 
 
@@ -49,7 +49,7 @@ async def test_repeated_small_fills_match_single_aggregate_basis(side):
     assert position['size'] == len(prices)
     assert Decimal(position['total_cost_cents']) == sum(prices)
     assert position['entry_price'] == pytest.approx(sum(prices) / len(prices))
-    assert await pm.get_total_exposure() == sum(prices) / 100
+    assert pm._total_exposure_unlocked() == sum(prices) / 100
     assert await pm.close_position(TICKER, 51, side=side) == (51 * len(prices) - sum(prices)) / 100
 
 
@@ -63,7 +63,7 @@ async def test_partial_exit_then_buy_preserves_remaining_average_cost(side):
     assert partial['size'] == 2
     assert partial['entry_price'] == pytest.approx(152 / 3)
     assert partial['realized_pnl'] == pytest.approx(1 / 300)
-    assert await pm.get_total_exposure() == pytest.approx(304 / 300)
+    assert pm._total_exposure_unlocked() == pytest.approx(304 / 300)
 
     await pm.add_position(TICKER, side, 1, 49, 0.05)
     remaining = await pm.get_position(TICKER, side)
@@ -73,7 +73,7 @@ async def test_partial_exit_then_buy_preserves_remaining_average_cost(side):
     second = await pm.close_position(TICKER, 51, side=side)
     assert first + second == pytest.approx(0.03)
     assert pm.daily_pnl == 0.03
-    assert await pm.get_total_exposure() == 0
+    assert pm._total_exposure_unlocked() == 0
 
 
 @pytest.mark.asyncio
@@ -95,9 +95,9 @@ async def test_yes_and_no_costs_stay_separate_and_no_is_not_complemented():
     pm = manager()
     await buy_fills(pm, "yes")
     await buy_fills(pm, "no", (30, 31, 31))
-    assert await pm.get_total_exposure() == 2.44
+    assert pm._total_exposure_unlocked() == 2.44
     assert await pm.close_position(TICKER, 51, side="yes") == 0.01
-    assert await pm.get_total_exposure() == 0.92
+    assert pm._total_exposure_unlocked() == 0.92
     assert await pm.close_position(TICKER, 31, side="no") == 0.01
     assert pm.daily_pnl == 0.02
 
@@ -112,7 +112,7 @@ async def test_reconciled_fractional_cent_price_survives_fills_and_exits(side):
     }])
     assert (await pm.get_position(TICKER, side))['entry_price'] == 50.5
     await pm.add_position(TICKER, side, 1, 51, .05)
-    assert await pm.get_total_exposure() == 1.52
+    assert pm._total_exposure_unlocked() == 1.52
     assert await pm.close_position(TICKER, 51, side=side) == 0.01
 
 
@@ -123,7 +123,7 @@ async def test_reconciliation_uses_exact_cost_instead_of_lossy_average():
         'ticker': TICKER, 'side': 'yes', 'size': 3,
         'entry_price': float(Decimal(152) / 3), 'total_cost_cents': '152',
     }])
-    assert await pm.get_total_exposure() == 1.52
+    assert pm._total_exposure_unlocked() == 1.52
     assert await pm.close_position(TICKER, 51, side='yes') == 0.01
 
 
@@ -141,11 +141,11 @@ async def test_replacements_clear_old_basis_and_pending_orders():
     }])
     assert await pm.get_position(TICKER, 'yes') is None
     assert await pm.get_pending_orders() == []
-    assert await pm.get_total_exposure() == 0.61
+    assert pm._total_exposure_unlocked() == 0.61
     assert await pm.close_position(TICKER, 31, side='no') == 0.01
     await pm.replace_positions([])
     assert not pm._position_accounting
-    assert await pm.get_total_exposure() == 0
+    assert pm._total_exposure_unlocked() == 0
 
 
 @pytest.mark.asyncio
@@ -175,12 +175,12 @@ async def test_lossless_opt_in_snapshots_are_json_safe():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit", ['total', 'correlated'])
 async def test_true_cost_blocks_risk_that_rounded_average_would_allow(limit):
-    pm = PositionManager(100, 1.515 if limit == 'total' else 100,
+    pm = PositionManager(1.515 if limit == 'total' else 100,
                          1.515 if limit == 'correlated' else 100)
     await buy_fills(pm)
-    assert await pm.get_total_exposure() == 1.52
+    assert pm._total_exposure_unlocked() == 1.52
     assert pm._correlated_exposure_unlocked('KXTEST-GAME') == 1.52
-    assert await pm.calculate_position_size(OTHER, 1.0, 1, 1.0) == 0
+    assert await pm.calculate_position_size(OTHER, 1.0, 1) == 0
 
 
 @pytest.mark.asyncio
@@ -191,8 +191,8 @@ async def test_pending_and_filled_exposure_sum_actual_costs():
         'client_order_id': 'pending', 'ticker': OTHER, 'side': 'no',
         'action': 'buy', 'size': 1, 'price': 51,
     }])
-    assert await pm.get_total_exposure(include_pending=False) == 1.52
-    assert await pm.get_total_exposure() == 2.03
+    assert pm._total_exposure_unlocked(include_pending=False) == 1.52
+    assert pm._total_exposure_unlocked() == 2.03
     assert pm._correlated_exposure_unlocked('KXTEST-GAME') == 2.03
     stats = await pm.get_statistics()
     assert stats['total_exposure'] == 2.03
@@ -215,7 +215,7 @@ async def test_zero_exit_is_noop_and_oversized_exit_consumes_only_held_cost():
     pm = manager()
     await buy_fills(pm)
     assert await pm.close_position(TICKER, 51, size=0, side='yes') == 0
-    assert await pm.get_total_exposure() == 1.52
+    assert pm._total_exposure_unlocked() == 1.52
     assert await pm.close_position(TICKER, 51, size=10, side='yes') == 0.01
 
 
@@ -227,5 +227,5 @@ async def test_invalid_replacement_cost_does_not_erase_existing_accounting():
         await pm.replace_positions([{
             'ticker': TICKER, 'side': 'yes', 'size': 2, 'total_cost_cents': 'NaN',
         }])
-    assert await pm.get_total_exposure() == 1.52
+    assert pm._total_exposure_unlocked() == 1.52
     assert await pm.close_position(TICKER, 51, side='yes') == 0.01

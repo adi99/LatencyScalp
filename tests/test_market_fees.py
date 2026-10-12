@@ -12,6 +12,7 @@ from src.strategy.exit_monitor import PositionExitMonitor
 from src.utils.fee_schedule import MarketFee, fee_coefficient
 from src.utils.liquidity_filter import FeeCalculator
 from tests.test_main_orchestration import _bot
+from tests.factories import make_executor, make_exit_monitor, make_kalshi_client, make_market_index
 
 
 def _coefficient(fee_type, multiplier, *, is_maker):
@@ -84,7 +85,7 @@ def test_edge_after_fees_uses_the_market_fee():
 
 
 def test_unreported_fill_fee_uses_the_market_fee():
-    executor = object.__new__(ExchangePayloadMixin)
+    executor = make_executor()
     executor.fee_lookup = {"FREE-MAKER": MarketFee("quadratic", 1)}.get
 
     # Plain quadratic series charge makers nothing.
@@ -93,7 +94,7 @@ def test_unreported_fill_fee_uses_the_market_fee():
 
 
 def test_exit_profit_uses_the_market_fee():
-    monitor = object.__new__(PositionExitMonitor)
+    monitor = make_exit_monitor()
     monitor.market_index = SimpleNamespace(get_market_fee={"DOUBLE": MarketFee("quadratic", 2)}.get)
     monitor.config = SimpleNamespace(
         KALSHI_FEE_COEFFICIENT=0.07, KALSHI_MAKER_FEE_COEFFICIENT=0.0175,
@@ -107,7 +108,7 @@ def test_exit_profit_uses_the_market_fee():
 
 @pytest.mark.asyncio
 async def test_market_index_attaches_series_fees_and_event_overrides():
-    index = object.__new__(KalshiMarketIndex)
+    index = make_market_index()
     index.client = SimpleNamespace(
         get_series_fee=AsyncMock(return_value={"fee_type": "quadratic", "fee_multiplier": 1}),
         get_event_fee_overrides=AsyncMock(return_value={
@@ -129,7 +130,7 @@ async def test_market_index_attaches_series_fees_and_event_overrides():
 
 @pytest.mark.asyncio
 async def test_market_index_falls_back_when_fees_cannot_be_read():
-    index = object.__new__(KalshiMarketIndex)
+    index = make_market_index()
     index.client = SimpleNamespace(
         get_series_fee=AsyncMock(side_effect=RuntimeError("503")),
         get_event_fee_overrides=AsyncMock(return_value={}),
@@ -157,7 +158,7 @@ async def test_unsupported_fee_type_is_not_entered():
 
 
 def _client(responses):
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client._update_activity = lambda: None
 
     async def execute(func, **_kwargs):

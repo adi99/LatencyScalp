@@ -181,10 +181,12 @@ def test_engine_status_lists_both_providers_newest_first():
     pinnodds.record("stream", 403, "plan_lacks_sse")
     sportsmeld.record("/api/match-events", 401, detail="Invalid API key.")
     bot = SimpleNamespace(pinnodds_feed=SimpleNamespace(errors=pinnodds),
-                          mapping_pipeline=SimpleNamespace(sportsmeld_client=SimpleNamespace(errors=sportsmeld)))
+                          mapping_pipeline=SimpleNamespace(sportsmeld_client=SimpleNamespace(errors=sportsmeld)),
+                          kalshi_client=None, polymarket=None)
     errors = main.LatencyBot._provider_errors(bot)
     assert [e["provider"] for e in errors] == ["sportsmeld", "pinnodds"]
-    assert main.LatencyBot._provider_errors(SimpleNamespace()) == []
+    nothing = SimpleNamespace(pinnodds_feed=None, mapping_pipeline=None, kalshi_client=None, polymarket=None)
+    assert main.LatencyBot._provider_errors(nothing) == []
 
 
 # --- connection tests in the dashboard --------------------------------------------------------

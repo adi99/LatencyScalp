@@ -6,11 +6,12 @@ import pytest
 
 from src.kalshi.async_client import KalshiAsyncClient
 from src.kalshi.websocket import KalshiWebSocket
+from tests.factories import make_kalshi_client, make_kalshi_websocket
 
 
 @pytest.mark.asyncio
 async def test_websocket_subscribes_to_market_lifecycle_channel():
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.websocket = SimpleNamespace(send=AsyncMock())
     websocket.request_id = 1000
 
@@ -23,7 +24,7 @@ async def test_websocket_subscribes_to_market_lifecycle_channel():
 
 @pytest.mark.asyncio
 async def test_exchange_control_rest_methods_use_rate_limited_paths():
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.exchange_api = SimpleNamespace(
         get_exchange_status=AsyncMock(return_value=SimpleNamespace(
             to_dict=lambda: {"exchange_active": True, "trading_active": True}
@@ -44,7 +45,7 @@ async def test_exchange_control_rest_methods_use_rate_limited_paths():
 
 
 def test_market_lifecycle_callbacks_are_separate_from_tickers():
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     callback = Mock()
     client.market_callbacks = [callback]
     client._handle_market_update({"type": "ticker", "msg": {}})
@@ -56,7 +57,7 @@ def test_market_lifecycle_callbacks_are_separate_from_tickers():
 
 @pytest.mark.asyncio
 async def test_client_market_lifecycle_subscription_requires_connection():
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.stream_ws = SimpleNamespace(websocket=None, subscribe_market_lifecycle=AsyncMock())
     with pytest.raises(RuntimeError, match="not connected"):
         await client.subscribe_market_lifecycle()

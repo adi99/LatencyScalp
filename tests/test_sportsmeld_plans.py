@@ -63,13 +63,13 @@ def test_the_engine_takes_every_limit_from_the_plan(monkeypatch):
     monkeypatch.setenv("SPORTSMELD_REQUESTS_PER_SECOND", "99")
     monkeypatch.setenv("SPORTSMELD_MAX_EVENTS_PER_SOURCE", "9999")
     config = _reload(monkeypatch, SPORTSMELD_PLAN="scout")
-    assert (config.SPORTSMELD_REQUESTS_PER_SECOND, config.SPORTSMELD_MAX_SOURCES_PER_REQUEST,
-            config.SPORTSMELD_MAX_EVENTS_PER_SOURCE, config.SPORTSMELD_PLAN_ERROR) == (15, 5, 500, None)
+    assert (config.SPORTSMELD_REQUESTS_PER_SECOND,
+            config.SPORTSMELD_MAX_EVENTS_PER_SOURCE, config.SPORTSMELD_PLAN_ERROR) == (15, 500, None)
 
     config = _reload(monkeypatch, SPORTSMELD_PLAN="custom", SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND="40",
                      SPORTSMELD_CUSTOM_MAX_SOURCES="3", SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE="200")
-    assert (config.SPORTSMELD_REQUESTS_PER_SECOND, config.SPORTSMELD_MAX_SOURCES_PER_REQUEST,
-            config.SPORTSMELD_MAX_EVENTS_PER_SOURCE) == (40, 3, 200)
+    assert (config.SPORTSMELD_REQUESTS_PER_SECOND,
+            config.SPORTSMELD_MAX_EVENTS_PER_SOURCE) == (40, 200)
 
     config = _reload(monkeypatch)
     assert config.SPORTSMELD_PLAN == "bettor" and config.SPORTSMELD_REQUESTS_PER_SECOND == 3

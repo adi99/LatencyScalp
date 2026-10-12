@@ -15,6 +15,7 @@ import main
 from config import Config
 from tests.test_dashboard_position_exit import bot_and_request
 from tests.test_main_initialization import _replace_components
+from tests.factories import make_bot
 
 
 # --- config.py: supervisor token and dashboard credential overrides ---------
@@ -175,7 +176,7 @@ async def test_operator_exit_registers_unmonitored_position(monkeypatch, registe
 # --- main.py: dashboard position marks --------------------------------------
 
 def test_position_without_a_bid_gets_no_mark():
-    bot = object.__new__(main.LatencyBot)
+    bot = make_bot()
     bot.orderbook_manager = MagicMock()
     bot.orderbook_manager.is_ready.return_value = True
     bot.orderbook_manager.is_stale.return_value = False

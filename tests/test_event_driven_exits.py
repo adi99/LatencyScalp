@@ -1,7 +1,7 @@
 """Convergence reacts to book updates without minimum-hold or poll delays."""
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,7 +13,7 @@ from tests.test_emergency_exits import setup
 @pytest.mark.parametrize("side", ["yes"])
 async def test_early_convergence_requires_executable_profit(side):
     monitor, position, book, _ = setup(side, size=8, depth=100)
-    position['entry_time'] = datetime.now()
+    position['entry_time'] = datetime.now(timezone.utc)
     book.bid, book.ask = 64, 66
     condition = await monitor._check_exit_conditions(position)
     assert condition.should_exit and condition.reason == 'convergence'
@@ -31,7 +31,7 @@ async def test_early_convergence_requires_executable_profit(side):
 async def test_book_update_wakes_worker_and_bursts_do_not_duplicate_exit(message_type, side):
     monitor, position, book, _ = setup(side, size=8, depth=100)
     monitor.config.EXIT_MONITOR_INTERVAL = 60
-    position['entry_time'] = datetime.now()
+    position['entry_time'] = datetime.now(timezone.utc)
     book.bid, book.ask = 51, 53
     checked = asyncio.Event()
     submitted = asyncio.Event()

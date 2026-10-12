@@ -1,13 +1,15 @@
 """Position and risk management."""
 
 import asyncio
+import math
 import copy
 from dataclasses import dataclass
 from decimal import Decimal
 from ..utils.fixed_point import quantity, contract_sum
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Mapping, Optional, Any
 from datetime import datetime, timezone
 from ..utils.logger import get_logger
+from ..venues.tickers import is_polymarket_ticker
 
 logger = get_logger(__name__)
 
@@ -28,32 +30,38 @@ class PositionManager:
     
     def __init__(
         self,
-        max_position_size: int,
         max_total_exposure: float,
         max_correlated_exposure: float,
         portfolio_risk=None,
-        kelly_bankroll: Optional[float] = None,
+        bankroll: Optional[float] = None,
         kelly_fraction: float = 0.25,
+        fee_coefficient: float = 0.07,
     ):
         """
         Initialize position manager.
 
         Args:
-            max_position_size: Maximum contracts per position
             max_total_exposure: Maximum total exposure in dollars
             max_correlated_exposure: Maximum exposure to correlated events
-            kelly_bankroll: Capital Kelly sizing is a fraction of; defaults to
-                max_total_exposure, the capital allotted to the strategy
-            kelly_fraction: Fraction of full Kelly used when a call does not
-                pass its own
+            bankroll: Capital Kelly sizing is a fraction of; defaults to
+                max_total_exposure. Replaced by the accounts' equity on each
+                balance read (set_bankroll)
+            kelly_fraction: Fraction of full Kelly staked (0.25: quarter Kelly)
+            fee_coefficient: Taker fee coefficient (fee = c x P x (1 - P) per
+                contract), used to keep an order and its entry fee within the
+                venue's cash; Kalshi's is the highest of the venues
         """
-        self.max_position_size = max_position_size
         self.max_total_exposure = max_total_exposure
         self.max_correlated_exposure = max_correlated_exposure
-        self.kelly_bankroll = (
-            max_total_exposure if kelly_bankroll is None else kelly_bankroll
-        )
+        self.bankroll = max_total_exposure if bankroll is None else bankroll
         self.kelly_fraction = kelly_fraction
+        self.fee_coefficient = fee_coefficient
+        # Cash per venue at the last balance read, with what was committed on
+        # that venue at the time: {venue: (cash_dollars, committed_cents)}.
+        # Empty until balances are read: no cash cap applies.
+        self._venue_cash: Dict[str, tuple] = {}
+        # Last bankroll read from the accounts (None before the first read).
+        self._account_bankroll: Optional[float] = None
         self.portfolio_risk = portfolio_risk
         self.last_portfolio_rejection_reason: Optional[str] = None
         self._daily_pnl_day = self._utc_day()
@@ -145,25 +153,49 @@ class PositionManager:
     def _pending_buy_exposure_unlocked(self) -> float:
         return float(self._pending_buy_cost_cents_unlocked() / 100)
 
+    @staticmethod
+    def _venue(ticker: Optional[str]) -> str:
+        return "polymarket" if is_polymarket_ticker(ticker) else "kalshi"
+
+    def _venue_committed_cents_unlocked(self, venue: str) -> Decimal:
+        """Cost of open positions and pending buys on one venue, in cents."""
+        total = sum((
+            basis.cost_cents for key, basis in self._position_accounting.items()
+            if self._venue(self.positions.get(key, {}).get('ticker')) == venue
+        ), Decimal("0"))
+        return total + sum((
+            Decimal(str(order['price'])) * Decimal(str(order['size']))
+            for order in self.pending_orders.values()
+            if order.get('action') == "buy" and self._venue(order.get('ticker')) == venue
+        ), Decimal("0"))
+
+    def set_venue_cash(self, cash_dollars: Mapping[str, float]) -> None:
+        """Record each venue's cash so no order spends more than its venue holds.
+
+        Sizing is against the combined equity, but an order is paid from one
+        venue's cash. Until the next read, positions and pending buys added on
+        a venue are taken off its cash, so quick successive orders cannot
+        spend the same dollars twice.
+        """
+        for venue, cash in cash_dollars.items():
+            if isinstance(cash, bool) or not isinstance(cash, (int, float)) or not math.isfinite(cash):
+                raise ValueError(f"Invalid {venue} cash: {cash!r}")
+            self._venue_cash[venue] = (max(0.0, float(cash)), self._venue_committed_cents_unlocked(venue))
+
+    def _venue_cash_available_unlocked(self, venue: str) -> Optional[float]:
+        """Dollars a new order on ``venue`` may spend; None when no read yet."""
+        known = self._venue_cash.get(venue)
+        if known is None:
+            return None
+        cash, committed_at_read = known
+        spent_since = float(self._venue_committed_cents_unlocked(venue) - committed_at_read) / 100
+        return max(0.0, cash - spent_since)
+
     def _total_exposure_unlocked(self, include_pending: bool = True) -> float:
         total = self._filled_cost_cents_unlocked()
         if include_pending:
             total += self._pending_buy_cost_cents_unlocked()
         return float(total / 100)
-
-    def _ticker_size_unlocked(self, ticker: str, include_pending: bool = True) -> int:
-        size = sum(
-            abs(pos.get('size', 0))
-            for pos in self.positions.values()
-            if pos.get('ticker') == ticker
-        )
-        if include_pending:
-            size += sum(
-                order.get('size', 0)
-                for order in self.pending_orders.values()
-                if order.get('ticker') == ticker and order.get('action') == "buy"
-            )
-        return size
 
     def _correlated_exposure_unlocked(
         self,
@@ -190,15 +222,9 @@ class PositionManager:
         ticker: str,
         edge: float,
         price: int,
-        kelly_fraction: float,
         requested_size: Optional[int] = None
     ) -> int:
-        if edge <= 0 or price <= 0:
-            return 0
-
-        current_position = self._ticker_size_unlocked(ticker, include_pending=True)
-        max_new_contracts = self.max_position_size - current_position
-        if max_new_contracts <= 0:
+        if edge <= 0 or not 0 < price < 100:
             return 0
 
         total_exposure = self._total_exposure_unlocked(include_pending=True)
@@ -214,7 +240,7 @@ class PositionManager:
         if available_capital <= 0:
             return 0
 
-        price_probability = price / 100.0
+        cost_per_contract = price / 100
         # For a binary contract costing p that settles with probability q,
         # settlement Kelly stakes (q - p) / (1 - p) of bankroll on premium.
         #
@@ -222,42 +248,65 @@ class PositionManager:
         # the ask, minus the spread paid on exit, minus estimated round-trip
         # fees per contract (main.py's exit-adjusted edge; admission passes
         # the edge after fee rounding at the order's size). It is smaller
-        # than q - p, so this formula only borrows the settlement
-        # Kelly shape; it is not the Kelly optimum for either the scalp or
-        # holding to settlement.
+        # than q - p, so this formula only borrows the settlement Kelly
+        # shape; it is not the Kelly optimum for either the scalp or holding
+        # to settlement.
         #
         # The (1 - p) denominator prices the worst case as losing the whole
         # premium. Scalps normally exit near MAX_LOSS_CENTS, but a score or
-        # injury can gap the price through the stop. Kelly for the capped
-        # scalp would need a measured win rate and average win/loss, which
-        # the bot does not track. Combined with ``kelly_fraction`` this
-        # sizing is a heuristic bound, not a derived optimum.
-        kelly = (edge / (1.0 - price_probability)) * kelly_fraction
-        cost_per_contract = price / 100
-        # Kelly sizes against the strategy's bankroll. Remaining capacity is
-        # only a cap: sizing against it would shrink every trade as the book
-        # fills and base unrelated games on the correlated-exposure limit.
-        kelly_contracts = int((kelly * self.kelly_bankroll) / cost_per_contract)
-
-        size = min(kelly_contracts, max_new_contracts)
+        # injury can gap the price through the stop. Combined with
+        # ``kelly_fraction`` this sizing is a heuristic bound, not a derived
+        # optimum. It is sized against the bankroll, not remaining capacity,
+        # so unrelated positions do not shrink new trades; capacity only caps.
+        kelly = (edge / (1.0 - cost_per_contract)) * self.kelly_fraction
+        kelly_contracts = self._whole((kelly * self.bankroll) / cost_per_contract)
+        size = kelly_contracts
+        venue_cash = self._venue_cash_available_unlocked(self._venue(ticker))
+        if venue_cash is not None:
+            # The order and its entry fee are paid from this venue's cash.
+            p = price / 100
+            size = min(size, self._whole(venue_cash / (p + self.fee_coefficient * p * (1 - p))))
         if requested_size is not None:
             size = min(size, requested_size)
 
         exposure_limited_size = int(available_capital / cost_per_contract)
         return max(0, min(size, exposure_limited_size))
     
-    def _kelly_fraction(self, requested: Optional[float]) -> float:
-        return getattr(self, 'kelly_fraction', 0.25) if requested is None else requested
+    def set_bankroll(self, dollars: float) -> None:
+        """Size against, and cap total exposure at, the accounts' equity.
+
+        Called with the venues' combined cash plus open-position value after
+        each balance read, so the bankroll follows deposits, withdrawals and
+        P&L without being configured. Exposure includes open positions at
+        cost, so equity (not cash alone) is the matching limit.
+        """
+        if isinstance(dollars, bool) or not isinstance(dollars, (int, float)) or not math.isfinite(dollars):
+            raise ValueError(f"Invalid bankroll: {dollars!r}")
+        dollars = max(0.0, float(dollars))
+        previous = self._account_bankroll
+        # Marks move equity a little on every read; log the first value and
+        # material changes only.
+        material = previous is None or abs(dollars - previous) >= 0.05 * max(previous, 1.0)
+        (logger.info if material else logger.debug)(
+            "Bankroll set to $%.2f from account balances", dollars,
+        )
+        self._account_bankroll = dollars
+        self.bankroll = dollars
+        self.max_total_exposure = dollars
+
+    @staticmethod
+    def _whole(contracts: float) -> int:
+        """Whole contracts, tolerating float error (15 / 0.6 is 24.999...)."""
+        return max(0, int(contracts + 1e-9))
 
     async def calculate_position_size(
         self,
         ticker: str,
         edge: float,
         price: int,
-        kelly_fraction: Optional[float] = None
     ) -> int:
         """
-        Calculate optimal position size (thread-safe with consistent locking).
+        Calculate the entry size (thread-safe with consistent locking).
         
         LOCKING STRATEGY:
         - Uses global lock for ALL operations to prevent race conditions
@@ -268,8 +317,7 @@ class PositionManager:
             ticker: Market ticker
             edge: Edge as decimal
             price: Price in cents
-            kelly_fraction: Fraction of Kelly to use; defaults to the manager's
-            
+
         Returns:
             Number of contracts to trade
         """
@@ -280,7 +328,6 @@ class PositionManager:
                 ticker=ticker,
                 edge=edge,
                 price=price,
-                kelly_fraction=self._kelly_fraction(kelly_fraction)
             )
 
     async def reserve_pending_order(
@@ -295,7 +342,6 @@ class PositionManager:
         edge: float,
         max_pending_orders: Optional[int] = None,
         max_pending_notional: Optional[float] = None,
-        kelly_fraction: Optional[float] = None,
         risk_context: Optional[Dict[str, Any]] = None,
         hard_risk=None,
     ) -> int:
@@ -353,7 +399,6 @@ class PositionManager:
                     ticker=ticker,
                     edge=edge,
                     price=price,
-                    kelly_fraction=self._kelly_fraction(kelly_fraction),
                     requested_size=portfolio_size,
                 )
                 exposure = self._exposure(approved_size, price)
@@ -648,36 +693,15 @@ class PositionManager:
                 self.portfolio_risk.record_fill(0.0, fees)
             logger.debug(f"Deducted ${fees:.2f} fees from daily P&L, new daily P&L: ${self.daily_pnl:.2f}")
     
-    async def get_total_exposure(self, include_pending: bool = True) -> float:
-        """
-        Get total capital at risk (thread-safe).
-        
-        IMPORTANT: This method acquires the global lock.
-        - Safe to call from any context
-        - For internal use within locked context, calculate inline to avoid deadlock
-        - Must be called with await
-        
-        Args:
-            include_pending: Include reserved buy-order exposure.
-
-        Returns:
-            Total exposure in dollars
-        """
-        async with self._global_lock:
-            return self._total_exposure_unlocked(include_pending=include_pending)
-    
     @staticmethod
     def _parse_entry_time(value: Any) -> Optional[datetime]:
-        """Parse a stored entry time as a timezone-aware UTC datetime.
-
-        Naive values were written by earlier versions in local time.
-        """
+        """Parse a stored entry time as a UTC datetime; None without a timezone."""
         if isinstance(value, str):
             try:
                 value = datetime.fromisoformat(value.replace('Z', '+00:00'))
             except ValueError:
                 return None
-        if not isinstance(value, datetime):
+        if not isinstance(value, datetime) or value.tzinfo is None:
             return None
         return value.astimezone(timezone.utc)
 

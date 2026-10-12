@@ -84,10 +84,11 @@ class StubMatcher:
             home, away = find(data["home_name_original"]), find(data["away_name_original"])
             if home is None or away is None or home is away:
                 continue
-            if game.has_draw != bool(data.get("is_three_way_market")):
+            has_draw = any(o.is_draw for o in game.outcomes)
+            if has_draw != bool(data.get("is_three_way_market")):
                 return None, "market_type_mismatch"
             outcomes = {"home": home, "away": away}
-            if game.has_draw:
+            if has_draw:
                 outcomes["draw"] = next(o for o in game.outcomes if o.is_draw)
             return PolymarketMatch(game=game, outcomes=outcomes), "matched"
         return None, "no_match"
@@ -98,9 +99,9 @@ def test_parse_games_reads_two_way_and_three_way_shapes():
     games = {game.event_id: game for game in parse_games([two_way(), *SOCCER])}
     nba, soccer = games["e1"], games["s1"]
     assert [(o.name, o.asset_id) for o in nba.outcomes] == [("Mavericks", "t-mav"), ("Rockets", "t-hou")]
-    assert nba.game_id == 7 and nba.start == START and not nba.has_draw
+    assert nba.game_id == 7 and nba.start == START and not any(o.is_draw for o in nba.outcomes)
     assert nba.outcomes[0].seconds_delay == 1 and nba.outcomes[0].fee.rate == 0.05
-    assert soccer.neg_risk and soccer.has_draw
+    assert soccer.neg_risk and any(o.is_draw for o in soccer.outcomes)
     assert [(o.name, o.asset_id, o.is_draw) for o in soccer.outcomes] == [
         ("Pacific FC", "t-pac", False), ("Draw", "t-draw", True), ("Forge FC", "t-for", False)]
     assert [o.name for o in soccer.teams] == ["Pacific FC", "Forge FC"]
@@ -211,8 +212,6 @@ def test_polymarket_fee_matches_documented_examples():
     assert model.order_fee(0.3, 100) == pytest.approx(1.05)
     assert model.order_fee(0.99, 0.001) == pytest.approx(0.00001)  # minimum fee
     assert model.order_fee(0.5, 100, maker=True) == 0
-    assert model.per_contract(0.5, size=100) == pytest.approx(0.0125)
-    assert model.per_contract(0.5, size=0) == 0
     assert model.order_fee(1.0, 10) == 0 and model.order_fee(0.5, 0) == 0
 
 
@@ -620,9 +619,7 @@ async def test_kalshi_venue_orders_and_account_calls():
     await venue.subscribe_books(["T"])
     client.subscribe_orderbook.assert_awaited_once_with(["T"])
     callback = Mock()
-    venue.on_book_update(callback)
     venue.on_fill(callback)
-    client.on_orderbook_update.assert_called_once_with(callback)
     client.on_fill.assert_called_once_with(callback)
     await venue.close()
     client.close.assert_awaited_once()

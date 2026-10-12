@@ -16,8 +16,6 @@ POLYMARKET_PREFIX = "PM-"
 # order IDs are UUIDs. The format alone tells the venue of an order restored
 # from the ledger, before this process has seen it.
 _POLYMARKET_ORDER_ID = re.compile(r"0x[0-9a-fA-F]{64}")
-KALSHI = "kalshi"
-POLYMARKET = "polymarket"
 
 
 def polymarket_ticker(asset_id: str) -> str:
@@ -39,7 +37,3 @@ def asset_id_for(ticker: str) -> str:
 
 def is_polymarket_order_id(order_id: object) -> bool:
     return isinstance(order_id, str) and _POLYMARKET_ORDER_ID.fullmatch(order_id) is not None
-
-
-def venue_for_ticker(ticker: object) -> str:
-    return POLYMARKET if is_polymarket_ticker(ticker) else KALSHI

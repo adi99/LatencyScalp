@@ -36,6 +36,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
 import src.kalshi.async_client as async_client_module
 from src.kalshi.async_client import KalshiAsyncClient
 from src.utils.retry import RateLimiter, exponential_backoff
+from tests.factories import make_kalshi_client
 
 
 def test_endpoint_token_costs_are_per_endpoint_and_per_item():
@@ -126,7 +127,7 @@ def fast_retry(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_retried_read_reacquires_tokens(fast_retry):
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.rate_limiter = RateLimiter(read_limit=200, write_limit=100, read_capacity=200, write_capacity=100)
     client.api_error_callbacks = []
     client.market_cache = _MarketCacheMiss()
@@ -142,7 +143,7 @@ async def test_retried_read_reacquires_tokens(fast_retry):
 
 @pytest.mark.asyncio
 async def test_retried_write_reacquires_tokens(fast_retry):
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.rate_limiter = RateLimiter(read_limit=200, write_limit=100, read_capacity=200, write_capacity=100)
     client.api_error_callbacks = []
     cancel_order = _FailOnce(_Response({"order_id": "order-1"}))
@@ -157,7 +158,7 @@ async def test_retried_write_reacquires_tokens(fast_retry):
 
 @pytest.mark.asyncio
 async def test_create_order_v2_allows_ioc_limit_orders(fast_retry):
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.rate_limiter = RateLimiter(read_limit=200, write_limit=100, read_capacity=200, write_capacity=100)
     client.api_error_callbacks = []
     client._closing = False

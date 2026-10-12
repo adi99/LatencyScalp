@@ -15,6 +15,8 @@ from src.utils.provider_errors import (
     KALSHI_RATE_DOCS, KALSHI_WS_DOCS, POLYMARKET_DOCS, ProviderErrorLog, explain_kalshi, explain_polymarket,
 )
 from tests.test_polymarket_uncertain_and_risk_key import _client as _polymarket
+from tests.factories import make_kalshi_client, make_kalshi_websocket
+from tests.factories import make_kalshi_websocket
 
 PM = "PM-t-mav"
 
@@ -62,7 +64,7 @@ def test_kalshi_rest_statuses(status, title, docs):
 
 @pytest.mark.asyncio
 async def test_kalshi_websocket_errors_are_recorded_and_cleared_by_a_subscription():
-    websocket = object.__new__(KalshiWebSocket)  # as the existing WebSocket tests build it
+    websocket = make_kalshi_websocket()  # as the existing WebSocket tests build it
     websocket.channel_sids = {}
     await websocket._handle_message({"id": 3, "type": "error", "msg": {"code": 25, "msg": "buffer overflow"}})
     [entry] = websocket.errors.active()
@@ -74,7 +76,7 @@ async def test_kalshi_websocket_errors_are_recorded_and_cleared_by_a_subscriptio
 
 @pytest.mark.asyncio
 async def test_a_refused_kalshi_handshake_records_its_http_status(monkeypatch):
-    websocket = KalshiWebSocket.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.ws_url = "wss://example.invalid"
     websocket.auth = SimpleNamespace(get_headers=lambda *_: {})
     websocket.disconnect_callbacks = []
@@ -103,7 +105,7 @@ def test_kalshi_rest_errors_read_the_documented_body_shape():
 
 @pytest.mark.asyncio
 async def test_kalshi_rest_failures_are_recorded_per_endpoint_and_cleared_on_success(monkeypatch):
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.errors = ProviderErrorLog("kalshi")
     client.api_error_callbacks = []
     client.rate_limiter = SimpleNamespace(acquire_read=AsyncMock(), acquire_write=AsyncMock())
@@ -203,7 +205,8 @@ def test_engine_status_includes_both_venues():
     kalshi, polymarket = ProviderErrorLog("kalshi", clock=lambda: 3.0), ProviderErrorLog("polymarket", clock=lambda: 4.0)
     kalshi.record("websocket", 401)
     polymarket.record("geoblock", None, "geoblocked")
-    bot = SimpleNamespace(kalshi_client=SimpleNamespace(errors=kalshi),
+    bot = SimpleNamespace(pinnodds_feed=None, mapping_pipeline=None,
+                          kalshi_client=SimpleNamespace(errors=kalshi),
                           polymarket=SimpleNamespace(trading=SimpleNamespace(errors=polymarket)))
     assert [e["provider"] for e in main.LatencyBot._provider_errors(bot)] == ["polymarket", "kalshi"]
 

@@ -96,10 +96,6 @@ class PolymarketGame:
         return self.start.astimezone(EASTERN).date().isoformat()
 
     @property
-    def has_draw(self) -> bool:
-        return any(outcome.is_draw for outcome in self.outcomes)
-
-    @property
     def teams(self) -> tuple[PolymarketOutcome, ...]:
         return tuple(outcome for outcome in self.outcomes if not outcome.is_draw)
 

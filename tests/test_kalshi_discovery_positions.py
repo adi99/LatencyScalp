@@ -7,6 +7,7 @@ import pytest
 
 from src.kalshi.async_client import KalshiAsyncClient
 from src.utils.cache import MarketMetadataCache
+from tests.factories import make_kalshi_client
 
 
 class SDKModel:
@@ -27,7 +28,7 @@ class BrokenSDKModel:
 @pytest.fixture
 def client():
     # Bypass construction: no credentials, HTTP session, or WebSocket exists.
-    wrapper = object.__new__(KalshiAsyncClient)
+    wrapper = make_kalshi_client()
     wrapper.client = SimpleNamespace(get_markets=AsyncMock(), get_positions=AsyncMock())
     wrapper.market_cache = MarketMetadataCache()
     wrapper.rate_limiter = SimpleNamespace(acquire_read=AsyncMock())
@@ -102,7 +103,8 @@ async def test_positions_fetch_all_sdk_pages_before_filtering(client, ticker):
 
     assert result == {"positions": [row for row in rows if ticker is None or row["ticker"] == ticker]}
     assert client.client.get_positions.await_args_list == [
-        call(cursor=None), call(cursor="page-2"), call(cursor="page-3"), call(cursor="page-4"),
+        call(cursor=None, subaccount=0), call(cursor="page-2", subaccount=0),
+        call(cursor="page-3", subaccount=0), call(cursor="page-4", subaccount=0),
     ]
     assert client.rate_limiter.acquire_read.await_args_list == [
         call(endpoint="get_positions", method="GET", path="/portfolio/positions"),
@@ -117,7 +119,7 @@ async def test_explicit_empty_current_positions_are_authoritative(client, cursor
     })
 
     assert await client.get_positions() == {"positions": []}
-    client.client.get_positions.assert_awaited_once_with(cursor=None)
+    client.client.get_positions.assert_awaited_once_with(cursor=None, subaccount=0)
 
 
 @pytest.mark.asyncio
@@ -185,4 +187,6 @@ async def test_later_page_transport_failure_propagates_without_partial_result(cl
 
     with pytest.raises(OSError, match="offline transport failure"):
         await client.get_positions()
-    assert client.client.get_positions.await_args_list == [call(cursor=None), call(cursor="next")]
+    assert client.client.get_positions.await_args_list == [
+        call(cursor=None, subaccount=0), call(cursor="next", subaccount=0),
+    ]

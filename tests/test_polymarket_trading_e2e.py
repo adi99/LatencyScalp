@@ -121,7 +121,7 @@ async def stack(tmp_path):
     router = VenueRoutingClient(kalshi_client(), trading)
     ledger = TransactionalLedger("sqlite+aiosqlite:///:memory:")
     await ledger.initialize()
-    manager = PositionManager(100, 1000, 300)
+    manager = PositionManager(1000, 300)
     executor = TradeExecutor(router, manager, ledger, submissions_enabled=True,
                              metrics_file=str(tmp_path / "metrics.json"))
     executor.reconciliation_lag_timeout_seconds = 0

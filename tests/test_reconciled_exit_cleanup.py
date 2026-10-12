@@ -27,7 +27,6 @@ def mock_kalshi_client():
 def mock_config():
     """Mock config."""
     config = MagicMock()
-    config.MAX_POSITION_SIZE = 100
     config.MAX_TOTAL_EXPOSURE = 1000
     config.MAX_PENDING_ORDERS = 10
     config.EXIT_MONITOR_INTERVAL = 0.5
@@ -49,7 +48,6 @@ async def test_reconciled_exit_order_cleanup_on_cancel(mock_kalshi_client, mock_
     
     # Setup position manager and executor
     position_manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=500
     )
@@ -147,7 +145,6 @@ async def test_stale_pending_exit_cleanup(mock_kalshi_client, mock_config):
     
     # Setup
     position_manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=500
     )
@@ -232,7 +229,6 @@ async def test_reconciled_exit_with_client_order_id_in_update(mock_kalshi_client
     
     # Setup
     position_manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=500
     )

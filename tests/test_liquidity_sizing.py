@@ -1,4 +1,4 @@
-"""Entry sizes shrink to the book's entry and exit liquidity; Kelly fraction is configurable."""
+"""Entry sizes shrink to the book's entry and exit liquidity."""
 
 from unittest.mock import Mock
 
@@ -6,7 +6,6 @@ import pytest
 
 import config
 import main
-from src.strategy.position_manager import PositionManager
 from tests.test_main_orchestration import _bot
 
 ASK, BID = 45, 40
@@ -94,47 +93,12 @@ async def test_entry_without_exit_liquidity_is_rejected(monkeypatch):
     assert rejected[0]["kelly_size"] == 86 and rejected[0]["size_limited_by"] == "bid_depth"
 
 
-# --- configurable Kelly fraction -----------------------------------------
-
-@pytest.mark.asyncio
-async def test_kelly_fraction_is_configurable_per_manager_and_per_call():
-    quarter = PositionManager(1000, 1000, 1000)
-    half = PositionManager(1000, 1000, 1000, kelly_fraction=0.5)
-    # edge 9.6%, price 52c: full Kelly 20% of $1,000 -> $200 -> 384 contracts.
-    q = await quarter.calculate_position_size(ticker="T", edge=.096, price=52)
-    h = await half.calculate_position_size(ticker="T", edge=.096, price=52)
-    assert (q, h) == (96, 192)
-    assert await half.calculate_position_size(ticker="T", edge=.096, price=52, kelly_fraction=.25) == 96
-    legacy = object.__new__(PositionManager)          # restored without __init__
-    assert legacy._kelly_fraction(None) == .25
-
-
-@pytest.mark.asyncio
-async def test_reservation_uses_the_managers_kelly_fraction():
-    half = PositionManager(1000, 1000, 1000, kelly_fraction=0.5)
-    approved = await half.reserve_pending_order(
-        client_order_id="o", ticker="T", side="yes", action="buy", size=1000, price=52, edge=.096)
-    assert approved == 192
-
-
-def test_bot_passes_the_configured_kelly_fraction(monkeypatch):
-    from tests.test_main_initialization import _replace_components
-    _replace_components(monkeypatch)
-    monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
-    monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
-    monkeypatch.setattr(main.Config, "KELLY_FRACTION", 0.1)
-    main.LatencyBot()
-    assert main.PositionManager.call_args.kwargs["kelly_fraction"] == 0.1
-
-
 @pytest.mark.parametrize("name,value,message", [
-    ("KELLY_FRACTION", 0.0, "KELLY_FRACTION must be in (0, 1], got 0.0"),
-    ("KELLY_FRACTION", 1.5, "KELLY_FRACTION must be in (0, 1], got 1.5"),
     ("MAX_ENTRY_TO_BID_DEPTH_RATIO", 0.0,
      "MAX_ENTRY_TO_BID_DEPTH_RATIO must be finite and positive, got 0.0"),
     ("MAX_ENTRY_TO_BID_DEPTH_RATIO", float("inf"),
      "MAX_ENTRY_TO_BID_DEPTH_RATIO must be finite and positive, got inf"),
 ])
-def test_sizing_settings_are_validated(name, value, message):
+def test_depth_ratio_is_validated(name, value, message):
     assert message in type("TestConfig", (config.Config,), {name: value}).validate()
-    assert config.Config.KELLY_FRACTION == .25 and config.Config.MAX_ENTRY_TO_BID_DEPTH_RATIO == 1.0
+    assert config.Config.MAX_ENTRY_TO_BID_DEPTH_RATIO == 1.0

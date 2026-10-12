@@ -1,11 +1,9 @@
 """Test that partial exits are correctly recorded in trade metrics."""
 
 import pytest
-import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from src.strategy.executor import TradeExecutor
 from src.strategy.position_manager import PositionManager
-from src.utils.metrics_tracker import MetricsTracker
 from tests.ledger_stub import LedgerStub
 
 
@@ -26,7 +24,6 @@ async def test_partial_exit_metrics_recorded_separately(mock_kalshi_client, tmp_
     # Setup
     metrics_file = tmp_path / "test_metrics.json"
     position_manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=500
     )
@@ -174,7 +171,10 @@ async def test_partial_exit_metrics_recorded_separately(mock_kalshi_client, tmp_
     )
     
     # Verify metrics
-    stats = executor.metrics_tracker.get_overall_stats()
+    tracker = executor.metrics_tracker
+    closed = [t for t in tracker.trades if t.pnl is not None]
+    stats = {'total_trades': len(closed), 'open_trades': len(tracker.open_trades),
+             'total_pnl': round(sum(t.pnl for t in closed), 2)}
     
     # Should have 2 closed trades (one for each partial exit)
     assert stats['total_trades'] == 2, f"Expected 2 trades, got {stats['total_trades']}"
@@ -223,7 +223,6 @@ async def test_full_exit_still_works(mock_kalshi_client, tmp_path):
     # Setup
     metrics_file = tmp_path / "test_metrics2.json"
     position_manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=500
     )
@@ -317,7 +316,10 @@ async def test_full_exit_still_works(mock_kalshi_client, tmp_path):
     )
     
     # Verify
-    stats = executor.metrics_tracker.get_overall_stats()
+    tracker = executor.metrics_tracker
+    closed = [t for t in tracker.trades if t.pnl is not None]
+    stats = {'total_trades': len(closed), 'open_trades': len(tracker.open_trades),
+             'total_pnl': round(sum(t.pnl for t in closed), 2)}
     assert stats['total_trades'] == 1
     assert stats['open_trades'] == 0
     

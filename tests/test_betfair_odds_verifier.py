@@ -6,6 +6,7 @@ from src.betfair_odds.feed import _row_key
 from src.betfair_odds.verifier import (
     BetfairOddsVerifier, VerificationResult, clean_name, is_draw, name_similarity,
 )
+from tests.factories import make_bot
 
 
 class _Feed:
@@ -293,7 +294,7 @@ def test_market_fee_calculator_matches_pinnacle_entry_math(size):
     from src.utils.fee_schedule import MarketFee
     calculator = FeeCalculator(fee_precision=.0001,
                                fee_lookup=lambda ticker: MarketFee("quadratic", 2) if ticker == "TEST" else None)
-    bot = LatencyBot.__new__(LatencyBot)
+    bot = make_bot()
     bot.fee_calculator = calculator
     result = verifier.verify(_pinnacle(), role="home", pinnacle_prob=.62,
                              ask_cents=55, bid_cents=54, size=size, ticker="TEST",

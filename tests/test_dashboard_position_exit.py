@@ -10,6 +10,7 @@ from src.dashboard.preferences import Preferences, validate
 from src.utils.health_check import ControlPlaneServer
 from tests.test_emergency_exits import setup
 from tests.dashboard_session import login
+from tests.factories import make_bot
 
 
 def bot_and_request(monkeypatch):
@@ -19,7 +20,7 @@ def bot_and_request(monkeypatch):
     monkeypatch.setattr(Config, 'OPERATING_MODE', 'live')
     monkeypatch.setattr(Config, 'SUBMISSIONS_ENABLED', True)
     monitor, position, book, _ = setup(reason='timeout', size=8, depth=2)
-    bot = object.__new__(LatencyBot)
+    bot = make_bot()
     bot.strategy_run_id = 'instance-a'
     bot.exit_monitor = monitor
     bot.position_manager = SimpleNamespace(get_position=AsyncMock(return_value=position))

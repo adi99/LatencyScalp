@@ -286,7 +286,7 @@ async def test_the_loop_also_sweeps_on_its_interval():
 async def test_reconciliation_probe_failures_are_not_settlement():
     from src.strategy.executor_reconciliation import ReconciliationMixin
 
-    holder = SimpleNamespace()
+    holder = SimpleNamespace(settlement_probe=None)  # no settlement monitor wired in
     assert await ReconciliationMixin._market_settling(holder, "KX-1") is False
     holder.settlement_probe = AsyncMock(side_effect=RuntimeError("down"))
     assert await ReconciliationMixin._market_settling(holder, "KX-1") is False

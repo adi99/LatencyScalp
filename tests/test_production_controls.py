@@ -11,6 +11,7 @@ from src.strategy.hard_risk import HardRiskController, HardRiskLimits
 from src.strategy.executor import TradeExecutor
 from src.kalshi.async_client import KalshiAsyncClient
 from src.utils.health_check import ControlPlaneServer
+from tests.factories import make_executor, make_kalshi_client
 
 
 def _risk():
@@ -80,7 +81,7 @@ async def test_control_plane_authenticates_mutating_routes_and_exposes_metrics()
 @pytest.mark.parametrize('sub,group,expected', [(7, 'group-1', (7, 'group-1')), (0, None, (0, None)), (7, None, (0, None)), (0, 'group-1', (0, None))])
 async def test_live_order_carries_selected_account_routing(sub, group, expected):
     from src.utils.account_routing import account_routing
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.subaccount, client.order_group_id = account_routing(sub, group)
     client._entries_blocked = False
     client._closing = False
@@ -107,7 +108,7 @@ async def test_live_order_carries_selected_account_routing(sub, group, expected)
 @pytest.mark.asyncio
 @pytest.mark.parametrize('group', ['group-one', None])
 async def test_operator_kill_triggers_group_cancels_orders_and_is_exit_only(group):
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor._entries_blocked = False
     executor._entry_block_reason = None
     executor._operator_paused = False

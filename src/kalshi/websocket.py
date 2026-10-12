@@ -147,14 +147,11 @@ class KalshiWebSocket:
         self.disconnect_callbacks.append(callback)
 
     def _error_log(self) -> ProviderErrorLog:
-        log = getattr(self, "errors", None)
-        if log is None:
-            log = self.errors = ProviderErrorLog("kalshi")
-        return log
+        return self.errors
 
     def _notify_disconnect(self):
         """Tell listeners that data from the previous connection is no longer live."""
-        for callback in getattr(self, 'disconnect_callbacks', []):
+        for callback in self.disconnect_callbacks:
             try:
                 callback()
             except Exception as e:
@@ -236,7 +233,7 @@ class KalshiWebSocket:
         await self.websocket.send(json.dumps(subscribe_msg))
         self.subscribed_tickers.update(tickers)
         logger.info(f"Subscribed to orderbook_delta for {len(tickers)} markets")
-        if getattr(self, "trade_stream", False):
+        if self.trade_stream:
             await self._subscribe_trades(tickers)
 
     async def _subscribe_trades(self, tickers: List[str]):
@@ -489,7 +486,7 @@ class KalshiWebSocket:
         """
         if data.get('sid') is None or data.get('seq') is None:
             return
-        for callback in getattr(self, 'sequence_ack_callbacks', []):
+        for callback in self.sequence_ack_callbacks:
             try:
                 callback(data)
             except Exception as e:

@@ -186,7 +186,7 @@ stats["matcher"]     # resolved, unmatched, rejections by reason, pending, hit_r
 stats["sportsmeld"]  # requests, rate_limited, retries, failures
 ```
 
-`python scripts/test_sportsmeld.py` checks the token and plan against the live API.
+`python scripts/check_sportsmeld.py` checks the token and plan against the live API.
 
 ## Maintenance notes
 

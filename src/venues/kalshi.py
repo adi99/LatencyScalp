@@ -74,9 +74,6 @@ class KalshiVenue:
     async def get_balance(self) -> Dict[str, Any]:
         return await self.client.get_balance()
 
-    def on_book_update(self, callback: Callable[[Mapping[str, Any]], Any]) -> None:
-        self.client.on_orderbook_update(callback)
-
     def on_fill(self, callback: Callable[[Mapping[str, Any]], Any]) -> None:
         self.client.on_fill(callback)
 

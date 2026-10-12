@@ -26,6 +26,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
     sys.modules["kalshi_python_async.models"] = kalshi_models
 
 from src.kalshi.websocket import KalshiOrderbookManager, KalshiWebSocket
+from tests.factories import make_kalshi_client, make_kalshi_websocket
 
 
 def _snapshot(seq=10, ticker="TEST-MARKET"):
@@ -136,7 +137,7 @@ class _FailingWebSocket:
 
 @pytest.mark.asyncio
 async def test_websocket_snapshot_resync_uses_get_snapshot_action():
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.websocket = _FakeWebSocket()
     websocket.channel_sids = {"orderbook_delta": 42}
     websocket.request_id = 1000
@@ -158,7 +159,7 @@ async def test_websocket_snapshot_resync_uses_get_snapshot_action():
 
 @pytest.mark.asyncio
 async def test_subscribe_orderbook_opts_into_documented_yes_price_scale():
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.websocket = _FakeWebSocket()
     websocket.channel_sids = {}
     websocket.request_id = 1000
@@ -181,7 +182,7 @@ async def test_subscribe_orderbook_opts_into_documented_yes_price_scale():
 
 @pytest.mark.asyncio
 async def test_subscribe_orders_uses_documented_user_orders_channel():
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.websocket = _FakeWebSocket()
     websocket.request_id = 1000
 
@@ -198,7 +199,7 @@ async def test_subscribe_orders_uses_documented_user_orders_channel():
 
 @pytest.mark.asyncio
 async def test_ok_response_records_subscription_sid_list():
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.channel_sids = {}
 
     await websocket._handle_message(
@@ -222,7 +223,7 @@ async def test_ok_response_records_subscription_sid_list():
 
 @pytest.mark.asyncio
 async def test_close_closes_websocket():
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.websocket = _FakeWebSocket()
     websocket.running = True
 
@@ -233,7 +234,7 @@ async def test_close_closes_websocket():
 
 @pytest.mark.asyncio
 async def test_listen_error_is_raised():
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.websocket = _FailingWebSocket()
     websocket.last_heartbeat = 0
     websocket.heartbeat_interval = 30
@@ -308,7 +309,7 @@ def test_books_from_a_lost_connection_age_out_and_ignore_deltas():
 
 @pytest.mark.asyncio
 async def test_listen_exit_notifies_disconnect_listeners():
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.websocket = _FailingWebSocket()
     notified = []
     websocket.disconnect_callbacks = [lambda: notified.append(True)]
@@ -418,7 +419,7 @@ async def test_resync_requests_are_batched_per_subscription():
         async def request_orderbook_snapshot(self, tickers, sid=None):
             sent.append((sid, tickers))
 
-    client = object.__new__(KalshiAsyncClient)
+    client = make_kalshi_client()
     client.stream_ws = _Stream()
     client.orderbook_manager = KalshiOrderbookManager()
     client.orderbook_manager.set_resync_callback(client._request_orderbook_resync)
@@ -436,7 +437,7 @@ async def test_resync_requests_are_batched_per_subscription():
 
 @pytest.mark.asyncio
 async def test_snapshot_resync_targets_the_markets_subscription():
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.websocket = _FakeWebSocket()
     websocket.channel_sids = {"orderbook_delta": 42}
     websocket.request_id = 0
@@ -467,7 +468,7 @@ def test_subscription_acknowledgements_advance_the_sequence():
 
 @pytest.mark.asyncio
 async def test_websocket_forwards_sequenced_acknowledgements_only():
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.channel_sids = {}
     acks = []
     websocket.sequence_ack_callbacks = [acks.append, lambda data: 1 / 0]
@@ -487,7 +488,7 @@ async def test_a_refused_command_does_not_look_like_a_sequence_gap():
     manager = KalshiOrderbookManager()
     resyncs = []
     manager.set_resync_callback(resyncs.append)
-    websocket = object.__new__(KalshiWebSocket)
+    websocket = make_kalshi_websocket()
     websocket.channel_sids = {}
     websocket.sequence_ack_callbacks = [manager.note_sequence_ack]
 

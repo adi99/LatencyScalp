@@ -12,6 +12,7 @@ from src.strategy.executor import TradeExecutor
 from tests.test_executor_shutdown import _bare_executor
 from tests.test_terminal_order_reconciliation import _executor, _fill, _terminal
 from tests.test_client_shutdown_safety import client
+from tests.factories import make_bot
 
 
 def _worker_state(e):
@@ -99,7 +100,7 @@ async def test_stop_preserves_inflight_submission_and_delayed_fill():
         assert report['busy']
         assert not e.order_worker_task.done()
         assert metadata['submission_started']
-        assert await e.position_manager.get_total_exposure() == 5
+        assert e.position_manager._total_exposure_unlocked() == 5
         assert await e.execute_trade(
             'OTHER', 'yes', 'buy', 50, 10, .2, sizing_edge=.2,
         ) is None
@@ -147,7 +148,7 @@ async def test_unknown_http_result_is_retained_not_assumed_unsubmitted():
     assert not report['safe_to_disconnect']
     assert metadata['submission_uncertain']
     assert 'client-1' in e.pending_client_order_ids
-    assert await e.position_manager.get_total_exposure() == 5
+    assert e.position_manager._total_exposure_unlocked() == 5
 
 
 @pytest.mark.asyncio
@@ -159,8 +160,10 @@ async def test_exit_orders_remain_admissible_while_shutdown_has_open_position():
     assert not report['safe_to_disconnect']
     result = await e.execute_trade('TEST', 'yes', 'sell', 40, 5, 0, client_order_id='exit-2')
     assert result == 'exit-2'
-    assert (await e.order_queue.get())['action'] == 'sell'
-    e.order_queue.task_done()
+    # Exits go to their own queue, so shutdown's entry barrier never holds them up.
+    assert e.order_queue.empty()
+    assert e.exit_queue.get_nowait()['action'] == 'sell'
+    e.exit_queue.task_done()
 
 
 @pytest.mark.asyncio
@@ -179,7 +182,7 @@ async def test_client_batch_entries_discarded_without_final_flush():
 
 @pytest.mark.asyncio
 async def test_kill_switch_blocks_entries_without_closing_exchange():
-    bot = object.__new__(LatencyBot)
+    bot = make_bot()
     bot.kill_switch_trip = None
     bot.running = True
     calls = []
@@ -194,7 +197,7 @@ async def test_kill_switch_blocks_entries_without_closing_exchange():
 
 @pytest.mark.asyncio
 async def test_main_keeps_monitor_and_stream_until_risk_resolved(monkeypatch):
-    bot = object.__new__(LatencyBot)
+    bot = make_bot()
     unsafe = dict(safe_to_disconnect=False, positions=[], pending_order_ids=['entry'], busy=False)
     safe = {**unsafe, 'safe_to_disconnect': True, 'pending_order_ids': []}
     bot.executor = SimpleNamespace(emergency_stop=AsyncMock(side_effect=[unsafe, safe]))
@@ -209,7 +212,7 @@ async def test_main_keeps_monitor_and_stream_until_risk_resolved(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_signal_request_is_immediate_barrier_not_process_exit():
-    bot = object.__new__(LatencyBot)
+    bot = make_bot()
     bot.running = True
     bot.executor = SimpleNamespace(
         block_new_entries=Mock(),
@@ -229,7 +232,7 @@ async def test_signal_request_is_immediate_barrier_not_process_exit():
 
 @pytest.mark.asyncio
 async def test_full_bot_shutdown_handles_one_latency_sample_and_stops_safely():
-    bot = object.__new__(LatencyBot)
+    bot = make_bot()
     calls = []
     bot.running = True
     bot.opportunity_execution_task = bot.cache_cleanup_task = bot.kill_switch_task = None

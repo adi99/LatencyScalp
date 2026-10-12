@@ -25,6 +25,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
     sys.modules["kalshi_python_async.models"] = kalshi_models
 
 from main import LatencyBot
+from tests.factories import make_bot
 
 
 class _MarketIndex:
@@ -62,7 +63,7 @@ class _Executor:
 
 @pytest.mark.asyncio
 async def test_two_outcome_events_skip_mirrored_no_opportunities():
-    bot = object.__new__(LatencyBot)
+    bot = make_bot()
     bot.mapping_pipeline = SimpleNamespace(market_index=_MarketIndex())
     bot.orderbook_manager = _OrderbookManager()
     bot.fee_calculator = _FeeCalculator()
@@ -81,16 +82,3 @@ async def test_two_outcome_events_skip_mirrored_no_opportunities():
     )
 
     assert bot.executor.orders == []
-
-
-def test_two_outcome_assignment_detects_home_away_only():
-    assert LatencyBot._is_two_outcome_assignment({
-        "HOME": {"pinnacle_role": "home"},
-        "AWAY": {"pinnacle_role": "away"},
-    })
-
-    assert not LatencyBot._is_two_outcome_assignment({
-        "HOME": {"pinnacle_role": "home"},
-        "AWAY": {"pinnacle_role": "away"},
-        "TIE": {"pinnacle_role": "draw"},
-    })

@@ -19,6 +19,7 @@ from src.storage.ledger import TransactionalLedger, fills, strategy_decisions, t
 from tests.test_main_latency_integration import _queued, _tracker
 from tests.test_main_orchestration import _bot
 from tests.test_pinnacle_signal_quality import _alert, _evaluate
+from tests.factories import make_executor
 
 
 # --- Step 2: the entry limit -------------------------------------------------
@@ -85,7 +86,7 @@ async def test_the_submission_check_uses_the_entry_limit_and_records_the_age(mon
 @pytest.mark.asyncio
 async def test_a_refused_entry_is_recorded_once_with_its_reason(monkeypatch):
     from src.strategy.executor import TradeExecutor
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.trade_metadata = {"c1": {"operating_mode": "shadow", "execution_context": {
         "sport": "basketball", "pinnacle_reference_age_seconds": 6.2}}}
     executor.ledger = SimpleNamespace(record_decision=AsyncMock())

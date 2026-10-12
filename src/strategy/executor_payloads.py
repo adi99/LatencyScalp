@@ -384,7 +384,7 @@ class ExchangePayloadMixin:
         from ..utils.fee_schedule import fee_coefficient, lookup_market_fee
         from ..utils.liquidity_filter import kalshi_order_fee
 
-        market_fee = lookup_market_fee(getattr(self, "fee_lookup", None), ticker)
+        market_fee = lookup_market_fee(self.fee_lookup, ticker)
         coefficient = fee_coefficient(
             market_fee,
             is_maker=is_maker,

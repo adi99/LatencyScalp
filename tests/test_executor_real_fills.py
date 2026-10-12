@@ -27,6 +27,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
 from src.strategy.executor import TradeExecutor
 from tests.ledger_stub import LedgerStub
 from src.strategy.position_manager import PositionManager
+from tests.factories import make_executor
 
 
 class _KalshiClient:
@@ -76,7 +77,7 @@ class _PositionManager:
 
 
 def _executor_with_order_metadata():
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.ledger = LedgerStub()
     executor._fill_effect_states = {}
     executor.kalshi_client = _KalshiClient()
@@ -193,7 +194,6 @@ class _MetricsTracker:
 async def test_partial_ioc_entry_fill_sizes_position_not_requested_quantity():
     """IOC entries may partially fill; exposure and exits must follow actual fills."""
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=500,
     )
@@ -206,11 +206,10 @@ async def test_partial_ioc_entry_fill_sizes_position_not_requested_quantity():
         price=50,
         edge=0.05,
         max_pending_orders=10,
-        kelly_fraction=1.0,
     )
 
     metrics = _MetricsTracker()
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.ledger = LedgerStub()
     executor._fill_effect_states = {}
     executor.position_manager = manager
@@ -274,7 +273,6 @@ async def test_partial_ioc_entry_fill_sizes_position_not_requested_quantity():
 @pytest.mark.asyncio
 async def test_failed_fill_effect_rolls_back_before_retry():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=500,
     )
@@ -287,10 +285,9 @@ async def test_failed_fill_effect_rolls_back_before_retry():
         price=50,
         edge=0.10,
         max_pending_orders=10,
-        kelly_fraction=1.0,
     )
 
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.ledger = LedgerStub()
     executor._fill_effect_states = {}
     executor.position_manager = manager
@@ -429,11 +426,10 @@ async def test_startup_reconciliation_rejects_exchange_state_missing_from_ledger
             return {"balance": 12345, "portfolio_value": 12500}
 
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=500,
     )
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.ledger = LedgerStub()
     executor._fill_effect_states = {}
     executor.kalshi_client = ReconcileClient()
@@ -463,11 +459,10 @@ async def test_startup_reconciliation_rejects_exchange_state_missing_from_ledger
 @pytest.mark.asyncio
 async def test_startup_reconciliation_infers_open_exit_from_position_side():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=500,
     )
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.ledger = LedgerStub()
     executor._fill_effect_states = {}
     executor.position_manager = manager
@@ -493,11 +488,10 @@ async def test_startup_reconciliation_infers_open_exit_from_position_side():
 @pytest.mark.asyncio
 async def test_startup_reconciliation_converts_no_order_yes_book_price():
     manager = PositionManager(
-        max_position_size=100,
         max_total_exposure=1000,
         max_correlated_exposure=500,
     )
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     executor.ledger = LedgerStub()
     executor._fill_effect_states = {}
     executor.position_manager = manager

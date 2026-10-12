@@ -2,7 +2,7 @@ import asyncio
 from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -10,6 +10,7 @@ import main
 from main import LatencyBot
 from src.matching.market_index import StaleCloseTimeError
 from src.utils.circuit_breaker import CircuitBreakerOpenError
+from tests.factories import make_bot
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +55,7 @@ async def test_queued_entry_revalidates_current_signal_and_original_limit(failur
 
 
 def _bot():
-    bot = object.__new__(LatencyBot)
+    bot = make_bot()
     bot.strategy_run_id = "run"
     bot.running = True
     bot.kill_switch_trip = None
@@ -213,17 +214,14 @@ async def test_small_orchestration_helpers_cover_success_and_failure_paths():
     bot.exchange_lifecycle.force_exit_only.assert_called_with(
         "writer_lease_lost", error="lost"
     )
-    del bot.exchange_lifecycle
+    bot.exchange_lifecycle = None
     await bot._on_writer_lease_lost(RuntimeError("lost"))
     bot.executor.block_new_entries.assert_called_with("writer_lease_lost")
-    del bot.executor
+    bot.executor = None
     await bot._on_writer_lease_lost(RuntimeError("lost"))
     assert bot._unmapped_event_key({"id": 7}) == "pinnodds:7"
     assert bot._unmapped_event_key({"sport_id": 1, "home": " A ", "away": "B", "starts": "x"}) == "pinnodds:1:a:b:x"
     bot._on_circuit_open(); bot._on_circuit_close(); bot._on_circuit_half_open()
-    assert bot._is_two_outcome_assignment({"a": {}}) is False
-    assert bot._is_two_outcome_assignment({"a": {"pinnacle_role": "home"}, "b": {"pinnacle_role": "away"}})
-    assert bot._is_two_outcome_assignment({"a": {"pinnacle_role": "home"}, "b": {"pinnacle_role": "home"}}) is False
 
 
 @pytest.mark.asyncio

@@ -14,7 +14,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 from dataclasses import dataclass, asdict
-import statistics
 
 
 @dataclass
@@ -270,57 +269,3 @@ class MetricsTracker:
         
         self.pending_writes += 1
         await self._maybe_write()
-    
-    def get_overall_stats(self, hours: Optional[int] = None) -> Dict:
-        """Get overall performance statistics."""
-        trades = self._filter_trades_by_time(hours)
-        
-        if not trades:
-            return {
-                'total_trades': 0,
-                'message': 'No trades in selected time period'
-            }
-        
-        closed_trades = [t for t in trades if t.pnl is not None]
-        
-        if not closed_trades:
-            return {
-                'total_trades': len(trades),
-                'open_trades': len(trades),
-                'message': 'No closed trades yet'
-            }
-        
-        wins = [t for t in closed_trades if t.win]
-        losses = [t for t in closed_trades if not t.win]
-        
-        total_pnl = sum(t.pnl for t in closed_trades)
-        total_fees = sum(t.fees_paid for t in closed_trades)
-        
-        return {
-            'total_trades': len(closed_trades),
-            'open_trades': len(self.open_trades),
-            'wins': len(wins),
-            'losses': len(losses),
-            'win_rate': len(wins) / len(closed_trades) if closed_trades else 0,
-            'total_pnl': round(total_pnl, 2),
-            'total_fees': round(total_fees, 2),
-            'avg_pnl_per_trade': round(total_pnl / len(closed_trades), 2),
-            'avg_edge': round(statistics.mean(t.edge_at_entry for t in closed_trades), 4),
-            'avg_duration_minutes': round(
-                statistics.mean(t.duration_seconds for t in closed_trades) / 60, 2
-            ),
-            'best_trade': round(max(t.pnl for t in closed_trades), 2),
-            'worst_trade': round(min(t.pnl for t in closed_trades), 2),
-            'fee_to_pnl_ratio': round(
-                total_fees / total_pnl if total_pnl > 0 else 0, 4
-            )
-        }
-    
-    def _filter_trades_by_time(self, hours: Optional[int]) -> List[TradeMetrics]:
-        """Filter trades by time window."""
-        if hours is None:
-            return self.trades
-        
-        cutoff = time.time() - (hours * 3600)
-        return [t for t in self.trades if t.timestamp >= cutoff]
-    

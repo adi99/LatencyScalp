@@ -17,3 +17,14 @@ import dotenv  # noqa: E402
 os.environ.setdefault("PINNODDS_PLAN_DETECTION", "false")
 
 dotenv.load_dotenv = lambda *args, **kwargs: False
+
+# Settings saved from the dashboard (data/dashboard-settings.json) are applied
+# when config is imported, and code that builds Preferences() without a path
+# reads and writes that file. Point the default at a throwaway file so saved
+# settings (e.g. Trading venues) cannot change test results or be overwritten.
+from pathlib import Path  # noqa: E402
+
+import src.dashboard.preferences as _preferences  # noqa: E402
+
+_preferences.PATH = Path(tempfile.mkdtemp(prefix="latencyscalp-test-settings-")) / "dashboard-settings.json"
+_preferences.Preferences.__init__.__defaults__ = (_preferences.PATH,)

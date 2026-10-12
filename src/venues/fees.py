@@ -42,9 +42,6 @@ class QuadraticFeeModel:
         fee = raw.quantize(POLYMARKET_FEE_QUANTUM, rounding=ROUND_HALF_UP)
         return float(max(fee, POLYMARKET_FEE_QUANTUM))
 
-    def per_contract(self, price: float, *, maker: bool = False, size: float = 1.0) -> float:
-        """Average fee per contract for an order of ``size`` contracts."""
-        return self.order_fee(price, size, maker=maker) / size if size > 0 else 0.0
 
 
 FREE = QuadraticFeeModel(rate=0.0)

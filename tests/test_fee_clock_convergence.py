@@ -16,6 +16,7 @@ from src.utils.liquidity_filter import FeeCalculator, kalshi_order_fee
 from tests.test_emergency_exits import setup as _exit_setup
 from tests.test_main_orchestration import _bot
 from tests.test_terminal_order_reconciliation import _executor, _fill
+from tests.factories import make_executor
 
 
 # --- #9: one per-order fee model -------------------------------------------
@@ -73,7 +74,7 @@ def test_entry_fill_and_exit_estimates_agree(price, size, is_maker):
         fee_free_min_price=Config.KALSHI_FEE_FREE_MIN_PRICE,
         fee_free_max_price=Config.KALSHI_FEE_FREE_MAX_PRICE,
     )
-    executor = object.__new__(TradeExecutor)
+    executor = make_executor()
     monitor = PositionExitMonitor(None, None, None, Config)
 
     expected = calculator.order_fee(size, price, is_maker)
@@ -131,7 +132,7 @@ async def test_selective_revalidation_passes_expected_exit_price(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_positions_record_timezone_aware_utc_entry_times():
-    pm = PositionManager(100, 1000, 300)
+    pm = PositionManager(1000, 300)
     await pm.add_position("TEST", "yes", 5, 50, .1)
     position = pm.positions["TEST:yes"]
     assert position["entry_time"].tzinfo is timezone.utc
@@ -159,7 +160,7 @@ async def test_hold_time_is_unaffected_by_daylight_saving_fall_back(monkeypatch)
     # Enter at 01:30 EDT (05:30 UTC).
     _NewYorkClock.frozen = datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc)
     _NewYorkClock.utc_offset_hours = -4
-    pm = PositionManager(100, 1000, 300)
+    pm = PositionManager(1000, 300)
     await pm.add_position("TEST", "yes", 4, 50, .1)
 
     # 40 minutes later clocks have fallen back: it is 01:10 EST (06:10 UTC).
@@ -179,10 +180,9 @@ async def test_hold_time_is_unaffected_by_daylight_saving_fall_back(monkeypatch)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entered", [
     datetime.now(timezone.utc) - timedelta(seconds=90),
-    datetime.now() - timedelta(seconds=90),  # legacy naive local time
     datetime.now(timezone(timedelta(hours=5, minutes=30))) - timedelta(seconds=90),
 ])
-async def test_hold_time_accepts_utc_legacy_and_offset_times(entered):
+async def test_hold_time_accepts_utc_and_offset_times(entered):
     monitor, position, _book, _index = _exit_setup("yes", "timeout", size=4, depth=100)
     position["entry_time"] = entered
 

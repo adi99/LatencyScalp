@@ -1,4 +1,4 @@
-"""Uncertain Polymarket submissions, and one venue and one risk event per game."""
+"""Uncertain Polymarket submissions, and one risk event per game across venues."""
 
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -131,28 +131,21 @@ async def test_unverifiable_and_unrelated_orders_are_skipped():
     assert trading.uncertain == {}
 
 
-# --- one venue and one risk event per game ---------------------------------
+# --- one risk event per game across venues ---------------------------------
 
 ODDS = {"id": "ev"}
 KALSHI = dict(ticker="KX", fair_prob=.6, kalshi_yes_ask=45, kalshi_yes_bid=44)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("held,evaluated", [
-    ({"polymarket"}, False),
-    ({"kalshi", "polymarket"}, True),
-    (set(), True),
-])
-async def test_kalshi_entry_respects_a_polymarket_held_game_without_a_candidate(held, evaluated):
+async def test_kalshi_entry_is_evaluated_whatever_polymarket_holds():
     bot = _bot()
     bot._polymarket_candidate = AsyncMock(return_value=None)
-    bot._event_venues = AsyncMock(return_value=held)
     bot._evaluate_opportunity = AsyncMock()
     bot._capture_rejection = AsyncMock()
     await bot._evaluate_routed("home", set(), ODDS, KALSHI)
-    assert bot._evaluate_opportunity.await_count == int(evaluated)
-    if not evaluated:
-        bot._capture_rejection.assert_awaited_once_with("game_held_on_polymarket", event_id="ev", ticker="KX")
+    bot._evaluate_opportunity.assert_awaited_once_with(**KALSHI)
+    bot._capture_rejection.assert_not_awaited()
 
 
 def _risk_bot(positions, pending=()):

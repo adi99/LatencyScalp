@@ -17,6 +17,8 @@ class OrderbookValidation:
     depth: int = 0
     best_bid: Optional[int] = None
     best_ask: Optional[int] = None
+    # The book is ready but older than allowed (a known age, not a missing one).
+    stale: bool = False
 
 
 class OrderbookGuard:
@@ -79,6 +81,7 @@ class OrderbookGuard:
                 False,
                 f"Orderbook stale: age={age_text} > {self.max_age_seconds:.3f}s",
                 age_seconds=age,
+                stale=age is not None,
             )
 
         if self._market_closing_soon(ticker):

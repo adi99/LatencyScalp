@@ -188,7 +188,7 @@ async def test_missing_or_unstructured_quote_never_forces_an_exit(side, age, bid
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ["yes"])
 @pytest.mark.parametrize("reason", ["stop_loss", "timeout"])
-@pytest.mark.parametrize("age", [10, None])
+@pytest.mark.parametrize("age", [10])  # an unknown age is not stale: see test_exit_monitor_hardening.py
 async def test_existing_stale_structured_policy_keeps_emergency_partial_exits(side, reason, age):
     monitor, position, book, index = setup(side, reason)
     book.age, book.ask, index.closing = age, 90, True

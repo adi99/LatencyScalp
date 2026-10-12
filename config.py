@@ -440,6 +440,9 @@ class Config:
     # A pending exit older than this that no component still tracks is
     # released so the position's stop-loss and timeout checks resume.
     PENDING_EXIT_STALE_SECONDS = float(os.getenv("PENDING_EXIT_STALE_SECONDS", "15.0"))
+    # Stop-loss and timeout exits may fall back to the last known bid of a
+    # stale book only while it is at most this old.
+    STALE_EXIT_BID_MAX_AGE_SECONDS = float(os.getenv("STALE_EXIT_BID_MAX_AGE_SECONDS", "30.0"))
     
     # Exit Conditions
     # Target: Exit when Kalshi price converges to within X cents of Pinnacle fair value
@@ -1032,6 +1035,11 @@ class Config:
         if cls.PENDING_EXIT_STALE_SECONDS <= 0:
             errors.append(
                 f"PENDING_EXIT_STALE_SECONDS must be positive, got {cls.PENDING_EXIT_STALE_SECONDS}"
+            )
+        if not 0 < cls.STALE_EXIT_BID_MAX_AGE_SECONDS < float("inf"):
+            errors.append(
+                "STALE_EXIT_BID_MAX_AGE_SECONDS must be finite and positive, "
+                f"got {cls.STALE_EXIT_BID_MAX_AGE_SECONDS}"
             )
         if cls.BREAK_EVEN_MIN_HOLD_SECONDS < 0:
             errors.append(

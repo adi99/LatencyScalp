@@ -38,6 +38,8 @@ def test_dashboard_credentials_override_secret_provider(monkeypatch):
 
 @pytest.mark.parametrize("setting,value,message", [
     ("PENDING_EXIT_STALE_SECONDS", 0.0, "PENDING_EXIT_STALE_SECONDS must be positive"),
+    ("STALE_EXIT_BID_MAX_AGE_SECONDS", 0.0, "STALE_EXIT_BID_MAX_AGE_SECONDS must be finite"),
+    ("STALE_EXIT_BID_MAX_AGE_SECONDS", float("inf"), "STALE_EXIT_BID_MAX_AGE_SECONDS must be finite"),
     ("MAX_PINNACLE_OVERROUND", 0.95, "Pinnacle overround bounds"),
     ("MIN_PINNACLE_OVERROUND", 1.05, "Pinnacle overround bounds"),
     ("MIN_PINNACLE_OVERROUND", 0.0, "Pinnacle overround bounds"),

@@ -148,8 +148,13 @@ class ReconciliationMixin:
         if hasattr(self.position_manager, 'exit_monitor') and self.position_manager.exit_monitor:
             exit_monitor = self.position_manager.exit_monitor
             if hasattr(exit_monitor, 'register_reconciled_state'):
+                # The position manager's rows keep saved exit state (stop
+                # reference, target) that exchange rows do not carry.
+                exit_positions = normalized_positions
+                if hasattr(self.position_manager, "replace_positions"):
+                    exit_positions = await self.position_manager.get_all_positions()
                 exit_monitor.register_reconciled_state(
-                    positions=normalized_positions,
+                    positions=exit_positions,
                     pending_orders=reconciled_orders
                 )
 

@@ -27,6 +27,11 @@ URGENT_EXIT_REASONS = frozenset({
 # Extra wait past the exchange-side expiry before the bot cancels a maker
 # exit itself (e.g. if the expiry's terminal update was lost).
 MAKER_EXIT_CANCEL_GRACE_SECONDS = 2.0
+# A cancel that could not be requested is retried after this delay, doubling
+# per failure up to the cap; persistent failures are escalated once.
+MAKER_EXIT_CANCEL_RETRY_SECONDS = 1.0
+MAKER_EXIT_CANCEL_RETRY_MAX_SECONDS = 8.0
+MAKER_EXIT_CANCEL_ESCALATE_AFTER = 5
 
 
 class ExitCondition:
@@ -35,6 +40,7 @@ class ExitCondition:
     def __init__(
         self, should_exit: bool, exit_price: Optional[int], reason: str,
         details: str = "", exit_size: Optional[int] = None, maker: bool = False,
+        bid_depth: Optional[float] = None,
     ):
         self.should_exit = should_exit
         self.exit_price = exit_price
@@ -43,6 +49,8 @@ class ExitCondition:
         self.exit_size = exit_size
         # Rest a post-only sell at exit_price instead of selling at the bid.
         self.maker = maker
+        # Contracts the bid can absorb, when that is what limits the sale.
+        self.bid_depth = bid_depth
 
 
 class PositionExitMonitor:
@@ -96,6 +104,10 @@ class PositionExitMonitor:
         self.pending_exit_orders: Dict[str, Tuple[str, float]] = {}
         # Pending exits that are resting maker orders: {position_key: client_order_id}
         self.maker_exit_orders: Dict[str, str] = {}
+        # Failed cancel requests per maker exit: {client_order_id: (failures, retry_at)}
+        self.maker_cancel_failures: Dict[str, Tuple[int, float]] = {}
+        # Maker exits whose cancel was requested (logged once each).
+        self.maker_cancel_requested: set = set()
         self.operator_exit_positions = set()
 
         # Async (ticker, side) -> live fair probability of that contract, or
@@ -161,6 +173,10 @@ class PositionExitMonitor:
         pinnacle_fair_price: int,
         client_order_id: str,
         entry_bid: Optional[int] = None,
+        *,
+        fill_price: Optional[float] = None,
+        added_size: Optional[float] = None,
+        position_size: Optional[float] = None,
     ):
         """
         Register a new position for exit monitoring.
@@ -168,27 +184,40 @@ class PositionExitMonitor:
         Args:
             ticker: Market ticker
             side: "yes" (NO positions are not monitored)
-            entry_price: Entry price in cents
+            entry_price: Entry price in cents (the position's average cost)
             pinnacle_fair_price: Pinnacle fair value in cents (target for convergence)
             client_order_id: Client order ID for tracking
             entry_bid: Same-contract bid at entry. Read from the live book
                 when omitted; it is the stop-loss reference (see
                 _stop_loss_reference).
+            fill_price: Price of the fill being added, in cents.
+            added_size: Contracts that fill added.
+            position_size: Contracts held after that fill. With
+                ``added_size`` it weights an added lot's stop reference.
         """
         if side != 'yes':
             return False
         position_key = self._position_key(ticker, side)
         existing = self.position_targets.get(position_key)
         if existing:
-            # One aggregate position keeps its original stop until fully
-            # closed. Partial fills and additional entry lots may update the
-            # average cost and fair target, but cannot loosen that stop.
-            existing.setdefault('stop_reference', self._stop_loss_reference(
+            # One aggregate position shares one stop until fully closed. An
+            # added lot moves it toward that lot's own reference, weighted by
+            # size, so contracts bought higher are not left with the first
+            # lot's looser stop. The stop never loosens.
+            old_reference = existing.setdefault('stop_reference', self._stop_loss_reference(
                 existing['entry_price'], existing,
             ))
+            existing['stop_reference'] = self._added_lot_stop_reference(
+                old_reference, ticker, side,
+                lot_price=fill_price if fill_price is not None else entry_price,
+                lot_bid=entry_bid,
+                added_size=added_size,
+                position_size=position_size,
+            )
             existing['entry_price'] = entry_price
             existing['target_price'] = pinnacle_fair_price
             existing['client_order_id'] = client_order_id
+            self._persist_exit_state(ticker, side, stop_reference=existing['stop_reference'])
             return
         if entry_bid is None:
             entry_bid = self._current_bid(ticker, side)
@@ -201,11 +230,30 @@ class PositionExitMonitor:
             'entry_time': datetime.now(timezone.utc),
             'client_order_id': client_order_id
         }
+        self._persist_exit_state(
+            ticker, side,
+            stop_reference=self._stop_loss_reference(entry_price, self.position_targets[position_key]),
+        )
 
         logger.info(
             f"Registered position for exit monitoring: {ticker} {side} "
             f"entry={entry_price}¢ entry_bid={entry_bid}¢ target={pinnacle_fair_price}¢"
         )
+
+    def _persist_exit_state(self, ticker: str, side: str, **fields: Any) -> None:
+        """Record exit state on the open position so restarts keep it.
+
+        The position manager saves it with the position, so a restart
+        restores the stop this position was actually using and does not
+        retry a maker exit that was already tried.
+        """
+        setter = getattr(getattr(self, "position_manager", None), "set_exit_state", None)
+        if setter is None:
+            return
+        try:
+            setter(ticker, side, **fields)
+        except Exception:
+            logger.warning(f"Could not record exit state for {ticker} {side}", exc_info=True)
 
     def _current_bid(self, ticker: str, side: str) -> Optional[int]:
         """Return a valid same-contract bid from the live book, if any."""
@@ -235,7 +283,35 @@ class PositionExitMonitor:
         if entry_bid is None:
             return entry_price
         return min(entry_price, entry_bid)
-    
+
+    def _added_lot_stop_reference(
+        self, old_reference: float, ticker: str, side: str, *,
+        lot_price: float, lot_bid: Optional[int],
+        added_size: Optional[float], position_size: Optional[float],
+    ) -> float:
+        """Stop reference after adding a lot to an open position.
+
+        The new lot is measured like a first entry: from the lower of its
+        fill price and the bid. The combined reference is the size-weighted
+        average of the old and new references, never below the old one, so
+        averaging up tightens the stop and averaging down keeps it. When the
+        sizes are unknown the tighter of the two references is used.
+        """
+        if lot_bid is None:
+            lot_bid = self._current_bid(ticker, side)
+        lot_reference = lot_price if lot_bid is None else min(lot_price, lot_bid)
+        valid_sizes = all(
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value)
+            for value in (added_size, position_size)
+        ) and 0 < added_size <= position_size
+        if valid_sizes:
+            held_before = position_size - added_size
+            combined = (old_reference * held_before + lot_reference * added_size) / position_size
+        else:
+            combined = lot_reference
+        return max(old_reference, combined)
+
     def register_reconciled_position(self, position: Dict[str, Any]) -> bool:
         """
         Register an exchange-restored position for monitoring after restart.
@@ -243,7 +319,8 @@ class PositionExitMonitor:
         Exchange portfolio snapshots do not preserve the original Pinnacle fair
         target, so fall back to entry price when no stored target is available.
         That keeps stop-loss, timeout, and profit-taking checks active instead
-        of leaving the position unmanaged.
+        of leaving the position unmanaged. A saved stop reference and maker
+        attempt are restored, so the stop does not change across a restart.
         """
         ticker = position.get('ticker')
         side = position.get('side')
@@ -272,6 +349,14 @@ class PositionExitMonitor:
             'client_order_id': position.get('client_order_id'),
             'reconciled_from_exchange': True
         }
+        stop_reference = position.get('stop_reference')
+        if (
+            not isinstance(stop_reference, bool) and isinstance(stop_reference, (int, float))
+            and math.isfinite(stop_reference) and 0 < stop_reference < 100
+        ):
+            self.position_targets[position_key]['stop_reference'] = float(stop_reference)
+        if position.get('maker_exit_attempted') is True:
+            self.position_targets[position_key]['maker_exit_attempted'] = True
 
         logger.info(
             f"Registered reconciled position for exit monitoring: {ticker} {side} "
@@ -332,7 +417,9 @@ class PositionExitMonitor:
 
         for key in keys:
             self.position_targets.pop(key, None)
-            self.pending_exit_orders.pop(key, None)
+            pending = self.pending_exit_orders.pop(key, None)
+            if pending:
+                self._forget_maker_cancel(pending[0] if isinstance(pending, tuple) else pending)
             getattr(self, 'maker_exit_orders', {}).pop(key, None)
             getattr(self, 'operator_exit_positions', set()).discard(key)
         logger.debug(f"Unregistered position: {ticker}")
@@ -359,6 +446,7 @@ class PositionExitMonitor:
                 existing_order_id = existing[0] if isinstance(existing, tuple) else existing
                 if client_order_id is None or existing_order_id == client_order_id:
                     self.pending_exit_orders.pop(key, None)
+                    self._forget_maker_cancel(existing_order_id)
                     makers = getattr(self, 'maker_exit_orders', {})
                     if makers.pop(key, None) == existing_order_id:
                         # Expected after an expired or cancelled maker exit.
@@ -399,6 +487,7 @@ class PositionExitMonitor:
                 )
             return False
         self.pending_exit_orders.pop(position_key, None)
+        self._forget_maker_cancel(client_order_id)
         logger.error(
             "Released orphaned pending exit %s for %s after %.0fs; no component "
             "tracks it, resuming exit checks",
@@ -556,6 +645,10 @@ class PositionExitMonitor:
                 logger.error(f"Error in exit monitoring loop: {e}", exc_info=True)
                 await asyncio.sleep(1.0)  # Back off on error
     
+    def _forget_maker_cancel(self, client_order_id: Any) -> None:
+        self.__dict__.get("maker_cancel_failures", {}).pop(client_order_id, None)
+        self.__dict__.get("maker_cancel_requested", set()).discard(client_order_id)
+
     def _is_maker_exit(self, position_key: str, pending: Any) -> bool:
         client_order_id = pending[0] if isinstance(pending, tuple) else pending
         return getattr(self, 'maker_exit_orders', {}).get(position_key) == client_order_id
@@ -579,10 +672,36 @@ class PositionExitMonitor:
         cancel = getattr(self.executor, "cancel_resting_order", None)
         if cancel is None:
             return
+        failures = self.__dict__.setdefault("maker_cancel_failures", {})
+        requested = self.__dict__.setdefault("maker_cancel_requested", set())
+        failed, retry_at = failures.get(client_order_id, (0, 0.0))
+        if time.time() < retry_at:
+            return
         if await cancel(client_order_id):
-            logger.info(
-                "Cancelling maker exit %s for %s: %s", client_order_id, position_key,
-                condition.reason if urgent else "past expiry",
+            failures.pop(client_order_id, None)
+            if client_order_id not in requested:
+                requested.add(client_order_id)
+                logger.info(
+                    "Cancelling maker exit %s for %s: %s", client_order_id, position_key,
+                    condition.reason if urgent else "past expiry",
+                )
+            return
+        failed += 1
+        delay = min(
+            MAKER_EXIT_CANCEL_RETRY_SECONDS * 2 ** (failed - 1), MAKER_EXIT_CANCEL_RETRY_MAX_SECONDS,
+        )
+        failures[client_order_id] = (failed, time.time() + delay)
+        if failed == MAKER_EXIT_CANCEL_ESCALATE_AFTER:
+            logger.error(
+                "Maker exit %s for %s could not be cancelled after %d attempts (%s); "
+                "retrying every %.0fs until it ends or reconciliation resolves it",
+                client_order_id, position_key, failed,
+                condition.reason if urgent else "past expiry", MAKER_EXIT_CANCEL_RETRY_MAX_SECONDS,
+            )
+        else:
+            logger.warning(
+                "Cancel of maker exit %s for %s not requested (attempt %d); retrying in %.0fs",
+                client_order_id, position_key, failed, delay,
             )
 
     def _maker_exit(
@@ -597,6 +716,19 @@ class PositionExitMonitor:
         admitted the exit still holds. Polymarket has its own switch, since it
         has no demo exchange to measure maker fill rates on first.
         """
+        price = self._maker_exit_price(target_info, bid, ask)
+        if price is None:
+            return None
+        return ExitCondition(
+            True, price, reason,
+            f"{details}; resting post-only sell at {price}¢ (bid={bid}¢ ask={ask}¢)",
+            maker=True,
+        )
+
+    def _maker_exit_price(
+        self, target_info: Dict[str, Any], bid: int, ask: Optional[int],
+    ) -> Optional[int]:
+        """Price of a maker exit, or None when the next profit exit is a taker sale."""
         if is_polymarket_ticker(target_info.get('ticker')):
             enabled = getattr(self.config, "POLYMARKET_MAKER_EXITS_ENABLED", False) is True
         else:
@@ -605,22 +737,65 @@ class PositionExitMonitor:
             return None
         if target_info.get('maker_exit_attempted'):
             return None
-        price = ask - 1 if ask - 1 > bid else ask
-        return ExitCondition(
-            True, price, reason,
-            f"{details}; resting post-only sell at {price}¢ (bid={bid}¢ ask={ask}¢)",
-            maker=True,
+        return ask - 1 if ask - 1 > bid else ask
+
+    def _profit_exit(
+        self, position: Dict[str, Any], target_info: Dict[str, Any],
+        bid: int, ask: Optional[int], reason: str,
+        describe: Callable[[float], str], *, include_entry_fee: bool,
+    ) -> Optional[ExitCondition]:
+        """A convergence or break-even sale, or None when it does not pay.
+
+        A maker sale rests at the ask for the whole position. A taker sale
+        sells only what the bid holds; the rest stays monitored and exits on a
+        later check. Either way the profit is judged at the bid on the
+        contracts sold, so it must clear MIN_NET_PROFIT_DOLLARS by itself.
+        """
+        held = position['size']
+        maker = self._maker_exit_price(target_info, bid, ask) is not None
+        if maker:
+            size = held
+        else:
+            try:
+                size = self._bid_depth_size(position, bid)
+            except Exception:
+                logger.warning(f"{position['ticker']}: bid depth unavailable for {reason} exit", exc_info=True)
+                return None
+            if size <= 0:
+                return None
+        net_profit = self._calculate_net_profit(
+            position['entry_price'], bid, size, position['side'], is_maker=False,
+            ticker=position['ticker'], include_entry_fee=include_entry_fee,
         )
+        if net_profit < self.config.MIN_NET_PROFIT_DOLLARS:
+            logger.debug(
+                f"{position['ticker']}: {reason} profit ${net_profit:.2f} on {size} contracts "
+                f"< minimum ${self.config.MIN_NET_PROFIT_DOLLARS}"
+            )
+            return None
+        details = describe(net_profit)
+        if maker:
+            return self._maker_exit(target_info, bid, ask, reason, details)
+        if size < held:
+            return ExitCondition(
+                True, bid, reason,
+                f"{details}; selling {size}/{held} contracts the bid holds",
+                exit_size=size, bid_depth=size,
+            )
+        return ExitCondition(True, bid, reason, details)
 
     async def _check_exit_conditions(self, position: Dict[str, Any]) -> ExitCondition:
         """
         Check if position should be exited.
         
         Exit Triggers (in priority order):
-        1. STOP LOSS: Price moved against us beyond max loss (no minimum hold)
-        2. TIMEOUT: Held too long, even when entry-quality filters fail
-        3. CONVERGENCE: Fresh, sufficiently deep book near Pinnacle target
-        4. BREAK EVEN: Small profit after minimum hold time
+        0. OPERATOR: Individual or emergency exit requested from the control plane
+        1. STOP LOSS: Bid fell MAX_LOSS_CENTS below the entry bid (no minimum hold)
+        2. TIMEOUT: Lots held MAX_HOLD_TIME_SECONDS, even when entry-quality filters fail
+        3. CONVERGENCE: Fresh, sufficiently deep book whose mid is near the Pinnacle target
+        4. BREAK EVEN: Small profit after both fees, after the minimum hold
+        5. EDGE GONE: Live Pinnacle fair value leaves no upside over the bid;
+           evaluated before convergence but yields to convergence and break even
         
         Args:
             position: Position dictionary from PositionManager
@@ -670,6 +845,15 @@ class PositionExitMonitor:
                     False, None, "exit_liquidity_unavailable",
                     f"timeout: no executable structured bid ({validation.reason}); "
                     "retaining monitoring and pending exits",
+                )
+            # Bids vanishing is what a crash looks like: report a breached
+            # stop as an urgent exit that is waiting for a bid, not as an
+            # ordinary unusable book.
+            breach = self._stop_breach_without_executable_bid(position, entry_price, target_info)
+            if breach:
+                return ExitCondition(
+                    False, None, "exit_liquidity_unavailable",
+                    f"stop_loss: {breach} ({validation.reason}); waiting for an executable bid",
                 )
             return ExitCondition(False, None, "fresh_orderbook_failed", validation.reason)
         
@@ -737,15 +921,19 @@ class PositionExitMonitor:
                     f"leaves {upside:.1f}¢ upside (entry={entry_price}¢)",
                 )
 
-        # Profit taking retains the original entry-quality guard and full-size
-        # depth requirement. Stale-but-structured quotes are emergency-only.
+        # Profit taking keeps the entry-quality guard (fresh book, spread,
+        # market close, MIN_ORDERBOOK_DEPTH at the bid) but not a full-size
+        # depth requirement: a taker sale is sized to the bid's depth, and a
+        # maker sale rests at the ask, so it needs no bid depth at all.
+        # Stale-but-structured quotes are emergency-only.
         if not stale_price_fallback:
-            validation = self._validate_exit_orderbook(position)
+            maker = self._maker_exit_price(target_info, current_bid, current_ask) is not None
+            validation = self._validate_exit_orderbook(position, size=1, require_depth=not maker)
             if not validation.ok:
                 return edge_gone or ExitCondition(
                     False, None, "fresh_orderbook_failed", validation.reason
                 )
-        
+
         # CONVERGENCE TARGET: Kalshi price converged to Pinnacle target
         # A repricing scalp should exit immediately, even within minimum hold.
         if not stale_price_fallback and distance_from_target <= self.config.CONVERGENCE_THRESHOLD_CENTS:
@@ -754,26 +942,18 @@ class PositionExitMonitor:
             # The entry fee is already paid whether or not the position is
             # sold, so it must not keep a converged position open with no
             # upside left; only the exit fee depends on this decision.
-            net_profit = self._calculate_net_profit(
-                entry_price, current_price, size, side, is_maker=False, ticker=ticker,
-                include_entry_fee=False,
-            )
-            
-            if net_profit >= self.config.MIN_NET_PROFIT_DOLLARS:
-                details = (
+            converged = self._profit_exit(
+                position, target_info, current_bid, current_ask, "convergence",
+                lambda net_profit: (
                     f"Converged to target: bid={current_price}¢ mid={market_price}¢ "
                     f"target={target_price}¢ (distance={distance_from_target}¢, "
                     f"profit=${net_profit:.2f})"
-                )
-                return self._maker_exit(
-                    target_info, current_bid, current_ask, "convergence", details,
-                ) or ExitCondition(True, current_price, "convergence", details)
-            else:
-                logger.debug(
-                    f"{ticker}: Converged but profit ${net_profit:.2f} < minimum "
-                    f"${self.config.MIN_NET_PROFIT_DOLLARS}"
-                )
-        
+                ),
+                include_entry_fee=False,
+            )
+            if converged:
+                return converged
+
         # Minimum hold still applies to discretionary small-profit exits.
         if hold_time < self.config.MIN_HOLD_TIME_SECONDS:
             return edge_gone or ExitCondition(
@@ -783,16 +963,16 @@ class PositionExitMonitor:
 
         # BREAK EVEN: Small profit after reasonable hold time
         break_even_hold = getattr(self.config, "BREAK_EVEN_MIN_HOLD_SECONDS", 5.0)
-        if not stale_price_fallback and hold_time >= break_even_hold:
-            net_profit = self._calculate_net_profit(
-                entry_price, current_price, size, side, is_maker=False, ticker=ticker,
+        if not stale_price_fallback and hold_time >= break_even_hold and price_change >= 1:
+            break_even = self._profit_exit(
+                position, target_info, current_bid, current_ask, "break_even",
+                lambda net_profit: (
+                    f"Break even exit: profit=${net_profit:.2f} after {hold_time:.1f}s"
+                ),
+                include_entry_fee=True,
             )
-            
-            if net_profit >= self.config.MIN_NET_PROFIT_DOLLARS and price_change >= 1:
-                details = f"Break even exit: profit=${net_profit:.2f} after {hold_time:.1f}s"
-                return self._maker_exit(
-                    target_info, current_bid, current_ask, "break_even", details,
-                ) or ExitCondition(True, current_price, "break_even", details)
+            if break_even:
+                return break_even
         
         if edge_gone:
             return edge_gone
@@ -826,8 +1006,13 @@ class PositionExitMonitor:
                 getattr(self.config, "ORDERBOOK_STALENESS_SECONDS", 2.0),
             )
             age = self.orderbook_manager.get_age_seconds(ticker)
-            if age is None or age > max_age:
-                return OrderbookValidation(False, f"Orderbook stale: age={age}", age_seconds=age)
+            if isinstance(age, bool) or not isinstance(age, (int, float)) or not math.isfinite(age):
+                # An unknown age is not evidence of a stale-but-sound book.
+                return OrderbookValidation(False, f"Orderbook age unknown: {age!r}")
+            if age > max_age:
+                return OrderbookValidation(
+                    False, f"Orderbook stale: age={age}", age_seconds=age, stale=True,
+                )
             bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
             if bid is None or isinstance(bid, bool) or not 0 < bid < 100:
                 return OrderbookValidation(False, f"Missing/invalid exit bid: {bid}", age_seconds=age)
@@ -869,16 +1054,13 @@ class PositionExitMonitor:
     ) -> ExitCondition:
         """Liquidate visible liquidity down to 0.01 contracts; retry when unavailable."""
         try:
-            depth = self.orderbook_manager.get_depth(position['ticker'], position['side'], bid)
-            if isinstance(depth, bool) or not isinstance(depth, (int, float)) or not math.isfinite(depth):
-                raise ValueError(f"Invalid bid depth: {depth!r}")
+            size = self._bid_depth_size(position, bid)
         except Exception as exc:
             return ExitCondition(
                 False, None, "exit_liquidity_unavailable",
                 f"{reason}: bid liquidity unavailable ({exc}); retaining monitoring",
             )
 
-        size = min(position['size'], math.floor(round(depth * 100, 8)) / 100)
         if max_size is not None:
             size = min(size, max_size)
         if size <= 0:
@@ -892,11 +1074,55 @@ class PositionExitMonitor:
             exit_size=size,
         )
 
-    @staticmethod
-    def _can_use_stale_price_for_forced_exit(validation) -> bool:
-        """Allow forced stop/timeout decisions on stale-but-structured books."""
-        reason = str(getattr(validation, "reason", "") or "").lower()
-        return "stale" in reason
+    def _bid_depth_size(self, position: Dict[str, Any], bid: int) -> float:
+        """Contracts of the position the bid can absorb, down to 0.01.
+
+        Raises ValueError when the book reports an unusable depth.
+        """
+        depth = self.orderbook_manager.get_depth(position['ticker'], position['side'], bid)
+        if isinstance(depth, bool) or not isinstance(depth, (int, float)) or not math.isfinite(depth):
+            raise ValueError(f"Invalid bid depth: {depth!r}")
+        return min(position['size'], math.floor(round(depth * 100, 8)) / 100)
+
+    def _stop_breach_without_executable_bid(
+        self, position: Dict[str, Any], entry_price: float, target_info: Dict[str, Any],
+    ) -> Optional[str]:
+        """Describe a breached stop when the book has no executable bid, else None.
+
+        A ready book with no bid at all has nobody to sell to, which breaches
+        any stop. A bid the exit validation rejected (stale, or crossed) still
+        shows how far the market has fallen. A book that is not ready says
+        nothing about the price.
+        """
+        ticker, side = position['ticker'], position['side']
+        try:
+            if not self.orderbook_manager.is_ready(ticker):
+                return None
+            bid, _ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+        except Exception:
+            return None
+        if bid is None or (not isinstance(bid, bool) and isinstance(bid, (int, float)) and bid <= 0):
+            return "no bid in the book"
+        if isinstance(bid, bool) or not isinstance(bid, (int, float)) or not bid < 100:
+            return None
+        stop_reference = self._stop_loss_reference(entry_price, target_info)
+        if bid - stop_reference <= -self.config.MAX_LOSS_CENTS:
+            return f"unexecutable bid {bid}¢ is past the stop ({stop_reference}¢ - {self.config.MAX_LOSS_CENTS}¢)"
+        return None
+
+    def _can_use_stale_price_for_forced_exit(self, validation) -> bool:
+        """Allow forced stop/timeout decisions on a recently stale book.
+
+        Only a book flagged stale with a known age qualifies, and only up to
+        STALE_EXIT_BID_MAX_AGE_SECONDS: an older bid no longer shows where the
+        market is, so stops judged on it would miss real moves.
+        """
+        if getattr(validation, "stale", False) is not True:
+            return False
+        age = getattr(validation, "age_seconds", None)
+        if isinstance(age, bool) or not isinstance(age, (int, float)):
+            return False
+        return age <= getattr(self.config, "STALE_EXIT_BID_MAX_AGE_SECONDS", 30.0)
 
     def _last_known_exit_bid(self, ticker: str, side: str) -> Optional[int]:
         """Return the latest locally known bid for a forced sell attempt."""
@@ -911,11 +1137,20 @@ class PositionExitMonitor:
             logger.warning(f"Could not read last-known exit bid for {ticker} {side}", exc_info=True)
             return None
 
-    def _validate_exit_orderbook(self, position: Dict[str, Any]):
-        """Require fresh, sane, sufficiently deep orderbook data before exits."""
+    def _validate_exit_orderbook(
+        self, position: Dict[str, Any], *, size: Optional[float] = None,
+        require_depth: bool = True,
+    ):
+        """Require fresh, sane orderbook data before profit-taking exits.
+
+        ``size`` (default: the whole position) is the bid depth required,
+        never less than the guard's minimum depth; ``require_depth=False``
+        skips the depth check.
+        """
         ticker = position['ticker']
         side = position['side']
-        size = position['size']
+        if size is None:
+            size = position['size']
 
         if self.orderbook_guard:
             return self.orderbook_guard.validate(
@@ -925,6 +1160,7 @@ class PositionExitMonitor:
                 action="sell",
                 price=None,
                 size=size,
+                require_depth=require_depth,
             )
 
         from src.utils.orderbook_guard import OrderbookGuard
@@ -942,6 +1178,7 @@ class PositionExitMonitor:
             action="sell",
             price=None,
             size=size,
+            require_depth=require_depth,
         )
 
     def _calculate_net_profit(
@@ -1050,7 +1287,9 @@ class PositionExitMonitor:
             return
         if self.pending_exit_orders.get(self._position_key(ticker, side)):
             return
-        if reason in ("stop_loss", "timeout", "operator_emergency", "operator_exit"):
+        # Contracts the bid can absorb, when this sale is limited by it.
+        available = None
+        if reason in URGENT_EXIT_REASONS:
             validation = self._validate_emergency_exit_orderbook(position)
             if not validation.ok and (
                 not self._can_use_stale_price_for_forced_exit(validation)
@@ -1065,20 +1304,27 @@ class PositionExitMonitor:
                 logger.warning(executable.details)
                 return
             size = min(size, executable.exit_size)
+            available = executable.exit_size
+        maker = bool(getattr(exit_condition, 'maker', False))
+        if available is None and not maker:
+            available = getattr(exit_condition, 'bid_depth', None)
         if exit_condition.exit_size is not None:
             size = min(size, exit_condition.exit_size)
         if size <= 0:
             return
         position_key = self._position_key(ticker, side)
-        size = self._sellable_size(position_key, ticker, position['size'], size)
+        size = self._sellable_size(
+            position_key, ticker, position['size'], size,
+            available=available, urgent=reason in URGENT_EXIT_REASONS,
+        )
         if size <= 0:
             return
-        maker = bool(getattr(exit_condition, 'maker', False))
         if maker:
             target_info = self.position_targets.get(position_key)
             if target_info is not None:
                 # One attempt per position, even if this submission fails.
                 target_info['maker_exit_attempted'] = True
+                self._persist_exit_state(ticker, side, maker_exit_attempted=True)
         
         logger.info(
             f"EXITING POSITION: {ticker} {side} {size} contracts @ {exit_price}¢ "
@@ -1140,12 +1386,21 @@ class PositionExitMonitor:
         except (TypeError, ValueError):
             return 0.0
 
-    def _sellable_size(self, position_key: str, ticker: str, held: float, size: float) -> float:
+    def _sellable_size(
+        self, position_key: str, ticker: str, held: float, size: float, *,
+        available: Optional[float] = None, urgent: bool = True,
+    ) -> float:
         """Fit an exit to the venue minimum; 0 when the position cannot be sold.
 
         A position below the minimum is held until the market resolves. An exit
         smaller than the minimum (e.g. cut to book depth) is raised to it, and
         one that would leave an unsellable remainder sells the whole position.
+
+        ``available`` is what the bid can absorb when that limits the sale. An
+        order raised past it fills only that much, which can strand a remainder
+        below the minimum until the market resolves. A profit-taking exit then
+        waits for depth; an urgent exit still sells, since cutting the risk
+        now outweighs the stranded remainder, and says so.
         """
         minimum = self._min_sell_size(ticker)
         if not minimum:
@@ -1163,7 +1418,22 @@ class PositionExitMonitor:
         size = max(size, minimum)
         if 0 < held - size < minimum:
             size = held
-        return min(size, held)
+        size = min(size, held)
+        if available is not None and 0 < held - min(size, available) < minimum:
+            stranded = held - min(size, available)
+            if not urgent:
+                logger.debug(
+                    "%s: the bid holds %s shares; selling now would strand %s below the "
+                    "market minimum of %s, so this exit waits for depth",
+                    ticker, available, stranded, minimum,
+                )
+                return 0
+            logger.warning(
+                "%s: the bid holds only %s shares; this exit may leave %s shares below the "
+                "market minimum of %s, held until the market resolves",
+                ticker, available, stranded, minimum,
+            )
+        return size
 
     def get_statistics(self) -> Dict[str, Any]:
         """Get exit monitoring statistics."""

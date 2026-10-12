@@ -34,6 +34,7 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `KALSHI_FEE_PRECISION_DOLLARS` | `0.01` | Precision Kalshi rounds each order's fee up to; `0.0001` for direct members |
 | `BREAK_EVEN_MIN_HOLD_SECONDS` | `5.0` | How long a position is held before a break-even exit is allowed |
 | `PENDING_EXIT_STALE_SECONDS` | `15.0` | Release a pending exit this old when no component still tracks its order, so exit checks resume |
+| `STALE_EXIT_BID_MAX_AGE_SECONDS` | `30.0` | Oldest stale book whose last bid stop-loss and timeout exits may still use |
 | `MAKER_EXITS_ENABLED` | `false` | Convergence and break-even exits first rest a post-only sell at the ask instead of selling at the bid (see [STRATEGY.md](STRATEGY.md#maker-exits)) |
 | `MAKER_EXIT_TIMEOUT_SECONDS` | `5` | Seconds (1–30) before a resting maker exit expires (Kalshi) or is cancelled by the bot (Polymarket); the remainder then sells at the bid |
 | `POLYMARKET_MAKER_EXITS_ENABLED` | `true` | Maker exits on Polymarket, independent of `MAKER_EXITS_ENABLED`; `false` always sells at the bid (see [POLYMARKET.md](POLYMARKET.md#trading)) |

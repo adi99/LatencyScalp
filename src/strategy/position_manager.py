@@ -11,6 +11,9 @@ from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# Exit-monitor state saved with a position so a restart keeps it.
+EXIT_STATE_FIELDS = ('stop_reference', 'maker_exit_attempted')
+
 
 @dataclass
 class _PositionAccounting:
@@ -524,6 +527,20 @@ class PositionManager:
             
             logger.info(f"Position updated: {ticker} {side} {size}@{price}")
     
+    def set_exit_state(self, ticker: str, side: str, **fields: Any) -> None:
+        """Record exit-monitor state on an open position so it is saved with it.
+
+        Only EXIT_STATE_FIELDS are accepted. Synchronous and lock-free: it sets
+        fields of one position dict with no await in between, so it cannot
+        interleave with a locked update. A missing position is ignored.
+        """
+        unknown = set(fields) - set(EXIT_STATE_FIELDS)
+        if unknown:
+            raise ValueError(f"Unknown exit state field(s): {sorted(unknown)}")
+        position = self.positions.get(self._position_key(ticker, side))
+        if position is not None:
+            position.update(fields)
+
     async def close_position(
         self,
         ticker: str,
@@ -899,6 +916,16 @@ class PositionManager:
                 }
                 if 'remaining_entry_fees' in position:
                     replacements[position_key]['remaining_entry_fees'] = str(position['remaining_entry_fees'])
+                # Exchange snapshots carry no exit state: keep what this
+                # process saved for the same position, so a restart or
+                # reconciliation does not change its stop or target.
+                previous = self.positions.get(position_key) or {}
+                for field in ('pinnacle_target_price', *EXIT_STATE_FIELDS):
+                    value = position.get(field)
+                    if value is None:
+                        value = previous.get(field)
+                    if value is not None:
+                        replacements[position_key][field] = value
 
             self.positions = replacements
             self._position_accounting = accounting

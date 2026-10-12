@@ -789,7 +789,10 @@ class FillProcessingMixin:
                     entry_price=entry_price,
                     # Round, not truncate: 0.58 * 100 is 57.99999999999999.
                     pinnacle_fair_price=round(pinnacle_price * 100),
-                    client_order_id=metadata['client_order_id']
+                    client_order_id=metadata['client_order_id'],
+                    fill_price=fill_price,
+                    added_size=fill_size,
+                    position_size=position['size'] if position else fill_size,
                 )
                 state['exit_registered'] = True
 

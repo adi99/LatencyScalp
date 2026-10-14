@@ -36,7 +36,7 @@ except ImportError as exc:
 
 from ..utils.logger import get_logger
 from ..utils.provider_errors import ProviderErrorLog
-from ..utils.cache import MarketMetadataCache, OrderbookCache
+from ..utils.cache import MarketMetadataCache
 from ..utils.retry import RateLimiter, exponential_backoff
 from ..utils.timestamps import parse_timestamp
 from .auth import KalshiAuth
@@ -142,9 +142,6 @@ class KalshiAsyncClient:
         self.api_error_callbacks = []
         self.auth_error_count = 0
         
-        # Local orderbook mirror. Source-of-truth is orderbook_manager.
-        self.orderbooks: Dict[str, Dict[str, Any]] = {}
-        
         # External orderbook manager (REQUIRED - will be updated with WebSocket data)
         self.orderbook_manager = orderbook_manager or KalshiOrderbookManager()
         # Wired in by the bot and the executor after construction.
@@ -177,9 +174,6 @@ class KalshiAsyncClient:
         
         # Market metadata cache (5 minute TTL)
         self.market_cache = MarketMetadataCache(ttl=300)
-        
-        # Orderbook cache (5 second TTL)
-        self.orderbook_cache = OrderbookCache(ttl=5)
         
         # REST rate limiter. WebSocket market data does not spend these tokens.
         self.rate_limiter = RateLimiter(
@@ -808,52 +802,6 @@ class KalshiAsyncClient:
                 logger.warning(f"Returning cached market for {ticker} after REST read failure")
                 return cached_market
             raise
-    
-    async def get_orderbook(self, ticker: str, depth: int = 10, use_cache: bool = True) -> Dict[str, Any]:
-        """
-        Get orderbook for a market.
-
-        Source of truth is the WebSocket-driven orderbook manager when ready.
-        REST + TTL cache are fallback paths during startup or stream interruptions.
-        
-        Args:
-            ticker: Market ticker
-            depth: Orderbook depth
-            use_cache: Whether to use cached data
-            
-        Returns:
-            Orderbook data
-        """
-        self._update_activity()
-
-        # Prefer WebSocket state when the orderbook manager is ready.
-        if (
-            hasattr(self.orderbook_manager, "is_ready")
-            and self.orderbook_manager.is_ready(ticker)
-            and hasattr(self.orderbook_manager, "get_orderbook_snapshot")
-        ):
-            ws_orderbook = self.orderbook_manager.get_orderbook_snapshot(ticker)
-            if ws_orderbook:
-                self.orderbooks[ticker] = ws_orderbook
-                if use_cache:
-                    await self.orderbook_cache.set_orderbook(ticker, ws_orderbook)
-                return ws_orderbook
-
-        # Check cache next (very short TTL for orderbook)
-        if use_cache:
-            cached_orderbook = await self.orderbook_cache.get_orderbook(ticker)
-            if cached_orderbook:
-                logger.debug(f"Cache hit: orderbook {ticker}")
-                return cached_orderbook
-        
-        # Check local cache (updated via WebSocket)
-        if ticker in self.orderbooks:
-            return self.orderbooks[ticker]
-
-        raise RuntimeError(
-            f"Orderbook for {ticker} is not available from WebSocket state yet. "
-            f"Subscribe and wait for snapshot before reading."
-        )
     
     # Trading Methods
 
@@ -1557,12 +1505,6 @@ class KalshiAsyncClient:
                     },
                 )
 
-            # Keep the local mirror in sync with WebSocket manager state.
-            if hasattr(self.orderbook_manager, "get_orderbook_snapshot"):
-                synced = self.orderbook_manager.get_orderbook_snapshot(ticker)
-                if synced:
-                    self.orderbooks[ticker] = synced
-            
             logger.debug(f"Processed orderbook update for {ticker}")
             
         except Exception as e:
@@ -1790,8 +1732,6 @@ class KalshiAsyncClient:
             
             # Log cache statistics
             market_stats = self.market_cache.get_stats()
-            orderbook_stats = self.orderbook_cache.cache.get_stats()
             logger.info(f"Market cache stats: {market_stats}")
-            logger.info(f"Orderbook cache stats: {orderbook_stats}")
             
             logger.info("✓ Kalshi connection closed gracefully")

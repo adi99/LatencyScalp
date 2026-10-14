@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from "react";
+import React, { useEffect, useState, useRef, useCallback } from "react";
 import { apiFetch, clearSessionKey, setSessionKey, streamProtocols } from "./session";
 import { createRoot } from "react-dom/client";
 import {
@@ -27,6 +27,7 @@ import { Product } from "./Product";
 import { Operations } from "./Operations";
 import { Analytics } from "./Analytics";
 import { ProviderErrors } from "./ProviderErrors";
+import { Readiness } from "./Readiness";
 const cash = (v: unknown) =>
   v == null
     ? "—"
@@ -315,7 +316,7 @@ function Positions({
     />
   );
 }
-function App() {
+export function App() {
   const [auth, setAuth] = useState(false),
     [checking, setChecking] = useState(true),
     [token, setToken] = useState(""),
@@ -336,6 +337,18 @@ function App() {
     ),
     [refresh, setRefresh] = useState(0);
   const seq = useRef(0);
+  const settingsDirty = useRef(false);
+  const onSettingsDirty = useCallback((dirty: boolean) => { settingsDirty.current = dirty; }, []);
+  const canLeaveSettings = () => !settingsDirty.current || window.confirm(
+    "Discard unsaved settings and leave this screen?",
+  );
+  const navigate = (next: string) => {
+    if (next === tab || !canLeaveSettings()) return;
+    setTab(next);
+    setSearch("");
+    setMode("all");
+    setVenue("all");
+  };
   const [exitRequest, setExitRequest] = useState<{
     position: Position;
     id: string;
@@ -457,8 +470,9 @@ function App() {
   useEffect(() => {
     if (!auth || !["Orders", "Trade history"].includes(tab)) return;
     const controller = new AbortController();
-    const timer = setTimeout(() => {
-      apiFetch(
+    let timer: ReturnType<typeof setTimeout>;
+    const loadPage = () => {
+      void apiFetch(
         `/api/${tab === "Orders" ? "orders" : "trades"}?limit=25&offset=${offset}&search=${encodeURIComponent(search)}&mode=${mode}&venue=${venue}`,
         { signal: controller.signal },
       )
@@ -471,19 +485,25 @@ function App() {
             throw Error(
               "History unavailable. Retry when the ledger is connected.",
             );
-          setPage(await r.json());
+          const result = await r.json();
+          if (controller.signal.aborted) return;
+          setPage(result);
           setLoadedFor(pageKey);
           setPageError("");
         })
         .catch((e) => {
-          if (e.name !== "AbortError") setPageError(e.message);
+          if (!controller.signal.aborted && e.name !== "AbortError") setPageError(e.message);
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) timer = setTimeout(loadPage, 2000);
         });
-    }, 180);
+    };
+    timer = setTimeout(loadPage, 180);
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [tab, search, mode, venue, offset, s?.sequence, auth, refresh]);
+  }, [tab, search, mode, venue, offset, auth, refresh]);
   useEffect(() => {
     const fn = (e: KeyboardEvent) => {
       if (e.key === "Escape") setSelected(null);
@@ -625,12 +645,7 @@ function App() {
               title={label}
               key={label}
               className={tab === label ? "active" : ""}
-              onClick={() => {
-                setTab(label);
-                setSearch("");
-                setMode("all");
-                setVenue("all");
-              }}
+              onClick={() => navigate(label)}
             >
               <Icon size={18} />
               {label}
@@ -650,6 +665,7 @@ function App() {
           </div>
           <button
             onClick={async () => {
+              if (!canLeaveSettings()) return;
               await apiFetch("/api/session", { method: "DELETE" });
               clearSessionKey();
               setAuth(false);
@@ -725,7 +741,7 @@ function App() {
           ) : tab === "Analytics" ? (
             <Analytics />
           ) : ["Connections", "Settings"].includes(tab) ? (
-            <Product page={tab} />
+            <Product key={tab} page={tab} onDirtyChange={onSettingsDirty} />
           ) : tab === "Overview" ? (
             <>
               <div className="stats-grid">
@@ -829,7 +845,7 @@ function App() {
                   </div>
                   <button
                     className="text-button"
-                    onClick={() => setTab("Active positions")}
+                    onClick={() => navigate("Active positions")}
                   >
                     View all positions
                     <ArrowUpRight size={15} />
@@ -847,6 +863,7 @@ function App() {
                 </div>
               )}
               <ProviderErrors errors={s?.provider_errors} />
+              <Readiness rows={s?.readiness} />
             </>
           ) : (
             <section className="panel list-panel">
@@ -1173,4 +1190,5 @@ function App() {
     </div>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+const root = document.getElementById("root");
+if (root) createRoot(root).render(<App />);

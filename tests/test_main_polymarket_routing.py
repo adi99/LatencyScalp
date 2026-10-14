@@ -163,7 +163,7 @@ async def test_polymarket_candidate_paths():
     assert bot._capture_rejection.call_args.args[0] == "polymarket_orderbook_missing_prices"
     bot.orderbook_manager.get_best_bid_ask = Mock(return_value=(40, 45))
     candidate = await bot._polymarket_candidate(ODDS, "away")
-    assert candidate["ticker"] == PM and candidate["fair_prob"] == .4 and not candidate["is_home"]
+    assert candidate["ticker"] == PM and candidate["fair_prob"] == .4
     assert candidate["team_name"] == "Rockets" and candidate["outcome_count"] == 2
     bot.polymarket.register.assert_awaited_with("game", bot.polymarket.matcher.match.return_value[0].outcomes["away"],
                                                 event_ticker="PIN-ev")

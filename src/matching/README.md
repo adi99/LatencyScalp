@@ -67,7 +67,7 @@ A background task wakes when events are queued, waits `SPORTSMELD_BATCH_INTERVAL
 
 `src/polymarket_venue/matcher.py` presents the Polymarket Gamma catalog to the same `SportsMeldMatcher` as fixtures per sport and Eastern-time game date, so every safeguard above applies: background batches only, exactly one candidate game, doubleheaders separated by start time, draw structure must agree, and each team must resolve to one outcome. Each game's sport comes from its league tags, a major-league tag, or a short override list; leagues that cannot be classified are never matched. Rejections are logged with the same reasons.
 
-With both venues active, `joint_resolver.py` drives one resolution loop. Each venue still sends its own two-source request (Pinnacle + that venue) concurrently and validates its own pairings, since SportsMeld does not merge three sources into one cluster. A reschedule seen by one venue applies to both, and a game matched on both venues in the same pass is announced once both have finished, so its waiting alert is routed by comparing edges. See [POLYMARKET.md](../../docs/POLYMARKET.md#what-is-recorded).
+With both venues active, `joint_resolver.py` drives one resolution loop. Each venue still sends its own two-source request (Pinnacle + that venue) concurrently and validates its own pairings, since SportsMeld does not merge three sources into one cluster. A reschedule seen by one venue applies to both, and a game matched on both venues in the same pass is announced once both have finished, so its waiting alert is evaluated independently on each venue. See [POLYMARKET.md](../../docs/POLYMARKET.md#what-is-recorded).
 
 ## Market volume
 

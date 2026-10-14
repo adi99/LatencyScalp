@@ -727,7 +727,7 @@ class FillProcessingMixin:
 
         # Deduct fees from daily P&L to ensure it's net of fees
         if fill_fee > 0 and not state.get('fee_accounted'):
-            await self.position_manager.deduct_fees_from_daily_pnl(fill_fee)
+            await self.position_manager.deduct_fees_from_daily_pnl(fill_fee, ticker=ticker)
             state['fee_accounted'] = True
 
         if not state.get('trade_recorded'):
@@ -819,7 +819,9 @@ class FillProcessingMixin:
                 ticker=ticker,
                 exit_price=fill_price,
                 size=fill_size,
-                side=side
+                side=side,
+                cash_received=metadata.get('close_reason') != 'settlement',
+                exit_fee=fill_fee,
             )
             state['position_applied'] = True
         pnl = state['pnl']

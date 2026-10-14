@@ -86,6 +86,13 @@ npm run dev --prefix dashboard
 # Frontend typecheck and production build:
 npm run build --prefix dashboard
 
+# Rendered UI workflow regressions (mocked APIs; no exchange requests):
+npm test --prefix dashboard
+
+# Real Chromium recovery workflows (after the production build):
+npx --prefix dashboard playwright install chromium
+npm run test:e2e --prefix dashboard
+
 # Offline API, read-model and accounting tests:
 .\.venv\Scripts\python.exe -m pytest -q tests/test_dashboard.py
 ```

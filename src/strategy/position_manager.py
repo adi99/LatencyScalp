@@ -56,10 +56,14 @@ class PositionManager:
         self.bankroll = max_total_exposure if bankroll is None else bankroll
         self.kelly_fraction = kelly_fraction
         self.fee_coefficient = fee_coefficient
-        # Cash per venue at the last balance read, with what was committed on
-        # that venue at the time: {venue: (cash_dollars, committed_cents)}.
+        # Cash at the last balance read and the cumulative local cash flow at
+        # that point. Flows use actual fill proceeds/costs and fees, not basis.
         # Empty until balances are read: no cash cap applies.
-        self._venue_cash: Dict[str, tuple] = {}
+        self._venue_cash: Dict[str, tuple[Decimal, Decimal]] = {}
+        self._venue_cash_observed_at = {}
+        # Process-local, like the balance baseline; restart reconciliation
+        # establishes a new baseline before entries resume.
+        self._venue_cash_flow: Dict[str, Decimal] = {}
         # Last bankroll read from the accounts (None before the first read).
         self._account_bankroll: Optional[float] = None
         self.portfolio_risk = portfolio_risk
@@ -157,13 +161,9 @@ class PositionManager:
     def _venue(ticker: Optional[str]) -> str:
         return "polymarket" if is_polymarket_ticker(ticker) else "kalshi"
 
-    def _venue_committed_cents_unlocked(self, venue: str) -> Decimal:
-        """Cost of open positions and pending buys on one venue, in cents."""
-        total = sum((
-            basis.cost_cents for key, basis in self._position_accounting.items()
-            if self._venue(self.positions.get(key, {}).get('ticker')) == venue
-        ), Decimal("0"))
-        return total + sum((
+    def _venue_pending_cents_unlocked(self, venue: str) -> Decimal:
+        """Principal reserved for pending buys on one venue, in cents."""
+        return sum((
             Decimal(str(order['price'])) * Decimal(str(order['size']))
             for order in self.pending_orders.values()
             if order.get('action') == "buy" and self._venue(order.get('ticker')) == venue
@@ -173,23 +173,36 @@ class PositionManager:
         """Record each venue's cash so no order spends more than its venue holds.
 
         Sizing is against the combined equity, but an order is paid from one
-        venue's cash. Until the next read, positions and pending buys added on
-        a venue are taken off its cash, so quick successive orders cannot
-        spend the same dollars twice.
+        venue's cash. Actual cash movements since the read are applied, and
+        pending buys remain reserved even when a new balance arrives.
         """
         for venue, cash in cash_dollars.items():
             if isinstance(cash, bool) or not isinstance(cash, (int, float)) or not math.isfinite(cash):
                 raise ValueError(f"Invalid {venue} cash: {cash!r}")
-            self._venue_cash[venue] = (max(0.0, float(cash)), self._venue_committed_cents_unlocked(venue))
+            self._venue_cash[venue] = (
+                Decimal(str(max(0.0, float(cash)))), self._venue_cash_flow.get(venue, Decimal("0")),
+            )
+            self._venue_cash_observed_at[venue] = datetime.now().timestamp()
+
+    async def cash_evidence(self):
+        async with self._global_lock:
+            return {venue: {'available': self._venue_cash_available_unlocked(venue),
+                            'observed_at': self._venue_cash_observed_at.get(venue)}
+                    for venue in ('kalshi', 'polymarket')}
 
     def _venue_cash_available_unlocked(self, venue: str) -> Optional[float]:
         """Dollars a new order on ``venue`` may spend; None when no read yet."""
         known = self._venue_cash.get(venue)
         if known is None:
             return None
-        cash, committed_at_read = known
-        spent_since = float(self._venue_committed_cents_unlocked(venue) - committed_at_read) / 100
-        return max(0.0, cash - spent_since)
+        cash, flow_at_read = known
+        flow_since = self._venue_cash_flow.get(venue, Decimal("0")) - flow_at_read
+        pending = self._venue_pending_cents_unlocked(venue) / 100
+        return float(max(Decimal("0"), cash + flow_since - pending))
+
+    def _record_venue_cash_flow_unlocked(self, ticker: str, dollars: Decimal) -> None:
+        venue = self._venue(ticker)
+        self._venue_cash_flow[venue] = self._venue_cash_flow.get(venue, Decimal("0")) + dollars
 
     def _total_exposure_unlocked(self, include_pending: bool = True) -> float:
         total = self._filled_cost_cents_unlocked()
@@ -569,6 +582,7 @@ class PositionManager:
                 pos['remaining_entry_fees'] = str(
                     Decimal(str(pos.get('remaining_entry_fees', '0'))) + Decimal(str(entry_fee))
                 )
+            self._record_venue_cash_flow_unlocked(ticker, -fill_cost / 100)
             
             logger.info(f"Position updated: {ticker} {side} {size}@{price}")
     
@@ -591,7 +605,10 @@ class PositionManager:
         ticker: str,
         exit_price: float,
         size: Optional[int] = None,
-        side: Optional[str] = None
+        side: Optional[str] = None,
+        *,
+        cash_received: bool = True,
+        exit_fee: float = 0.0,
     ) -> float:
         """
         Close a position (fully or partially) - ATOMIC operation.
@@ -600,6 +617,10 @@ class PositionManager:
             ticker: Market ticker
             exit_price: Exit price in cents
             size: Number of contracts to close (None = close all)
+            cash_received: False for settlement bookkeeping; the next balance
+                read confirms payout cash (Polymarket may still need redemption).
+            exit_fee: Already-booked fee for this sell fill, used only to
+                classify its net result for the portfolio loss streak.
             
         Returns:
             Realized P&L
@@ -645,16 +666,24 @@ class PositionManager:
                 else basis.cost_cents * Decimal(str(close_size)) / Decimal(str(pos['size']))
             )
             pnl = (Decimal(str(exit_price)) * Decimal(str(close_size)) - entry_cost_cents) / 100
+            if cash_received:
+                self._record_venue_cash_flow_unlocked(
+                    ticker, Decimal(str(exit_price)) * Decimal(str(close_size)) / 100,
+                )
             
             self._rollover_daily_pnl_if_needed()
             self._daily_pnl += pnl
+            remaining_entry_fees = Decimal(str(pos.get('remaining_entry_fees', 0)))
+            allocated_entry_fees = remaining_entry_fees * Decimal(str(close_size)) / Decimal(str(pos['size']))
             if self.portfolio_risk is not None:
-                self.portfolio_risk.record_realized_pnl(float(pnl))
+                self.portfolio_risk.record_realized_pnl(
+                    float(pnl - allocated_entry_fees - Decimal(str(exit_fee))),
+                    equity_pnl=float(pnl),
+                )
 
             # Update position (ATOMIC)
             if 'remaining_entry_fees' in pos:
-                fees = Decimal(str(pos['remaining_entry_fees']))
-                pos['remaining_entry_fees'] = str(fees - fees * Decimal(str(close_size)) / Decimal(str(pos['size'])))
+                pos['remaining_entry_fees'] = str(remaining_entry_fees - allocated_entry_fees)
             pos['size'] = contract_sum(pos['size'], -close_size)
             basis.cost_cents -= entry_cost_cents
             basis.realized_pnl += pnl
@@ -675,7 +704,7 @@ class PositionManager:
             
             return float(pnl)
     
-    async def deduct_fees_from_daily_pnl(self, fees: float):
+    async def deduct_fees_from_daily_pnl(self, fees: float, *, ticker: Optional[str] = None):
         """
         Deduct fees from daily P&L to get net P&L.
         
@@ -684,11 +713,14 @@ class PositionManager:
         
         Args:
             fees: Fee amount in dollars to deduct
+            ticker: Venue attribution for the cash debit, when known.
         """
         async with self._global_lock:
             self._rollover_daily_pnl_if_needed()
             self._daily_pnl -= Decimal(str(fees))
             self._daily_fees += Decimal(str(fees))
+            if ticker is not None:
+                self._record_venue_cash_flow_unlocked(ticker, -Decimal(str(fees)))
             if self.portfolio_risk is not None and fees > 0:
                 self.portfolio_risk.record_fill(0.0, fees)
             logger.debug(f"Deducted ${fees:.2f} fees from daily P&L, new daily P&L: ${self.daily_pnl:.2f}")
@@ -856,6 +888,7 @@ class PositionManager:
                     client_order_id: copy.deepcopy(self.pending_orders.get(client_order_id))
                     for client_order_id in client_order_ids
                 },
+                'venue_cash_flow': dict(self._venue_cash_flow),
                 'daily': (
                     self._daily_pnl_day, self._daily_pnl,
                     self._daily_fees, self.daily_trades,
@@ -887,6 +920,7 @@ class PositionManager:
                 self._daily_pnl_day, self._daily_pnl,
                 self._daily_fees, self.daily_trades,
             ) = checkpoint['daily']
+            self._venue_cash_flow = dict(checkpoint['venue_cash_flow'])
             self.trades = list(checkpoint['trades'])
             if self.portfolio_risk is not None:
                 self.portfolio_risk.restore_state(checkpoint['portfolio_risk'])

@@ -16,6 +16,32 @@ permissions:
   id-token: write
 
 jobs:
+  dashboard:
+    name: Dashboard build and browser regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - name: Upload browser failure evidence
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: dashboard-browser-failures
+          path: dashboard/test-results/
+          retention-days: 14
   tests:
     name: Python 3.13 tests
     runs-on: ubuntu-latest
@@ -53,6 +79,7 @@ jobs:
           python scripts/startup_smoke.py
 
       - name: Run tests with coverage
+        # The dedicated drill report is also a hard release prerequisite.
         id: pytest
         continue-on-error: true
         run: >-
@@ -70,6 +97,9 @@ jobs:
         run: |
           python scripts/coverage_quality.py coverage.xml --config-min 100 --main-min 100 --verify-badge coverage.svg --badge-tolerance 0.3
 
+      - name: Required recovery drills
+        run: python scripts/recovery_drills.py --output recovery-drills.xml
+
       - name: Publish pass-rate summary
         if: always()
         run: python scripts/ci_summary.py junit.xml coverage.xml >> "$GITHUB_STEP_SUMMARY"
@@ -81,6 +111,7 @@ jobs:
           name: verification-python-3.13
           path: |
             junit.xml
+            recovery-drills.xml
             coverage.xml
             htmlcov/
           if-no-files-found: warn

@@ -226,6 +226,7 @@ class LatencyBot:
                 api_key=Config.PINNODDS_API_KEY or "",
                 budget=self.pinnodds_rest_budget,
                 max_write_age_seconds=Config.PINNODDS_STALENESS_SECONDS,
+                evidence_ttl_seconds=Config.PINNODDS_HEALTH_EVIDENCE_TTL_SECONDS,
                 data_silence_seconds=self.pinnodds_feed.data_silence_seconds,
                 silence_threshold_seconds=Config.PINNODDS_DATA_SILENCE_SECONDS,
                 errors=self.pinnodds_errors,
@@ -428,7 +429,7 @@ class LatencyBot:
         self._ticker_pinnacle_role: Dict[str, str] = {}
         self.exit_monitor.set_fair_value_provider(self._live_fair_value)
         # Exchange-neutral view of Kalshi books and fees (venue layer).
-        self.kalshi_venue = KalshiVenue(self.kalshi_client, self.orderbook_manager, self.fee_calculator)
+        self.kalshi_venue = KalshiVenue(self.orderbook_manager, self.fee_calculator)
         # Read-only Polymarket lag measurement; it never places orders.
         self.polymarket_observer = None
         if Config.POLYMARKET_OBSERVER_ENABLED and Config.OPERATING_MODE != 'replay':
@@ -1022,14 +1023,13 @@ class LatencyBot:
                 )
                 return
             
-            # Evaluate home team opportunity (on Polymarket instead when better)
+            # Evaluate the home team independently on each available venue
             await self._evaluate_routed('home', routed, odds_data, dict(
                 ticker=home_ticker,
                 fair_prob=home_fair_prob,
                 kalshi_yes_ask=yes_ask,
                 kalshi_no_ask=no_ask,
                 team_name=home_team,
-                is_home=True,
                 odds_data=odds_data,
                 team_code=home_team_code,
                 kalshi_yes_bid=yes_bid,
@@ -1061,7 +1061,6 @@ class LatencyBot:
                 kalshi_yes_ask=yes_ask,
                 kalshi_no_ask=no_ask,
                 team_name=away_team,
-                is_home=False,
                 odds_data=odds_data,
                 team_code=away_team_code,
                 kalshi_yes_bid=yes_bid,
@@ -1110,8 +1109,7 @@ class LatencyBot:
 
         The joint resolver reports a game matched on both venues in the same
         pass back to back. Both answers then join one evaluation across both
-        venues, so the outcome is routed by comparing their edges instead of
-        entering on whichever venue was reported first.
+        venues. Each venue evaluates its own edge and risk limits and can enter.
         """
         odds_data = self._pending_alerts.pop((venue, str(event_id)), None)
         if odds_data is None or not self.running:
@@ -1289,7 +1287,6 @@ class LatencyBot:
         kalshi_yes_ask: int,
         kalshi_no_ask: int,
         team_name: str,
-        is_home: bool,
         odds_data: Dict[str, Any] | None = None,
         team_code: str | None = None,
         kalshi_yes_bid: int | None = None,
@@ -1307,7 +1304,6 @@ class LatencyBot:
             kalshi_yes_ask: Kalshi YES ask price (cents)
             kalshi_no_ask: Kalshi NO ask price (cents)
             team_name: Team name for logging
-            is_home: Whether this is the home team
             kalshi_yes_bid: Kalshi YES bid (cents); read from the book when omitted
             kalshi_no_bid: Kalshi NO bid (cents); read from the book when omitted
             outcome_count: Number of outcomes in the event (2 or 3), used to
@@ -1358,34 +1354,19 @@ class LatencyBot:
         )
         yes_passes = yes_edge is not None and yes_edge >= Config.MIN_EDGE_THRESHOLD
 
-        # Calculate edge for NO side
-        kalshi_no_prob = kalshi_no_ask / 100.0
-        no_fair_prob = 1.0 - fair_prob
-        no_settlement_edge = no_fair_prob - kalshi_no_prob
-        no_edge_raw, no_exit_price, no_edge = self._fee_adjusted_exit_edge(
-            no_fair_prob, kalshi_no_ask, kalshi_no_bid, "no", ticker=ticker,
-        )
-        no_passes = no_edge is not None and no_edge >= Config.MIN_EDGE_THRESHOLD
         calculation = {
             "ticker": ticker, "team_name": team_name,
             "fair_probability_yes": fair_prob,
-            "fair_probability_no": no_fair_prob,
             "kalshi_yes_ask_cents": kalshi_yes_ask,
             "kalshi_no_ask_cents": kalshi_no_ask,
             "kalshi_yes_bid_cents": kalshi_yes_bid,
             "kalshi_no_bid_cents": kalshi_no_bid,
             "kalshi_yes_probability": kalshi_yes_prob,
-            "kalshi_no_probability": kalshi_no_prob,
             "yes_settlement_edge": yes_settlement_edge,
-            "no_settlement_edge": no_settlement_edge,
-            "yes_raw_edge": yes_edge_raw, "no_raw_edge": no_edge_raw,
+            "yes_raw_edge": yes_edge_raw,
             "yes_fee_adjusted_edge": yes_edge,
-            "no_fee_adjusted_edge": no_edge,
             "yes_fee_per_contract": (
                 max(0.0, yes_edge_raw - yes_edge) if yes_edge is not None else None
-            ),
-            "no_fee_per_contract": (
-                max(0.0, no_edge_raw - no_edge) if no_edge is not None else None
             ),
             "minimum_edge": Config.MIN_EDGE_THRESHOLD,
             "allowed_entry_side": "yes",
@@ -1421,11 +1402,6 @@ class LatencyBot:
                 edge_raw=yes_edge_raw,
                 exit_price=yes_exit_price,
                 **entry,
-            )
-
-        if no_passes:
-            await self._capture_strategy_evaluation(
-                {**calculation, "side": "no"}, "rejected", "yes_only_entries",
             )
 
     def _fee_adjusted_exit_edge(
@@ -1950,7 +1926,7 @@ class LatencyBot:
             return None
         return dict(
             ticker=ticker, fair_prob=fair_prob, kalshi_yes_ask=yes_ask, kalshi_no_ask=no_ask,
-            team_name=outcome.name, is_home=role == 'home', odds_data=odds_data, team_code=outcome.name,
+            team_name=outcome.name, odds_data=odds_data, team_code=outcome.name,
             kalshi_yes_bid=yes_bid, kalshi_no_bid=no_bid, outcome_count=len(match.outcomes),
         )
 
@@ -2469,9 +2445,6 @@ class LatencyBot:
                 # Clean up market cache
                 await self.kalshi_client.market_cache.cleanup()
                 
-                # Clean up orderbook cache
-                await self.kalshi_client.orderbook_cache.cache.cleanup_expired()
-
                 # Forget event links for markets that left the index
                 market_index = self.market_index
                 for ticker in list(self._ticker_pinnacle_event):
@@ -2481,14 +2454,11 @@ class LatencyBot:
 
                 # Log cache statistics
                 market_stats = self.kalshi_client.market_cache.get_stats()
-                orderbook_stats = self.kalshi_client.orderbook_cache.cache.get_stats()
                 rate_limit_stats = self.kalshi_client.get_rate_limit_stats()
                 
                 logger.info(
                     f"Cache stats - Markets: {market_stats['size']}/{market_stats['max_size']} "
-                    f"(hit rate: {market_stats['hit_rate']:.1%}), "
-                    f"Orderbooks: {orderbook_stats['size']}/{orderbook_stats['max_size']} "
-                    f"(hit rate: {orderbook_stats['hit_rate']:.1%})"
+                    f"(hit rate: {market_stats['hit_rate']:.1%})"
                 )
                 logger.info(
                     f"Rate limit stats - Read tokens: {rate_limit_stats['read_requests']:.0f}/"
@@ -2849,6 +2819,8 @@ class LatencyBot:
         portfolio_risk = await self.position_manager.get_portfolio_risk_snapshot()
         execution_quality = self.executor.get_execution_quality_summary()
         reconciliation = self.executor.last_reconciliation or {}
+        from src.dashboard.readiness import book_evidence
+        venue_book_evidence = book_evidence(self.orderbook_manager, Config.ORDERBOOK_STALENESS_SECONDS, now)
         # Age of the last usable odds update: information, not an alert.
         # Drops arrive only on 5%+ moves, so it grows on a healthy stream
         # whenever no monitored game moves ("a quiet market is not a broken one").
@@ -2948,6 +2920,8 @@ class LatencyBot:
         reasons = []
         if not kalshi_connected: reasons.append("kalshi_disconnected")
         if not pinnodds_connected: reasons.append("pinnodds_disconnected")
+        if pinnodds_health_status and pinnodds_health_status["degraded"]:
+            reasons.append("pinnodds_health_" + pinnodds_health_status.get("state", "degraded"))
         if not books_synchronized: reasons.append("books_unsynchronized")
         if reconciliation.get("status") not in {"completed", "recoverable_drift"}: reasons.append("reconciliation_unhealthy")
         if self.executor.trading_mode() != "active": reasons.append(f"trading_{self.executor.trading_mode()}")
@@ -3052,6 +3026,7 @@ class LatencyBot:
             "provider_errors": self._provider_errors(),
             "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "pinnodds_health": pinnodds_health_status, "pinnodds_volleyball_board": (self.pinnodds_sport_board.status() if self.pinnodds_sport_board else None), "books_synchronized": books_synchronized},
             "reconciliation": reconciliation,
+            "book_evidence": venue_book_evidence,
             "betfair_odds": self._betfair_odds_status(),
             "alerts": alerts,
             "metric_values": metric_values,

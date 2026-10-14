@@ -13,14 +13,17 @@ from tests.factories import make_exit_monitor, make_kalshi_client
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outcome_count', [2, 3])
-async def test_profitable_no_rejected_for_every_event_type(monkeypatch, outcome_count):
+async def test_no_opportunity_telemetry_removed_for_every_event_type(monkeypatch, outcome_count):
     bot = _bot()
     bot._evaluate_side_entry = AsyncMock()
     bot._capture_strategy_evaluation = AsyncMock()
-    await bot._evaluate_opportunity('HOME', .2, 90, 20, 'Home', True,
+    await bot._evaluate_opportunity('HOME', .2, 90, 20, 'Home',
         kalshi_yes_bid=89, kalshi_no_bid=19, outcome_count=outcome_count)
     bot._evaluate_side_entry.assert_not_awaited()
-    assert bot._capture_strategy_evaluation.await_args.args[2] == 'yes_only_entries'
+    bot._capture_strategy_evaluation.assert_awaited_once()
+    evaluation = bot._capture_strategy_evaluation.await_args
+    assert evaluation.kwargs["reason"] == "edge_below_threshold"
+    assert "no_fee_adjusted_edge" not in evaluation.args[0]
 
 
 @pytest.mark.asyncio

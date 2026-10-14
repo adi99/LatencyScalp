@@ -153,6 +153,7 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         EXCHANGE_LIFECYCLE_POLL_SECONDS=0,
         MAX_CONCURRENT_ORDERS=0,
         PINNODDS_STALENESS_SECONDS=0,
+        PINNODDS_HEALTH_EVIDENCE_TTL_SECONDS=0,
         KALSHI_READ_RATE_LIMIT=0,
         KALSHI_WRITE_RATE_LIMIT=0,
         KALSHI_READ_TOKEN_CAPACITY=0,

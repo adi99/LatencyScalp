@@ -1,4 +1,4 @@
-"""Exchange-neutral contract between the strategy and a prediction-market venue.
+"""Exchange-neutral book snapshots and scalp-edge calculation.
 
 Every venue quotes binary outcome contracts that pay $1. The strategy reasons
 in probabilities (0..1) and whole-dollar fees, so adapters convert their
@@ -9,7 +9,7 @@ boundary. Nothing in here talks to a network or knows about one exchange.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Mapping, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Dict, Optional
 
 
 @dataclass(frozen=True)
@@ -39,66 +39,6 @@ class BookTop:
             "bid": self.bid, "ask": self.ask, "bid_size": self.bid_size,
             "ask_size": self.ask_size, "ready": self.ready, "age_seconds": self.age_seconds,
         }
-
-
-@dataclass(frozen=True)
-class OrderRequest:
-    """One order for an outcome contract.
-
-    ``price`` is a probability limit. ``time_in_force`` is ``ioc`` (fill what
-    is available now, cancel the rest; Polymarket calls this FAK) or ``gtc``.
-    """
-
-    market_id: str
-    outcome: str
-    action: str  # "buy" | "sell"
-    price: float
-    size: float
-    client_order_id: str
-    time_in_force: str = "ioc"
-    post_only: bool = False
-
-
-@runtime_checkable
-class FeeModel(Protocol):
-    """Fee for one order on a venue, in dollars."""
-
-    def order_fee(self, price: float, size: float, *, maker: bool = False) -> float: ...
-
-
-@runtime_checkable
-class Venue(Protocol):
-    """What the strategy needs from an exchange.
-
-    Market data (``book_top``, ``is_book_ready``, ``subscribe_books``) and
-    fees are required of every venue. Trading calls return the venue's raw
-    response; callers that need exchange-specific fields still read them, so
-    adapters stay thin until the executor is moved onto this interface.
-    """
-
-    name: str
-
-    def book_top(self, market_id: str, outcome: str = "yes") -> BookTop: ...
-
-    def is_book_ready(self, market_id: str) -> bool: ...
-
-    def order_fee(
-        self, market_id: str, price: float, size: float, *, maker: bool = False,
-    ) -> float: ...
-
-    async def subscribe_books(self, market_ids: list[str]) -> None: ...
-
-    async def place_order(self, order: OrderRequest) -> Dict[str, Any]: ...
-
-    async def cancel_order(self, order_id: str) -> Dict[str, Any]: ...
-
-    async def get_positions(self) -> Dict[str, Any]: ...
-
-    async def get_balance(self) -> Dict[str, Any]: ...
-
-    def on_fill(self, callback: Callable[[Mapping[str, Any]], Any]) -> None: ...
-
-    async def close(self) -> None: ...
 
 
 def net_scalp_edge(

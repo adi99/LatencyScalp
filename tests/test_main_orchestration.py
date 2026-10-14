@@ -389,7 +389,7 @@ async def test_evaluate_opportunity_executes_only_profitable_yes(monkeypatch):
     monkeypatch.setattr(main.Config, "MIN_EDGE_THRESHOLD", .05)
 
     await bot._evaluate_opportunity(
-        "HOME", .5, 10, 10, "Home", True, {"id": "e"}, "H",
+        "HOME", .5, 10, 10, "Home", {"id": "e"}, "H",
         kalshi_yes_bid=9, kalshi_no_bid=9,
     )
 
@@ -423,7 +423,7 @@ async def test_evaluate_opportunity_rejections(monkeypatch, mode):
     elif mode == "illiquid":
         liquidity.return_value = (False, "thin")
     await bot._evaluate_opportunity(
-        "HOME", fair, yes_ask, no_ask, "Home", True,
+        "HOME", fair, yes_ask, no_ask, "Home",
         kalshi_yes_bid=yes_ask - 1, kalshi_no_bid=no_ask - 1,
     )
     assert bot._capture_strategy_evaluation.awaited or bot._capture_rejection.awaited
@@ -451,7 +451,7 @@ async def test_evaluate_opportunity_scoring_paths(monkeypatch, score_mode):
     bot.opportunity_scorer = scorer
     # Only YES is profitable, keeping each expected scorer outcome unambiguous.
     await bot._evaluate_opportunity(
-        "HOME", .8, 20, 90, "Home", True, kalshi_yes_bid=19, kalshi_no_bid=89,
+        "HOME", .8, 20, 90, "Home", kalshi_yes_bid=19, kalshi_no_bid=89,
     )
     if score_mode == "execute":
         bot._queue_selective_opportunity.assert_called_once()
@@ -482,12 +482,15 @@ async def test_profitable_no_is_never_scored_or_queued(monkeypatch, score_mode):
     )
     # Only NO is profitable.
     await bot._evaluate_opportunity(
-        "HOME", .2, 90, 20, "Home", True, kalshi_yes_bid=89, kalshi_no_bid=19,
+        "HOME", .2, 90, 20, "Home", kalshi_yes_bid=89, kalshi_no_bid=19,
     )
     bot.opportunity_scorer.score_opportunity.assert_not_called()
     bot._queue_selective_opportunity.assert_not_called()
     bot.executor.execute_trade.assert_not_awaited()
-    assert bot._capture_strategy_evaluation.await_args.args[2] == 'yes_only_entries'
+    bot._capture_strategy_evaluation.assert_awaited_once()
+    evaluation = bot._capture_strategy_evaluation.await_args
+    assert evaluation.kwargs["reason"] == "edge_below_threshold"
+    assert "no_fee_adjusted_edge" not in evaluation.args[0]
 
 
 @pytest.mark.asyncio
@@ -577,9 +580,6 @@ async def test_background_loops_cover_work_cancel_and_error(monkeypatch):
     bot.kalshi_client.market_cache = SimpleNamespace(
         cleanup=AsyncMock(), get_stats=Mock(return_value={"size": 1, "max_size": 2, "hit_rate": .5})
     )
-    bot.kalshi_client.orderbook_cache = SimpleNamespace(cache=SimpleNamespace(
-        cleanup_expired=AsyncMock(), get_stats=Mock(return_value={"size": 1, "max_size": 2, "hit_rate": .5})
-    ))
     bot.kalshi_client.get_rate_limit_stats = Mock(return_value={
         "read_requests": 1, "read_limit": 2, "read_utilization": .5,
         "read_tokens_available": 1, "read_token_capacity": 2,

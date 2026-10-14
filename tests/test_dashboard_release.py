@@ -277,8 +277,8 @@ def test_release_package_excludes_local_secrets_and_account_state(tmp_path):
     from scripts.build_local_release import build
     root = tmp_path/'project'
     files = ('main.py','config.py','requirements.lock','requirements.txt','.env.example','README.md',
-             'dashboard/README.md','dashboard/OPERATIONS.md','scripts/install-local.ps1',
-             'scripts/start-local.ps1','scripts/backup_ledger.py','scripts/replay_events.py',
+             'dashboard/README.md','dashboard/OPERATIONS.md','docs/LATENCY.md','scripts/install-local.ps1',
+             'scripts/start-local.ps1','scripts/backup_ledger.py','scripts/replay_events.py','scripts/pinnodds_shadow.py',
              'scripts/__init__.py','src/__init__.py','dashboard/dist/index.html',
              '.env','data/operator.db','data/dashboard-settings.json','private.pem')
     for name in files:

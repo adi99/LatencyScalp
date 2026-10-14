@@ -73,15 +73,32 @@ async def test_poll_uses_the_remote_order_and_settles_stuck_trades():
 
 
 @pytest.mark.asyncio
-async def test_poll_finishes_on_trades_when_the_placement_amount_never_matches():
-    trading, gateway, now, fills, updates, _ = client(settlement_alert_seconds=30)
+@pytest.mark.parametrize("observed", ["0", "9.5"])
+@pytest.mark.parametrize("late_status", ["CONFIRMED", "FAILED"])
+async def test_poll_preserves_known_matches_until_missing_trades_arrive(observed, late_status):
+    trading, gateway, now, fills, updates, errors = client(settlement_alert_seconds=30)
     gateway.responses.append(accepted("o3", taking="10", trade_ids=("t3",)))
     await trading.create_order(PM, "yes", "buy", 10, yes_price=48)
-    trading.record_trade(stamped(trade("t3", "o3", size="9.5"), now[0]))
+    if Decimal(observed):
+        trading.record_trade(stamped(trade("t3", "o3", size=observed), now[0]))
     assert not trading.orders["o3"]["finished"]
     now[0] += 31
     await trading.poll_once()
-    assert trading.orders["o3"]["finished"] and updates[-1]["msg"]["fill_count_fp"] == "9.50"
+    await trading.poll_once()
+    assert not trading.orders["o3"]["finished"]
+    assert trading.orders["o3"]["matched"] == Decimal("10")
+    assert not updates
+    assert (await trading.get_order("o3"))["order"]["status"] == "pending"
+    assert len(errors) == 1 and errors[0]["kind"] == "settlement_delayed"
+
+    missing = str(Decimal("10") - Decimal(observed))
+    gateway.trades_list = [stamped(trade("late", "o3", size=missing, status=late_status), now[0] - 31)]
+    await trading.poll_once()
+    expected = Decimal("10") if late_status == "CONFIRMED" else Decimal(observed)
+    assert trading.orders["o3"]["finished"]
+    assert trading.orders["o3"]["matched"] == Decimal("10")
+    assert Decimal(updates[-1]["msg"]["fill_count_fp"]) == expected
+    assert sum(Decimal(fill["msg"]["count_fp"]) for fill in fills) == expected
 
 
 @pytest.mark.asyncio

@@ -38,6 +38,14 @@ It force-terminates a child process after every fill-transaction write boundary,
 
 Live mode also runs a reconciliation daemon every five seconds. Each cycle waits for the venues' user-data validation timestamp (the older of the two when both trade, so a lagging venue keeps the snapshot non-authoritative), then compares the merged open orders, positions, recent fills, reservations, balance, and portfolio value with the durable ledger. Polymarket differences while trades are settling on-chain, or within `POLYMARKET_SETTLE_GRACE_SECONDS` of a fill, count as expected lag. Missing fills with known durable order intent are replayed idempotently. API lag is recorded separately from recoverable drift; any caught-up position/order/fill divergence or invalid account equity blocks new entries immediately while exits remain enabled. Every cycle and discrepancy is stored in the reconciliation tables for operator review.
 
+Known Polymarket matches remain pending until their full quantity is accounted for by fills at the configured confirmation level or explicitly failed trades. If trade records are still missing after the settlement alert timeout, the bot raises `settlement_delayed` and retains the order's risk reservation; elapsed time never reduces the known matched quantity.
+
+Between balance reads, per-venue spending capacity follows actual buy costs, sale proceeds and fees, with pending buys reserved separately. Cash changes roll back with a failed fill commit. Settlement bookkeeping does not credit spendable cash: the next exchange balance read confirms the payout, including any required Polymarket redemption.
+
+The portfolio fee budget includes estimated entry fees on the unfilled portions of pending buys. Partial fills replace that reservation with actual fees; cancellation releases the remainder, and restored orders retain their fee reservations after restart. Exit fees still count toward actual fee spending, but exits are never blocked by the entry fee budget.
+
+Drawdown includes fees as soon as they are incurred. Each realized exit fill updates the consecutive-loss counter using its net result after its proportional entry fees and its exit fee. Fee debits alone do not count as separate losses. These controls are checkpointed with fills, so a failed commit or duplicate delivery cannot count a loss twice.
+
 ## Single writer and deterministic replay
 
 A writer must atomically acquire an account/subaccount-scoped database lease before connecting. The lease issues a monotonically increasing fencing token, and every persisted strategy decision and captured event carries that token. A healthy owner makes a second writer refuse startup. Failed renewal immediately blocks entries, and stale-token writes are rejected in the database. Run the trading account on one host, with all its instances pointing to the same local SQLite file. Separate files or hosts cannot coordinate the writer lease. Database transactions acquire the SQLite write lock before checking ownership, so concurrent writers cannot race the fencing check. Set `INSTANCE_ROLE=standby` for a read-only process that continuously monitors exchange positions, orders, and balance but cannot write state, resume entries, or submit orders.
@@ -68,6 +76,20 @@ The local hard-risk gate additionally limits open-order notional, open-order cou
 To use a group, create it in the dedicated subaccount before live startup and configure its returned ID. Polymarket has no order-group equivalent; its orders are bounded by the same local limits. Use a subaccount-restricted API key when possible. Do not reset a triggered group while the old process is running; investigate the trigger, reconcile, then restart deliberately.
 
 ## Control plane and observability
+
+Pinnodds `/health` evidence has four states: `unknown` before an answered check,
+`healthy`, `degraded`, and `expired` once the last answer reaches
+`PINNODDS_HEALTH_EVIDENCE_TTL_SECONDS` (30 seconds by default). Only healthy
+evidence permits queued buys and entry readiness. Failed requests and exhausted
+REST budgets never renew the evidence. Exit monitoring and reconciliation keep
+running, and a new healthy answer restores eligibility without resetting other
+risk controls. `/status` reports attempt/success Unix timestamps, monotonic
+timestamps and ages separately; expiry uses the monotonic clock.
+
+The Stream plan's sparse health polling cannot maintain the default 30-second
+lease continuously. Use sufficient REST polling capacity for continuous entry
+eligibility. Increasing the TTL explicitly accepts a longer period without
+verified upstream health; stream keep-alives do not renew this lease.
 
 When enabled, the service binds to `CONTROL_PLANE_HOST:CONTROL_PLANE_PORT` and exposes:
 

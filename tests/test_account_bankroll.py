@@ -176,6 +176,45 @@ async def test_positions_held_at_the_read_are_not_counted_twice():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ticker,venue", [(TICKER, "kalshi"), (PM, "polymarket")])
+@pytest.mark.parametrize("exit_price", [40, 60])
+async def test_cash_uses_actual_partial_exit_proceeds_and_all_fees(ticker, venue, exit_price):
+    pm = PositionManager(1000, 1000)
+    pm.set_venue_cash({"kalshi": 10.0, "polymarket": 10.0})
+    await pm.add_position(ticker, "yes", 10, 50, .1, entry_fee=.18)
+    await pm.deduct_fees_from_daily_pnl(.18, ticker=ticker)
+    assert pm._venue_cash_available_unlocked(venue) == pytest.approx(4.82)
+    await pm.close_position(ticker, exit_price, size=4, side="yes")
+    await pm.deduct_fees_from_daily_pnl(.07, ticker=ticker)
+    expected = 10 - 5 - .18 + 4 * exit_price / 100 - .07
+    assert pm._venue_cash_available_unlocked(venue) == pytest.approx(expected)
+    # A refresh includes earlier fills; subsequent fills must not double-count them.
+    pm.set_venue_cash({venue: expected})
+    await pm.close_position(ticker, exit_price, side="yes")
+    await pm.deduct_fees_from_daily_pnl(.11, ticker=ticker)
+    expected += 6 * exit_price / 100 - .11
+    assert pm._venue_cash_available_unlocked(venue) == pytest.approx(expected)
+    assert await pm.calculate_position_size(ticker, .07, 52) == int(expected / _per_contract(52))
+    other = "kalshi" if venue == "polymarket" else "polymarket"
+    assert pm._venue_cash_available_unlocked(other) == 10
+
+
+@pytest.mark.asyncio
+async def test_balance_refresh_keeps_unsent_buy_cash_reserved():
+    pm = PositionManager(1000, 1000)
+    pm.set_venue_cash({"kalshi": 10.0})
+    await pm.reserve_pending_order(client_order_id="queued", ticker=TICKER, side="yes",
+                                   action="buy", size=10, price=50, edge=.1)
+    pm.set_venue_cash({"kalshi": 10.0})
+    assert pm._venue_cash_available_unlocked("kalshi") == 5
+    await pm.add_position(TICKER, "yes", 4, 49, .1)
+    await pm.release_pending_order("queued", filled_size=4)
+    assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(5.04)
+    await pm.release_pending_order("queued")
+    assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(8.04)
+
+
+@pytest.mark.asyncio
 async def test_reservations_respect_the_venue_cash():
     pm = PositionManager(1000, 1000)
     pm.set_venue_cash({"polymarket": 5.0})

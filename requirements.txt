@@ -10,17 +10,10 @@ kalshi-python-async==3.30.0
 # Official Polymarket SDK: order signing, CLOB trading, user stream
 polymarket-client==0.12.0
 
-# Data processing
-pandas>=2.1.0
-numpy>=1.24.0
-
 # Async support
-asyncio>=3.4.3
 aiofiles>=23.2.0
 
-# Logging and monitoring
-structlog>=23.2.0
-colorama>=0.4.6
+# OS credential storage
 keyring>=25.6.0,<26.0.0
 
 # Testing
@@ -30,8 +23,6 @@ pytest-cov>=4.1.0
 pytest-mock>=3.12.0
 
 # Time utilities
-python-dateutil>=2.8.2
-pytz>=2023.3
 tzdata>=2023.3  # Required for zoneinfo on Windows
 
 # Performance monitoring

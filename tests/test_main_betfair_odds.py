@@ -379,7 +379,7 @@ async def test_betfair_key_prevents_pinnodds_refresh_when_revalidating_fair_valu
 async def test_outcome_without_a_fair_price_is_not_evaluated(monkeypatch):
     bot = _bot_with_verifier(VERIFIED, "enforce", monkeypatch)
     bot.mapping_pipeline.market_index.get_market_metadata.reset_mock()
-    await bot._evaluate_opportunity("HOME", None, 52, 49, "Home", True)
+    await bot._evaluate_opportunity("HOME", None, 52, 49, "Home")
     bot.mapping_pipeline.market_index.get_market_metadata.assert_not_called()
     bot.event_recorder.capture.assert_not_awaited()
 

@@ -67,7 +67,8 @@ def test_bot_wires_observer_only_when_enabled(monkeypatch, enabled, mode, wired)
     monkeypatch.setattr(main, "build_lag_observer", build)
     bot = main.LatencyBot()
     assert isinstance(bot.kalshi_venue, main.KalshiVenue)
-    assert bot.kalshi_venue.client is bot.kalshi_client
+    assert bot.kalshi_venue.books is bot.orderbook_manager
+    assert bot.kalshi_venue.fees is bot.fee_calculator
     assert (bot.polymarket_observer is observer) is wired
     if wired:
         assert build.call_args.kwargs["kalshi_quote"] == bot._kalshi_quote

@@ -18,9 +18,6 @@ class _Cache:
     async def cleanup(self) -> None:
         return None
 
-    async def cleanup_expired(self) -> None:
-        return None
-
     def get_stats(self) -> Dict[str, Any]:
         return {}
 
@@ -37,7 +34,6 @@ class DisabledKalshiClient:
         self.order_submission_validator = None
         self.stream_ws = SimpleNamespace(websocket=True, trade_stream=False, on_disconnect=lambda callback: None)
         self.market_cache = _Cache()
-        self.orderbook_cache = SimpleNamespace(cache=_Cache())
 
     # Callbacks and subscriptions: nothing will ever be delivered.
     def __getattr__(self, name: str):

@@ -539,6 +539,7 @@ class Config:
     MIN_LATENCY_SAMPLES = int(os.getenv("MIN_LATENCY_SAMPLES", "10"))
     DISCONNECT_GRACE_SECONDS = float(os.getenv("DISCONNECT_GRACE_SECONDS", "15"))
     PINNODDS_STALENESS_SECONDS = float(os.getenv("PINNODDS_STALENESS_SECONDS", str(DISCONNECT_GRACE_SECONDS)))
+    PINNODDS_HEALTH_EVIDENCE_TTL_SECONDS = float(os.getenv("PINNODDS_HEALTH_EVIDENCE_TTL_SECONDS", "30"))
     # Entries only: the oldest Pinnacle price behind a fair value may be at most
     # this old when an entry is evaluated and again just before it is sent.
     # Exits and feed health keep PINNODDS_STALENESS_SECONDS. A stale reference
@@ -1275,6 +1276,8 @@ class Config:
 
         if cls.PINNODDS_STALENESS_SECONDS <= 0:
             errors.append(f"PINNODDS_STALENESS_SECONDS must be positive, got {cls.PINNODDS_STALENESS_SECONDS}")
+        if not 0 < cls.PINNODDS_HEALTH_EVIDENCE_TTL_SECONDS < float('inf'):
+            errors.append("PINNODDS_HEALTH_EVIDENCE_TTL_SECONDS must be finite and positive")
         if not 0 < cls.PINNODDS_ENTRY_MAX_AGE_SECONDS <= cls.PINNODDS_STALENESS_SECONDS:
             # Older prices are purged from the cache, so a larger limit would do nothing.
             errors.append(

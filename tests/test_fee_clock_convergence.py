@@ -100,7 +100,7 @@ async def test_entry_fee_checks_receive_expected_exit_price(monkeypatch):
     monkeypatch.setattr(main.Config, "MIN_EDGE_THRESHOLD", .05)
 
     await bot._evaluate_opportunity(
-        "HOME", .60, 52, 49, "Home", True,
+        "HOME", .60, 52, 49, "Home",
         kalshi_yes_bid=51, kalshi_no_bid=44,
     )
 

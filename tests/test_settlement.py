@@ -91,6 +91,18 @@ async def test_no_contracts_settle_at_the_complement_and_bad_payouts_are_refused
 
 # --- venue resolvers ------------------------------------------------------------
 
+
+@pytest.mark.asyncio
+async def test_booking_settlement_does_not_make_unredeemed_payout_spendable(stack):  # noqa: F811
+    await stack.manager.add_position(PM, "yes", 3, 48, .1)
+    stack.manager.set_venue_cash({"polymarket": 10.0})
+    await stack.executor.book_settlement(PM, "yes", 100, source="polymarket resolved")
+    assert await stack.manager.get_position(PM, "yes") is None
+    assert stack.manager._venue_cash_available_unlocked("polymarket") == 10.0
+    # Only the exchange balance confirms the redemption proceeds arrived.
+    stack.manager.set_venue_cash({"polymarket": 13.0})
+    assert stack.manager._venue_cash_available_unlocked("polymarket") == 13.0
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("market,expected", [
     ({"status": "active"}, SettlementStatus(False, None, "kalshi active")),

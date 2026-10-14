@@ -43,7 +43,7 @@ async def test_settlement_edge_alone_does_not_trigger_entry(monkeypatch):
     # Fair 60%, ask 52c: an 8c edge to settlement clears the 5c threshold,
     # but a 5c spread leaves only 3c when the position is sold at the bid.
     await bot._evaluate_opportunity(
-        "HOME", .60, 52, 49, "Home", True,
+        "HOME", .60, 52, 49, "Home",
         kalshi_yes_bid=47, kalshi_no_bid=44,
     )
 
@@ -60,7 +60,7 @@ async def test_settlement_edge_alone_does_not_trigger_entry(monkeypatch):
 async def test_sizing_profit_and_execution_use_exit_adjusted_edge(monkeypatch):
     bot, liquidity = _evaluating_bot(monkeypatch)
     await bot._evaluate_opportunity(
-        "HOME", .60, 52, 49, "Home", True,
+        "HOME", .60, 52, 49, "Home",
         kalshi_yes_bid=51, kalshi_no_bid=44,
     )
 
@@ -79,7 +79,7 @@ async def test_sizing_profit_and_execution_use_exit_adjusted_edge(monkeypatch):
 async def test_missing_exit_bid_rejects_without_error(monkeypatch):
     bot, _liquidity = _evaluating_bot(monkeypatch)
     bot.orderbook_manager.get_best_bid_ask = Mock(return_value=(None, 52))
-    await bot._evaluate_opportunity("HOME", .90, 52, 20, "Home", True)
+    await bot._evaluate_opportunity("HOME", .90, 52, 20, "Home")
 
     bot.executor.execute_trade.assert_not_awaited()
     calculation = bot._capture_strategy_evaluation.await_args_list[0].args[0]

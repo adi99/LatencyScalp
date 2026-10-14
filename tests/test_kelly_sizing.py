@@ -151,7 +151,7 @@ def _fee_bot(monkeypatch, fee=.02):
 async def test_entry_sizes_on_fee_adjusted_edge(monkeypatch):
     bot = _fee_bot(monkeypatch)
     await bot._evaluate_opportunity(
-        "HOME", .60, 52, 49, "Home", True,
+        "HOME", .60, 52, 49, "Home",
         kalshi_yes_bid=51, kalshi_no_bid=44,
     )
 

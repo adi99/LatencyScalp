@@ -16,7 +16,8 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 # Add parent directory to path
-sys.path.insert(0, str(Path(__file__).parent.parent))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
 
 
 def check_imports():
@@ -136,7 +137,7 @@ def check_files():
     
     all_exist = True
     for file_path in required_files:
-        path = Path(file_path)
+        path = PROJECT_ROOT / file_path
         if path.exists():
             print(f"  ✅ {file_path}")
         else:
@@ -185,15 +186,18 @@ def check_documentation():
     
     doc_files = [
         "README.md",
-        "GETTING_STARTED.md",
-        "SETUP_GUIDE.md",
-        "RUN_BOT_GUIDE.md",
-        "KALSHI_COMPLIANCE.md",
+        "docs/CONFIGURATION.md",
+        "docs/STRATEGY.md",
+        "docs/POLYMARKET.md",
+        "docs/RELIABILITY.md",
+        "docs/TESTING.md",
+        "DEPLOYMENT.md",
+        "dashboard/OPERATIONS.md",
     ]
     
     all_exist = True
     for file_path in doc_files:
-        path = Path(file_path)
+        path = PROJECT_ROOT / file_path
         if path.exists():
             print(f"  ✅ {file_path}")
         else:
@@ -281,7 +285,7 @@ def main():
         print("1. Run: python scripts/check_sports_expansion.py")
         print("2. Review test output")
         print("3. Confirm LEDGER_DATABASE_URL points to durable storage")
-        print("4. Start 24-hour dry-run: python main.py")
+        print("4. Select shadow mode explicitly in the dashboard before starting the engine")
         print()
         return 0
     else:

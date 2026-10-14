@@ -113,7 +113,6 @@ async def test_disabled_kalshi_client_is_an_idle_empty_account():
         client.nonexistent
     assert client.get_rate_limit_stats() == {}
     await client.market_cache.cleanup()
-    await client.orderbook_cache.cache.cleanup_expired()
     assert client.market_cache.get_stats() == {}
     assert (await client.get_markets())["markets"] == []
     assert (await client.get_exchange_status())["trading_active"] is True

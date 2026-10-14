@@ -14,7 +14,7 @@ from src.polymarket_venue.catalog import PolymarketCatalog, parse_games, parse_s
 from src.polymarket_venue.market_stream import PolymarketBooks, PolymarketMarketStream
 from src.polymarket_venue.matcher import PolymarketMatch
 from src.polymarket_venue.observer import PolymarketLagObserver
-from src.venues import BookTop, KalshiVenue, OrderRequest, net_scalp_edge
+from src.venues import BookTop, KalshiVenue, net_scalp_edge
 from src.venues.fees import FREE, QuadraticFeeModel, polymarket_fee_model
 
 START = datetime(2026, 10, 11, 23, 0, tzinfo=timezone.utc)
@@ -582,47 +582,14 @@ def test_kalshi_venue_converts_cents_and_delegates():
         is_ready=Mock(return_value=True), get_age_seconds=Mock(return_value=0.2),
     )
     fees = SimpleNamespace(order_fee=Mock(return_value=0.18))
-    client = SimpleNamespace(
-        create_order=AsyncMock(return_value={"ok": 1}), cancel_order=AsyncMock(return_value={}),
-        get_positions=AsyncMock(return_value={}), get_balance=AsyncMock(return_value={}),
-        subscribe_orderbook=AsyncMock(), on_orderbook_update=Mock(), on_fill=Mock(), close=AsyncMock(),
-    )
-    venue = KalshiVenue(client, books, fees)
+    venue = KalshiVenue(books, fees)
     top = venue.book_top("T")
     assert top == BookTop(bid=0.40, ask=0.45, bid_size=3, ask_size=7, ready=True, age_seconds=0.2)
     books.get_depth.assert_any_call("T", "no", 55)
-    assert venue.is_book_ready("T")
     assert venue.order_fee("T", 0.45, 10) == 0.18
     fees.order_fee.assert_called_once_with(10, 45.0, is_maker=False, ticker="T")
     books.get_best_bid_ask.return_value = (None, None)
     assert venue.book_top("T", "no") == BookTop(bid=None, ask=None, ready=True, age_seconds=0.2)
-
-
-@pytest.mark.asyncio
-async def test_kalshi_venue_orders_and_account_calls():
-    client = MagicMock()
-    for name in ("create_order", "cancel_order", "get_positions", "get_balance", "subscribe_orderbook", "close"):
-        setattr(client, name, AsyncMock(return_value={"name": name}))
-    venue = KalshiVenue(client, MagicMock(), MagicMock())
-    await venue.place_order(OrderRequest("T", "yes", "buy", 0.45, 3, "cid"))
-    assert client.create_order.call_args.kwargs == {
-        "ticker": "T", "side": "yes", "action": "buy", "count": 3, "yes_price": 45,
-        "client_order_id": "cid", "time_in_force": "immediate_or_cancel", "post_only": False,
-    }
-    await venue.place_order(OrderRequest("T", "YES", "sell", 0.5, 1, "c2", time_in_force="gtc", post_only=True))
-    assert client.create_order.call_args.kwargs["time_in_force"] == "good_till_canceled"
-    with pytest.raises(ValueError):
-        await venue.place_order(OrderRequest("T", "no", "buy", 0.5, 1, "c3"))
-    assert await venue.cancel_order("o") == {"name": "cancel_order"}
-    assert await venue.get_positions() == {"name": "get_positions"}
-    assert await venue.get_balance() == {"name": "get_balance"}
-    await venue.subscribe_books(["T"])
-    client.subscribe_orderbook.assert_awaited_once_with(["T"])
-    callback = Mock()
-    venue.on_fill(callback)
-    client.on_fill.assert_called_once_with(callback)
-    await venue.close()
-    client.close.assert_awaited_once()
 
 
 def test_build_lag_observer_uses_config(tmp_path):

@@ -15,7 +15,7 @@ It is built to fail conservatively: ambiguous matches, stale or thin order books
 
 ```text
 Pinnodds alert ─► normalize, check book, remove vig ─► match to Kalshi / Polymarket (SportsMeld)
-   ─► fresh venue WebSocket book ─► edge after spread and fees ─► route to the better venue
+   ─► fresh venue WebSocket book ─► edge after spread and fees ─► evaluate each venue independently
    ─► risk checks ─► limit buy at the ask ─► exit at the bid: stop loss, timeout,
                                               convergence, break-even, or edge gone
 ```
@@ -37,7 +37,7 @@ Fees depend on the venue. Kalshi charges takers `M × 0.07 × P × (1 − P)` pe
 - Quarter-Kelly sizing (`KELLY_FRACTION`) against the accounts' equity, read from Kalshi and Polymarket automatically; no order costs more than the cash on its venue, and sizes are then capped by book depth and by per-market, event, total and daily-loss limits.
 - Exits have their own order queue, so a stop loss never waits behind entries; each position is checked independently.
 - Every fill is committed to a transactional SQLite ledger and continuously reconciled with both venues. Polymarket fills are booked only once their on-chain trade is confirmed.
-- One venue per game: an open position or pending order on either venue keeps that game's new entries there.
+- Shared game risk: both venues can trade the same outcome; their positions count together toward event and correlated exposure limits.
 - Kill switches, circuit breakers, an optional dedicated Kalshi subaccount and order group, Polymarket geoblock and close-only checks at startup, and an exit-only safe shutdown ([docs/RELIABILITY.md](docs/RELIABILITY.md)).
 
 ## Trading venues

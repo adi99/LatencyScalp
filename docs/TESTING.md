@@ -51,8 +51,15 @@ Useful focused checks include:
 python scripts/check_connection.py
 python scripts/check_kalshi_websocket.py
 python scripts/check_sportsmeld.py
-python scripts/check_sse_integration.py
 python scripts/verify_implementation.py
 ```
 
 Some scripts require valid credentials and make external API connections. Review a script before running it against a production account.
+
+`verify_implementation.py` checks local imports, configuration, current documentation,
+and an isolated in-memory ledger. It does not measure live feed latency or exchange fills.
+For offline feed and venue regressions, run:
+
+```bash
+python -m pytest -q tests/test_pinnacle_sse_validation.py tests/test_pinnacle_odds_parsing.py tests/test_kalshi_orderbook_sequence.py tests/test_polymarket_observer.py
+```

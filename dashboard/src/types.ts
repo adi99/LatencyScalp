@@ -62,6 +62,7 @@ export type Page<T> = {
   offset: number;
 };
 export type Snapshot = {
+  readiness?: import('./Readiness').Evidence[];
   sequence: number;
   observed_at: number;
   ledger_available: boolean;

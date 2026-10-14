@@ -80,6 +80,8 @@ data/
 # Monitoring dashboard
 release/
 dashboard/node_modules/
+dashboard/test-results/
+dashboard/playwright-report/
 !dashboard/package.json
 !dashboard/package-lock.json
 !dashboard/tsconfig.json

@@ -47,6 +47,10 @@ def register_release(app, reader, journal, *, supervisor_url, token, preferences
         except (ValueError, KeyError, TypeError):
             raise web.HTTPBadRequest(text='Invalid or conflicting command') from None
 
+    async def capture_baseline(request):
+        return web.json_response(await proxy('/latency-baseline', 'POST',
+            {'revision': await asyncio.to_thread(preferences.revision)}, request.get('actor', 'local-operator')))
+
     async def control(request):
         # Pause and resume share the supervisor's command queue with
         # Operations, so both pages get the same checks and history.
@@ -93,6 +97,7 @@ def register_release(app, reader, journal, *, supervisor_url, token, preferences
             raise web.HTTPServiceUnavailable(text='Historical analytics unavailable; no results were fabricated') from None
 
     app.router.add_get('/api/operations', operations)
+    app.router.add_post('/api/latency-baseline', capture_baseline)
     app.router.add_post('/api/commands', command)
     app.router.add_post('/api/control/{action:pause|resume}', control)
     app.router.add_get('/api/activity', activity)

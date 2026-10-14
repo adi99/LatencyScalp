@@ -26,7 +26,7 @@ import unicodedata
 from collections import defaultdict
 from datetime import datetime
 from typing import Dict, Optional, Any, Tuple
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from src.utils.logger import get_logger
 from src.utils.vig_removal import VigRemover
@@ -116,6 +116,8 @@ class PinnacleNormalizer:
             >>> normalizer = PinnacleNormalizer(devig_method="power")
             >>> normalizer = PinnacleNormalizer(sport_mappings={3: "basketball"})
         """
+        # Event matching requires exact Eastern dates, including DST transitions.
+        self._load_timezone("America/New_York")
         self.vig_remover = VigRemover(
             method=devig_method, three_way_method=devig_method_three_way
         )
@@ -889,6 +891,15 @@ class PinnacleNormalizer:
         return 1
     
     @staticmethod
+    def _load_timezone(name: str) -> ZoneInfo:
+        try:
+            return ZoneInfo(name)
+        except ZoneInfoNotFoundError as error:
+            raise RuntimeError(
+                f"Timezone data unavailable for {name}; install tzdata before starting event matching."
+            ) from error
+
+    @staticmethod
     def _parse_timestamp_sync(starts: str, target_timezone: str = "America/New_York") -> Tuple[datetime, str]:
         """
         Parse timestamp and convert timezone with robust error handling.
@@ -918,6 +929,7 @@ class PinnacleNormalizer:
         Raises:
             ValueError: If timestamp format is invalid
             AttributeError: If timestamp cannot be parsed
+            RuntimeError: If the requested timezone data is unavailable
             
         Examples:
             >>> # Pinnacle timestamp (UTC)
@@ -938,35 +950,8 @@ class PinnacleNormalizer:
             else:
                 starts_utc = datetime.fromisoformat(starts)
             
-            # Convert to target timezone with fallback
-            try:
-                starts_local = starts_utc.astimezone(ZoneInfo(target_timezone))
-            except Exception as tz_error:
-                # Fallback: If ZoneInfo fails, try using UTC offset
-                # This handles cases where zoneinfo database is missing
-                logger.warning(
-                    f"ZoneInfo failed for {target_timezone}, using UTC offset fallback: {tz_error}"
-                )
-                
-                # Eastern Time offset: UTC-5 (EST) or UTC-4 (EDT)
-                # Use a simple heuristic: if month is Nov-Mar, use EST (-5), else EDT (-4)
-                month = starts_utc.month
-                if target_timezone == "America/New_York":
-                    # Approximate DST: March-November is EDT, else EST
-                    if 3 <= month <= 11:
-                        offset_hours = -4  # EDT
-                    else:
-                        offset_hours = -5  # EST
-                    
-                    from datetime import timedelta
-                    starts_local = starts_utc + timedelta(hours=offset_hours)
-                else:
-                    # For other timezones, fall back to UTC
-                    logger.warning(
-                        f"No fallback available for {target_timezone}, using UTC"
-                    )
-                    starts_local = starts_utc
-            
+            starts_local = starts_utc.astimezone(PinnacleNormalizer._load_timezone(target_timezone))
+
             # Extract date in local timezone
             game_date_local = starts_local.strftime("%Y-%m-%d")
             
@@ -1237,39 +1222,3 @@ class PinnacleNormalizer:
             stats_copy["success_rate"] = "0.00%"
         
         return stats_copy
-    
-# ============================================================================
-# UTILITY FUNCTIONS
-# ============================================================================
-
-def american_odds_to_probability(american_odds: float) -> Optional[float]:
-    """
-    Convert American odds to implied probability (with vig).
-    
-    Note: This returns the IMPLIED probability including the bookmaker's vig.
-    For fair probabilities (vig removed), use the normalizer's vig_remover.
-    
-    Args:
-        american_odds: American odds (e.g., -145, +125)
-        
-    Returns:
-        Implied probability (0-1) or None if invalid
-        
-    Examples:
-        >>> # Favorite (negative odds)
-        >>> american_odds_to_probability(-145)
-        0.5918  # 59.18% implied probability
-        
-        >>> # Underdog (positive odds)
-        >>> american_odds_to_probability(125)
-        0.4444  # 44.44% implied probability
-        
-        >>> # Invalid odds
-        >>> american_odds_to_probability(-50)
-        None  # Odds between -100 and +100 are invalid
-    """
-    decimal = PinnacleNormalizer._american_to_decimal(american_odds)
-    if decimal:
-        return 1 / decimal
-    return None
-

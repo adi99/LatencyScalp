@@ -142,6 +142,14 @@ class PortfolioRiskEngine:
         """Estimated entry fee per contract from the proposal's context."""
         return max(0.0, float(context.get("estimated_fee_per_contract") or 0.0))
 
+    @classmethod
+    def _pending_fees(cls, pending_orders: Iterable[Mapping[str, Any]]) -> float:
+        """Entry fees reserved by the unfilled portions of pending buys."""
+        return sum(
+            max(0.0, float(order.get("size") or 0)) * cls._fee_per_contract(cls._context(order))
+            for order in pending_orders if order.get("action") == "buy"
+        )
+
     def _prune(self, now: float) -> None:
         cutoff = now - self.limits.turnover_window_seconds
         while self._turnover and self._turnover[0][0] < cutoff:
@@ -150,17 +158,29 @@ class PortfolioRiskEngine:
             self._fees.popleft()
 
     def record_fill(self, notional: float, fee: float = 0.0, *, now: Optional[float] = None) -> None:
-        """Record actual turnover and fees for the rolling portfolio budgets."""
+        """Record turnover/fees and debit incurred fees from risk equity.
+
+        Fees affect drawdown immediately, but are not separate losing trades.
+        Exit accounting supplies the net result for the loss streak.
+        """
         timestamp = time.time() if now is None else now
         self._prune(timestamp)
         self._turnover.append((timestamp, max(0.0, float(notional))))
         if fee:
-            self._fees.append((timestamp, max(0.0, float(fee))))
+            paid = max(0.0, float(fee))
+            self._fees.append((timestamp, paid))
+            self._equity -= paid
 
-    def record_realized_pnl(self, pnl: float, *, now: Optional[float] = None) -> None:
-        """Update drawdown scaling and consecutive-loss cooldown."""
+    def record_realized_pnl(
+        self, pnl: float, *, equity_pnl: Optional[float] = None, now: Optional[float] = None,
+    ) -> None:
+        """Record a net exit result for the loss streak.
+
+        When fees were already debited by record_fill, equity_pnl supplies
+        the gross realization so those fees are not subtracted twice.
+        """
         timestamp = time.time() if now is None else now
-        self._equity += float(pnl)
+        self._equity += float(pnl if equity_pnl is None else equity_pnl)
         self._equity_peak = max(self._equity_peak, self._equity)
         if pnl < 0:
             self._consecutive_losses += 1
@@ -271,6 +291,7 @@ class PortfolioRiskEngine:
             return PortfolioDecision(0, "consecutive_loss_cooldown", 0.0)
 
         context = self._context(proposal)
+        pending_orders = list(pending_orders)
         multiplier = self._capital_multiplier(context)
         approved = max(1, math.floor(requested * multiplier))
         aggregate = self._aggregate(self._records(positions, pending_orders), timestamp)
@@ -310,7 +331,7 @@ class PortfolioRiskEngine:
         available_turnover = self.limits.max_turnover - turnover
         approved = min(approved, math.floor(max(0.0, available_turnover) * 100 / price))
         fee_spend = sum(value for _timestamp, value in self._fees)
-        fee_room = self.limits.max_fee_budget - fee_spend
+        fee_room = self.limits.max_fee_budget - fee_spend - self._pending_fees(pending_orders)
         fee_per_contract = self._fee_per_contract(context)
         if fee_per_contract > 0:
             # Size to the remaining fee budget rather than rejecting on the
@@ -335,10 +356,12 @@ class PortfolioRiskEngine:
         """Return current exposures, budgets, drawdown, and cooldown state."""
         timestamp = time.time() if now is None else now
         self._prune(timestamp)
+        pending_orders = list(pending_orders)
         result = self._aggregate(self._records(positions, pending_orders), timestamp)
         result.update({
             "turnover": sum(value for _timestamp, value in self._turnover),
             "fee_spend": sum(value for _timestamp, value in self._fees),
+            "fee_reserved": self._pending_fees(pending_orders),
             "drawdown": max(0.0, self._equity_peak - self._equity),
             "consecutive_losses": self._consecutive_losses,
             "cooldown_remaining_seconds": max(0.0, self._cooldown_until - timestamp),

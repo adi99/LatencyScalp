@@ -186,3 +186,81 @@ def test_portfolio_rolling_state_round_trips_and_prunes():
     assert snapshot["turnover"] == 5
     assert snapshot["fee_spend"] == 0.5
     assert snapshot["consecutive_losses"] == 1
+
+
+@pytest.mark.asyncio
+async def test_pending_fee_budget_survives_restart_and_partial_fill_then_cancel():
+    manager = PositionManager(1000, 1000, portfolio_risk=PortfolioRiskEngine(limits(max_fee_budget=1)))
+
+    async def reserve(key, size):
+        return await manager.reserve_pending_order(
+            client_order_id=key, ticker="KXNBA-GAME-A", side="yes", action="buy",
+            size=size, price=50, edge=.2,
+            risk_context={"estimated_fee_per_contract": .02},
+        )
+
+    assert await reserve("first", 50) == 50
+    assert await reserve("second", 50) == 0
+    saved = await manager.export_durable_state()
+    manager = PositionManager(1000, 1000, portfolio_risk=PortfolioRiskEngine(limits(max_fee_budget=1)))
+    await manager.restore_durable_state(saved)
+    assert await reserve("after-restart", 1) == 0
+    await manager.deduct_fees_from_daily_pnl(.4, ticker="KXNBA-GAME-A")
+    await manager.release_pending_order("first", filled_size=20)
+    snapshot = await manager.get_portfolio_risk_snapshot()
+    assert snapshot["fee_spend"] == pytest.approx(.4)
+    assert snapshot["fee_reserved"] == pytest.approx(.6)
+    assert await reserve("while-pending", 1) == 0
+    await manager.release_pending_order("first")
+    assert await reserve("after-cancel", 50) == 30
+
+
+def test_fee_reservations_include_generator_input_and_exclude_sells():
+    engine = PortfolioRiskEngine(limits(max_fee_budget=1))
+    pending = {**proposal(estimated_fee_per_contract=.02), "size": 40}
+    decision = engine.assess_entry(
+        positions=[], pending_orders=iter([pending, {**pending, "action": "sell"}]),
+        proposal=proposal(estimated_fee_per_contract=.02),
+    )
+    assert decision.approved_size == 10
+
+
+@pytest.mark.asyncio
+async def test_fee_negative_exits_trigger_cooldown_and_net_drawdown():
+    manager = PositionManager(1000, 1000, portfolio_risk=PortfolioRiskEngine(limits()))
+    for _ in range(3):
+        await manager.add_position("KXNBA-GAME-A", "yes", 10, 50, .1, entry_fee=.18)
+        await manager.deduct_fees_from_daily_pnl(.18, ticker="KXNBA-GAME-A")
+        await manager.deduct_fees_from_daily_pnl(.18, ticker="KXNBA-GAME-A")
+        await manager.close_position("KXNBA-GAME-A", 51, side="yes", exit_fee=.18)
+    snapshot = await manager.get_portfolio_risk_snapshot()
+    assert manager.daily_pnl == pytest.approx(-.78)
+    assert snapshot["consecutive_losses"] == 3
+    assert snapshot["drawdown"] == pytest.approx(.78)
+    assert snapshot["cooldown_remaining_seconds"] > 0
+    restored = PositionManager(1000, 1000, portfolio_risk=PortfolioRiskEngine(limits()))
+    await restored.restore_durable_state(await manager.export_durable_state())
+    decision = restored.portfolio_risk.assess_entry(positions=[], pending_orders=[], proposal=proposal())
+    assert decision.reason == "consecutive_loss_cooldown"
+    assert (await restored.get_portfolio_risk_snapshot())["drawdown"] == pytest.approx(.78)
+
+
+@pytest.mark.asyncio
+async def test_partial_exits_allocate_entry_fees_once_and_net_win_resets_streak():
+    manager = PositionManager(1000, 1000, portfolio_risk=PortfolioRiskEngine(limits()))
+    await manager.add_position("KXNBA-GAME-A", "yes", 10, 50, .1, entry_fee=.18)
+    await manager.deduct_fees_from_daily_pnl(.18)
+    assert (await manager.get_portfolio_risk_snapshot())["drawdown"] == pytest.approx(.18)
+    assert (await manager.get_portfolio_risk_snapshot())["consecutive_losses"] == 0
+    # 4 shares earn 4c gross but lose 9.2c after 7.2c entry + 6c exit fees.
+    await manager.deduct_fees_from_daily_pnl(.06)
+    await manager.close_position("KXNBA-GAME-A", 51, size=4, side="yes", exit_fee=.06)
+    assert (await manager.get_portfolio_risk_snapshot())["consecutive_losses"] == 1
+    assert float((await manager.get_position("KXNBA-GAME-A", "yes"))["remaining_entry_fees"]) == pytest.approx(.108)
+    await manager.deduct_fees_from_daily_pnl(.1)
+    await manager.close_position("KXNBA-GAME-A", 60, side="yes", exit_fee=.1)
+    snapshot = await manager.get_portfolio_risk_snapshot()
+    assert snapshot["consecutive_losses"] == 0
+    assert snapshot["drawdown"] == 0
+    assert manager.portfolio_risk.export_state()["equity"] == pytest.approx(manager.daily_pnl)
+    assert manager.daily_pnl == pytest.approx(.30)

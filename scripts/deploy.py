@@ -16,6 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.deployment import DeploymentStage, RolloutManager, LatencyValidationPolicy
+from src.deployment.latency_gates import LatencyBudgets
 
 
 def _run_compose(compose_file: Path, environment: dict, *arguments: str) -> None:
@@ -46,6 +47,8 @@ def main() -> None:
     parser.add_argument('--latency-min-fills', type=int, default=1)
     parser.add_argument('--latency-max-uncertain-fraction', type=float, default=0.0)
     parser.add_argument('--latency-max-p95-ms', type=float)
+    parser.add_argument('--latency-budgets', type=Path, help='Calibrated LatencyBudgets JSON')
+    parser.add_argument('--clock-evidence', type=Path, help='Fresh JSON written by the host time-sync monitor')
     args = parser.parse_args()
     manager = RolloutManager(args.state_file, required_healthy_checks=args.healthy_checks)
     environment = dict(os.environ)
@@ -53,7 +56,12 @@ def main() -> None:
         min_signals=args.latency_min_signals, min_fill_samples=args.latency_min_fills,
         max_uncertain_fraction=args.latency_max_uncertain_fraction,
         max_alert_to_fill_p95_ms=args.latency_max_p95_ms,
-    ) if args.require_latency_evidence else None
+    ) if args.require_latency_evidence or args.latency_budgets else None
+    budgets = LatencyBudgets(**json.loads(args.latency_budgets.read_text())) if args.latency_budgets else None
+    if args.stage in ('tiny_production', 'production') and not budgets:
+        parser.error('Production requires --latency-budgets and --clock-evidence')
+    if budgets and not args.clock_evidence:
+        parser.error('--latency-budgets requires --clock-evidence')
 
     def env_for(image: str, stage: DeploymentStage) -> dict:
         values = dict(environment)
@@ -79,6 +87,8 @@ def main() -> None:
 
     def probe() -> dict:
         snapshot = _probe(args.status_url)
+        if args.clock_evidence:
+            snapshot['clock_sync'] = json.loads(args.clock_evidence.read_text())
         time.sleep(max(args.health_interval, 0))
         return snapshot
 
@@ -89,6 +99,7 @@ def main() -> None:
         target, args.image, migrate=migrate, deploy=deploy, probe=probe,
         rollback=rollback,
         latency_policy=latency_policy,
+        latency_budgets=budgets,
     )
     print(json.dumps({"stage": state.stage, "image": state.image}, sort_keys=True))
 

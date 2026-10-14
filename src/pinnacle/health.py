@@ -141,8 +141,13 @@ class PinnoddsHealthMonitor:
         session: Optional[aiohttp.ClientSession] = None,
         tick_seconds: float = 1.0,
         errors: Optional[Any] = None,
+        evidence_ttl_seconds: float = 30.0,
+        wall_clock: Callable[[], float] = time.time,
     ):
         self._url = base_url.rstrip("/") + "/health"
+        if not math.isfinite(evidence_ttl_seconds) or evidence_ttl_seconds <= 0:
+            raise ValueError("Health evidence TTL must be finite and positive")
+        self.evidence_ttl_seconds = evidence_ttl_seconds
         # ProviderErrorLog shared with the stream, for the dashboard.
         self._errors = errors
         self._api_key = api_key
@@ -151,19 +156,39 @@ class PinnoddsHealthMonitor:
         self._data_silence_seconds = data_silence_seconds
         self._silence_threshold = silence_threshold_seconds
         self._clock = clock
+        self._wall_clock = wall_clock
         self._session = session
         self._owns_session = session is None
         self._tick = tick_seconds
         self._task: Optional[asyncio.Task] = None
         self._last_check: Optional[float] = None
+        self._last_success: Optional[float] = None
+        self._last_attempted_at: Optional[float] = None
+        self._last_successful_at: Optional[float] = None
         self.degraded_reason: Optional[str] = None
         self.last_health: Optional[Dict[str, Any]] = None
         self.stats = {"checks": 0, "failures": 0, "skipped_budget": 0, "degraded_checks": 0}
 
     @property
     def degraded(self) -> bool:
-        """True while the last answered /health check said the live feed is not usable."""
-        return self.degraded_reason is not None
+        """Compatibility entry gate: unknown and expired evidence also block buys."""
+        return self.state != "healthy"
+
+    @property
+    def state(self) -> str:
+        if self._last_success is None:
+            return "unknown"
+        if self._clock() - self._last_success >= self.evidence_ttl_seconds:
+            return "expired"
+        return "degraded" if self.degraded_reason is not None else "healthy"
+
+    @property
+    def reason(self) -> Optional[str]:
+        if self.state == "unknown":
+            return "No successful Pinnodds health check"
+        if self.state == "expired":
+            return "Pinnodds health evidence expired"
+        return self.degraded_reason
 
     async def start(self) -> None:
         if self._task is None:
@@ -204,6 +229,7 @@ class PinnoddsHealthMonitor:
     async def check(self) -> None:
         """Ask /health once, if the budget allows, and update the degraded state."""
         self._last_check = self._clock()
+        self._last_attempted_at = self._wall_clock()
         if not self._budget.try_acquire(health=True):
             self.stats["skipped_budget"] += 1
             return
@@ -228,8 +254,7 @@ class PinnoddsHealthMonitor:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            # No answer is not evidence either way: the per-alert age checks
-            # still apply, and the previous state stands until a real answer.
+            # Failed attempts never renew the evidence lease.
             self.stats["failures"] += 1
             if self._errors is not None and not isinstance(error, ValueError):
                 self._errors.record("health", None, detail=f"{type(error).__name__}: {error}")
@@ -240,12 +265,15 @@ class PinnoddsHealthMonitor:
         self._apply(health if isinstance(health, dict) else {})
 
     def _apply(self, health: Dict[str, Any]) -> None:
+        was_blocked = self.degraded
+        self._last_success = self._clock()
+        self._last_successful_at = self._wall_clock()
         self.last_health = {key: health.get(key) for key in
                             ("status", "degraded_reason", "live_write_age_ms", "source", "events_in_store")}
         reason = self._degraded_reason(health)
-        if reason and not self.degraded:
+        if reason and not was_blocked:
             logger.critical("Pinnodds live feed is not usable (%s); new entries are blocked", reason)
-        elif not reason and self.degraded:
+        elif not reason and was_blocked:
             logger.warning("Pinnodds live feed healthy again; entries allowed")
         if reason:
             self.stats["degraded_checks"] += 1
@@ -277,8 +305,15 @@ class PinnoddsHealthMonitor:
 
     def status(self) -> Dict[str, Any]:
         return {
+            "state": self.state,
             "degraded": self.degraded,
-            "reason": self.degraded_reason,
+            "reason": self.reason,
+            "evidence_ttl_seconds": self.evidence_ttl_seconds,
+            "last_attempted_monotonic": self._last_check,
+            "last_successful_monotonic": self._last_success,
+            "last_attempted_at": self._last_attempted_at,
+            "last_successful_at": self._last_successful_at,
+            "seconds_since_success": None if self._last_success is None else self._clock() - self._last_success,
             "last_health": self.last_health,
             "seconds_since_check": None if self._last_check is None else self._clock() - self._last_check,
             "data_silence_seconds": self._data_silence_seconds(),

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+from .latency_gates import LatencyBudgets
 
 
 class DeploymentStage(str, Enum):
@@ -135,11 +136,15 @@ class RolloutManager:
         probe: Callable[[], Dict[str, Any]],
         rollback: Callable[[str, DeploymentStage], None],
         latency_policy: Optional[LatencyValidationPolicy] = None,
+        latency_budgets: Optional[LatencyBudgets] = None,
     ) -> RolloutState:
         if not _DIGEST.fullmatch(candidate_image):
             raise ValueError("candidate image must be pinned as repository@sha256:digest")
         previous = self.load()
         self._validate_transition(previous, target)
+        if target in {DeploymentStage.TINY_PRODUCTION, DeploymentStage.PRODUCTION} and (
+                latency_policy is None or latency_budgets is None):
+            raise ValueError('Production promotion requires calibrated latency budgets and evidence policy')
         try:
             migrate()
             deploy(candidate_image, target)
@@ -150,6 +155,10 @@ class RolloutManager:
                 if latency_policy is not None and target != DeploymentStage.REPLAY:
                     if not latency_policy.accepts(snapshot.get('latency_timing') or {}, target):
                         raise RuntimeError('latency evidence gate failed')
+                if latency_budgets is not None and target != DeploymentStage.REPLAY:
+                    failures = latency_budgets.failures(snapshot, shadow=target == DeploymentStage.SHADOW)
+                    if failures:
+                        raise RuntimeError('latency budget gate failed: ' + '; '.join(failures))
         except Exception as exc:
             if previous.image and previous.stage:
                 rollback(previous.image, DeploymentStage(previous.stage))

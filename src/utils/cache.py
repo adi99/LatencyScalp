@@ -268,28 +268,3 @@ class MarketMetadataCache:
         stats['indexed_tickers'] = len(self.ticker_index)
         stats['indexed_series'] = len(self.series_index)
         return stats
-
-
-class OrderbookCache:
-    """
-    Cache for orderbook data with very short TTL.
-    Optimized for high-frequency updates.
-    """
-    
-    def __init__(self, ttl: float = 5):
-        """
-        Initialize orderbook cache.
-        
-        Args:
-            ttl: Time-to-live in seconds (short for orderbook data)
-        """
-        self.cache = TTLCache(default_ttl=ttl, max_size=1000)
-    
-    async def set_orderbook(self, ticker: str, orderbook: Dict[str, Any]):
-        """Cache orderbook data."""
-        await self.cache.set(f"orderbook:{ticker}", orderbook, ttl=5)
-    
-    async def get_orderbook(self, ticker: str) -> Optional[Dict[str, Any]]:
-        """Get cached orderbook."""
-        return await self.cache.get(f"orderbook:{ticker}")
-    

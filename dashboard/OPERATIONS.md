@@ -96,6 +96,15 @@ operation in progress; the superseded command is marked as needing attention.
 
 ## Production setup and individual exits
 
+Live Start and Resume require the supervisor's latency gate to pass. Operations
+shows the reasons when blocked and provides **Capture measured baseline** for a
+qualifying demo or existing live run. The server reads measured engine telemetry,
+checks complete execution samples and positive markouts, and saves calibrated
+budgets in `data/latency-baseline.json`. A baseline lasts 24 hours and must match
+the current settings and venues. Supply continuously refreshed host time-sync
+evidence in `data/clock-sync.json`; see [latency setup](../docs/LATENCY.md#dashboard-baseline-workflow).
+Shadow/demo starts and risk-reducing controls remain available without a baseline.
+
 Kalshi production and demo each offer Upload, Paste, and Existing file path options.
 Upload and Paste accept unencrypted RSA (2048+ bits) or Ed25519 PEM keys, up to 16 KB. Save connection
 creates a uniquely named `.pem` under `data/private-keys` and stores its reference with
@@ -192,10 +201,43 @@ unresolved exchange exposure or to bypass a single-writer lease.
 ## Build a release
 
 ```powershell
-npm run build --prefix dashboard
+npx --prefix dashboard playwright install chromium
 .\.venv\Scripts\python.exe scripts/build_local_release.py --output release/latencyscalp-local.zip
 ```
 
+The release CLI runs `npm ci`, UI unit tests, the production build and Chromium
+recovery tests before packaging. A failed check stops the release. CI runs the
+same checks on pushes and pull requests, with browser traces retained on failure.
+The browser suite mocks APIs and WebSockets; it never submits exchange orders.
 The builder uses an explicit source/asset allowlist, rejects symlinks and emits a
 SHA-256 sidecar. It refuses to overwrite an existing ZIP. Keep the release separate
 from account backups. The package is local deployment tooling, not a signed installer.
+# Recovery release gate and external alerts
+
+Run `python scripts/recovery_drills.py` from the source checkout. CI and the local
+release CLI require this suite to pass with no skipped tests. Its JUnit report is
+written to `.pytest-tmp/recovery-drills.xml` (CI uploads `recovery-drills.xml`).
+The suite exercises ambiguous order responses, hard process death during fill
+commits, cancel/fill races, delayed Polymarket confirmation, reconciliation,
+disk-full transaction boundaries, feed-disconnect safeguards, independent exits,
+process failure diagnostics, and a real SQLite WAL backup/restore. Assertions
+cover order identity, fill deduplication, exposure, fees/cash, and entry blocking.
+These are offline fault injections, not evidence of successful recovery from a
+physical machine or storage-device failure. Keep exchange sandboxes separate.
+
+Set `ALERT_WEBHOOK_URL` to an HTTPS endpoint and optionally
+`ALERT_WEBHOOK_TOKEN` to its bearer token in local `.env`, then restart the
+supervisor. It polls engine health without dashboard viewers. Critical and
+resolved transitions persist in `data/critical-alerts.json` before sending.
+Delivery retries every poll; the receiver must deduplicate the payload `id`
+(also `Idempotency-Key`). Redirects are rejected. Payloads contain alert codes
+and observation times, not account details or provider error bodies.
+Operations shows configuration, queued events and delivery errors. No endpoint
+is configured by default. Retain the outbox when restoring this installation.
+If the entire host or supervisor is down, it cannot send: an external host-level
+watchdog is still required. Configure the OS to restart the supervisor at boot.
+
+Overview explains health, venue books, reconciliation, cash reservations,
+uncertain orders and execution suspension. Missing evidence is shown as unknown;
+observation time is distinct from the source evidence time. A healthy row does
+not bypass per-order freshness, cash/fee, risk or latency checks.

@@ -123,7 +123,7 @@ async def test_direct_entry_passes_complete_context(monkeypatch):
     monkeypatch.setattr(main.Config, "MIN_EDGE_THRESHOLD", .05)
 
     await bot._evaluate_opportunity(
-        "KXNBA-26SEP28LALBOS-LAL", .60, 52, 49, "Lakers", True, ODDS, "LAL",
+        "KXNBA-26SEP28LALBOS-LAL", .60, 52, 49, "Lakers", ODDS, "LAL",
         kalshi_yes_bid=51, kalshi_no_bid=44, outcome_count=2,
     )
 

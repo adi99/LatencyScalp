@@ -109,8 +109,9 @@ def test_degraded_until_a_healthy_answer_and_status_reports_it():
 
 
 def test_checks_at_start_on_schedule_on_silence_and_while_degraded():
-    mon, clock, silence = monitor()
+    mon, clock, silence = monitor(evidence_ttl_seconds=7200)
     assert mon._due()  # startup
+    mon._apply(HEALTHY)
     mon._last_check = clock()
     clock.advance(899)
     silence["value"] = 1000.0
@@ -124,6 +125,78 @@ def test_checks_at_start_on_schedule_on_silence_and_while_degraded():
     mon.degraded_reason = None
     clock.advance(2700)
     assert mon._due()  # hourly schedule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['http', 'budget'])
+async def test_failed_or_skipped_attempts_never_renew_health_evidence(failure):
+    mon, clock, _ = monitor(session=SimpleNamespace(get=Mock(return_value=FakeResponse(503, {}))))
+    assert mon.state == 'unknown' and mon.degraded
+    mon._apply(HEALTHY)
+    succeeded = mon.status()['last_successful_monotonic']
+    clock.advance(29)
+    if failure == 'budget':
+        mon._budget.try_acquire = Mock(return_value=False)
+    await mon.check()
+    assert mon.state == 'healthy'
+    assert mon.status()['last_successful_monotonic'] == succeeded
+    assert mon.status()['last_attempted_monotonic'] == clock()
+    clock.advance(1)
+    assert mon.state == 'expired' and mon.degraded
+    assert mon.reason == 'Pinnodds health evidence expired'
+    mon._apply(HEALTHY)
+    assert mon.state == 'healthy' and not mon.degraded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['unknown', 'expired', 'degraded'])
+async def test_unusable_health_blocks_queued_buys_without_stopping_exit_monitor(state):
+    from tests.test_main_orchestration import _bot
+    bot = _bot()
+    mon, clock, _ = monitor()
+    if state != 'unknown':
+        mon._apply(HEALTHY if state == 'expired' else {**HEALTHY, 'source': 'rest'})
+    if state == 'expired':
+        clock.advance(30)
+    bot.pinnodds_health = mon
+    exits = bot.exit_monitor
+    assert await bot._validate_queued_entry({'ticker': 'X', 'side': 'yes'}) == 'pinnodds_upstream_degraded'
+    assert bot.exit_monitor is exits
+
+
+@pytest.mark.asyncio
+async def test_expired_health_does_not_validate_or_block_position_reducing_sells():
+    from tests.test_unsent_order_cleanup import _executor
+    from tests.test_main_orchestration import _bot
+    executor = await _executor()
+    bot = _bot()
+    mon, clock, _ = monitor()
+    mon._apply(HEALTHY)
+    clock.advance(30)
+    bot.pinnodds_health = mon
+    executor.entry_validator = AsyncMock(side_effect=bot._validate_queued_entry)
+    try:
+        assert await executor._entry_submission_reason({'action': 'sell', 'side': 'yes'}) is None
+        executor.entry_validator.assert_not_awaited()
+    finally:
+        await executor.ledger.close()
+
+
+@pytest.mark.parametrize('ttl', [0, -1, float('nan'), float('inf')])
+def test_invalid_health_evidence_ttl(ttl):
+    with pytest.raises(ValueError, match='TTL'):
+        monitor(evidence_ttl_seconds=ttl)
+
+
+def test_wall_clock_corrections_do_not_extend_health_evidence():
+    wall = Clock(now=1000)
+    mon, clock, _ = monitor(wall_clock=wall)
+    mon._apply(HEALTHY)
+    wall.advance(-500)
+    clock.advance(30)
+    assert mon.state == 'expired'
+    assert mon.status()['last_successful_at'] == 1000
+    assert mon.status()['seconds_since_success'] == 30
 
 
 class FakeResponse:
@@ -293,6 +366,8 @@ async def test_status_reports_and_alerts_on_upstream_health(monkeypatch):
     bot.pinnodds_health = SimpleNamespace(status=Mock(return_value=report))
     status = await bot._control_plane_status()
     assert status["feeds"]["pinnodds_health"] == report
+    assert not status['ready']
+    assert 'pinnodds_health_degraded' in status['not_ready_reasons']
     assert any(alert["code"] == "pinnodds_upstream_degraded" for alert in status["alerts"])
 
 

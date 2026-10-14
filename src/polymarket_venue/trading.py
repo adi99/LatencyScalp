@@ -375,6 +375,18 @@ class PolymarketTradingClient:
         time_in_force: Optional[str] = None,
         post_only: bool = False,
     ) -> Dict[str, Any]:
+        """Submit a limit order through the shared executor's restricted contract.
+
+        None selects the policy default. immediate_or_cancel means GTD with
+        remainder cancellation for entries, and FAK for taker exits.
+        Post-only exits require good_till_canceled (or None) and are cancelled
+        locally at expiration_ts. Other order types or TIF values are rejected.
+        """
+        if order_type != "limit":
+            return {"error": "polymarket_unsupported_order_type", "not_submitted": True}
+        expected_tif = "good_till_canceled" if post_only else "immediate_or_cancel"
+        if time_in_force not in (None, expected_tif):
+            return {"error": "polymarket_unsupported_time_in_force", "not_submitted": True}
         if side != "yes":
             return {"error": "yes_only_entries" if action == "buy" else "yes_only_orders", "not_submitted": True}
         if action not in ("buy", "sell"):
@@ -966,7 +978,7 @@ class PolymarketTradingClient:
                 order.setdefault("gone_at", now)
                 continue
             await self._refresh_asset(order["asset_id"], since=order["created"])
-            order["matched"] = matched
+            order["matched"] = max(order["matched"] or Decimal(0), matched)
             self._maybe_finish(order["order_id"])
         pending_assets = {}
         for state in self.trades.values():
@@ -992,9 +1004,20 @@ class PolymarketTradingClient:
                 gone_at = order.get("gone_at")
                 ready = gone_at is not None and now - gone_at >= self.settle_grace_seconds
             else:
-                # The placement response's matched amount is trusted until trades
-                # account for it; past the alert window, settle on what trades show.
-                ready = now - order["created"] > self.settlement_alert_seconds
+                # Missing trades are not evidence that known matches failed.
+                # Keep the reservation until every matched share is accounted
+                # for by a delivered or explicitly failed trade.
+                seen = sum((state["size"] for state in self._trades_of(order["order_id"])), Decimal(0))
+                if (seen < order["matched"]
+                        and now - order["created"] > self.settlement_alert_seconds
+                        and not order.get("missing_trades_alerted")):
+                    order["missing_trades_alerted"] = True
+                    logger.critical("Polymarket order %s has %s of %s matched shares accounted for",
+                                    order["order_id"], seen, order["matched"])
+                    self._api_error("settlement_delayed", order_id=order["order_id"],
+                                    matched=str(order["matched"]), accounted=str(seen))
+                self._maybe_finish(order["order_id"])
+                continue
             if ready:
                 fills = self._trades_of(order["order_id"])
                 if all(state["status"] in TERMINAL_TRADE_STATUSES for state in fills):
@@ -1027,7 +1050,18 @@ class PolymarketTradingClient:
             "created_time": _iso(_epoch(order.get("created_at")) or self.clock()), "venue": "polymarket",
         }
 
-    async def get_orders(self, status: str = "open", **_: Any) -> Dict[str, Any]:
+    async def get_orders(
+        self, status: str = "open", *, ticker: Optional[str] = None, limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Return open and locally pending orders, optionally filtered by ticker.
+
+        Historical status queries are unsupported. A limit is applied after
+        merging pending risk and filtering; omit it for full reconciliation.
+        """
+        if status != "open":
+            raise ValueError("Polymarket get_orders supports only status='open'")
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError("Polymarket get_orders limit must be a positive integer")
         rows = [self._open_order_payload(order) for order in await self.gateway.open_orders()]
         listed = {row["order_id"] for row in rows}
         for order in self.orders.values():
@@ -1035,7 +1069,9 @@ class PolymarketTradingClient:
             if not order["done"] and order["order_id"] not in listed:
                 rows.append({**self._order_payload(order), "status": "pending",
                              "remaining_count_fp": _amount(order["size"]), "fill_count_fp": "0.00"})
-        return {"orders": rows}
+        if ticker is not None:
+            rows = [row for row in rows if row["ticker"] == ticker]
+        return {"orders": rows if limit is None else rows[:limit]}
 
     @staticmethod
     def _resolved(row: Dict[str, Any]) -> bool:

@@ -35,21 +35,6 @@ class TradeMetrics:
     close_reason: Optional[str]  # 'profit', 'loss', 'timeout', 'manual'
 
 
-@dataclass
-class PriceRangeStats:
-    """Statistics for a specific price range."""
-    price_range: str  # e.g., "50-55"
-    total_trades: int
-    wins: int
-    losses: int
-    win_rate: float
-    total_pnl: float
-    avg_pnl_per_trade: float
-    total_fees: float
-    avg_edge: float
-    avg_duration_seconds: float
-
-
 class MetricsTracker:
     """
     Track and analyze trading performance metrics.

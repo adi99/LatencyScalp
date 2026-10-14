@@ -186,6 +186,28 @@ async def test_fill_is_booked_only_after_on_chain_confirmation_then_reconciles(s
 
 
 @pytest.mark.asyncio
+async def test_missing_matched_trades_keep_executor_reservation_after_timeout(stack):
+    stack.gateway.responses.append(accepted("missing-order", trade_ids=("late-trade",)))
+    client_order_id = await buy(stack)
+    await until(lambda: "missing-order" in stack.trading.orders)
+    order = stack.trading.orders["missing-order"]
+    stack.trading.clock = lambda: order["created"] + stack.trading.settlement_alert_seconds + 1
+    await stack.trading.poll_once()
+    assert not order["finished"]
+    assert client_order_id in stack.executor.pending_client_order_ids
+    assert any(row["client_order_id"] == client_order_id
+               for row in await stack.manager.get_pending_orders())
+    assert await stack.manager.get_position(TICKER, "yes") is None
+
+    stack.gateway.trades_list = [trade("late-trade", "missing-order")]
+    await stack.trading.poll_once()
+    await until(lambda: "late-trade" in stack.executor.processed_fill_ids)
+    await until(lambda: client_order_id not in stack.executor.pending_client_order_ids)
+    assert (await stack.manager.get_position(TICKER, "yes"))["size"] == 10
+    assert await stack.manager.get_pending_orders() == []
+
+
+@pytest.mark.asyncio
 async def test_fak_rejection_releases_the_reservation_without_a_position(stack):
     stack.gateway.responses.append({"ok": False, "code": "fak_not_filled", "message": "no match"})
     client_order_id = await buy(stack)

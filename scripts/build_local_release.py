@@ -3,8 +3,20 @@ import argparse
 from hashlib import sha256
 from pathlib import Path
 import zipfile
+import subprocess
+import shutil
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def verify_dashboard(root=ROOT):
+    """Release CLI cannot package UI changes without passing all frontend gates."""
+    npm = shutil.which('npm.cmd') or shutil.which('npm')
+    if not npm:
+        raise RuntimeError('Node.js and npm are required for release verification')
+    for arguments in (['ci'], ['test'], ['run', 'build'], ['run', 'test:e2e']):
+        subprocess.run([npm, *arguments], cwd=Path(root) / 'dashboard', check=True)
 
 
 def build(output, root=ROOT):
@@ -13,9 +25,9 @@ def build(output, root=ROOT):
         raise RuntimeError('Run npm ci --prefix dashboard and npm run build --prefix dashboard first')
     paths = [root / name for name in (
         'main.py', 'config.py', 'requirements.lock', 'requirements.txt', '.env.example',
-        'README.md', 'dashboard/README.md', 'dashboard/OPERATIONS.md',
+        'README.md', 'dashboard/README.md', 'dashboard/OPERATIONS.md', 'docs/LATENCY.md',
         'scripts/install-local.ps1', 'scripts/start-local.ps1', 'scripts/backup_ledger.py',
-        'scripts/replay_events.py', 'scripts/__init__.py')]
+        'scripts/replay_events.py', 'scripts/pinnodds_shadow.py', 'scripts/__init__.py')]
     paths.extend((root / 'src').rglob('*.py'))
     paths.extend(p for p in (root / 'dashboard/dist').rglob('*') if p.is_file())
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -37,4 +49,9 @@ def build(output, root=ROOT):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', required=True)
-    print(build(parser.parse_args().output))
+    args = parser.parse_args()
+    sys.path.insert(0, str(ROOT))
+    from scripts.recovery_drills import run
+    run(ROOT / '.pytest-tmp' / 'recovery-drills.xml')
+    verify_dashboard()
+    print(build(args.output))

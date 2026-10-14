@@ -462,7 +462,7 @@ function Connection({
   );
 }
 
-export function Product({ page }: { page: string }) {
+export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?: (dirty: boolean) => void }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [values, setValues] = useState<Settings["values"]>({});
   // Overrides to drop on save, so those settings follow .env again.
@@ -470,6 +470,10 @@ export function Product({ page }: { page: string }) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
   const [controlMessage, setControlMessage] = useState("");
   async function load() {
     const result = await api("/api/settings");

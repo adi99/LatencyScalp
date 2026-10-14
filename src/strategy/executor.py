@@ -1591,6 +1591,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         snapshot = self.hard_risk.snapshot(await self.position_manager.get_pending_orders())
         snapshot.update({
             "mode": self.trading_mode(),
+            "venue_cash": await self.position_manager.cash_evidence(),
+            "observed_at": datetime.now().timestamp(),
+            "uncertain_orders": sum(bool(item.get('submission_uncertain')) for item in self.trade_metadata.values()),
             "block_reason": self._entry_block_reason,
             "blocked_markets": len(self._blocked_markets),
             "order_group_triggered": self._order_group_triggered,

@@ -57,7 +57,7 @@ async def test_large_order_trades_an_edge_that_one_contract_would_not(monkeypatc
     bot = _sizing_bot(monkeypatch, size=100)
 
     await bot._evaluate_opportunity(
-        "HOME", .607, 51, 49, "Home", True,
+        "HOME", .607, 51, 49, "Home",
         kalshi_yes_bid=50, kalshi_no_bid=48,
     )
 
@@ -72,7 +72,7 @@ async def test_small_order_is_rejected_after_rounded_fees(monkeypatch):
     bot = _sizing_bot(monkeypatch, size=1)
 
     await bot._evaluate_opportunity(
-        "HOME", .607, 51, 49, "Home", True,
+        "HOME", .607, 51, 49, "Home",
         kalshi_yes_bid=50, kalshi_no_bid=48,
     )
 

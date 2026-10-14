@@ -13,6 +13,8 @@ from dotenv import load_dotenv
 from .operations import Journal, ROOT
 from .preferences import Preferences
 from .process import ProcessLock, locked
+from .latency_gate import DashboardLatencyGate
+from .alerts import WebhookAlerts
 
 
 class Supervisor:
@@ -20,9 +22,12 @@ class Supervisor:
         self.journal, self.token, self.control_url = journal, token, control_url
         self.root = root
         self.preferences = preferences or Preferences()
+        self.latency_gate = DashboardLatencyGate(root, self.preferences)
         self.launcher = launcher or self.launch
         self.child = None
         self.child_instance = None
+        self.alerts = WebhookAlerts(root / 'data' / 'critical-alerts.json',
+                                    os.getenv('ALERT_WEBHOOK_URL', ''), os.getenv('ALERT_WEBHOOK_TOKEN', ''))
 
     @property
     def stderr_path(self):
@@ -78,7 +83,10 @@ class Supervisor:
             except OSError:
                 return False
         occupied = engine is not None or await asyncio.to_thread(port_open)
-        return {'supervisor_online': True, 'process': process, 'engine_online': engine is not None,
+        return {'supervisor_online': True, 'latency_gate': await asyncio.to_thread(self.latency_gate.status),
+                'alert_delivery': {'configured': bool(self.alerts.url), 'pending': len(self.alerts.state['pending']),
+                                   'error': self.alerts.last_error},
+                'process': process, 'engine_online': engine is not None,
                 'control_port_occupied': occupied,
                 'mode': engine.get('operating_mode') if engine else process.get('mode'),
                 'instance': engine.get('process_instance') if engine else process.get('instance'),
@@ -132,6 +140,8 @@ class Supervisor:
         status = await self.status()
         if command['action'] in ('start', 'resume') and command['revision'] != self.preferences.revision():
             raise RuntimeError('Saved configuration changed; reload before issuing this command')
+        if command['action'] in ('start', 'resume') and command['mode'] == 'live':
+            await asyncio.to_thread(self.latency_gate.require)
         if command['action'] == 'start':
             if status['control_port_occupied'] or status['process']['lock_held']:
                 raise RuntimeError('An engine is already running; no new process was launched')
@@ -232,20 +242,38 @@ def create_supervisor_app(supervisor):
         except (ValueError, TypeError, AttributeError, KeyError):
             raise web.HTTPBadRequest(text='Invalid, conflicting or unconfirmed command') from None
         return web.json_response(result, status=202)
+    async def capture_baseline(request):
+        try:
+            data = await request.json()
+            snapshot = await supervisor.engine()
+            result = await asyncio.to_thread(supervisor.latency_gate.capture, snapshot, data['revision'])
+            actor = request.headers.get('X-Operator', 'local-operator')
+            if not actor.startswith('session:') or len(actor) > 40:
+                actor = 'local-operator'
+            supervisor.journal.audit(actor, 'latency_baseline', 'captured', data['revision'])
+            return web.json_response(result)
+        except (ValueError, TypeError, KeyError, RuntimeError, ClientError, OSError, asyncio.TimeoutError) as exc:
+            return web.json_response({'ready': False, 'reasons': [str(exc) if isinstance(exc, ValueError)
+                                      else 'Unable to capture engine evidence; check the engine and saved configuration']})
     async def worker(app):
         async def loop():
             while True:
                 await supervisor.tick()
                 await asyncio.sleep(1)
         task = asyncio.create_task(loop())
+        alert_task = asyncio.create_task(supervisor.alerts.monitor(supervisor))
         yield
         task.cancel()
+        alert_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await alert_task
         with suppress(asyncio.CancelledError):
             await task
         # Deliberately leave the independent engine alive.
     app.cleanup_ctx.append(worker)
     app.router.add_get('/status', status)
     app.router.add_post('/commands', submit)
+    app.router.add_post('/latency-baseline', capture_baseline)
     return app
 
 

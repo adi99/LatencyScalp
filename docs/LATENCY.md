@@ -102,6 +102,110 @@ Validate changes in this sequence:
 1. Run offline replay and regression checks: `python -m pytest -q tests/test_latency_evidence.py tests/test_latency_tracker.py tests/test_event_driven_exits.py tests/test_terminal_order_reconciliation.py`. Tests cover YES/NO fills on either side of a book reaction, partial fills, fill-before-ack, retries, duplicate messages, gaps, restart recovery, and atomic fill/evidence rollback at every transaction checkpoint.
 2. Collect a shadow run with real feeds and no submissions. Confirm original signal IDs, receipt-time book coverage, gap milestones, shadow order outcomes, and zero evidence drops/failures. Shadow mode cannot measure actual alert-to-fill latency.
 3. Collect a demo run using the existing demo configuration and restricted sizing. Require reconciled terminal counts, actual fill samples, and separately reported local/exchange ordering. Inspect the ledger report for that run. Demo latency describes the demo environment.
-4. Advance through the existing tiny-production and production stages only after measuring the target deployment. The deployment CLI accepts `--require-latency-evidence`, `--latency-min-signals`, `--latency-min-fills`, `--latency-max-uncertain-fraction`, and `--latency-max-p95-ms`. These optional gates require stage-appropriate samples and complete evidence in addition to existing health/reconciliation checks; failure uses the existing rollback path. Set sample requirements and a latency budget from measured targets. Allow enough observation time before requesting a gated promotion; a fresh process without samples fails the gate.
+4. Advance through the existing tiny-production and production stages only after measuring the target deployment. The deployment CLI accepts `--require-latency-evidence`, `--latency-min-signals`, `--latency-min-fills`, `--latency-max-uncertain-fraction`, and `--latency-max-p95-ms`. The evidence policy requires stage-appropriate samples and complete evidence in addition to existing health/reconciliation checks; failure uses the existing rollback path. Production additionally requires the calibrated budgets described below. Set sample requirements and latency budgets from measured targets. Allow enough observation time before requesting a gated promotion; a fresh process without samples fails the gate.
 
 Implementation and offline tests do not establish a live speed advantage. Shadow/demo collection and deployment are separate operational steps.
+
+### Calibrated deployment budgets
+
+`tiny_production` and `production` promotions through `scripts/deploy.py` now
+require `--latency-budgets FILE --clock-evidence FILE`. The library rollout API
+also rejects production promotion without both its evidence policy and calibrated
+budgets, before migration/deployment. Shadow and demo may opt into the same gates.
+These are deployment checks; they do not replace runtime signal TTLs or
+execution-quality entry suspension. Dashboard live starts and resumes also
+require a qualifying saved baseline, as described below.
+
+Save a representative `/status` response from one baseline run, including
+`latency_timing` and `execution_quality`. Obtain separate, current host time-sync
+evidence from your NTP/chrony/Windows Time monitor. The clock file must contain
+`source` (monitor identity), `synchronized` (boolean), `observed_at` (Unix seconds),
+and `offset_ms` (signed measured offset). The monitor must refresh the file
+atomically; missing, future-dated, older-than-60-second or over-50-ms-offset
+evidence fails the default gate. These are explicit clock policy bounds, not
+inferred from trading samples. Local synchronization does not prove the
+provider's clock is synchronized; negative cross-clock signal samples fail too.
+
+```powershell
+.\.venv\Scripts\python.exe scripts/calibrate_latency.py --snapshot baseline-status.json --clock-evidence clock-sync.json --minimum-samples 20 --output latency-budgets.json
+```
+
+Calibration requires at least 20 samples for each measured stage and a positive
+mean 1-second markout. It sets each P95 budget to 1.25 times its baseline value:
+dispatch-to-decision signal age, queue-to-HTTP delay, order acknowledgement and
+cancellation acknowledgement. The sum of the entry budgets, and independently
+the cancellation budget, must fit within half the median observed
+alert-to-gap-closed lifetime. Otherwise calibration refuses the baseline.
+This headroom rule is a starting policy, not a statistical profitability claim;
+review the resulting JSON against the sport, venue, load and sample coverage.
+Do not pool unlike deployments to hide a slow venue.
+
+Promotions reject missing/insufficient/nonfinite samples, exceeded P95 limits,
+nonpositive markouts and missing/stale clock evidence. Shadow gates check signal
+age and clock evidence only because shadow has no actual acknowledgements or
+fills. Failure after deployment uses the existing rollback path. A fresh process
+without measured samples fails; allow an observation period before promotion.
+No budgets are fabricated or automatically relaxed when the candidate fails.
+
+### Dashboard baseline workflow
+
+Operations displays **Live latency gate** and its blocking reasons. With a
+qualifying demo or existing live engine running, use **Capture measured baseline**.
+The authenticated supervisor fetches `/status` itself, validates at least 20
+signals and fill samples with reconciled orders, calibrates the budgets, and
+saves `data/latency-baseline.json` atomically. Submitted browser evidence is
+never accepted as a replacement for engine measurements.
+
+The engine must have loaded the current saved settings. The baseline is bound
+to the saved revision and effective dashboard settings, must cover the selected
+venues, and expires after 24 hours. Keep `data/clock-sync.json` updated by the
+host's time monitor using the clock schema above. Both capture and every live
+Start/Resume validate current clock evidence. Missing, expired, mismatched or
+failing evidence blocks the command on the server, including requests sent
+directly to the supervisor or via Settings' Resume control.
+
+Shadow and demo starts, pause, shutdown and emergency exit do not need a
+baseline. No orders are placed by capture. Real measurements remain mandatory:
+shadow cannot supply fill/cancellation evidence, and Kalshi demo cannot qualify
+Polymarket. A first Polymarket deployment needs evidence from a separately
+commissioned live run; there is no fabricated baseline or automatic bypass.
+# Lower-threshold Pinnodds shadow experiment
+
+`scripts/pinnodds_shadow.py` is an isolated SSE measurement tool with no order
+submission path. The default comparison is 1% versus 5% candidates from the
+same stream. It reports additional candidate count, bytes, frame rate and
+collector processing P95 over the last 10,000 frames. These are collector costs,
+not full strategy costs. Inputs below Pinnodds' 1% floor are rejected.
+
+Replay a recording without credentials:
+
+```
+python scripts/pinnodds_shadow.py --replay sample.frames.jsonl --output comparison.json
+```
+
+For bounded live capture, use a dedicated account with no other SSE consumers,
+set `PINNODDS_SHADOW_API_KEY` locally, and run:
+
+```
+python scripts/pinnodds_shadow.py --dedicated-account --seconds 300 --min-drop 1 --output comparison.json
+```
+
+The collector records raw payloads beside the report. It refuses the configured
+trading API key; a workspace lock prevents local duplicate collectors. The
+dedicated-account flag asserts account isolation across machines too: different
+keys for the same account do not establish isolation. Disconnects fail the run;
+there is no automatic reconnect that could evict another consumer. Offline
+replay throughput measures replay speed, not live arrival rate.
+
+`--execution-status engine-status.json` attaches an actual engine
+`execution_quality` export as comparison context. It cannot attribute realized
+fills to additional shadow signals. Promotion always remains false; collect
+matched venue books, opportunity lifetimes, counterfactual markouts and full
+pipeline load, then compare against real fill/ack/cancel quality before a
+separately reviewed trading change. No live performance claim is made by tests.
+
+This experiment selects SSE. Raw WebSocket support remains disabled and is not
+implemented here. A future experiment must assemble snapshots through the final
+chunk, isolate channels, preserve per-market version tombstones and lifecycle
+closures, and discard incomplete state on disconnect before evaluating it.
+Protocol reference: https://pinnodds.com/llms-full.txt

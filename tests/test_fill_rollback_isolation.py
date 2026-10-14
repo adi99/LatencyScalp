@@ -83,6 +83,61 @@ async def test_failed_buy_fill_keeps_reservation_admitted_during_commit():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["buy", "sell"])
+async def test_cash_changes_roll_back_with_failed_fill_and_apply_once_on_retry(action):
+    e, _monitor, metadata = await _executor(action)
+    pm = e.position_manager
+    pm.set_venue_cash({"kalshi": 10.0})
+    before = pm._venue_cash_available_unlocked("kalshi")
+    fill = {**_fill(metadata, size=5), "fee_cost": "0.09"}
+    e.ledger = _BlockingLedger()
+
+    async def nothing():
+        return None
+
+    result = await _run_fill_with_concurrent_work(e, fill, nothing)
+    assert isinstance(result[0], RuntimeError)
+    assert pm._venue_cash_available_unlocked("kalshi") == before
+    e.ledger.fail = False
+    await e.handle_fill_update(fill)
+    # Buy principal replaces its reservation; sells credit actual proceeds.
+    expected = before - .09 + (2.5 if action == "sell" else 0)
+    assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(expected)
+    await e.handle_fill_update(fill)
+    assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_net_loss_risk_state_rolls_back_then_counts_retry_once():
+    from src.strategy.portfolio_risk import PortfolioRiskEngine
+    from tests.test_portfolio_risk import limits
+
+    e, _monitor, metadata = await _executor("sell")
+    pm = e.position_manager
+    pm.portfolio_risk = PortfolioRiskEngine(limits())
+    pm.positions["TEST:yes"]["remaining_entry_fees"] = "0.18"
+    await pm.deduct_fees_from_daily_pnl(.18, ticker="TEST")
+    before = pm.portfolio_risk.export_state()
+    fill = {**_fill(metadata, size=10), "yes_price_dollars": "0.5100", "fee_cost": "0.18"}
+    e.ledger = _BlockingLedger()
+
+    async def nothing():
+        return None
+
+    result = await _run_fill_with_concurrent_work(e, fill, nothing)
+    assert isinstance(result[0], RuntimeError)
+    assert pm.portfolio_risk.export_state() == before
+    e.ledger.fail = False
+    await e.handle_fill_update(fill)
+    await e.handle_fill_update(fill)
+    snapshot = await pm.get_portfolio_risk_snapshot()
+    assert snapshot["consecutive_losses"] == 1
+    assert snapshot["drawdown"] == pytest.approx(.26)
+    assert snapshot["fee_spend"] == pytest.approx(.36)
+    assert pm.daily_pnl == pytest.approx(-.26)
+
+
+@pytest.mark.asyncio
 async def test_failed_fill_does_not_resurrect_reservation_released_during_commit():
     e, _monitor, metadata = await _executor()
     await _admit_order(e, "released-1")

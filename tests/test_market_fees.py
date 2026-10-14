@@ -150,7 +150,7 @@ async def test_unsupported_fee_type_is_not_entered():
         "volume_24h": 100_000, "fee": MarketFee("flat", 1),
     }
 
-    await bot._evaluate_opportunity("HOME", .70, 52, 49, "Home", True, kalshi_yes_bid=51)
+    await bot._evaluate_opportunity("HOME", .70, 52, 49, "Home", kalshi_yes_bid=51)
 
     bot._capture_rejection.assert_awaited_once()
     assert bot._capture_rejection.await_args.args[0] == "unsupported_fee_type"

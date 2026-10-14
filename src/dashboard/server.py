@@ -238,13 +238,14 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
             data = {'ledger_available': False, 'positions': [], 'positions_total': None,
                     'orders': {'items': [], 'total': 0}, 'trades': {'items': [], 'total': 0},
                     'error': 'Ledger unavailable. Start or configure the bot; existing data is never created or migrated by this service.'}
-        data.update(engine_online=False, mode='unknown', trading_mode='offline', ready=False, feeds={},
+        from .readiness import readiness
+        data.update(readiness=readiness(None), engine_online=False, mode='unknown', trading_mode='offline', ready=False, feeds={},
                     provider_errors=[])
         try:
             async with http.get(control_url + '/status', headers={'Authorization': f'Bearer {control_token}'}) as response:
                 response.raise_for_status()
                 status = await response.json()
-            data.update(engine_online=True, mode=status.get('operating_mode', 'unknown'),
+            data.update(readiness=readiness(status), engine_online=True, mode=status.get('operating_mode', 'unknown'),
                 process_instance=status.get('process_instance'),
                 trading_mode=status.get('trading_mode', 'unknown'), ready=bool(status.get('ready')),
                 trading_venues=status.get('trading_venues', 'kalshi'),

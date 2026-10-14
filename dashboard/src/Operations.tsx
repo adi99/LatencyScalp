@@ -11,7 +11,9 @@ type Command = {
   actor: string;
 };
 type Status = {
+  latency_gate?: { ready: boolean; reasons: string[]; captured_at?: number; baseline_run_id?: string };
   supervisor_online: boolean;
+  alert_delivery?: {configured: boolean; pending: number; error: string | null};
   engine_online: boolean;
   mode: string;
   trading_mode: string;
@@ -41,6 +43,7 @@ type Request = {
   revision: string;
   confirmation?: string;
 };
+type LiveConfirmation = { revision: string; venues: string };
 const human = (value: string) => value.replaceAll("_", " ");
 const VENUE_NAMES: Record<string, string> = {
   kalshi: "Kalshi",
@@ -58,21 +61,22 @@ export function Operations() {
     [venues, setVenues] = useState("kalshi");
   // Polymarket has no demo exchange, so demo starts need Kalshi alone.
   const demoAllowed = venues === "kalshi";
-  const [confirmLive, setConfirmLive] = useState(false),
+  const [confirmLive, setConfirmLive] = useState<LiveConfirmation | null>(null),
+    [liveWarning, setLiveWarning] = useState(""),
     [message, setMessage] = useState("");
   const cancelLive = useRef<HTMLButtonElement>(null);
+  const [busy, setBusy] = useState(false),
+    [retry, setRetry] = useState<Request | null>(null);
   useEffect(() => {
-    if (!confirmLive) return;
+    if (!confirmLive || busy) return;
     // Focus the safe choice; Escape cancels.
     cancelLive.current?.focus();
     const close = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setConfirmLive(false);
+      if (e.key === "Escape") setConfirmLive(null);
     };
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
-  }, [confirmLive]);
-  const [busy, setBusy] = useState(false),
-    [retry, setRetry] = useState<Request | null>(null);
+  }, [confirmLive, busy]);
   async function load() {
     const [stateResponse, auditResponse] = await Promise.all([
       apiFetch("/api/operations"),
@@ -134,7 +138,37 @@ export function Operations() {
       setBusy(false);
     }
   }
-  async function issue(action: string) {
+  async function liveSettings(): Promise<LiveConfirmation> {
+    const response = await apiFetch("/api/settings");
+    if (!response.ok) throw Error("Cannot read configuration for confirmation");
+    const settings = await response.json();
+    if (!settings.revision) throw Error("Configuration revision is unavailable");
+    return { revision: settings.revision, venues: String(settings.values?.TRADING_VENUES || "kalshi") };
+  }
+  async function prepareLiveStart() {
+    setBusy(true);
+    setLiveWarning("");
+    try {
+      setConfirmLive(await liveSettings());
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function captureBaseline() {
+    setBusy(true);
+    try {
+      const response = await apiFetch('/api/latency-baseline', { method: 'POST' });
+      if (!response.ok) throw Error(await response.text());
+      const result = await response.json();
+      setMessage(result.ready ? 'Measured latency baseline saved.' : result.reasons.join('; '));
+      await load();
+    } catch (error) {
+      setMessage((error as Error).message);
+    } finally { setBusy(false); }
+  }
+  async function issue(action: string, confirmed?: LiveConfirmation) {
     if (
       action === "emergency_exit" &&
       !window.confirm(
@@ -155,7 +189,17 @@ export function Operations() {
       // Other commands record the engine's loaded revision, so an emergency
       // exit never waits on reading settings.
       let revision = status?.revision ?? "";
-      if (action === "start" || action === "resume") {
+      if (action === "start" && mode === "live") {
+        if (!confirmed) throw Error("Review the production confirmation first");
+        const current = await liveSettings();
+        if (current.revision !== confirmed.revision || current.venues !== confirmed.venues) {
+          setConfirmLive(current);
+          setLiveWarning("Saved settings changed. Review the updated configuration and confirm again.");
+          return;
+        }
+        revision = confirmed.revision;
+        setConfirmLive(null);
+      } else if (action === "start" || action === "resume") {
         const response = await apiFetch("/api/settings");
         if (!response.ok) throw Error("Cannot read configuration revision");
         revision = (await response.json()).revision;
@@ -239,6 +283,17 @@ export function Operations() {
           </div>
         )}
         <div className="product-grid">
+          <section className="notice" aria-label="Live latency readiness">
+            <p>Critical webhook: {status?.alert_delivery?.configured ? 'Configured' : 'Not configured'} · Pending: {status?.alert_delivery?.pending ?? 'unknown'} {status?.alert_delivery?.error}</p>
+            <strong>Live latency gate: {status?.latency_gate?.ready ? 'Ready' : 'Blocked'}</strong>
+            <p>{status?.latency_gate?.reasons.join('; ') || (!status?.latency_gate ? 'Supervisor has not provided latency readiness.' : `Baseline run: ${status.latency_gate.baseline_run_id}`)}</p>
+            <p>Capture a measured demo or existing live run with at least 20 fills,
+              cancellation samples and positive markouts. Shadow cannot qualify.
+              Keep host clock evidence fresh in data/clock-sync.json. Baselines
+              expire after 24 hours and must match the saved settings and venues.</p>
+            <button disabled={busy || !status?.engine_online || !['demo', 'live'].includes(status.mode)}
+              onClick={captureBaseline}>Capture measured baseline</button>
+          </section>
           <label>
             Mode for next start
             <select
@@ -274,9 +329,10 @@ export function Operations() {
               !status?.supervisor_online ||
               !!status?.engine_online ||
               !!active
+              || (mode === 'live' && !status?.latency_gate?.ready)
             }
             onClick={() =>
-              mode === "live" ? setConfirmLive(true) : issue("start")
+              mode === "live" ? prepareLiveStart() : issue("start")
             }
           >
             Start engine paused
@@ -288,7 +344,7 @@ export function Operations() {
             Pause entries
           </button>
           <button
-            disabled={busy || !!retry || !status?.engine_online || !!active}
+            disabled={busy || !!retry || !status?.engine_online || !!active || (status.mode === 'live' && !status.latency_gate?.ready)}
             onClick={() => issue("resume")}
           >
             Resume entries
@@ -330,7 +386,7 @@ export function Operations() {
       {confirmLive && (
         <div
           className="modal-backdrop centered"
-          onClick={() => setConfirmLive(false)}
+          onClick={() => !busy && setConfirmLive(null)}
         >
           <section
             className="confirm-modal"
@@ -341,13 +397,14 @@ export function Operations() {
             onClick={(e) => e.stopPropagation()}
           >
             <h2 id="live-title">Start production with real money?</h2>
+            {liveWarning && <p role="alert">{liveWarning}</p>}
             <div id="live-description">
               <p>
                 The engine will trade with real money on{" "}
                 <strong>
-                  {venues === "both"
+                  {confirmLive.venues === "both"
                     ? "your Kalshi production account and your Polymarket wallet"
-                    : venues === "polymarket"
+                    : confirmLive.venues === "polymarket"
                       ? "your Polymarket wallet"
                       : "your Kalshi production account"}
                 </strong>
@@ -360,15 +417,14 @@ export function Operations() {
               </ul>
             </div>
             <div className="product-actions">
-              <button ref={cancelLive} onClick={() => setConfirmLive(false)}>
+              <button ref={cancelLive} disabled={busy} onClick={() => setConfirmLive(null)}>
                 Cancel
               </button>
               <button
                 className="danger-button"
                 disabled={busy}
                 onClick={() => {
-                  setConfirmLive(false);
-                  issue("start");
+                  issue("start", confirmLive);
                 }}
               >
                 Start production

@@ -408,7 +408,7 @@ def test_subscription_sports_reject_unknown_alias():
 
 @pytest.mark.asyncio
 async def test_subscribe_stores_numeric_pinnodds_sport_ids(ws_client):
-    resolved = await ws_client.subscribe(["NFL", "NBA"], market_types=["moneyline"])
+    resolved = await ws_client.subscribe(["NFL", "NBA"])
 
     assert resolved == [5, 3]
     assert ws_client._subscribed_sport_ids == {5, 3}

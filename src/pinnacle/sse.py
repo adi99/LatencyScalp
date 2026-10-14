@@ -260,7 +260,7 @@ class PinnoddsSSEClient:
                 await self._close_response()
                 raise
 
-    async def subscribe(self, sports: list, market_types: Optional[list] = None) -> list[int]:
+    async def subscribe(self, sports: list) -> list[int]:
         """
         Store local sport filters for the SSE stream.
 
@@ -801,7 +801,7 @@ class PinnoddsSSEClient:
         if previous is not None and self._raw_identity_changed(previous, drop, sport_id):
             self._event_books.pop(key)
             previous = None
-        outcome_count = self._drop_outcome_count(drop, previous, sport_id, side)
+        outcome_count = self._drop_outcome_count(previous, sport_id, side)
         nvp_message = self._nvp_drop_to_pipeline_message(
             drop=drop,
             event_id=str(event_id),
@@ -989,7 +989,7 @@ class PinnoddsSSEClient:
         previous = self._event_books.get(event_id)
         if previous is not None and self._raw_identity_changed(previous, drop, sport_id):
             previous = None
-        if self._drop_outcome_count(drop, previous, sport_id, side) != 2:
+        if self._drop_outcome_count(previous, sport_id, side) != 2:
             return None
 
         nvp_decimal = self._coerce_decimal_odds(drop.get("nvp"))
@@ -1044,7 +1044,7 @@ class PinnoddsSSEClient:
         }
 
     @staticmethod
-    def _drop_outcome_count(drop, previous, sport_id, side) -> Optional[int]:
+    def _drop_outcome_count(previous, sport_id, side) -> Optional[int]:
         """Keep three-way evidence even after a cached draw price expires."""
         previous = previous or {}
         if (sport_id == PinnoddsSSEClient.SOCCER_SPORT_ID or side == "draw"
@@ -1275,9 +1275,9 @@ class PinnoddsSSEClient:
             return False
         return True
 
-    async def run(self, sports: list, market_types: Optional[list] = None):
+    async def run(self, sports: list):
         """Maintain the Pinnodds SSE connection with auto-reconnect."""
-        await self.subscribe(sports, market_types)
+        await self.subscribe(sports)
         self.running = True
         delay = self.reconnect_delay
 

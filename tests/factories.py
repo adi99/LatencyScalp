@@ -115,4 +115,12 @@ def make_bot():
                         git_commit_sha=lambda _: "commit", set_log_context=MagicMock()), \
             patch.object(main.Config, "validate", classmethod(lambda cls: [])), \
             patch.object(main.Config, "print_config", classmethod(lambda cls: None)):
-        return main.LatencyBot()
+        bot = main.LatencyBot()
+        # Most orchestration tests assume healthy external dependencies. Supply
+        # actual health evidence on a fixed test clock; health tests replace it.
+        if bot.pinnodds_health is not None:
+            bot.pinnodds_health._clock = lambda: 0.0
+            bot.pinnodds_health._apply({
+                'status': 'healthy', 'source': 'ws', 'live_write_age_ms': 0,
+            })
+        return bot

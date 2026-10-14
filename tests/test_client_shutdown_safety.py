@@ -75,7 +75,6 @@ def client(monkeypatch):
     instance.stream_ws_task = None
     instance.stream_ws = SimpleNamespace(close=AsyncMock())
     instance.market_cache = SimpleNamespace(get_stats=lambda: {})
-    instance.orderbook_cache = SimpleNamespace(cache=SimpleNamespace(get_stats=lambda: {}))
     return instance
 
 

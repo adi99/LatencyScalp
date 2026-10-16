@@ -330,7 +330,8 @@ async def test_stream_connects_resubscribes_and_reconnects(monkeypatch):
     await stream.subscribe(["a"])
     await stream.start()
     await asyncio.gather(stream._task, return_exceptions=True)
-    assert json.loads(sockets[0].sent[0]) == {"assets_ids": ["a"], "type": "market"}
+    assert json.loads(sockets[0].sent[0]) == {"assets_ids": ["a"], "type": "market",
+                                              "custom_feature_enabled": True}
     assert stream.reconnects == 2 and not stream.connected
     assert not stream.books.top("a").ready
     stream._task = None
@@ -349,7 +350,7 @@ async def test_stream_pings_and_creates_session(monkeypatch):
     monkeypatch.setattr("src.polymarket_venue.market_stream.asyncio.sleep", fake_sleep)
     ws = SimpleNamespace(send_str=AsyncMock())
     with pytest.raises(asyncio.CancelledError):
-        await PolymarketMarketStream._ping(ws)
+        await PolymarketMarketStream()._keepalive(ws)
     ws.send_str.assert_awaited_once_with("PING")
 
     import aiohttp

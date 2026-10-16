@@ -112,6 +112,7 @@ def test_orderbook_keeps_distinct_ticks_and_fractional_deltas():
 @pytest.mark.asyncio
 async def test_sdk_receives_fractional_exit_and_four_decimal_price():
     client = make_kalshi_client()
+    client.remember_market_shard({'ticker': 'TEST', 'exchange_index': 0})
     client._closing = False
     client._update_activity = lambda: None
     client.client = SimpleNamespace(create_order_v2=AsyncMock(

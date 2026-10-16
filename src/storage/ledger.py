@@ -8,6 +8,9 @@ effect checkpoints, positions, reservations, accounting, and outbox work.
 from __future__ import annotations
 
 import asyncio
+import math
+from collections import deque
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -20,6 +23,7 @@ from sqlalchemy import (
     Table, UniqueConstraint, delete, event, func, insert, inspect as sa_inspect, select, update,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from .sqlite import sqlite_database_path
@@ -226,6 +230,7 @@ class TransactionalLedger:
 
     def __init__(self, database_url: str, *, echo: bool = False):
         self.database_url = database_url
+        self.admission_timings = deque(maxlen=1000)
         database = sqlite_database_path(database_url, allow_memory=True)
         if database != ":memory:":
             Path(database).parent.mkdir(parents=True, exist_ok=True)
@@ -455,6 +460,80 @@ class TransactionalLedger:
             )).mappings()] if ids else []
         return signals, events
 
+    async def admit_order(self, order: Dict[str, Any], reservation: Dict[str, Any]) -> None:
+        """Commit one order, its reservation and accepted decision atomically.
+
+        No portfolio snapshot is read or rewritten. The caller serializes this
+        snapshot with fill/cleanup writes, just as for full runtime syncs.
+        """
+        client_id = str(order['client_order_id'])
+        if str(reservation['client_order_id']) != client_id:
+            raise ValueError('Order and reservation IDs must match')
+        now = _utcnow()
+        order_values = self._order_values(order, now)
+        reservation_values = dict(
+            client_order_id=client_id, ticker=reservation['ticker'],
+            side=reservation['side'], action=reservation['action'],
+            size=Decimal(str(reservation['size'])),
+            price_cents=Decimal(str(reservation['price'])),
+            exposure=Decimal(str(reservation.get('exposure', 0))),
+            details=json_safe(reservation), updated_at=now,
+        )
+        timing = {'pool_wait_ms': None, 'lock_acquire_ms': None, 'commit_ms': None,
+                  'transaction_ms': None, 'committed': False}
+        started = time.monotonic()
+        try:
+            async with self.engine.connect() as connection:
+                timing['pool_wait_ms'] = (time.monotonic() - started) * 1000
+                lock_started = time.monotonic()
+                transaction_started = None
+                try:
+                    # begin() invokes our BEGIN IMMEDIATE hook. Measure this
+                    # separately from SQL work and the durable commit.
+                    async with self._admission_transaction(connection, timing):
+                        transaction_started = time.monotonic()
+                        timing['lock_acquire_ms'] = (transaction_started - lock_started) * 1000
+                        await self._assert_fence(connection)
+                        for table, values in ((orders, order_values),
+                                              (capital_reservations, reservation_values)):
+                            await connection.execute(sqlite_insert(table).values(**values)
+                                .on_conflict_do_update(index_elements=['client_order_id'], set_=values))
+                        await self._write_order_latency(connection, order)
+                        await self._record_decision(connection, f'{client_id}:accepted',
+                                                    'accepted', None, order)
+                    timing['committed'] = True
+                finally:
+                    if transaction_started is None:
+                        timing['lock_acquire_ms'] = (time.monotonic() - lock_started) * 1000
+                    else:
+                        timing['transaction_ms'] = (time.monotonic() - transaction_started) * 1000
+        finally:
+            if timing['pool_wait_ms'] is None:
+                timing['pool_wait_ms'] = (time.monotonic() - started) * 1000
+            self.admission_timings.append(timing)
+
+    @asynccontextmanager
+    async def _admission_transaction(self, connection, timing):
+        async with connection.begin() as transaction:
+            yield
+            started = time.monotonic()
+            try:
+                await transaction.commit()
+            finally:
+                timing['commit_ms'] = (time.monotonic() - started) * 1000
+
+    def admission_timing_report(self) -> Dict[str, Any]:
+        """Bounded local monotonic timings, including failed attempts."""
+        samples = list(self.admission_timings)
+        report = {'samples': len(samples),
+                  'failed': sum(not row['committed'] for row in samples)}
+        for stage in ('pool_wait_ms', 'lock_acquire_ms', 'transaction_ms', 'commit_ms'):
+            values = sorted(row[stage] for row in samples if row[stage] is not None)
+            report[stage] = {'samples': len(values), **{
+                f'p{p}': values[max(0, math.ceil(len(values) * p / 100) - 1)] if values else None
+                for p in (50, 95, 99)}}
+        return report
+
     async def sync_runtime_state(
         self, runtime_state: Dict[str, Any], order_rows: Iterable[Dict[str, Any]] = ()
     ) -> None:
@@ -505,31 +584,38 @@ class TransactionalLedger:
     ) -> None:
         async with self.engine.begin() as connection:
             await self._assert_fence(connection)
-            existing = await connection.scalar(select(strategy_decisions.c.id).where(
-                strategy_decisions.c.decision_id == decision_id
+            await self._record_decision(connection, decision_id, decision, reason, details)
+
+    async def _record_decision(
+        self, connection, decision_id: str, decision: str,
+        reason: Optional[str], details: Dict[str, Any],
+    ) -> None:
+        """Write a decision/capture using the caller's fenced transaction."""
+        existing = await connection.scalar(select(strategy_decisions.c.id).where(
+            strategy_decisions.c.decision_id == decision_id
+        ))
+        if existing is None:
+            safe_details = json_safe({**details, "fencing_token": self.fencing_token})
+            await connection.execute(insert(strategy_decisions).values(
+                decision_id=decision_id, decision=decision, reason=reason,
+                fencing_token=self.fencing_token,
+                details=safe_details,
+                created_at=_utcnow(),
             ))
-            if existing is None:
-                safe_details = json_safe({**details, "fencing_token": self.fencing_token})
-                await connection.execute(insert(strategy_decisions).values(
-                    decision_id=decision_id, decision=decision, reason=reason,
+            if self.capture_session_id:
+                await connection.execute(insert(captured_events).values(
+                    capture_session_id=self.capture_session_id,
+                    event_id=f"decision:{decision_id}", event_type="strategy_decision",
+                    source="strategy", payload=safe_details,
+                    normalized={
+                        "decision_id": decision_id, "decision": decision,
+                        "reason": reason, "details": safe_details,
+                    },
+                    config_version=self.capture_config_version,
+                    code_commit_sha=self.capture_code_sha,
+                    wall_time=_utcnow(), monotonic_ns=time.monotonic_ns(),
                     fencing_token=self.fencing_token,
-                    details=safe_details,
-                    created_at=_utcnow(),
                 ))
-                if self.capture_session_id:
-                    await connection.execute(insert(captured_events).values(
-                        capture_session_id=self.capture_session_id,
-                        event_id=f"decision:{decision_id}", event_type="strategy_decision",
-                        source="strategy", payload=safe_details,
-                        normalized={
-                            "decision_id": decision_id, "decision": decision,
-                            "reason": reason, "details": safe_details,
-                        },
-                        config_version=self.capture_config_version,
-                        code_commit_sha=self.capture_code_sha,
-                        wall_time=_utcnow(), monotonic_ns=time.monotonic_ns(),
-                        fencing_token=self.fencing_token,
-                    ))
 
     async def append_captured_events(self, events: List[Dict[str, Any]]) -> int:
         """Append events in order in one transaction; return how many were new.

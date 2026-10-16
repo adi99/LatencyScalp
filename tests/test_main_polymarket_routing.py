@@ -174,31 +174,30 @@ POLY = dict(ticker=PM, fair_prob=.6, kalshi_yes_ask=40, kalshi_yes_bid=39)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("candidate,edges,expected", [
-    (None, {}, ["KX"]),
-    # Every venue is evaluated on its own; edges are recorded, not compared.
-    (POLY, {"KX": .08, PM: .08}, ["KX", PM]),
-    (POLY, {"KX": .05, PM: .1}, ["KX", PM]),
-    (POLY, {"KX": .1, PM: .05}, ["KX", PM]),
-    (POLY, {"KX": None, PM: .1}, ["KX", PM]),
-    (POLY, {"KX": .1, PM: None}, ["KX", PM]),
+@pytest.mark.parametrize("candidate,values,expected", [
+    (None, {"KX": .08}, ["KX"]),
+    (POLY, {"KX": .08, PM: .08}, ["KX"]),
+    (POLY, {"KX": .05, PM: .1}, [PM]),
+    (POLY, {"KX": .1, PM: .05}, ["KX"]),
+    (POLY, {"KX": None, PM: .1}, [PM]),
+    (POLY, {"KX": None, PM: None}, []),
 ])
-async def test_routing_evaluates_every_venue(candidate, edges, expected):
+async def test_routing_selects_one_venue(candidate, values, expected):
     bot = _bot()
     bot._polymarket_candidate = AsyncMock(return_value=candidate)
-    bot._candidate_edge = lambda c: edges.get(c["ticker"])
+    bot._cap_size_to_liquidity = Mock(return_value=(10, {}))
+    bot._execution_value = lambda ticker, *args: (dict(net_per_share=.02, expected_net_dollars=values[ticker])
+                                                if values.get(ticker) is not None else None)
+    bot._validate_entry_orderbook = Mock(return_value=True)
     bot._evaluate_opportunity = AsyncMock()
     bot._capture_strategy_evaluation = AsyncMock()
     routed = set()
     await bot._evaluate_routed("home", routed, ODDS, KALSHI)
     assert routed == {"home"}
     assert [call.kwargs["ticker"] for call in bot._evaluate_opportunity.await_args_list] == expected
-    if candidate:
-        recorded = bot._capture_strategy_evaluation.call_args.args[0]
-        assert (recorded["kalshi_edge"], recorded["polymarket_edge"]) == (edges["KX"], edges[PM])
-        assert "venue" not in recorded
-    else:
-        bot._capture_strategy_evaluation.assert_not_awaited()
+    if expected:
+        await bot._evaluate_routed("home", set(), ODDS, KALSHI)
+        assert bot._evaluate_opportunity.await_count == 1  # late resolution cannot buy both
 
 
 def test_candidate_edge_uses_fee_adjusted_exit_edge():
@@ -215,10 +214,10 @@ async def test_polymarket_only_evaluation():
     await bot._evaluate_polymarket_only(ODDS, set())
     bot.polymarket = object()
     bot._polymarket_candidate = AsyncMock(side_effect=[None, POLY])
-    bot._evaluate_opportunity = AsyncMock()
+    bot._select_directional_venue = AsyncMock()
     await bot._evaluate_polymarket_only(ODDS, {"home"})  # away: no candidate
     await bot._evaluate_polymarket_only(ODDS, {"home"})  # a Kalshi position on the game does not block it
-    bot._evaluate_opportunity.assert_awaited_once_with(**POLY)
+    bot._select_directional_venue.assert_awaited_once_with(ODDS, "away", [POLY])
 
 
 @pytest.mark.asyncio

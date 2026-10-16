@@ -414,16 +414,19 @@ async def test_subscribe_stores_numeric_pinnodds_sport_ids(ws_client):
     assert ws_client._subscribed_sport_ids == {5, 3}
 
 
-def test_build_sse_url_uses_documented_endpoint_and_key(ws_client):
-    assert ws_client._build_sse_url() == "https://test.example.com/odds-drop?key=test_key"
+def test_build_sse_url_uses_documented_endpoint_without_the_key(ws_client):
+    # The key travels in the x-api-key header only, never in a URL.
+    assert ws_client._build_sse_url() == "https://test.example.com/odds-drop"
 
 
-def test_headers_use_documented_sse_auth_headers(ws_client):
-    assert ws_client._headers() == {
-        "Accept": "text/event-stream",
-        "x-portal-apikey": "test_key",
-        "x-api-key": "test_key",
-    }
+def test_configured_url_parameters_are_kept():
+    client = PinnoddsSSEClient(sse_url="https://test.example.com/odds-drop?min_drop=2&token=legacy",
+                               api_key="test_key")
+    assert client._build_sse_url() == "https://test.example.com/odds-drop?min_drop=2&token=legacy"
+
+
+def test_headers_use_the_documented_api_key_header(ws_client):
+    assert ws_client._headers() == {"Accept": "text/event-stream", "x-api-key": "test_key"}
 
 
 @pytest.mark.asyncio

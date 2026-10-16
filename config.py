@@ -3,12 +3,13 @@
 import json
 import os
 import sys
+import math
 from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 from src.utils.secrets import SecretResolutionError, SecretResolver
-from src.matching.sports import DEFAULT_SPORTS_TO_MONITOR
+from src.matching.sports import DEFAULT_SPORTS_TO_MONITOR, PINNODDS_SPORTSMELD_SPORTS
 from src.matching.sportsmeld_plans import (
     DEFAULT_PLAN as DEFAULT_SPORTSMELD_PLAN, PLANS as SPORTSMELD_PLANS,
     plan_summary as sportsmeld_plan_summary, resolve_plan as resolve_sportsmeld_plan,
@@ -209,13 +210,20 @@ class Config:
     PINNODDS_DATA_SILENCE_SECONDS = float(os.getenv("PINNODDS_DATA_SILENCE_SECONDS", "180"))
     # A stream that delivers no bytes at all (data, handshake or keep-alive)
     # for this long is treated as dead and reconnected; this catches a
-    # connection that dropped without being closed.
-    PINNODDS_STREAM_IDLE_SECONDS = float(os.getenv("PINNODDS_STREAM_IDLE_SECONDS", "60"))
+    # connection that dropped without being closed. Pinnodds does not document
+    # stream keep-alives, so a quiet market alone can be this silent: 180 s,
+    # in line with PINNODDS_DATA_SILENCE_SECONDS, avoids reconnecting every
+    # quiet minute (the feed stats report idle_timeout_count and keepalive_comments).
+    PINNODDS_STREAM_IDLE_SECONDS = float(os.getenv("PINNODDS_STREAM_IDLE_SECONDS", "180"))
+    PINNODDS_CONNECT_TIMEOUT_SECONDS = float(os.getenv("PINNODDS_CONNECT_TIMEOUT_SECONDS", "5"))
     # Pro + SSE and Scale: how often the live volleyball board is fetched to
     # tell volleyball from handball in sport 10 "Other" alerts (one request).
     PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS = float(
         os.getenv("PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS", "60")
     )
+    # Stream: live sport boards (the plan's only REST use) refresh when an
+    # alert names an event they do not list, at most this often per sport.
+    PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS = float(os.getenv("PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS", "60"))
     PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS", "0"))
     PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS", "0.05"))
     PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS = float(os.getenv("PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS", "1.0"))
@@ -319,6 +327,8 @@ class Config:
     # Records how Polymarket books move after each Pinnodds alert, including
     # whether a lagging ask survives Polymarket's sports matching delay.
     POLYMARKET_OBSERVER_ENABLED = os.getenv("POLYMARKET_OBSERVER_ENABLED", "false").lower() == "true"
+    POLYMARKET_REQUEST_TAIL_FLOOR_SECONDS = float(os.getenv('POLYMARKET_REQUEST_TAIL_FLOOR_SECONDS', '1.0'))
+    POLYMARKET_QUEUE_TAIL_FLOOR_SECONDS = float(os.getenv('POLYMARKET_QUEUE_TAIL_FLOOR_SECONDS', '0.1'))
     POLYMARKET_GAMMA_URL = os.getenv("POLYMARKET_GAMMA_URL", "https://gamma-api.polymarket.com").rstrip("/")
     POLYMARKET_MARKET_WS_URL = os.getenv(
         "POLYMARKET_MARKET_WS_URL", "wss://ws-subscriptions-clob.polymarket.com/ws/market"
@@ -365,6 +375,9 @@ class Config:
     # post-only sell at the ask for MAKER_EXIT_TIMEOUT_SECONDS. On by default;
     # separate from MAKER_EXITS_ENABLED (Kalshi, off by default).
     POLYMARKET_MAKER_EXITS_ENABLED = os.getenv("POLYMARKET_MAKER_EXITS_ENABLED", "true").lower() == "true"
+    # Live only: send order heartbeats so the CLOB cancels all resting orders
+    # if the bot stops for 10s (a dead man's switch, like Kalshi's order group).
+    POLYMARKET_ORDER_HEARTBEATS_ENABLED = os.getenv("POLYMARKET_ORDER_HEARTBEATS_ENABLED", "true").lower() == "true"
     # Data API positions trail settlement; reconciliation treats this window as lag.
     POLYMARKET_SETTLE_GRACE_SECONDS = float(os.getenv("POLYMARKET_SETTLE_GRACE_SECONDS", "30"))
     POLYMARKET_SETTLEMENT_ALERT_SECONDS = float(os.getenv("POLYMARKET_SETTLEMENT_ALERT_SECONDS", "120"))
@@ -492,6 +505,13 @@ class Config:
     # $0.01 for most accounts, $0.0001 for direct members.
     KALSHI_FEE_PRECISION_DOLLARS = float(os.getenv("KALSHI_FEE_PRECISION_DOLLARS", "0.01"))
     MIN_PROFIT_AFTER_FEES = float(os.getenv("MIN_PROFIT_AFTER_FEES", "0.01"))  # Minimum $0.01 profit per contract
+    EXECUTION_FILL_PROBABILITY = float(os.getenv("EXECUTION_FILL_PROBABILITY", "0.5"))
+    KALSHI_EXECUTION_FILL_PROBABILITY = float(os.getenv("KALSHI_EXECUTION_FILL_PROBABILITY", str(EXECUTION_FILL_PROBABILITY)))
+    POLYMARKET_EXECUTION_FILL_PROBABILITY = float(os.getenv("POLYMARKET_EXECUTION_FILL_PROBABILITY", str(EXECUTION_FILL_PROBABILITY)))
+    EXECUTION_CONVERGENCE_PROBABILITY = float(os.getenv("EXECUTION_CONVERGENCE_PROBABILITY", "0.5"))
+    EXECUTION_DECAY_PER_SECOND = float(os.getenv("EXECUTION_DECAY_PER_SECOND", "0.1"))
+    EXECUTION_RISK_BUFFER_CENTS = float(os.getenv("EXECUTION_RISK_BUFFER_CENTS", "0.5"))
+    EXECUTION_REQUEST_TAIL_SECONDS = float(os.getenv("EXECUTION_REQUEST_TAIL_SECONDS", "1.0"))
     
     # Risk Management
     MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "500"))
@@ -642,10 +662,14 @@ class Config:
     
     # Advanced Settings
     MAX_CONCURRENT_ORDERS = int(os.getenv("MAX_CONCURRENT_ORDERS", "10"))
+    ENTRY_SUBMISSION_CONCURRENCY = int(os.getenv("ENTRY_SUBMISSION_CONCURRENCY", "2"))
     
     # Rate Limiting (Kalshi token buckets; account limits are refreshed on connect)
     # Most REST endpoints cost 10 tokens. WebSocket market data does not use this budget.
     KALSHI_READ_RATE_LIMIT = int(os.getenv("KALSHI_READ_TOKEN_LIMIT", "200"))
+    KALSHI_REST_CONNECT_TIMEOUT_SECONDS = float(os.getenv("KALSHI_REST_CONNECT_TIMEOUT_SECONDS", "1"))
+    KALSHI_REST_REQUEST_TIMEOUT_SECONDS = float(os.getenv("KALSHI_REST_REQUEST_TIMEOUT_SECONDS", "2"))
+    KALSHI_REST_OPERATION_TIMEOUT_SECONDS = float(os.getenv("KALSHI_REST_OPERATION_TIMEOUT_SECONDS", "5"))
     KALSHI_WRITE_RATE_LIMIT = int(os.getenv("KALSHI_WRITE_TOKEN_LIMIT", "100"))
     KALSHI_READ_TOKEN_CAPACITY = int(os.getenv("KALSHI_READ_TOKEN_CAPACITY", str(KALSHI_READ_RATE_LIMIT)))
     KALSHI_WRITE_TOKEN_CAPACITY = int(os.getenv("KALSHI_WRITE_TOKEN_CAPACITY", str(KALSHI_WRITE_RATE_LIMIT)))
@@ -717,13 +741,42 @@ class Config:
         return [], warnings
 
     @classmethod
+    def _sportsmeld_sport_errors(cls) -> List[str]:
+        """Every monitored sport must be one SportsMeld can match to a venue market.
+
+        Games are matched to Kalshi and Polymarket only through SportsMeld, so
+        a sport it does not cover (MMA, boxing, esports, golf, handball, the
+        mixed sport 10 "Other") could never be traded.
+        """
+        supported = ", ".join(PINNODDS_SPORTSMELD_SPORTS.values())
+        unknown, unsupported = [], []
+        for sport in cls.SPORTS_TO_MONITOR:
+            if not str(sport).strip():
+                continue
+            try:
+                (sport_id,) = resolve_pinnodds_sports([sport])
+            except ValueError:
+                unknown.append(str(sport).strip())
+                continue
+            if sport_id not in PINNODDS_SPORTSMELD_SPORTS:
+                unsupported.append(str(sport).strip())
+        errors = []
+        if unknown:
+            errors.append(f"SPORTS_TO_MONITOR has unknown sport(s) {', '.join(unknown)}; "
+                          f"use one of: {supported}")
+        if unsupported:
+            errors.append(f"SPORTS_TO_MONITOR has sport(s) SportsMeld cannot match ({', '.join(unsupported)}); "
+                          f"supported: {supported}")
+        return errors
+
+    @classmethod
     def pinnodds_sports_to_monitor(cls) -> tuple[list[str], list[str]]:
         """SPORTS_TO_MONITOR for the Pinnodds plan, and the entries dropped from it.
 
         Volleyball alerts arrive under sport 10 "Other" and are told apart from
-        handball by the live volleyball board, a REST request per refresh. The
-        Stream plan's REST allowance cannot carry it, so volleyball is dropped
-        there rather than monitored without ever matching.
+        handball by the live volleyball board, a REST request per refresh. It
+        runs on every plan (on Stream only on demand); a plan without it would
+        drop volleyball rather than monitor it without ever matching.
         """
         if board_runs_on(cls.PINNODDS_PLAN):
             return list(cls.SPORTS_TO_MONITOR), []
@@ -753,6 +806,15 @@ class Config:
         except ValueError:
             return float("inf")
         return by_sport.get(sport_id, cls.PINNACLE_MIN_LIMIT)
+
+    @classmethod
+    def pinnacle_min_limit_enabled(cls) -> bool:
+        """Whether any sport requires a minimum Pinnacle stake limit."""
+        try:
+            by_sport = parse_sport_limits(cls.PINNACLE_MIN_LIMIT_BY_SPORT)
+        except ValueError:
+            by_sport = {}
+        return cls.PINNACLE_MIN_LIMIT > 0 or any(value > 0 for value in by_sport.values())
 
     @classmethod
     def _validate_pinnacle_limits(cls) -> List[str]:
@@ -850,6 +912,10 @@ class Config:
             errors.append("POLYMARKET_MARKET_WS_URL must be a WS(S) URL")
         if not 0 < cls.POLYMARKET_OBSERVER_WINDOW_SECONDS <= 300:
             errors.append("POLYMARKET_OBSERVER_WINDOW_SECONDS must be in (0, 300]")
+        for name in ('POLYMARKET_REQUEST_TAIL_FLOOR_SECONDS', 'POLYMARKET_QUEUE_TAIL_FLOOR_SECONDS'):
+            value = getattr(cls, name)
+            if not math.isfinite(value) or value <= 0:
+                errors.append(f'{name} must be finite and positive')
         if cls.POLYMARKET_OBSERVER_REFERENCE_SIZE <= 0:
             errors.append("POLYMARKET_OBSERVER_REFERENCE_SIZE must be positive")
         if cls.POLYMARKET_CATALOG_REFRESH_SECONDS < 60:
@@ -970,6 +1036,8 @@ class Config:
             errors.append("PINNODDS_DATA_SILENCE_SECONDS must be finite and positive")
         if not 0 < cls.PINNODDS_STREAM_IDLE_SECONDS < float("inf"):
             errors.append("PINNODDS_STREAM_IDLE_SECONDS must be finite and positive")
+        if not 0 < cls.PINNODDS_CONNECT_TIMEOUT_SECONDS < float("inf"):
+            errors.append("PINNODDS_CONNECT_TIMEOUT_SECONDS must be finite and positive")
 
         # Trading parameters (probabilities and percentages: 0-1)
         if not 0 <= cls.MIN_EDGE_THRESHOLD <= 1:
@@ -1100,6 +1168,14 @@ class Config:
         
         if cls.MIN_PROFIT_AFTER_FEES < 0:
             errors.append(f"MIN_PROFIT_AFTER_FEES must be non-negative, got {cls.MIN_PROFIT_AFTER_FEES}")
+        for name in ("EXECUTION_FILL_PROBABILITY", "KALSHI_EXECUTION_FILL_PROBABILITY",
+                     "POLYMARKET_EXECUTION_FILL_PROBABILITY", "EXECUTION_CONVERGENCE_PROBABILITY",
+                     "EXECUTION_DECAY_PER_SECOND", "EXECUTION_RISK_BUFFER_CENTS", "EXECUTION_REQUEST_TAIL_SECONDS"):
+            value = getattr(cls, name)
+            if not math.isfinite(value) or value < 0 or (
+                name.endswith("PROBABILITY") and not 0 < value <= 1
+            ):
+                errors.append(f"{name} must be finite and nonnegative (probabilities in (0, 1])")
         
         # Risk management (must be positive)
         if cls.MAX_DAILY_LOSS <= 0:
@@ -1271,6 +1347,8 @@ class Config:
         if cls.EXCHANGE_LIFECYCLE_POLL_SECONDS <= 0:
             errors.append("EXCHANGE_LIFECYCLE_POLL_SECONDS must be positive")
         
+        if cls.ENTRY_SUBMISSION_CONCURRENCY not in (1, 2):
+            errors.append('ENTRY_SUBMISSION_CONCURRENCY must be 1 or 2')
         if cls.MAX_CONCURRENT_ORDERS <= 0:
             errors.append(f"MAX_CONCURRENT_ORDERS must be positive, got {cls.MAX_CONCURRENT_ORDERS}")
 
@@ -1286,6 +1364,12 @@ class Config:
             )
 
         # Rate limiting (must be positive)
+        rest_timeouts = (cls.KALSHI_REST_CONNECT_TIMEOUT_SECONDS,
+                         cls.KALSHI_REST_REQUEST_TIMEOUT_SECONDS,
+                         cls.KALSHI_REST_OPERATION_TIMEOUT_SECONDS)
+        if (not all(math.isfinite(value) and value > 0 for value in rest_timeouts)
+                or not rest_timeouts[0] <= rest_timeouts[1] <= rest_timeouts[2]):
+            errors.append("Kalshi REST timeouts must be finite, positive, and satisfy connect <= request <= operation")
         if cls.KALSHI_READ_RATE_LIMIT <= 0:
             errors.append(f"KALSHI_READ_RATE_LIMIT must be positive, got {cls.KALSHI_READ_RATE_LIMIT}")
         
@@ -1353,14 +1437,18 @@ class Config:
                 "trade (it needs the live volleyball board, a REST request per refresh); "
                 "use PINNODDS_PLAN=pro_sse or scale, or monitor other sports"
             )
+        errors.extend(cls._sportsmeld_sport_errors())
         if (cls.PINNODDS_PLAN == "stream"
                 and (cls.PINNODDS_REST_VERIFICATION_REQUESTED or "").strip().lower() == "true"):
             errors.append(
                 "PINNODDS_REST_VERIFICATION_ENABLED=true is not available on the Pinnodds Stream "
-                "plan, whose REST allowance is kept for /health; leave it unset or use pro_sse or scale"
+                "plan, whose REST allowance is kept for live sport boards; leave it unset or use "
+                "pro_sse or scale"
             )
         if not 0 < cls.PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS < float("inf"):
             errors.append("PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS must be finite and positive")
+        if not 0 < cls.PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS < float("inf"):
+            errors.append("PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS must be finite and positive")
         
         return errors
     

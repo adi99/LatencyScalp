@@ -17,12 +17,24 @@ staleness limit, new entries are blocked; a later healthy check clears it.
 Drop alerts keep fresh-looking ``alerted`` stamps in those states, so the
 per-alert age check alone cannot catch them.
 
-``/health`` costs a request on the plan like any REST call, and the Stream plan
-allows 20 per minute, 100 per hour and 100 per day across every REST call.
-``PinnoddsRestBudget`` counts the plan's fixed windows for all Pinnodds REST
-traffic (snapshots, entry verification, /health) and keeps part of each window
-for /health, so a busy day cannot leave the bot unable to check the feed, and
-the bot never runs into a 429 that lasts until UTC midnight.
+``/health`` costs a request on the plan like any REST call. On Pro + SSE and
+Scale, ``PinnoddsRestBudget`` counts the plan's fixed windows for all Pinnodds
+REST traffic (snapshots, entry verification, gap backfill, the volleyball
+board, /health) and keeps part of each window for /health, so a busy period
+cannot leave the bot unable to check the feed.
+
+Stream allocates its full 100-request daily allowance to live sport boards.
+The application does not create a health monitor on Stream. Gap backfill,
+per-event snapshots and entry verification also remain disabled.
+
+Pinnodds counts a key's requests on its own servers, across restarts of the
+bot and requests from other tools. Whenever any request is answered 429, the
+budget stops every request until the server's ``Retry-After`` /
+``retry_after_ms`` has passed, so the bot never keeps hitting a closed window.
+
+A healthy answer on monitored plans is trusted for
+``PINNODDS_HEALTH_EVIDENCE_TTL_SECONDS``, subject to the plan's minimum TTL.
+Stream retains per-alert freshness and stream-silence checks.
 """
 
 from __future__ import annotations
@@ -55,16 +67,22 @@ class PinnoddsPlan:
     # (silence-triggered checks and rechecks while degraded).
     check_interval_seconds: float
     min_check_gap_seconds: float
+    # Shortest time a healthy answer is trusted on this plan: long enough to
+    # reach the next scheduled check, plus time for that check to answer.
+    min_evidence_ttl_seconds: float = 0.0
+    # Stream: REST only for boards; no health monitor.
+    # No gap backfill, per-event snapshots or entry verification.
+    rest_boards_only: bool = False
 
 
 # https://pinnodds.com/docs#rate-limits. Only plans that include the SSE drop
 # stream can run the bot (Trial and Pro answer /odds-drop with plan_lacks_sse).
 PLANS: Dict[str, PinnoddsPlan] = {
-    # 100 requests a day: /health at most every 15 minutes (96/day), with 50 of
-    # the day kept for it; snapshots and verification share the rest.
+    # All 100 daily requests are available to live sport boards.
     "stream": PinnoddsPlan("Stream", None, 20, 100, 100,
-                           health_reserve={"minute": 2, "hour": 50, "day": 50},
-                           check_interval_seconds=3600.0, min_check_gap_seconds=900.0),
+                           health_reserve={},
+                           check_interval_seconds=3600.0, min_check_gap_seconds=900.0,
+                           rest_boards_only=True),
     "pro_sse": PinnoddsPlan("Pro + SSE", 10, None, None, None,
                             health_reserve={"second": 1},
                             check_interval_seconds=5.0, min_check_gap_seconds=2.0),
@@ -73,6 +91,27 @@ PLANS: Dict[str, PinnoddsPlan] = {
                           check_interval_seconds=2.0, min_check_gap_seconds=1.0),
 }
 PLAN_CHOICES = tuple(PLANS)
+
+
+def retry_after_seconds(headers: Any, body: Any = None, default: float = 60.0) -> float:
+    """Seconds to wait after a 429: ``Retry-After``, else the body's ``retry_after_ms``.
+
+    https://pinnodds.com/llms-full.txt (Rate Limits)
+    """
+    try:
+        value = float((headers or {}).get("Retry-After"))
+        if math.isfinite(value) and value >= 0:
+            return value
+    except (TypeError, ValueError):
+        pass
+    if isinstance(body, dict):
+        try:
+            value = float(body.get("retry_after_ms")) / 1000
+            if math.isfinite(value) and value >= 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    return default
 
 
 class PinnoddsRestBudget:
@@ -96,22 +135,47 @@ class PinnoddsRestBudget:
         }
         self._counts: Dict[str, tuple] = {}
         self.denied = 0
+        # After a 429, no request at all until this time (the server's window).
+        self._blocked_until = 0.0
+        self.rate_limited = 0
+        self._health_counts = {}
+
+    def note_rate_limited(self, retry_after: float) -> None:
+        """Pinnodds answered 429: stop every request until ``retry_after`` seconds pass."""
+        self.rate_limited += 1
+        until = self._clock() + max(0.0, retry_after)
+        if until > self._blocked_until:
+            self._blocked_until = until
+            logger.warning("Pinnodds rate limit reached; no REST requests for %.0fs", max(0.0, retry_after))
+
+    @property
+    def blocked_for(self) -> float:
+        """Seconds left before requests may resume after a 429 (0 when not blocked)."""
+        return max(0.0, self._blocked_until - self._clock())
 
     def try_acquire(self, *, health: bool = False) -> bool:
         """Take one request from every window, or none and return False."""
         now = self._clock()
+        if now < self._blocked_until:
+            self.denied += 1
+            return False
         current = {}
         for window, limit in self._limits.items():
             index = int(now // self.WINDOW_SECONDS[window])
             started, used = self._counts.get(window, (index, 0))
             used = used if started == index else 0
-            reserve = 0 if health else self.plan.health_reserve.get(window, 0)
+            health_index, health_count = self._health_counts.get(window, (index, 0))
+            health_count = health_count if health_index == index else 0
+            reserve = 0 if health else max(0, self.plan.health_reserve.get(window, 0) - health_count)
             if used + 1 > limit - reserve:
                 self.denied += 1
                 return False
             current[window] = (index, used)
         for window, (index, used) in current.items():
             self._counts[window] = (index, used + 1)
+            if health:
+                health_index, health_count = self._health_counts.get(window, (index, 0))
+                self._health_counts[window] = (index, (health_count if health_index == index else 0) + 1)
         return True
 
     def used(self) -> Dict[str, int]:
@@ -147,7 +211,9 @@ class PinnoddsHealthMonitor:
         self._url = base_url.rstrip("/") + "/health"
         if not math.isfinite(evidence_ttl_seconds) or evidence_ttl_seconds <= 0:
             raise ValueError("Health evidence TTL must be finite and positive")
-        self.evidence_ttl_seconds = evidence_ttl_seconds
+        # The configured lifetime, raised to what the plan's check schedule needs.
+        self.configured_evidence_ttl_seconds = evidence_ttl_seconds
+        self.evidence_ttl_seconds = max(evidence_ttl_seconds, budget.plan.min_evidence_ttl_seconds)
         # ProviderErrorLog shared with the stream, for the dashboard.
         self._errors = errors
         self._api_key = api_key
@@ -238,7 +304,7 @@ class PinnoddsHealthMonitor:
             if self._session is None:
                 self._session = aiohttp.ClientSession()
             async with self._session.get(
-                self._url, headers={"x-api-key": self._api_key, "x-portal-apikey": self._api_key},
+                self._url, headers={"x-api-key": self._api_key},
                 timeout=aiohttp.ClientTimeout(total=5),
             ) as response:
                 if response.status != 200:
@@ -246,7 +312,9 @@ class PinnoddsHealthMonitor:
                         body = await response.json(content_type=None)
                         code = body.get("error") if isinstance(body, dict) else None
                     except Exception:
-                        code = None
+                        body, code = None, None
+                    if response.status == 429:
+                        self._budget.note_rate_limited(retry_after_seconds(response.headers, body))
                     if self._errors is not None:
                         self._errors.record("health", response.status, code)
                     raise ValueError(f"HTTP {response.status}")
@@ -309,6 +377,7 @@ class PinnoddsHealthMonitor:
             "degraded": self.degraded,
             "reason": self.reason,
             "evidence_ttl_seconds": self.evidence_ttl_seconds,
+            "configured_evidence_ttl_seconds": self.configured_evidence_ttl_seconds,
             "last_attempted_monotonic": self._last_check,
             "last_successful_monotonic": self._last_success,
             "last_attempted_at": self._last_attempted_at,
@@ -320,5 +389,6 @@ class PinnoddsHealthMonitor:
             "plan": self._budget.plan.name,
             "rest_used": self._budget.used(),
             "rest_denied": self._budget.denied,
+            "rest_blocked_seconds": self._budget.blocked_for,
             **self.stats,
         }

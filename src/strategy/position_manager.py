@@ -64,6 +64,8 @@ class PositionManager:
         # Process-local, like the balance baseline; restart reconciliation
         # establishes a new baseline before entries resume.
         self._venue_cash_flow: Dict[str, Decimal] = {}
+        self.market_shards: Dict[str, int] = {}
+        self.enforce_shard_cash = True
         # Last bankroll read from the accounts (None before the first read).
         self._account_bankroll: Optional[float] = None
         self.portfolio_risk = portfolio_risk
@@ -164,9 +166,12 @@ class PositionManager:
     def _venue_pending_cents_unlocked(self, venue: str) -> Decimal:
         """Principal reserved for pending buys on one venue, in cents."""
         return sum((
-            Decimal(str(order['price'])) * Decimal(str(order['size']))
+            (Decimal(str(order['price'])) +
+             (Decimal(str((order.get('risk_context') or {}).get('estimated_fee_per_contract', 0))) * 100
+              if venue.startswith('kalshi:') else 0)) * Decimal(str(order['size']))
             for order in self.pending_orders.values()
-            if order.get('action') == "buy" and self._venue(order.get('ticker')) == venue
+            if order.get('action') == "buy" and (
+                self._venue(order.get('ticker')) == venue or self._cash_bucket(order.get('ticker')) == venue)
         ), Decimal("0"))
 
     def set_venue_cash(self, cash_dollars: Mapping[str, float]) -> None:
@@ -184,17 +189,58 @@ class PositionManager:
             )
             self._venue_cash_observed_at[venue] = datetime.now().timestamp()
 
+    def register_market_shard(self, ticker: str, index: int) -> None:
+        from ..kalshi.sharding import exchange_index
+        index = exchange_index(index)
+        if ticker in self.market_shards and self.market_shards[ticker] != index:
+            raise ValueError('Conflicting reservation shard')
+        self.market_shards[ticker] = index
+
+    def _cash_bucket(self, ticker):
+        if self.enforce_shard_cash and ticker in self.market_shards:
+            return f'kalshi:{self.market_shards[ticker]}'
+        return self._venue(ticker)
+
+    def set_shard_cash(self, cash):
+        from ..kalshi.sharding import exchange_index
+        validated = {}
+        for index, value in cash.items():
+            # JSON persistence can stringify dictionary keys.
+            index = int(index) if isinstance(index, str) and index.isdecimal() else index
+            exchange_index(index)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError('Invalid Kalshi shard cash')
+            validated[f'kalshi:{index}'] = value
+        # A shard absent from a new snapshot must not retain spendable cash.
+        for key in list(self._venue_cash):
+            if key.startswith('kalshi:'):
+                self._venue_cash.pop(key)
+        self.set_venue_cash(validated)
+
     async def cash_evidence(self):
         async with self._global_lock:
             return {venue: {'available': self._venue_cash_available_unlocked(venue),
                             'observed_at': self._venue_cash_observed_at.get(venue)}
-                    for venue in ('kalshi', 'polymarket')}
+                    for venue in {'kalshi', 'polymarket', *self._venue_cash}}
+
+    async def shard_reservations_funded(self, ticker: str) -> bool:
+        """Recheck after balance refreshes and token waits, without releasing intent."""
+        async with self._global_lock:
+            if not self.enforce_shard_cash or ticker not in self.market_shards:
+                return True
+            bucket = self._cash_bucket(ticker)
+            known = self._venue_cash.get(bucket)
+            if known is None:
+                return False
+            cash, flow_at_read = known
+            available = cash + self._venue_cash_flow.get(bucket, Decimal('0')) - flow_at_read
+            return available >= self._venue_pending_cents_unlocked(bucket) / 100
 
     def _venue_cash_available_unlocked(self, venue: str) -> Optional[float]:
         """Dollars a new order on ``venue`` may spend; None when no read yet."""
         known = self._venue_cash.get(venue)
         if known is None:
-            return None
+            return 0.0 if venue.startswith('kalshi:') else None
         cash, flow_at_read = known
         flow_since = self._venue_cash_flow.get(venue, Decimal("0")) - flow_at_read
         pending = self._venue_pending_cents_unlocked(venue) / 100
@@ -203,6 +249,9 @@ class PositionManager:
     def _record_venue_cash_flow_unlocked(self, ticker: str, dollars: Decimal) -> None:
         venue = self._venue(ticker)
         self._venue_cash_flow[venue] = self._venue_cash_flow.get(venue, Decimal("0")) + dollars
+        bucket = self._cash_bucket(ticker)
+        if bucket != venue:
+            self._venue_cash_flow[bucket] = self._venue_cash_flow.get(bucket, Decimal('0')) + dollars
 
     def _total_exposure_unlocked(self, include_pending: bool = True) -> float:
         total = self._filled_cost_cents_unlocked()
@@ -274,7 +323,7 @@ class PositionManager:
         kelly = (edge / (1.0 - cost_per_contract)) * self.kelly_fraction
         kelly_contracts = self._whole((kelly * self.bankroll) / cost_per_contract)
         size = kelly_contracts
-        venue_cash = self._venue_cash_available_unlocked(self._venue(ticker))
+        venue_cash = self._venue_cash_available_unlocked(self._cash_bucket(ticker))
         if venue_cash is not None:
             # The order and its entry fee are paid from this venue's cash.
             p = price / 100
@@ -414,6 +463,13 @@ class PositionManager:
                     price=price,
                     requested_size=portfolio_size,
                 )
+                if self.enforce_shard_cash and ticker in self.market_shards:
+                    cash = self._venue_cash_available_unlocked(self._cash_bucket(ticker))
+                    fee = Decimal(str((risk_context or {}).get('estimated_fee_per_contract', 0)))
+                    if not fee.is_finite() or fee < 0:
+                        return 0
+                    cost = Decimal(str(price)) / 100 + fee
+                    approved_size = min(approved_size, max(0, int(Decimal(str(cash)) / cost)))
                 exposure = self._exposure(approved_size, price)
                 pending_notional = sum(
                     float(order.get('exposure', 0.0))
@@ -474,6 +530,7 @@ class PositionManager:
                 'exposure': exposure,
                 'correlation_key': self._correlation_key(ticker),
                 'risk_context': dict(risk_context or {}),
+                'exchange_index': self.market_shards.get(ticker),
                 'created_at': datetime.now()
             }
 
@@ -574,8 +631,15 @@ class PositionManager:
                 # Update target price if provided
                 if pinnacle_target_price is not None:
                     pos['pinnacle_target_price'] = pinnacle_target_price
+                from .execution_value import verification_cohort
+                previous_cohort = verification_cohort(pos.get('risk_context'))
+                next_cohort = verification_cohort(risk_context)
                 if risk_context:
                     pos['risk_context'] = dict(risk_context)
+                if previous_cohort != next_cohort or previous_cohort == 'mixed':
+                    pos.setdefault('risk_context', {})
+                    pos['risk_context']['verification_cohort'] = (
+                        previous_cohort if previous_cohort == next_cohort else 'mixed')
 
             if entry_fee is not None:
                 pos = self.positions[position_key]
@@ -811,6 +875,11 @@ class PositionManager:
                 for key in self.positions
             ]
 
+    async def export_reservation(self, client_order_id: str) -> Dict[str, Any]:
+        """Snapshot only the reservation being admitted, under the state lock."""
+        async with self._global_lock:
+            return copy.deepcopy(self.pending_orders[client_order_id])
+
     async def export_durable_state(self) -> Dict[str, Any]:
         """Return a lossless, JSON-safe snapshot for an atomic ledger commit."""
         async with self._global_lock:
@@ -1013,6 +1082,11 @@ class PositionManager:
 
                 if not client_order_id or not ticker or size <= 0 or price <= 0:
                     continue
+                index = order.get('exchange_index')
+                if index is None:
+                    index = (order.get('execution_context') or order.get('risk_context') or {}).get('exchange_index')
+                if index is not None:
+                    self.register_market_shard(ticker, index)
 
                 created_at = order.get('created_at') or order.get('entry_time')
                 if isinstance(created_at, str):
@@ -1028,6 +1102,7 @@ class PositionManager:
                     'size': size,
                     'price': price,
                     'edge': float(order.get('edge') or 0.0),
+                    'exchange_index': index,
                     'exposure': (
                         self._exposure(size, price)
                         if action == "buy"

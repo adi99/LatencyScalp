@@ -87,6 +87,7 @@ def alert_context(odds: dict) -> dict:
             'source_updated_at': odds.get('source_updated_at'),
         }, sort_keys=True, default=str).encode()).hexdigest(),
         'source_updated_at': odds.get('source_updated_at'),
+        'callback_wait_ms': odds.get('callback_wait_ms'),
         # The triggering drop's own source time. A cached book's
         # source_updated_at is its oldest outcome, which may be an earlier alert.
         'alert_source_updated_at': (odds['pinnodds_drop'].get('source_updated_at')

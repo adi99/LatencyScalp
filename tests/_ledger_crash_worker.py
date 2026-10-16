@@ -45,6 +45,18 @@ async def main():
     ledger = TransactionalLedger(database_url)
     await ledger.initialize()
 
+    if crash_step.startswith('admission-'):
+        original = ledger._record_decision
+
+        async def crash_after_admission_rows(*args):
+            await original(*args)
+            if crash_step == 'admission-before-commit':
+                os._exit(91)
+
+        ledger._record_decision = crash_after_admission_rows
+        await ledger.admit_order(sample_order(), sample_state()['reservations'][0])
+        os._exit(91)
+
     def crash_after(step):
         if step == crash_step:
             os._exit(91)

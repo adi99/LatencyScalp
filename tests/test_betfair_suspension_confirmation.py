@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from src.betfair_odds.feed import BetfairOddsFeed
+from tests.betfair_wire import FixtureFeed as BetfairOddsFeed
 from src.betfair_odds.verifier import BetfairOddsVerifier
 from src.pinnacle.sse import PinnoddsSSEClient
 from src.matching.normalizer import PinnacleNormalizer
@@ -22,7 +22,8 @@ def setup(mode="delta"):
     feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused", clock=clock, wall_clock=clock)
     feed._connected = True
     rows = [{"marketId": "WIN", "marketType": "MATCH_ODDS", "runnerId": i,
-             "runner": name, "handicap": 0, "backOdds": None, "layOdds": None,
+             "runner": name, "handicap": 0, "backOdds": 0, "layOdds": 0,
+             "name": "Match Odds", "sortPriority": i,
              "backSize": 0, "laySize": 0}
             for i, name in enumerate(("Arsenal", "Chelsea", "The Draw"), 1)]
     event = {"team1": "Arsenal", "team2": "Chelsea", "sport": "soccer",

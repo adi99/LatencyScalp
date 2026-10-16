@@ -69,6 +69,7 @@ def summarize(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     sports: Counter = Counter()
     stats: Dict[str, Any] = {}
     observations = 0
+    execution_known = execution_survived = 0
     for record in records:
         if record.get("type") == "stats":
             stats = record
@@ -88,6 +89,9 @@ def summarize(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
                 first_change.append(track["first_ask_change_ms"])
             if track.get("tradeable_at_receipt"):
                 tradeable += 1
+                if track.get('survived_execution_horizon') is not None:
+                    execution_known += 1
+                    execution_survived += bool(track['survived_execution_horizon'])
                 if track.get("gap_closed_ms") is not None:
                     gap_closed.append(track["gap_closed_ms"])
                 if track.get("survived_delay") is not None:
@@ -100,6 +104,7 @@ def summarize(records: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
                 both_tradeable += bool(kalshi.get("tradeable_at_receipt") and track.get("tradeable_at_receipt"))
     return {
         "observations": observations, "outcomes": outcomes, "book_ready_at_receipt": ready,
+        "execution_horizon_known": execution_known, "survived_execution_horizon": execution_survived,
         "tradeable_at_receipt": tradeable, "survived_delay": survived, "delay_known": delay_known,
         "gap_closed_ms": {p: percentile(gap_closed, p / 100) for p in (50, 90)},
         "gap_open_at_window_end": tradeable - len(gap_closed),
@@ -129,6 +134,7 @@ def render(summary: Dict[str, Any]) -> str:
         f"Book ready at receipt:    {_rate(s['book_ready_at_receipt'], s['outcomes'])}",
         f"Tradeable at receipt:     {_rate(s['tradeable_at_receipt'], s['outcomes'])}",
         f"Survived sports delay:    {_rate(s['survived_delay'], s['delay_known'])}",
+        f"Survived full horizon:    {_rate(s['survived_execution_horizon'], s['execution_horizon_known'])} (observational, not fills)",
         f"Gap closed p50 / p90 ms:  {s['gap_closed_ms'][50]} / {s['gap_closed_ms'][90]}"
         f"  (still open at window end: {s['gap_open_at_window_end']})",
         f"First ask move p50/p90 ms:{s['first_ask_change_ms'][50]} / {s['first_ask_change_ms'][90]}",

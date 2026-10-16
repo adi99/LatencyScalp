@@ -568,6 +568,9 @@ class OpportunityScorer:
         other, so no unit or scale is assumed. Admission still uses
         total_score against min_total_score.
         """
+        value = ((opportunity.execution or {}).get('risk_context') or {}).get('execution_value')
+        if value is not None:
+            return value['expected_net_dollars']
         if max_limit is None:
             max_limit = self._max_queued_limit()
         limit = opportunity.pinnacle_limit or 0.0

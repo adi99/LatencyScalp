@@ -202,7 +202,7 @@ async def test_live_venue_start_checks_region_then_connects(monkeypatch, geobloc
     venue.trading.connect, venue.trading.close = AsyncMock(), AsyncMock()
     monkeypatch.setattr(venue, "_prefetch_loop", AsyncMock())
     await venue.start()
-    assert venue.trading._entries_blocked is blocked
+    assert bool(venue.trading._geoblock_reason) is blocked
     venue.trading.connect.assert_awaited_once()
     await venue.stop()
     venue.trading.close.assert_awaited_once()
@@ -217,7 +217,7 @@ async def test_register_and_prefetch_subscribe_books(monkeypatch):
                                {**market(gameStartTime=(now + timedelta(hours=9)).isoformat()),
                                 "clobTokenIds": '["x1", "x2"]', "events": [{"id": "e2"}]}])
     venue.catalog.load([soon, later])
-    venue.stream.subscribe = AsyncMock(side_effect=lambda assets: list(assets))
+    venue.stream.subscribe = AsyncMock(side_effect=lambda assets, **_: list(assets))
     assert await venue.prefetch_once(now) == 2
     assert await venue.register(soon, soon.outcomes[0], event_ticker="PIN-1") == PM
     assert venue.index.get_market_metadata(PM)["event_ticker"] == "PIN-1"

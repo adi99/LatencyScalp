@@ -198,7 +198,7 @@ async def test_subscribe_orders_uses_documented_user_orders_channel():
 
 
 @pytest.mark.asyncio
-async def test_ok_response_records_subscription_sid_list():
+async def test_unsolicited_inventory_cannot_confirm_subscriptions():
     websocket = make_kalshi_websocket()
     websocket.channel_sids = {}
 
@@ -214,11 +214,7 @@ async def test_ok_response_records_subscription_sid_list():
         }
     )
 
-    assert websocket.channel_sids == {
-        "orderbook_delta": 1,
-        "ticker": 2,
-        "fill": 3,
-    }
+    assert websocket.channel_sids == {}
 
 
 @pytest.mark.asyncio
@@ -248,9 +244,13 @@ async def test_listen_error_is_raised():
 class _Clock:
     def __init__(self):
         self.now = 1000.0
+        self.wall = 1.7e9
+
+    def monotonic(self):
+        return self.now
 
     def time(self):
-        return self.now
+        return self.wall
 
 
 def _manager_with_clock():

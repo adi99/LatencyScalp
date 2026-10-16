@@ -194,8 +194,9 @@ async def test_latest_format_replaces_previous_without_fallback(client, clock, b
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("before", ["nvp", "complete"])
-async def test_raw_after_snapshot_rebuilds_without_mixing_or_old_fallback(client, before):
+async def test_raw_after_snapshot_rebuilds_without_mixing_or_old_fallback(client, before, clock):
     await feed(client, before)
+    clock[0] += 1  # A genuinely newer raw price, not an ambiguous same-time conflict.
     await client._process_sse_data(json.dumps(drop(price=2.8)))
     assert latest(client) is None
     assert client._event_books["1001"]["moneyline"] == {"home": 180}

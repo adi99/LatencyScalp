@@ -4,7 +4,7 @@
 [![coverage](coverage.svg)](https://app.codecov.io/gh/adi99/LatencyScalp)
 [![Python](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
 
-LatencyScalp is an asynchronous Python bot for in-play sports latency arbitrage on the prediction markets Kalshi and Polymarket. When Pinnacle's odds move, the prediction-market order books often take a few seconds to catch up. The bot reads Pinnacle-derived moneyline alerts from the Pinnodds SSE feed and maps each game to its Kalshi or Polymarket markets. It buys YES contracts when the remaining edge survives the spread and fees, then sells into the bid once the market reprices. It trades Kalshi, Polymarket, or both; with both, each outcome is traded on every venue whose own net edge clears the threshold.
+LatencyScalp is an asynchronous Python bot for in-play sports latency arbitrage on the prediction markets Kalshi and Polymarket. When Pinnacle's odds move, the prediction-market order books often take a few seconds to catch up. The bot reads Pinnacle-derived moneyline alerts from the Pinnodds SSE feed and maps each game to its Kalshi or Polymarket markets. It buys YES contracts when the remaining edge survives the spread and fees, then sells into the bid once the market reprices. It supports Kalshi, Polymarket, or both. With both enabled, it selects one directional venue per source alert and outcome using estimated net execution value, then applies the normal admission checks.
 
 It is built to fail conservatively: ambiguous matches, stale or thin order books, incoherent odds, markets near close and breached risk limits are rejected rather than guessed through. A local web dashboard runs and monitors it.
 
@@ -15,29 +15,50 @@ It is built to fail conservatively: ambiguous matches, stale or thin order books
 
 ```text
 Pinnodds alert ─► normalize, check book, remove vig ─► match to Kalshi / Polymarket (SportsMeld)
-   ─► fresh venue WebSocket book ─► edge after spread and fees ─► evaluate each venue independently
+   ─► validated venue books ─► compare net execution value ─► select one venue per outcome
    ─► risk checks ─► limit buy at the ask ─► exit at the bid: stop loss, timeout,
                                               convergence, break-even, or edge gone
 ```
 
-Positions are scalped, not held to settlement, so the bot buys at the ask and models selling at the bid after the market reprices:
+Positions are scalped, not intentionally held to settlement. The existing full-convergence edge and spread checks remain, with an additional execution-value gate that discounts expected price convergence for delay and charges both entry and exit fees:
 
 ```text
-realizable edge = fair probability − ask − (ask − bid)
-net edge        = realizable edge − entry fee − exit fee     (per contract)
-enter only if     net edge ≥ MIN_EDGE_THRESHOLD  and  ask − bid ≤ MAX_BID_ASK_SPREAD
+survival          = convergence_probability × exp(−decay_per_second × execution_horizon)
+expected_exit_bid = current_bid + max(0, fair_price − entry_ask) × survival
+conditional_net   = quantity × (expected_exit_bid − entry_ask)
+                    − entry_fee − exit_fee − quantity × risk_buffer
+expected_net      = fill_probability × conditional_net
 ```
 
-Fees depend on the venue. Kalshi charges takers `M × 0.07 × P × (1 − P)` per contract (M is the series' fee multiplier, usually 1); Polymarket charges takers `rate × P × (1 − P)` per share (5% for sports) and makers nothing. Near 50¢ that means Kalshi's ask must lag Pinnacle's fair value by roughly 9.5–11.5¢. The strategy is long-only: every entry buys YES and every exit sells YES. [docs/STRATEGY.md](docs/STRATEGY.md) covers fees, a worked example, matching, and the full entry and exit rules.
+Prices in this formula are dollars. Spread is already incorporated through the entry ask and modeled exit bid; it is not subtracted again. Admission requires the existing `MIN_EDGE_THRESHOLD` and spread checks, plus conditional net profit per share of at least `MIN_PROFIT_AFTER_FEES`. The execution-value estimate is checked at actual size and again before submission.
+
+Venue comparison uses a $100 reference entry budget, capped by executable ask depth and exit bid capacity. Queued opportunities rank by estimated net dollars at their actual sized quantity. A late mapping response cannot submit the same alert/outcome to another venue, and failure of the selected venue does not automatically trigger a fallback submission. Capital, duplicate-prevention and portfolio limits still apply.
+
+**The probability inputs are configurable assumptions, not calibrated forecasts.** Defaults assume 50% fill probability, 50% convergence probability, decay of 0.1 per second and a 0.5¢ per-share risk buffer. Validate these against actual fills and net exits before relying on the estimates. The strategy remains long-only: entries buy YES and exits sell YES. Complementary cross-venue arbitrage and maker entries are not enabled; the model charges taker fees even when an existing maker-exit policy is used.
+
+Fees use each market's parameters. For example, at a Polymarket taker rate of 0.05, buying 100 shares at 50¢ and selling at 54¢ costs $2.492 in combined fees, leaving $1.508 before execution shortfall, the risk buffer and operating costs. See [docs/EXECUTION_VALUE.md](docs/EXECUTION_VALUE.md) for the model and its limits, and [docs/STRATEGY.md](docs/STRATEGY.md) for entry and exit rules.
+
+### Warmup and latency controls
+
+Start the bot before monitored matches begin. A bounded background worker discovers live and prematch Pinnodds fixtures and queues SportsMeld mappings without publishing those REST prices as trading signals. Venue startup loads market metadata and prepares connections; Kalshi subscribes to indexed books, and Polymarket prefetches nearby games. Only validated snapshots establish book readiness. Alerts arriving during startup can still encounter a cold mapping, and changed identities invalidate cached mappings on the alert path.
+
+Discovery covers starts from four hours ago through the next 24 hours, with up to 5,000 identities and a 30-second deadline per pass. Pro + SSE and Scale repeat discovery every five minutes. Stream runs discovery once at startup, using up to two additional REST requests per monitored sport from the shared budget; it adds no scheduled polling or health checks. This targets first-opportunity latency, not a 500 ms saving on every trade.
+
+- Pinnodds callbacks use bounded per-event scheduling: one active callback and one replaceable pending state after validation. Sequence-dependent Kalshi book deltas are not coalesced.
+- Admission persists changed reservation/order records and the accepted decision atomically before submission, preserving durable intent and fencing.
+- Up to two independent-market entry submissions can run concurrently, with per-market serialization and separate exit capacity. Ranking drains eligible candidates while capacity remains.
+- Ordinary diagnostics use a bounded background logging queue with sampling and overflow counts; trading records remain in the durable ledger.
 
 **Safety highlights**
 
 - Odds are validated before use: prices are parsed as decimal, and books whose implied probabilities don't sum to a plausible range are rejected.
 - Optional cross-checks against Pinnodds REST snapshots and Betfair exchange prices ([docs/SIGNAL_VERIFICATION.md](docs/SIGNAL_VERIFICATION.md)).
 - Quarter-Kelly sizing (`KELLY_FRACTION`) against the accounts' equity, read from Kalshi and Polymarket automatically; no order costs more than the cash on its venue, and sizes are then capped by book depth and by per-market, event, total and daily-loss limits.
-- Exits have their own order queue, so a stop loss never waits behind entries; each position is checked independently.
+- Exits have a separate order queue and reserved submission capacity; each position is checked independently. Exchange delays and rate limits can still delay execution.
+- Kalshi orders use authoritative market `exchange_index` metadata, with shard-aware reservations, balances, order groups and write budgets. Fund the required shard before signals arrive; warmup does not transfer funds.
+- Bounded REST deadlines and classified retries avoid prolonged blocking. Submission timeouts are treated as unknown execution status and reconciled using the original client order ID.
 - Every fill is committed to a transactional SQLite ledger and continuously reconciled with both venues. Polymarket fills are booked only once their on-chain trade is confirmed.
-- Shared game risk: both venues can trade the same outcome; their positions count together toward event and correlated exposure limits.
+- Shared game risk: existing positions on both venues count together toward event and correlated exposure limits, even though each new alert/outcome selects one venue.
 - Kill switches, circuit breakers, an optional dedicated Kalshi subaccount and order group, Polymarket geoblock and close-only checks at startup, and an exit-only safe shutdown ([docs/RELIABILITY.md](docs/RELIABILITY.md)).
 
 ## Trading venues
@@ -48,13 +69,13 @@ Choose the venues with `TRADING_VENUES` (`kalshi` by default) or in the dashboar
 | --- | --- | --- | --- |
 | `kalshi` | Kalshi markets | Pinnodds, SportsMeld, Kalshi keys | shadow, demo, live |
 | `polymarket` | Polymarket markets only; Kalshi is never contacted | Pinnodds and SportsMeld keys, plus a Polymarket wallet private key or session key for live | shadow, live |
-| `both` | Each outcome on every venue whose own net edge clears the threshold; the venues are not compared | All of the above | shadow, live |
+| `both` | Selects one directional venue per alert/outcome by estimated net execution value | All of the above | shadow, live |
 
 Polymarket outcomes use tickers of the form `PM-<asset_id>`, and they go through the same executor, ledger, position manager, exit monitor, kill switches and reconciliation as Kalshi tickers. Differences to know before trading Polymarket:
 
 - **No demo exchange.** Use shadow mode, which records Polymarket decisions without a key, then go live.
-- **Sports matching delay.** Polymarket holds marketable sports orders for the market's `secondsDelay` (usually 1 s) before matching them, which can consume a lag of a few seconds. Measure it first with the read-only lag observer (`POLYMARKET_OBSERVER_ENABLED=true`, then `python scripts/polymarket_lag_report.py`).
-- **Orders.** Entries are share-sized GTD limit orders whose unfilled remainder is cancelled right away; exits sell as fill-and-kill. Orders below a market's minimum size are not sent. With `POLYMARKET_MAKER_EXITS_ENABLED` (on by default), convergence and break-even exits first rest a post-only sell at the ask.
+- **Sports matching delay.** Unknown or invalid `secondsDelay` blocks latency-sensitive entries. Admission includes elapsed processing/queue time, request/queue tail estimates and the configured exchange delay; orders cannot be canceled while pending inside that delay. The read-only lag observer measures survival over the complete estimated interval (`POLYMARKET_OBSERVER_ENABLED=true`, then `python scripts/polymarket_lag_report.py`). Quote survival alone does not establish profitable fills.
+- **Orders.** Entries are share-sized GTD limit orders whose unfilled remainder is canceled when the exchange permits it after any pending delay; exits sell as fill-and-kill. Orders below a market's minimum size are not sent. With `POLYMARKET_MAKER_EXITS_ENABLED` (on by default), convergence and break-even exits first rest a post-only sell at the ask.
 - **Settlement.** Fills are booked at `POLYMARKET_FILL_CONFIRMATION` (`CONFIRMED` by default). Positions held to resolution are booked at the payout and, with the wallet private key and a relayer key, redeemed automatically.
 - **Signing keys.** A session key (`python scripts/polymarket_session_key.py create`) is recommended: it can trade but never withdraw. The wallet's own private key also works. Use a dedicated wallet, since other activity on it shows up as reconciliation divergence.
 - **Jurisdiction.** Polymarket blocks opening positions from several countries, including the United States and the United Kingdom. The bot checks the geoblock at startup and blocks Polymarket entries if it applies.
@@ -153,7 +174,15 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | Variable | Default | Purpose |
 | --- | ---: | --- |
 | `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both` |
-| `MIN_EDGE_THRESHOLD` | `0.05` | Minimum net edge per contract after spread and fees |
+| `MIN_EDGE_THRESHOLD` | `0.05` | Existing full-convergence net-edge floor; the execution-value gate must also pass |
+| `MIN_PROFIT_AFTER_FEES` | `0.01` | Minimum modeled conditional net profit per share after both fees and the execution-risk buffer |
+| `KALSHI_EXECUTION_FILL_PROBABILITY` / `POLYMARKET_EXECUTION_FILL_PROBABILITY` | `0.5` | Per-venue fill assumptions; fall back to `EXECUTION_FILL_PROBABILITY` when unset |
+| `EXECUTION_CONVERGENCE_PROBABILITY` | `0.5` | Assumed convergence probability before delay decay |
+| `EXECUTION_DECAY_PER_SECOND` | `0.1` | Exponential decay of convergence over the execution horizon |
+| `EXECUTION_RISK_BUFFER_CENTS` | `0.5` | Additional per-share execution-risk allowance in cents |
+| `EXECUTION_REQUEST_TAIL_SECONDS` | `1.0` | Kalshi request-tail allowance in seconds |
+| `POLYMARKET_REQUEST_TAIL_FLOOR_SECONDS` / `POLYMARKET_QUEUE_TAIL_FLOOR_SECONDS` | `1.0` / `0.1` | Minimum request/queue tail allowances for Polymarket |
+| `ENTRY_SUBMISSION_CONCURRENCY` | `2` | Concurrent independent-market entry workers; supports 1 or 2 |
 | `MAX_BID_ASK_SPREAD` | `0.03` | Widest spread accepted for entries |
 | `KELLY_FRACTION` | `0.25` | Fraction of full Kelly staked. The bankroll is the accounts' equity, read from Kalshi and Polymarket automatically |
 | `MAX_TOTAL_EXPOSURE` | `1000` | Paper bankroll for shadow mode when the accounts hold nothing; demo and live use the measured equity |
@@ -171,6 +200,18 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | `SPORTS_TO_MONITOR` | all eight | Soccer, tennis, basketball, ice hockey, American football, baseball, rugby, volleyball |
 
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md) lists the important settings; `.env.example` and `config.py` have the complete list and validation rules.
+
+## Execution measurements and hosting comparisons
+
+Runtime reports expose p50/p95/p99 and sample counts for feed receipt → decision, decision → request sent, request → response, submission → first fill, and submission → reconciled terminal outcome. Terminal outcomes include cancellations and unfilled orders; a timeout alone is not definitive. Callback wait, ledger commit, database-lock wait and event-loop lag help distinguish local contention from transport time.
+
+```bash
+python scripts/compare_latency.py baseline.json candidate.json --output comparison.json
+```
+
+Use saved status snapshots or latency reports from comparable matches and workloads. Add `benchmark_context` labels for region, machine, source events, UTC window, configuration revision and mode. The comparison preserves venue breakdowns, verification cohorts, execution-quality markouts and daily realized net P&L. Local durations use same-session monotonic clocks; cross-host timestamps include clock skew.
+
+Measure actual fills and exits separately from shadow results. Durable fill records distinguish price-verified, incident-supported, mixed and unverified cohorts; mixed positions are not credited solely to their last entry's verification type. Midpoint markouts are not realized returns, and cumulative daily P&L is not a matched-cohort return. Profile signing, connection reuse and SDK metadata requests before choosing a host or changing protocols. The tooling supports regional comparisons but does not perform hosting trials automatically. See [docs/EXECUTION_VALUE.md](docs/EXECUTION_VALUE.md) and [docs/LATENCY.md](docs/LATENCY.md).
 
 ## Project layout
 
@@ -202,7 +243,8 @@ CI runs the full suite on every push and pull request to `main`. It requires 100
 | --- | --- |
 | [docs/STRATEGY.md](docs/STRATEGY.md) | Edge and fee model, worked example, matching, entry and exit rules |
 | [docs/SIGNAL_VERIFICATION.md](docs/SIGNAL_VERIFICATION.md) | Pinnodds REST and betfair-odds cross-checks |
-| [docs/LATENCY.md](docs/LATENCY.md) | Expected latency, stage timing and staged validation |
+| [docs/LATENCY.md](docs/LATENCY.md) | Stage timing, clock basis, runtime spans and staged validation |
+| [docs/EXECUTION_VALUE.md](docs/EXECUTION_VALUE.md) | Directional venue selection, round-trip costs, model assumptions, verification cohorts and hosting comparisons |
 | [docs/RELIABILITY.md](docs/RELIABILITY.md) | Ledger, reconciliation, writer lease, replay, control plane, kill switches |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Settings reference |
 | [docs/TESTING.md](docs/TESTING.md) | CI, coverage and focused checks |

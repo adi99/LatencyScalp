@@ -133,6 +133,7 @@ async def test_run_starts_and_shutdown_closes_the_betfair_odds_feed(monkeypatch)
                  "_restore_exit_monitor_state"):
         setattr(bot, loop, AsyncMock())
     monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
+    bot._wait_for_shutdown = AsyncMock()
     await bot.run()
     await asyncio.sleep(0)
     bot.betfair_odds_feed.start.assert_awaited_once()
@@ -155,7 +156,8 @@ async def test_enforce_blocks_when_betfair_odds_has_no_data(monkeypatch, result)
 
 
 def _enforcing_bot_with_real_verifier(monkeypatch):
-    from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier
+    from src.betfair_odds import BetfairOddsVerifier
+    from tests.betfair_wire import FixtureFeed as BetfairOddsFeed
 
     feed = BetfairOddsFeed(api_key="offline-test", ws_url="wss://unused.invalid")
     feed._connected, feed._alive_at = True, feed.clock()
@@ -206,7 +208,8 @@ async def test_enforce_does_not_block_sports_betfair_odds_does_not_carry(monkeyp
 async def test_enforce_blocks_leagues_betfair_odds_does_not_cover(
         monkeypatch, sport_id, league, reason):
     """Real verifier and feed: a covered sport without confirmation is blocked."""
-    from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier
+    from src.betfair_odds import BetfairOddsVerifier
+    from tests.betfair_wire import FixtureFeed as BetfairOddsFeed
 
     feed = BetfairOddsFeed(api_key="offline-test", ws_url="wss://unused.invalid")
     feed._connected, feed._alive_at = True, feed.clock()
@@ -253,12 +256,18 @@ async def test_observe_still_allows_unverified_data(monkeypatch, result):
 
 @pytest.mark.asyncio
 async def test_incident_confirmation_submits_without_opportunity_ranking(monkeypatch):
+    from tests.test_main_latency_integration import _tracker
     result = VerificationResult(True, "verified_suspension", verification_kind="incident")
     bot = _bot_with_verifier(result, "enforce", monkeypatch)
+    bot.latency_tracker = _tracker()
     bot.opportunity_scorer = Mock()
     await _evaluate(bot, monkeypatch)
     bot.executor.execute_trade.assert_awaited_once()
     bot.opportunity_scorer.score_opportunity.assert_not_called()
+    timing = bot.latency_tracker.begin.call_args.args[0]["betfair_odds_verification"]
+    assert timing["incident_supported"] and not timing["price_verified"]
+    execution = bot.executor.execute_trade.await_args.kwargs["execution_context"]
+    assert execution["betfair_odds_verification"] == timing
     context = bot.executor.execute_trade.await_args.kwargs["execution_context"]
     assert context["betfair_odds_verification"]["verification_kind"] == "incident"
     assert await bot._validate_queued_entry(_queued(bot)) is None

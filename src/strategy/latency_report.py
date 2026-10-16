@@ -18,13 +18,17 @@ OUTCOMES = ('filled_before_gap', 'filled_after_gap', 'mixed_partial_fills',
 # CROSS_CLOCK durations subtract another host's wall clock from ours: they
 # include any clock offset, and negative results are counted as clock skew
 # rather than reported as latency.
-LATENCIES = ('receipt_to_decision', 'source_to_decision', 'flush_to_dispatch', 'dispatch_to_receipt',
+LATENCIES = ('callback_wait', 'receipt_to_decision', 'source_to_decision', 'flush_to_dispatch', 'dispatch_to_receipt',
              'dispatch_to_decision', 'decision_to_submit', 'queue_to_http',
              'attempt_to_response', 'alert_to_first_fill', 'alert_to_final_fill', 'alert_to_gap_closed',
              'alert_to_depth_pulled', 'alert_to_competing_trade', 'exchange_fill_to_receipt',
-             'fill_to_confirmation', 'sports_delay')
+             'fill_to_confirmation', 'sports_delay', 'submission_to_first_fill',
+             'submission_to_terminal_resolution')
 CROSS_CLOCK = ('source_to_decision', 'dispatch_to_receipt', 'dispatch_to_decision', 'exchange_fill_to_receipt')
 CLOCK_BASIS = {
+    'submission_to_first_fill': 'local monotonic: first HTTP send -> first fill receipt',
+    'submission_to_terminal_resolution': 'local monotonic: first HTTP send -> reconciled terminal outcome (includes canceled/unfilled)',
+    'callback_wait': 'local monotonic: validated Pinnodds dispatch -> callback start',
     'receipt_to_decision': 'local monotonic: Pinnodds alert receipt -> trade decision',
     'source_to_decision': ('Pinnodds source wall clock (alerted, whole seconds) -> local wall clock '
                            'at decision; includes clock offset and up to 1 s of source rounding'),
@@ -88,6 +92,21 @@ VENUE_FIELDS = ('signal_count', 'incomplete_signals', 'depth_pulled_signals', 'c
 def build_latency_report(signals, events, *, by_venue=True):
     """Reduce idempotently; event IDs and fill IDs prevent retry/replay counts."""
     report = _reduce(signals, events)
+    # Keep incident-supported entries separate: timing corroboration supplies
+    # neither an independent outcome probability nor directional price evidence.
+    cohorts = defaultdict(list)
+    for row in signals:
+        verification = row.get('context', row).get('betfair_odds_verification') or {}
+        kind = verification.get('verification_kind')
+        cohort = kind if verification.get('verified') and kind in {'price', 'incident'} else 'unverified_or_unavailable'
+        cohorts[cohort].append(row)
+    report['betfair_cohorts'] = {}
+    for cohort, rows in sorted(cohorts.items()):
+        ids = {row['signal_id'] for row in rows}
+        subset = [event for event in events if event.get('details', event).get('signal_id') in ids]
+        reduced = _reduce(rows, subset)
+        report['betfair_cohorts'][cohort] = {key: reduced[key] for key in (
+            *VENUE_FIELDS, 'fill_outcomes', 'observed_quantity_fill_rate', 'fair_minus_fill_cents')}
     if by_venue:
         groups = defaultdict(list)
         for row in signals:
@@ -156,6 +175,10 @@ def _reduce(signals, events):
                 orders[row['client_order_id']].append(row)
         if origin_clock:
             add('receipt_to_decision', context.get('received'), context.get('decision_completed'))
+            callback_wait = context.get('callback_wait_ms')
+            if isinstance(callback_wait, (int, float)) and not isinstance(callback_wait, bool):
+                if math.isfinite(callback_wait) and callback_wait >= 0:
+                    samples['callback_wait'].append(callback_wait)
         source = context.get('alert_source_updated_at')
         add_cross_clock('source_to_decision',
                         source if source is not None else context.get('source_updated_at'),
@@ -245,6 +268,10 @@ def _reduce(signals, events):
             timed_fills.sort(key=lambda r: r['received']['monotonic_ns'])
             if timed_fills:
                 add('alert_to_first_fill', context.get('received'), timed_fills[0]['received'])
+                if first_attempt and not shadow:
+                    add('submission_to_first_fill', first_attempt['observed'], timed_fills[0]['received'])
+            if first_attempt and terminal and same_clock(terminal) and not shadow:
+                add('submission_to_terminal_resolution', first_attempt['observed'], terminal['observed'])
             if finalized and len(timed_fills) == len(actual_fills) and timed_fills:
                 add('alert_to_final_fill', context.get('received'), timed_fills[-1]['received'])
 

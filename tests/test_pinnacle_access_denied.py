@@ -90,7 +90,8 @@ async def test_reconnects_back_off_exponentially_to_the_cap(monkeypatch):
 
     monkeypatch.setattr(sse.asyncio, "sleep", sleep)
     await asyncio.wait_for(client.run(["soccer"]), timeout=5)
-    assert delays == [1, 2, 4, 8, 16, 30, 30]
+    assert len(delays) == 7
+    assert all(cap / 2 <= delay <= cap for delay, cap in zip(delays, [1, 2, 4, 8, 16, 30, 30]))
 
 
 @pytest.mark.asyncio
@@ -113,7 +114,8 @@ async def test_a_connection_that_stayed_up_resets_the_backoff(monkeypatch):
     monkeypatch.setattr(sse.time, "monotonic", lambda: clock[0])
     client.listen = listen
     await asyncio.wait_for(client.run(["soccer"]), timeout=5)
-    assert delays == [1, 2, 1, 2]
+    assert len(delays) == 4
+    assert all(cap / 2 <= delay <= cap for delay, cap in zip(delays, [1, 2, 1, 2]))
 
 
 @pytest.mark.asyncio

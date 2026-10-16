@@ -202,7 +202,11 @@ async def test_run_starts_and_shutdown_stops_the_tracker(monkeypatch):
                  "_restore_exit_monitor_state"):
         setattr(bot, loop, AsyncMock())
     monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
+    # Standby now stays alive until shutdown is requested; this test exercises
+    # telemetry startup/cleanup, not the shutdown signal wait itself.
+    bot._wait_for_shutdown = AsyncMock()
     await bot.run()
     await asyncio.sleep(0)
     bot.latency_tracker.start.assert_awaited_once()
     bot.latency_tracker.stop.assert_awaited_once()
+    assert bot.event_loop_lag_task.done()

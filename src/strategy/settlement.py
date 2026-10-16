@@ -251,6 +251,12 @@ class SettlementMonitor:
             self._cache.pop(str(ticker), None)
             self._wake.set()
 
+    def on_polymarket_resolved(self, tickers) -> None:
+        """Polymarket said these outcomes' market resolved: sweep without waiting."""
+        for ticker in tickers:
+            self._cache.pop(str(ticker), None)
+        self._wake.set()
+
     async def _run(self) -> None:
         while True:
             try:

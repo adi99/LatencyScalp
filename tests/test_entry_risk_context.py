@@ -128,6 +128,7 @@ async def test_direct_entry_passes_complete_context(monkeypatch):
     )
 
     context = bot.executor.execute_trade.await_args.kwargs["execution_context"]
+    assert context.pop('execution_value')['model'] == 'conditional_bid_v1'
     assert context == {**_static(), "spread_cents": 1, "book_depth_dollars": pytest.approx(51.0)}
 
 
@@ -145,6 +146,7 @@ async def test_selective_entry_reads_book_liquidity_at_execution_time():
     bot.opportunity_scorer = SimpleNamespace(
         pop_best_opportunities=Mock(return_value=[opportunity]),
         should_execute=Mock(return_value=True),
+        get_best_opportunities=Mock(return_value=[]),
     )
     bot._revalidate_selective_opportunity = AsyncMock(return_value={
         "price": 52, "size": 2, "edge": .05, "sizing_edge": .05,
@@ -162,6 +164,7 @@ async def test_selective_entry_reads_book_liquidity_at_execution_time():
 @pytest.mark.asyncio
 async def test_handle_odds_update_passes_outcome_count():
     bot = _bot()
+    bot._execution_value = Mock(return_value={'net_per_share': .02, 'expected_net_dollars': 1})
     bot._evaluate_opportunity = AsyncMock()
     bot._validate_entry_orderbook = Mock(return_value=True)
     bot.mapping_pipeline.process = AsyncMock(return_value={

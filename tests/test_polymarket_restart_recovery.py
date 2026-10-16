@@ -1,7 +1,7 @@
 """Polymarket positions and orders that outlive the process that opened them."""
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -119,7 +119,9 @@ def _venue(*, ready=True):
     if ready:
         catalog.load(parse_games([market()]))
     index = PolymarketMarketIndex()
-    stream = SimpleNamespace(subscribe=AsyncMock(return_value=[]))
+    stream = SimpleNamespace(subscribe=AsyncMock(return_value=[]), max_game_hours=5.0,
+                             books=SimpleNamespace(on_market_event=lambda callback: None),
+                             clock=lambda: datetime.now(timezone.utc))
     return PolymarketVenue(
         catalog=catalog, stream=stream, matcher=None, index=index, books=None,
         market_index=None, orderbook_manager=None, trading=None, live=False,
@@ -134,7 +136,9 @@ async def test_restore_registers_catalog_outcomes_and_indexes_the_rest_exit_only
     assert not venue.index.get_market_metadata(PM).get("held_only")
     gone = venue.index.get_market_metadata("PM-gone")
     assert gone["held_only"] and gone["title"] == "Old game" and gone["event_ticker"] == "PM-gone"
-    venue.stream.subscribe.assert_any_await(["gone"])
+    held_call = next(call for call in venue.stream.subscribe.await_args_list if call.args == (["gone"],))
+    # Exit-only outcomes are already expired: kept only while held.
+    assert held_call.kwargs["game_start"] + timedelta(hours=5) <= datetime.now(timezone.utc)
     venue.stream.subscribe.reset_mock()
     await venue.restore({PM: {}})  # already indexed
     venue.stream.subscribe.assert_not_awaited()

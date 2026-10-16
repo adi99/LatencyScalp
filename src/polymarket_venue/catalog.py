@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo
 
 from src.utils.logger import get_logger
 from src.venues.fees import QuadraticFeeModel, polymarket_fee_model
+from .delay import seconds_delay
 
 logger = get_logger(__name__)
 
@@ -42,6 +43,9 @@ DEFAULT_GAMMA_URL = "https://gamma-api.polymarket.com"
 # Gamma rejects some default library user agents.
 HTTP_HEADERS = {"User-Agent": "LatencyScalp/1.0 (+market-data)", "Accept": "application/json"}
 PAGE_LIMIT = 100
+# A new sports game on the market stream refreshes the catalog early, but no
+# more often than this (a refresh reads many Gamma pages).
+EARLY_REFRESH_MIN_SECONDS = 120
 # Pinnacle game dates are Eastern Time dates (PinnacleNormalizer); games are
 # grouped the same way for SportsMeld.
 EASTERN = ZoneInfo("America/New_York")
@@ -67,7 +71,7 @@ class PolymarketOutcome:
     asset_id: str
     condition_id: str
     slug: str
-    seconds_delay: float
+    seconds_delay: Optional[float]
     tick_size: Optional[float]
     min_size: Optional[float]
     fee: Optional[QuadraticFeeModel]
@@ -154,7 +158,7 @@ def _outcome(market: Mapping[str, Any], name: str, asset_id: str, *, is_draw: bo
     return PolymarketOutcome(
         name=name, asset_id=asset_id,
         condition_id=str(market.get("conditionId") or ""), slug=str(market.get("slug") or ""),
-        seconds_delay=_float(market.get("secondsDelay")) or 0.0,
+        seconds_delay=seconds_delay(market.get("secondsDelay")),
         tick_size=_float(market.get("orderPriceMinTickSize")),
         min_size=_float(market.get("orderMinSize")),
         fee=polymarket_fee_model(market), is_draw=is_draw,
@@ -266,6 +270,8 @@ class PolymarketCatalog:
         # Gamma tag slug -> tag ID, resolved once (tags do not change).
         self._tag_ids: Dict[str, str] = {}
         self._listeners: List[Callable[[], Any]] = []
+        self._refresh_requested = asyncio.Event()
+        self.early_refreshes = 0
 
     def on_refresh(self, callback: Callable[[], Any]) -> None:
         """Call ``callback`` after every catalog load (fixtures changed)."""
@@ -284,8 +290,15 @@ class PolymarketCatalog:
             await self._session.close()
             self._session = None
 
+    def request_refresh(self) -> None:
+        """Refresh soon (a new game was listed), within EARLY_REFRESH_MIN_SECONDS."""
+        self._refresh_requested.set()
+
     async def _refresh_loop(self) -> None:
+        loop = asyncio.get_running_loop()
         while True:
+            started = loop.time()
+            self._refresh_requested.clear()
             try:
                 await self.refresh()
             except asyncio.CancelledError:
@@ -293,7 +306,15 @@ class PolymarketCatalog:
             except Exception:
                 self.refresh_failures += 1
                 logger.exception("Polymarket catalog refresh failed; keeping the previous catalog")
-            await asyncio.sleep(self.refresh_seconds)
+            # Wait for the regular refresh, or an early request after the minimum gap.
+            await asyncio.sleep(min(EARLY_REFRESH_MIN_SECONDS, self.refresh_seconds))
+            remaining = self.refresh_seconds - (loop.time() - started)
+            if remaining > 0:
+                try:
+                    await asyncio.wait_for(self._refresh_requested.wait(), timeout=remaining)
+                    self.early_refreshes += 1
+                except asyncio.TimeoutError:
+                    pass
 
     def _http(self):
         if self._session is None:

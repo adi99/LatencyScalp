@@ -5,7 +5,8 @@ import json
 
 import pytest
 
-from src.betfair_odds.feed import BetfairOddsFeed, _parse_removed_row
+from src.betfair_odds.feed import _parse_removed_row
+from tests.betfair_wire import FixtureFeed as BetfairOddsFeed
 
 
 class _Clock:
@@ -17,7 +18,7 @@ class _Clock:
 
 
 def _row(runner_id, back=2.0, market="1.1"):
-    return {"marketId": market, "marketType": "MATCH_ODDS", "runner": f"R{runner_id}",
+    return {"marketId": market, "marketType": "MATCH_ODDS", "runner": f"R{runner_id}", "name": "Match Odds", "sortPriority": runner_id,
             "runnerId": runner_id, "handicap": 0, "backOdds": back, "backSize": 50,
             "layOdds": back + 0.02, "laySize": 50}
 
@@ -32,7 +33,9 @@ def _event(**changes):
 class _Socket:
     """Scripted socket: yields frames, then optionally waits for a release."""
 
-    def __init__(self, frames, hold=None):
+    def __init__(self, frames, hold=None, handshake=True):
+        if handshake:
+            frames = [{"type": "authenticated"}, {"type": "subscribed", "feed": "live", "mode": "delta", "sports": []}] + frames
         self.frames = [json.dumps(frame) for frame in frames]
         self.hold = hold
         self.sent = []
@@ -69,7 +72,8 @@ def _feed(sockets=(), **kwargs):
             raise item
         return item
 
-    options = dict(api_key="key", ws_url="wss://bf.test/stream", clock=_Clock(), connect=connect)
+    options = dict(api_key="key", ws_url="wss://bf.test/stream", clock=_Clock(), connect=connect,
+                   jitter=lambda low, high: high)
     options.update(kwargs)
     feed = BetfairOddsFeed(**options)
     feed.calls = calls
@@ -85,17 +89,17 @@ def test_removed_row_parsing():
 def test_snapshot_update_delta_stale_and_removals():
     feed = _feed()
     feed.apply_frame({"type": "snapshot", "feed": "live",
-                      "liveMap": {"E1": _event(), "E2": _event(team1="C"), "X": "junk"}})
+                      "liveMap": {"E1": _event(), "E2": _event(team1="C")}})
     assert set(feed.events("live")) == {"E1", "E2"}
     assert len(feed.events("live")["E1"]["rows"]) == 2
 
     feed.apply_frame({"type": "update", "feed": "live",
-                      "changed": {"E2": _event(team1="D"), "Y": None}, "removed": ["E1"]})
+                      "changed": {"E2": _event(team1="D")}, "removed": ["E1"]})
     assert set(feed.events("live")) == {"E2"} and feed.events("live")["E2"]["team1"] == "D"
 
     feed.apply_frame({"type": "delta", "feed": "live", "events": {"E2": {
-        "rows": [_row(1, back=1.5)], "removedRows": ["1.1 2 0", "garbage"],
-        "status": "SUSPENDED", "inPlay": True, "ts": 1}, "NEW": None}})
+        "rows": [_row(1, back=1.5)], "removedRows": ["1.1 2 0"],
+        "status": "SUSPENDED", "inPlay": True, "ts": 1}, "NEW": {"new": True, "head": {}, "rows": []}}})
     rows = feed.events("live")["E2"]["rows"]
     assert list(rows) == [("1.1", 1, 0.0)] and rows[("1.1", 1, 0.0)]["backOdds"] == 1.5
     assert feed.events("live")["E2"]["status"] == "SUSPENDED"
@@ -132,7 +136,6 @@ async def test_session_subscribes_pongs_and_applies_frames_on_one_socket():
         # Only the in-play feed is used; anything else is ignored.
         {"type": "snapshot", "feed": "prematch", "liveMap": {"P": _event(team1="Pre")}},
         {"type": "ping"},
-        {"type": "error", "code": "internal"},
         {"type": "update", "feed": "live", "changed": {"E": _event(team1="Z")}},
     ], hold=release)
     feed = _feed([socket], mode="delta")
@@ -140,7 +143,8 @@ async def test_session_subscribes_pongs_and_applies_frames_on_one_socket():
     session = asyncio.create_task(feed.stream_once())
     for _ in range(20):
         await asyncio.sleep(0)
-    assert feed.calls == [("wss://bf.test/stream", {"ping_interval": None, "max_size": 8388608})]
+    assert feed.calls == [("wss://bf.test/stream", {"ping_interval": None, "max_size": 8388608,
+                                                "open_timeout": 8, "close_timeout": 2})]
     assert socket.sent == [
         {"action": "authenticate", "apiKey": "key"},
         {"action": "subscribe", "feeds": ["live"], "mode": "delta"},
@@ -149,7 +153,7 @@ async def test_session_subscribes_pongs_and_applies_frames_on_one_socket():
     assert list(feed.events("live")) == ["E"] and feed.events("live")["E"]["team1"] == "Z"
     assert feed.events("prematch") == {} and feed.feed_age_seconds("prematch") is None
     assert feed.feed_age_seconds("live") == 0.0
-    assert feed.get_stats()["connected"] is True and feed.stats["errors"] == 1
+    assert feed.get_stats()["connected"] is True and feed.stats["errors"] == 0
 
     release.set()
     await session
@@ -187,7 +191,7 @@ async def test_stream_loop_reconnects_with_backoff_then_stops_on_fatal_error(mon
     monkeypatch.setattr("src.betfair_odds.feed.asyncio.sleep", no_sleep)
     await asyncio.wait_for(feed._stream_loop(), 1)
     assert feed.disabled == "ws_addon_inactive"
-    assert sleeps == [1.0, 1.0] and feed.stats["reconnects"] == 2
+    assert sleeps == [1.0, 2.0] and feed.stats["reconnects"] == 2
     await feed._stream_loop()  # already disabled: returns at once
     assert feed.get_stats()["disabled"] == "ws_addon_inactive"
 
@@ -215,7 +219,10 @@ async def test_start_close_and_stats():
         await asyncio.sleep(0)
     stats = feed.get_stats()
     assert stats["connected"] is True
-    assert stats["feeds"] == {"live": {"events": 1, "age_seconds": 0.0, "stale": False}}
+    assert stats["feeds"]["live"]["events"] == 1
+    assert stats["feeds"]["live"]["age_seconds"] == 0.0
+    assert stats["feeds"]["live"]["stale"] is False
+    assert stats["feeds"]["live"]["revision"] == (1, 0)
     await feed.close()
     assert feed._task is None and feed.get_stats()["connected"] is False
     await feed.close()
@@ -293,7 +300,7 @@ def test_chunked_snapshot_publishes_atomically_and_keeps_receipt_times():
     feed.apply_frame({"type": "snapshot", "liveMap": {"OLD": _event()}})
     old_board = feed.events("live")
     feed.apply_frame({"type": "snapshot", "seq": 0, "final": False,
-                      "liveMap": {"A": _event()}})
+                      "meta": {"event_count": 2}, "liveMap": {"A": _event()}})
     assert feed.events("live") is old_board
     assert feed.feed_age_seconds("live") is None
     feed.clock.now += 3
@@ -368,7 +375,7 @@ def test_new_delta_resets_existing_rows_metadata_and_quote_times():
     assert list(event["rows"]) == [("1.1", 1, 0.0)]
     assert list(feed._quote_times["live"]["E"]) == [("1.1", 1, 0.0)]
     assert feed.observation_age_seconds("live", "E", list(event["rows"].values())) == 0
-    feed.apply_frame({"type": "delta", "events": {"E": {"new": True, "rows": []}}})
+    feed.apply_frame({"type": "delta", "events": {"E": {"new": True, "head": {}, "rows": []}}})
     assert feed.events("live")["E"] == {"rows": {}}
     assert feed._quote_times["live"]["E"] == {}
 
@@ -383,7 +390,9 @@ async def test_real_websocket_enforces_bounded_message_size(limit, payload_size,
     import websockets
     async def server(socket):
         await socket.recv()  # authenticate
+        await socket.send(json.dumps({"type": "authenticated"}))
         await socket.recv()  # subscribe
+        await socket.send(json.dumps({"type": "subscribed", "feed": "live", "mode": "delta", "sports": []}))
         await socket.send(json.dumps({"type": "snapshot", "liveMap": {}}))
         await socket.send(json.dumps({"type": "update", "changed": {
             "BIG": _event(tournament="x" * payload_size)}}))
@@ -432,12 +441,14 @@ def test_full_retransmissions_and_resyncs_do_not_refresh_source_prices():
     assert feed.quote_age_seconds("live", "E", rows()) == 1
     clock.now += 600
     feed.apply_frame({"type": "update", "changed": {"E": {**changed, "ts": clock() * 1000}}})
-    assert feed.quote_age_seconds("live", "E", rows()) == 601
+    assert feed.price_change_age_seconds("live", "E", rows()) == 601
+    assert feed.quote_age_seconds("live", "E", rows()) == 0
     assert feed.observation_age_seconds("live", "E", rows()) == 0
     # A liquidity-only change and a null-ts resync are observations, not price changes.
     changed["markets"][0]["backSize"] = 99
     feed.apply_frame({"type": "update", "changed": {"E": {**changed, "ts": None}}})
-    assert feed.quote_age_seconds("live", "E", rows()) == 601
+    assert feed.price_change_age_seconds("live", "E", rows()) == 601
+    assert feed.quote_age_seconds("live", "E", rows()) is None
     changed["markets"][0]["backOdds"] = 1.8
     feed.apply_frame({"type": "update", "changed": {"E": {**changed, "ts": None}}})
     assert feed.quote_age_seconds("live", "E", rows()) is None
@@ -449,8 +460,14 @@ def test_missing_invalid_or_future_source_timestamp_never_becomes_fresh(timestam
     feed = _feed(clock=clock, wall_clock=clock)
     feed._connected = True
     feed.apply_frame({"type": "snapshot", "liveMap": {}})
-    feed.apply_frame({"type": "delta", "events": {"E": {
-        "new": True, "head": {"team1": "A"}, "rows": [_row(1)], "ts": timestamp}}})
+    frame = {"type": "delta", "events": {"E": {
+        "new": True, "head": {"team1": "A"}, "rows": [_row(1)], "ts": timestamp}}}
+    if timestamp is not None and timestamp != 101_000:
+        with pytest.raises(ConnectionError):
+            feed.apply_frame(frame)
+        assert feed.is_stale("live") and not feed.events("live")
+        return
+    feed.apply_frame(frame)
     rows = list(feed.events("live")["E"]["rows"].values())
     assert feed.quote_age_seconds("live", "E", rows) is None
 

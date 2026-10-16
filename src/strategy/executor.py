@@ -20,6 +20,22 @@ from .executor_reconciliation import ReconciliationMixin
 logger = get_logger(__name__)
 
 
+class _WakeableOrderQueue(asyncio.Queue):
+    """Wake the dispatcher even when callers enqueue directly."""
+
+    def __init__(self, wake, **kwargs):
+        super().__init__(**kwargs)
+        self.wake = wake
+
+    def put_nowait(self, item):
+        super().put_nowait(item)
+        self.wake.set()
+
+    def pending_markets(self):
+        """Snapshot queued markets without yielding to another producer."""
+        return {request.get('ticker', '') for request in self._queue}
+
+
 class _TaskReentrantLock:
     """asyncio lock that the owning task may re-acquire without deadlocking.
 
@@ -91,6 +107,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         event_recorder=None,
         execution_quality: Optional[ExecutionQualityEngine] = None,
         entry_validator=None,
+        entry_submission_concurrency: int = 2,
     ):
         """
         Initialize trade executor.
@@ -109,6 +126,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self.kalshi_client = kalshi_client
         self.position_manager = position_manager
         self.submissions_enabled = submissions_enabled
+        # Paper mode retains its synthetic bankroll; live/demo require local
+        # collateral on the actual matching engine before admission.
+        self.position_manager.enforce_shard_cash = submissions_enabled
         self.use_batch = use_batch
         self.read_only = read_only
         self.simulate_fills = not submissions_enabled if simulate_fills is None else simulate_fills
@@ -117,6 +137,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self.entry_validator = entry_validator
         self.entry_max_age_seconds = float(self._config_value("OPPORTUNITY_TTL_SECONDS", 5.0))
         self.kalshi_client.order_submission_validator = self._validate_entry_submission
+        self.kalshi_client.order_submission_deadline = self._entry_submission_deadline
         self._replay_context: Optional[Tuple[str, int]] = None
         self._replay_order_counter = 0
         self.deterministic_orders: List[Dict[str, Any]] = []
@@ -133,7 +154,14 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # Order queue buffer (prevents WebSocket blocking). Exits have their
         # own queue and worker so a stop-loss never waits behind entry
         # validation (which can include a REST verification) or entry HTTP.
-        self.order_queue = asyncio.Queue(maxsize=max_queue_size)
+        if entry_submission_concurrency not in (1, 2):
+            raise ValueError('entry_submission_concurrency must be 1 or 2')
+        # Batch submission has its own scheduling; keep that path serial.
+        self.entry_submission_concurrency = 1 if use_batch else entry_submission_concurrency
+        self._entry_work_available = asyncio.Event()
+        self._entry_submissions: Dict[str, asyncio.Task] = {}
+        self.entry_capacity_callback = None
+        self.order_queue = _WakeableOrderQueue(self._entry_work_available, maxsize=max_queue_size)
         self.exit_queue = asyncio.Queue(maxsize=max_queue_size)
         self.order_worker_task = None
         self.exit_worker_task = None
@@ -532,7 +560,30 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # is passed per contract so the fee budget sizes the order it actually
         # approves, not the requested size that other limits may reduce.
         risk_context = dict(execution_context or {})
+        from ..venues.tickers import is_polymarket_ticker
+        resolver = getattr(self.kalshi_client, 'resolve_exchange_index', None)
+        if resolver is not None and not is_polymarket_ticker(ticker):
+            try:
+                index = await resolver(ticker)
+                self.position_manager.register_market_shard(ticker, index)
+                risk_context['exchange_index'] = index
+            except Exception as exc:
+                await self.ledger.record_decision(
+                    f'{client_order_id}:routing-rejected', 'rejected', 'unknown_exchange_shard',
+                    {'ticker': ticker, 'error': str(exc)},
+                )
+                return None
         original_signal = risk_context.get('latency_signal') or {}
+        policy = self._polymarket_delay_budget(ticker)
+        if action == 'buy' and policy is not None:
+            received_ns = (original_signal.get('received') or {}).get('monotonic_ns')
+            elapsed = max(0, (time.monotonic_ns() - received_ns) / 1e9) if isinstance(received_ns, (int, float)) else 0
+            reason, budget = policy.check(ticker, elapsed, self.entry_max_age_seconds)
+            risk_context['execution_delay_budget'] = budget
+            if reason:
+                await self.ledger.record_decision(f'{client_order_id}:delay-rejected', 'rejected', reason,
+                                                {'ticker': ticker, **budget})
+                return None
         if action == 'buy' and price > original_signal.get('approved_entry_price_cents', price):
             self._record_order_rejection()
             return None
@@ -724,16 +775,20 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                     'exit_monitor': exit_monitor,
                     'close_reason': close_reason,
                     'execution_context': risk_context,
+                    'exchange_index': risk_context.get('exchange_index'),
                     'post_only': post_only,
                     'expiration_ts': expiration_ts,
                     'filled_size': 0,
                     'fees_paid': 0.0
                 }
             )
-            await self._persist_runtime_state([self.trade_metadata[client_order_id]])
-            await self.ledger.record_decision(
-                f"{client_order_id}:accepted", "accepted", None, self.trade_metadata[client_order_id]
-            )
+            # Keep the snapshot and commit serialized with fill/cleanup writes.
+            # Queue admission happens only after this durable intent commits.
+            async with self._fill_state_lock():
+                await self.ledger.admit_order(
+                    self.trade_metadata[client_order_id],
+                    await self.position_manager.export_reservation(client_order_id),
+                )
         except Exception as exc:
             # Capacity, fencing, and database errors all leave an order that
             # will never be submitted; undo its reservation and any saved row.
@@ -844,6 +899,12 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             raise RuntimeError("Trade metadata capacity reached; refusing to evict unreconciled order intent")
 
         self.trade_metadata[client_order_id] = metadata
+        index = metadata.get('exchange_index')
+        if index is not None:
+            self.position_manager.register_market_shard(metadata['ticker'], index)
+            restore = getattr(self.kalshi_client, 'restore_order_route', None)
+            if restore is not None:
+                restore(metadata)
         tracker = self.latency_tracker
         context = (metadata.get('execution_context') or {}).get('latency_signal')
         if tracker and context:
@@ -1008,6 +1069,14 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         Handles cleanup of pending orders on crash to prevent stale IDs.
         """
         queue = self.order_queue if queue is None else queue
+        if queue is self.order_queue:
+            try:
+                await self._entry_dispatch_loop()
+            except asyncio.CancelledError:
+                # Dispatcher cancellation cannot prove an in-flight HTTP
+                # request failed. Its tracked submissions continue to settle.
+                logger.info('Entry dispatcher stopped; retaining in-flight submission tasks')
+            return
         logger.info("Started order worker loop")
         
         while self.running or not queue.empty():
@@ -1054,6 +1123,65 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                         # not execute. Retain identifiers and reservations.
                 break
     
+    def entry_admission_capacity(self) -> int:
+        """Free submission slots, accounting for already admitted queued work."""
+        if self._entries_blocked or self._operator_paused or self._stopped:
+            return 0
+        if isinstance(self.order_queue, _WakeableOrderQueue):
+            occupied = len(set(self._entry_submissions) | self.order_queue.pending_markets())
+        else:
+            occupied = len(self._entry_submissions) + self.order_queue.qsize()
+        slots = self.entry_submission_concurrency - occupied
+        if self.order_queue.full():
+            return 0
+        outstanding = self.max_concurrent_orders - len(self.pending_client_order_ids)
+        return max(0, min(slots, outstanding))
+
+    async def _entry_dispatch_loop(self):
+        """Dispatch at most two independent markets without same-market HOL waits."""
+        queue = self.order_queue
+        while self.running or not queue.empty() or self._entry_submissions:
+            # Scan once without yielding, retaining FIFO within each market.
+            # Queue accounting remains outstanding until processing completes.
+            deferred = []
+            for _ in range(queue.qsize()):
+                request = queue.get_nowait()
+                market = request.get('ticker', '')
+                if (market in self._entry_submissions
+                        or len(self._entry_submissions) >= self.entry_submission_concurrency):
+                    deferred.append(request)
+                    continue
+                task = asyncio.create_task(self._run_entry_submission(request))
+                self._entry_submissions[market] = task
+            for request in deferred:
+                queue.put_nowait(request)
+                queue.task_done()
+            # No producer or completion can interleave between scan and clear.
+            self._entry_work_available.clear()
+            if not self.running and queue.empty() and not self._entry_submissions:
+                break
+            await self._entry_work_available.wait()
+
+    async def _run_entry_submission(self, request):
+        try:
+            if self._entries_blocked and request.get('action') != 'sell':
+                await self._discard_unsent_order(request['client_order_id'])
+            else:
+                # Includes current deadline/risk validation and the final
+                # pre-HTTP guard; admission is not permission to send stale work.
+                await self._process_order(request)
+        except Exception:
+            logger.exception('Error processing entry submission')
+        finally:
+            self._entry_submissions.pop(request.get('ticker', ''), None)
+            self.order_queue.task_done()
+            self._entry_work_available.set()
+            if self.entry_capacity_callback is not None:
+                try:
+                    self.entry_capacity_callback()
+                except Exception:
+                    logger.exception('Could not signal entry capacity')
+
     async def _validate_entry_submission(self, order_request: Dict[str, Any], *, submitting: bool = True) -> Optional[str]:
         """Require current intent and reserved capital; record why an entry was refused.
 
@@ -1082,6 +1210,35 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         except Exception:
             # Bookkeeping only: never let it change the order's outcome.
             logger.exception("Could not record skipped entry %s (%s)", client_order_id, reason)
+
+    def _entry_submission_deadline(self, client_order_id: str) -> float:
+        """Freeze remaining intent/signal lifetime onto a monotonic deadline."""
+        now = time.monotonic()
+        pending = self.pending_client_order_ids.get(client_order_id)
+        if not pending:
+            return now
+        remaining = self.entry_max_age_seconds - max(0.0, time.time() - pending[0])
+        metadata = self.trade_metadata.get(client_order_id) or {}
+        signal = (metadata.get('execution_context') or {}).get('latency_signal') or {}
+        received = signal.get('received') or {}
+        received_ns = received.get('monotonic_ns')
+        if isinstance(received_ns, (int, float)) and received_ns > 0:
+            remaining = min(remaining, self.entry_max_age_seconds - (now - received_ns / 1e9))
+        # Source age can predate local receipt. The usual entry validator still
+        # enforces the stricter provider-specific age/health checks.
+        source_time = signal.get('source_updated_at')
+        if isinstance(source_time, (int, float)) and source_time > 0:
+            remaining = min(remaining, self.entry_max_age_seconds - max(0.0, time.time() - source_time))
+        return now + max(0.0, remaining)
+
+    def _polymarket_delay_budget(self, ticker):
+        from ..venues.tickers import is_polymarket_ticker
+        from ..polymarket_venue.delay import DelayBudget
+        if not is_polymarket_ticker(ticker):
+            return None
+        client = getattr(self.kalshi_client, 'polymarket', self.kalshi_client)
+        policy = getattr(client, 'delay_budget', None)
+        return policy if isinstance(policy, DelayBudget) else None
 
     async def _entry_submission_reason(self, order_request: Dict[str, Any], *, submitting: bool = True) -> Optional[str]:
         """Require current intent and reserved capital, including after token waits."""
@@ -1129,10 +1286,24 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         reservation = next((row for row in reservations if row.get("client_order_id") == client_order_id), None)
         if not reservation or any(reservation.get(key) != metadata.get(key) for key in ("ticker", "side", "action", "price")) or reservation.get("size", 0) < size:
             return "entry_reservation_missing"
+        if metadata.get('exchange_index') is not None:
+            if reservation.get('exchange_index') != metadata['exchange_index']:
+                return 'entry_reservation_shard_mismatch'
+            if not await self.position_manager.shard_reservations_funded(metadata['ticker']):
+                return 'exchange_shard_unfunded'
         if any(order_request.get(key) != metadata.get(key) for key in ("ticker", "side", "action")):
             return "entry_intent_mismatch"
         if size != metadata["quantity"] or order_request.get("price") != metadata["price"]:
             return "entry_intent_mismatch"
+        policy = self._polymarket_delay_budget(metadata['ticker'])
+        if policy is not None:
+            remaining = self._entry_submission_deadline(client_order_id) - time.monotonic()
+            elapsed = max(0, self.entry_max_age_seconds - remaining)
+            policy.record(queue=elapsed)
+            reason, budget = policy.check(metadata['ticker'], elapsed, self.entry_max_age_seconds, queue_complete=True)
+            metadata.setdefault('execution_context', {})['execution_delay_budget'] = budget
+            if reason:
+                return reason
         async with self._fill_state_lock():
             current_pending = await self.position_manager.get_pending_orders()
             reason = self.hard_risk.reject_reason(
@@ -1320,6 +1491,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 no_price=price if side == "no" else None,
                 client_order_id=client_order_id,
                 # Maker exits rest until Kalshi expires them at expiration_ts.
+                **({'exchange_index': order_request['execution_context']['exchange_index']}
+                   if order_request.get('execution_context', {}).get('exchange_index') is not None else {}),
                 time_in_force="good_till_canceled" if post_only else self.LATENCY_TIME_IN_FORCE,
                 **({'post_only': True, 'expiration_ts': order_request['expiration_ts']} if post_only else {}),
             )
@@ -1375,6 +1548,18 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             logger.error(f"Error executing trade (client_order_id: {client_order_id}): {e}", exc_info=True)
             if metadata:
                 metadata['submission_uncertain'] = True
+                from ..kalshi.rest_policy import SubmissionUncertain
+                if isinstance(e, SubmissionUncertain):
+                    await self._persist_uncertain_submission(client_order_id, metadata)
+
+    async def _persist_uncertain_submission(self, client_order_id, metadata):
+        metadata['submission_uncertain'] = True
+        await self.ledger.record_order(metadata)
+        # Keep the reservation and ID, and leave the worker free for other
+        # orders. Normal reconciliation continues if the first lookup misses.
+        self._track_background_task(asyncio.create_task(
+            self._resolve_unknown_submission(client_order_id, metadata)
+        ))
     
     async def _batch_flush_loop(self):
         """
@@ -1437,6 +1622,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                                     metadata = self.trade_metadata.get(result_client_order_id)
                                     if metadata:
                                         metadata['submission_uncertain'] = True
+                                        if result.get('submission_uncertain'):
+                                            await self._persist_uncertain_submission(result_client_order_id, metadata)
                 self._active_batch_flush = None
                 if self._entries_blocked:
                     break
@@ -1654,7 +1841,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         positions = await self.position_manager.get_all_positions()
         reservations = await self.position_manager.get_pending_orders()
         pending = list(self.pending_client_order_ids)
-        busy = busy or bool(self._background_tasks)
+        busy = busy or bool(self._background_tasks) or bool(self._entry_submissions)
         return {
             'safe_to_disconnect': not (busy or positions or reservations or pending),
             'busy': busy,

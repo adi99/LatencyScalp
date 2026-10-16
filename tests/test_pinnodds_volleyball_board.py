@@ -146,9 +146,51 @@ def test_only_other_events_on_the_board_become_volleyball():
     board.note_unknown.assert_called_once_with(8)
 
 
-@pytest.mark.parametrize("plan,runs", [("stream", False), ("pro_sse", True), ("scale", True)])
-def test_board_runs_only_on_plans_with_per_second_rest(plan, runs):
+@pytest.mark.parametrize("plan,runs", [("stream", True), ("pro_sse", True), ("scale", True), ("trial", False)])
+def test_board_runs_on_every_streaming_plan(plan, runs):
     assert board_runs_on(plan) is runs
+
+
+@pytest.mark.asyncio
+async def test_the_board_learns_each_events_outcome_count():
+    payload = {"events": [
+        {"event_id": 1, "periods": {"num_0": {"money_line": {"home": 1.9, "away": 2.0}}}},
+        {"event_id": 2, "periods": {"num_0": {"money_line": {"home": 2.4, "away": 3.1, "draw": 3.3}}}},
+        {"event_id": 3, "periods": {"num_0": {"money_line": {"home": 1.9}}}},
+        {"event_id": 4, "periods": {}},
+    ]}
+    board, _, _ = _board([_Response(payload=payload)], plan="stream")
+    board.note_unknown = Mock()
+    assert await board.refresh()
+    assert board.outcome_count(1) == 2 and board.outcome_count("2") == 3
+    assert board.outcome_count(3) is None and board.outcome_count(4) is None
+    assert board.outcome_count(5) is None
+    assert [call.args[0] for call in board.note_unknown.call_args_list] == ["3", "4", "5"]
+
+
+@pytest.mark.asyncio
+async def test_a_429_from_the_board_blocks_the_shared_budget():
+    class Limited(_Response):
+        def __init__(self):
+            super().__init__(status=429, payload={"error": "rate_limited", "retry_after_ms": 20000})
+
+    board, _, _ = _board([Limited()], plan="stream")
+    assert not await board.refresh()
+    assert board._budget.blocked_for == pytest.approx(20) and not board._budget.try_acquire()
+
+
+@pytest.mark.asyncio
+async def test_an_on_demand_board_refreshes_only_when_woken(monkeypatch):
+    board, session, clock = _board([_Response(payload=_events(1)), _Response(payload=_events(1, 2))],
+                                   plan="stream", refresh_seconds=None, min_refresh_gap_seconds=0)
+    task = asyncio.create_task(board.run())
+    await asyncio.sleep(0.05)
+    assert session.get.call_count == 1  # startup only: no schedule
+    board.note_unknown(2)
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert session.get.call_count == 2 and board.contains(2)
 
 
 # --- the stream ------------------------------------------------------------------------------
@@ -205,10 +247,9 @@ def _config(plan, sports, requested=None, refresh=60.0):
     })
 
 
-def test_stream_plan_drops_every_volleyball_alias():
+def test_stream_plan_keeps_volleyball():
     sports = ["soccer", "volleyball", "14", "KXVOLLEYBALLMATCH", "tennis"]
-    assert _config("stream", sports).pinnodds_sports_to_monitor() == (
-        ["soccer", "tennis"], ["volleyball", "14", "KXVOLLEYBALLMATCH"])
+    assert _config("stream", sports).pinnodds_sports_to_monitor() == (sports, [])
 
 
 def test_unknown_sport_names_are_kept_for_validation_to_report():
@@ -225,7 +266,7 @@ def test_board_plans_keep_volleyball(plan):
 
 def test_validation_rejects_stream_plan_settings_it_cannot_serve():
     errors = _config("stream", ["volleyball"], requested="true", refresh=0).validate()
-    assert any(error.startswith("SPORTS_TO_MONITOR has only volleyball") for error in errors)
+    assert not any(error.startswith("SPORTS_TO_MONITOR has only volleyball") for error in errors)
     assert any(error.startswith("PINNODDS_REST_VERIFICATION_ENABLED=true is not available")
                for error in errors)
     assert "PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS must be finite and positive" in errors
@@ -255,13 +296,16 @@ def test_board_plans_build_the_board_and_hand_it_to_the_stream(engine):
     assert main.PinnoddsSSEClient.call_args.kwargs["sport_board"] is bot.pinnodds_sport_board
 
 
-def test_stream_plan_has_no_board_and_drops_volleyball(engine, caplog):
+def test_stream_plan_shares_one_on_demand_volleyball_board(engine):
     engine.setattr(main.Config, "PINNODDS_PLAN", "stream")
+    engine.setattr(main.Config, "BETFAIR_ODDS_API_KEY", None)
     bot = main.LatencyBot()
-    assert bot.pinnodds_sport_board is None
-    assert bot.pinnodds_sports == ["soccer"]
-    assert main.PinnoddsSSEClient.call_args.kwargs["sport_board"] is None
-    assert "Not monitoring volleyball on the Pinnodds stream plan" in caplog.text
+    board = bot.pinnodds_sport_board
+    assert isinstance(board, PinnoddsSportBoard) and board.refresh_seconds is None
+    assert bot.pinnodds_sports == ["soccer", "volleyball"]
+    # The same board resolves sport 10 and supplies volleyball's outcome counts.
+    assert bot.pinnodds_structure_boards == {14: board} and bot.pinnodds_boards == [board]
+    assert main.PinnoddsSSEClient.call_args.kwargs["sport_board"] is board
 
 
 def test_no_board_when_volleyball_is_not_monitored(engine):

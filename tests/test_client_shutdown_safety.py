@@ -22,6 +22,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
 
 import src.kalshi.async_client as client_module
 from src.kalshi.async_client import KalshiAsyncClient
+from src.kalshi.rest_policy import SubmissionUncertain
 from src.utils.retry import RateLimiter, exponential_backoff
 from tests.factories import make_kalshi_client
 
@@ -59,6 +60,7 @@ def client(monkeypatch):
 
     monkeypatch.setattr(client_module, "exponential_backoff", fast_backoff)
     instance = make_kalshi_client()
+    instance.remember_market_shard({'ticker': 'TEST', 'exchange_index': 0})
     instance._entries_blocked = False
     instance._closing = False
     instance.connected = True
@@ -131,10 +133,10 @@ async def test_entry_validator_runs_after_token_wait(client):
 async def test_retry_revalidation_preserves_uncertain_first_attempt(client):
     client.order_submission_validator = AsyncMock(side_effect=[None, "entry_expired"])
     client.client.create_order_v2.side_effect = TimeoutError("response lost")
-    with pytest.raises(RuntimeError, match="entry_expired"):
+    with pytest.raises(SubmissionUncertain, match="entry"):
         await client.create_order(**_order())
     assert client.client.create_order_v2.await_count == 1
-    assert client.order_submission_validator.await_count == 2
+    assert client.order_submission_validator.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -205,7 +207,7 @@ async def test_blocked_retry_after_token_failure_is_still_definitively_unsent(cl
     result = await client.create_order(**_order())
 
     assert result["not_submitted"] is True
-    assert attempts == 2
+    assert attempts == 1
     client.client.create_order_v2.assert_not_awaited()
 
 
@@ -220,11 +222,11 @@ async def test_blocked_retry_after_http_attempt_raises_outside_backoff(client, s
         raise TimeoutError("response lost after request started")
 
     client.client.create_order_v2.side_effect = uncertain_send
-    with pytest.raises(RuntimeError, match="earlier HTTP attempt has an uncertain outcome"):
+    with pytest.raises(SubmissionUncertain, match="entry"):
         await client.create_order(**_order())
 
     client.client.create_order_v2.assert_awaited_once()
-    assert client.rate_limiter.write_total_tokens_spent == 20
+    assert client.rate_limiter.write_total_tokens_spent == 10
 
 
 @pytest.mark.asyncio

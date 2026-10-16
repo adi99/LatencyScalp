@@ -18,7 +18,7 @@ def build_lag_observer(
 ) -> PolymarketLagObserver:
     """Wire the observer from ``Config``, sharing ``market_data`` when trading also runs."""
     catalog, stream, matcher = market_data or build_market_data(config, sportsmeld_client)
-    return PolymarketLagObserver(
+    observer = PolymarketLagObserver(
         catalog, stream, matcher,
         output_path=Path(config.POLYMARKET_OBSERVER_FILE),
         min_edge=config.MIN_EDGE_THRESHOLD,
@@ -28,6 +28,11 @@ def build_lag_observer(
         reference_size=config.POLYMARKET_OBSERVER_REFERENCE_SIZE,
         kalshi_quote=kalshi_quote,
     )
+    from .delay import DelayBudget
+    observer.delay_budget = DelayBudget(
+        request_floor=getattr(config, 'POLYMARKET_REQUEST_TAIL_FLOOR_SECONDS', 1.0),
+        queue_floor=getattr(config, 'POLYMARKET_QUEUE_TAIL_FLOOR_SECONDS', .1))
+    return observer
 
 
 __all__ = [

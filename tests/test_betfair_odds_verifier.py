@@ -33,7 +33,7 @@ class _Feed:
 
 def _row(market, runner, runner_id, back, lay, *, market_type="MATCH_ODDS", size=100, handicap=0):
     return {"marketId": market, "marketType": market_type, "runner": runner,
-            "runnerId": runner_id, "handicap": handicap,
+            "runnerId": runner_id, "handicap": handicap, "name": "Match Odds", "sortPriority": runner_id,
             "backOdds": back, "backSize": size, "layOdds": lay, "laySize": size}
 
 
@@ -91,7 +91,9 @@ def test_betfair_odds_confirming_the_edge_verifies():
     assert result.betfair_odds_edge == pytest.approx(0.6209 - 0.56 - 0.033978, abs=1e-3)
     assert result.divergence == pytest.approx(0.6209 - 0.62, abs=1e-3)
     assert result.as_dict()["betfair_odds_event_id"] == "E1"
-    assert verifier.get_stats() == {"matched_events": 1, "outcomes": {"verified": 1}}
+    assert verifier.get_stats()["matched_events"] == 1
+    assert verifier.get_stats()["outcomes"] == {"verified": 1}
+    assert verifier.get_stats()["verification_ms"]["samples"] == 1
 
 
 def test_betfair_odds_contradicting_the_edge_is_rejected():
@@ -229,7 +231,8 @@ def test_min_edge_is_configurable():
     verifier = _verifier({"live": {"E": _event("New York Yankees", "Boston Red Sox", _two_way())}},
                          min_edge=0.10)
     assert _verify(verifier).reason == "betfair_odds_disagrees"
-    assert VerificationResult(False, "x").as_dict() == {"verified": False, "reason": "x"}
+    assert VerificationResult(False, "x").as_dict() == {
+        "verified": False, "reason": "x", "price_verified": False, "incident_supported": False}
 
 
 def test_other_sports_bad_times_and_missing_draw_are_unmatched():
@@ -453,7 +456,7 @@ def test_unusable_quote_age_cannot_verify_even_with_live_socket(quote_age):
 
 
 def test_real_feed_verification_expires_and_recovers_after_all_runner_updates():
-    from src.betfair_odds.feed import BetfairOddsFeed
+    from tests.betfair_wire import FixtureFeed as BetfairOddsFeed
     now = [100.0]
     feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid", clock=lambda: now[0], wall_clock=lambda: now[0])
     feed._connected = True
@@ -495,20 +498,20 @@ def test_default_threshold_rejects_fee_adjusted_losses(ask, bid, verified):
 
 
 def test_verifier_never_confirms_partial_snapshot_before_ambiguity_arrives():
-    from src.betfair_odds.feed import BetfairOddsFeed
+    from tests.betfair_wire import FixtureFeed as BetfairOddsFeed
     feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid")
     feed._connected = True
     event = _event("New York Yankees", "Boston Red Sox", _two_way())
     event["markets"] = list(event.pop("rows").values())
     verifier = BetfairOddsVerifier(feed)
-    feed.apply_frame({"type": "snapshot", "seq": 0, "final": False, "liveMap": {"E1": event}})
+    feed.apply_frame({"type": "snapshot", "seq": 0, "final": False, "meta": {"event_count": 2}, "liveMap": {"E1": event}})
     assert not _verify(verifier).verified
     feed.apply_frame({"type": "snapshot", "seq": 1, "final": True, "liveMap": {"E2": event}})
     assert _verify(verifier).reason == "ambiguous_event"
 
 
 def test_new_delta_event_verifies_then_head_date_change_invalidates_match():
-    from src.betfair_odds.feed import BetfairOddsFeed
+    from tests.betfair_wire import FixtureFeed as BetfairOddsFeed
     feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid")
     feed._connected = True
     feed.apply_frame({"type": "snapshot", "liveMap": {}})
@@ -589,7 +592,7 @@ def test_threshold_tolerance_is_absolute_and_tightly_bounded(threshold, offset, 
 
 @pytest.mark.parametrize("mode", ["delta", "full"])
 def test_market_status_isolated_and_preserved_through_other_updates(mode):
-    from src.betfair_odds.feed import BetfairOddsFeed
+    from tests.betfair_wire import FixtureFeed as BetfairOddsFeed
     feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid")
     feed._connected = True
     rows = _two_way()
@@ -604,11 +607,13 @@ def test_market_status_isolated_and_preserved_through_other_updates(mode):
     verifier = BetfairOddsVerifier(feed)
     def update(changed, status):
         if mode == "delta":
-            feed.apply_frame({"type": "delta", "events": {"E": {"rows": changed, "status": status}}})
+            feed.apply_frame({"type": "delta", "events": {"E": {
+                "rows": changed, "status": status, "ts": feed.wall_clock() * 1000}}})
         else:
             replacement = {_row_key(row): row for row in changed}
             event["markets"] = [replacement.get(_row_key(row), row) for row in event["markets"]]
-            feed.apply_frame({"type": "update", "changed": {"E": {**event, "status": status}}})
+            feed.apply_frame({"type": "update", "changed": {"E": {
+                **event, "status": status, "ts": feed.wall_clock() * 1000}}})
     # Status is scoped even when winner rows are still priced.
     update([{**total, "backSize": 99}], "SUSPENDED")
     assert _verify(verifier).verified
@@ -625,7 +630,7 @@ def test_market_status_isolated_and_preserved_through_other_updates(mode):
 
 
 def test_unassignable_full_frame_status_does_not_guess_market():
-    from src.betfair_odds.feed import BetfairOddsFeed
+    from tests.betfair_wire import FixtureFeed as BetfairOddsFeed
     feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid")
     feed._connected = True
     event = _event("New York Yankees", "Boston Red Sox", _two_way())

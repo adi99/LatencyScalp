@@ -8,6 +8,7 @@ Trade API WebSocket for streaming orderbook/order/fill updates.
 import asyncio
 import time
 import uuid
+import math
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Dict, List, Optional, Any, Callable, Awaitable
@@ -37,19 +38,30 @@ except ImportError as exc:
 from ..utils.logger import get_logger
 from ..utils.provider_errors import ProviderErrorLog
 from ..utils.cache import MarketMetadataCache
-from ..utils.retry import RateLimiter, exponential_backoff
+from ..utils.retry import RateLimiter, WritePriority, exponential_backoff
 from ..utils.timestamps import parse_timestamp
 from .auth import KalshiAuth
+from .sharding import ShardRouting, exchange_index as valid_exchange_index, shard_cash
+from .rest_policy import BoundedRESTClient, SubmissionUncertain, http_status, retryable_rest_error
 from .websocket import KalshiWebSocket, KalshiOrderbookManager
 
 # Streaming WebSocket reconnect backoff: doubles from the base to the cap.
 STREAM_RECONNECT_BASE_SECONDS = 2.0
 STREAM_RECONNECT_MAX_SECONDS = 30.0
 
+# Snapshot recovery after a sequence gap: each get_snapshot must be answered
+# with a snapshot within the timeout. A failed or rejected request is retried
+# after a doubling delay; after the last attempt the stream is rebuilt, since
+# resubscribing delivers a fresh snapshot for every book.
+SNAPSHOT_RESPONSE_TIMEOUT_SECONDS = 2.0
+SNAPSHOT_RETRY_BASE_SECONDS = 0.25
+SNAPSHOT_MAX_ATTEMPTS = 3
+SNAPSHOT_WATCHDOG_INTERVAL_SECONDS = 0.25
+
 logger = get_logger(__name__)
 
 
-class KalshiAsyncClient:
+class KalshiAsyncClient(ShardRouting):
     """
     Async Kalshi client using official SDK.
     
@@ -66,7 +78,10 @@ class KalshiAsyncClient:
                  ws_url: Optional[str] = None,
                  subaccount: int = 0,
                  order_group_id: Optional[str] = None,
-                 event_recorder=None):
+                 event_recorder=None,
+                 rest_connect_timeout_seconds: float = 1.0,
+                 rest_request_timeout_seconds: float = 2.0,
+                 rest_operation_timeout_seconds: float = 5.0):
         """
         Initialize Kalshi async client with persistent connection and rate limiting.
         
@@ -83,11 +98,21 @@ class KalshiAsyncClient:
             ws_url: Kalshi Trade API WebSocket URL for streaming data
         """
         self.base_url = base_url
+        for value in (rest_connect_timeout_seconds, rest_request_timeout_seconds,
+                      rest_operation_timeout_seconds):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("Kalshi REST timeouts must be finite and positive")
+        if not rest_connect_timeout_seconds <= rest_request_timeout_seconds <= rest_operation_timeout_seconds:
+            raise ValueError("Kalshi REST timeouts must satisfy connect <= request <= operation")
+        self.rest_request_timeout_seconds = rest_request_timeout_seconds
+        self.rest_operation_timeout_seconds = rest_operation_timeout_seconds
+        self.order_submission_deadline = None
         self.ws_url = ws_url or self._derive_ws_url(base_url)
         self.key_id = key_id
         from src.utils.account_routing import account_routing
         self.subaccount, self.order_group_id = account_routing(subaccount, order_group_id)
         self.order_group_state: Dict[str, Any] = {}
+        self.market_shards: Dict[str, int] = {}
         self.event_recorder = event_recorder
         
         # Load private key
@@ -108,6 +133,9 @@ class KalshiAsyncClient:
 
         # Initialize client (maintains persistent connection)
         self.client = KalshiClient(self.config)
+        self.client.rest_client = BoundedRESTClient(
+            self.config, rest_connect_timeout_seconds, rest_request_timeout_seconds,
+        )
         if signer.is_ed25519:
             # Same hook the SDK uses for its own RSA signer.
             self.client.kalshi_auth = signer
@@ -149,6 +177,10 @@ class KalshiAsyncClient:
         self.order_submission_validator = None
         # Tickers awaiting a resync, by orderbook subscription id.
         self._pending_resyncs: Dict[Any, set] = {}
+        # Requested snapshots not yet received: {ticker: {attempts, deadline}}.
+        # Their books stay unready (no entries) until the snapshot is applied.
+        self._snapshot_recovery: Dict[str, Dict[str, Any]] = {}
+        self._snapshot_watchdog_task: Optional[asyncio.Task] = None
         if hasattr(self.orderbook_manager, "set_resync_callback"):
             self.orderbook_manager.set_resync_callback(self._request_orderbook_resync)
         
@@ -158,6 +190,11 @@ class KalshiAsyncClient:
             self.stream_ws.on_disconnect(self.orderbook_manager.mark_stream_down)
         if hasattr(self.orderbook_manager, "note_sequence_ack"):
             self.stream_ws.on_sequence_ack(self.orderbook_manager.note_sequence_ack)
+        if hasattr(self.stream_ws, "on_snapshot_rejected"):
+            self.stream_ws.on_snapshot_rejected(self._handle_snapshot_rejected)
+        # Resubscribing on a new connection delivers fresh snapshots, so
+        # requests made on the old one are moot.
+        self.stream_ws.on_disconnect(self._snapshot_recovery.clear)
         self.stream_ws.on_orderbook_update(self._handle_orderbook_update)
         self.stream_ws.on_order_update(self._handle_order_update)
         self.stream_ws.on_fill(self._handle_fill_update)
@@ -314,7 +351,7 @@ class KalshiAsyncClient:
 
     async def _connect_and_resubscribe(self):
         """Open the streaming WebSocket and replay every earlier subscription."""
-        subscribed_tickers = list(self.stream_ws.subscribed_tickers)
+        subscribed_tickers = list(getattr(self.stream_ws, 'desired_tickers', self.stream_ws.subscribed_tickers))
         await self.stream_ws.connect()
         if subscribed_tickers:
             await self.stream_ws.subscribe_orderbook(subscribed_tickers)
@@ -404,7 +441,7 @@ class KalshiAsyncClient:
         logger.warning("Connection lost, attempting to reconnect...")
 
         async with self.connection_lock:
-            subscribed_tickers = list(self.stream_ws.subscribed_tickers)
+            subscribed_tickers = list(getattr(self.stream_ws, 'desired_tickers', self.stream_ws.subscribed_tickers))
             self.connected = False
 
             # Stop any existing listener before rebuilding stream state.
@@ -426,7 +463,7 @@ class KalshiAsyncClient:
                     await asyncio.sleep(2 ** attempt)  # Exponential backoff
 
                     # Restore streaming channel and replay prior subscriptions.
-                    self.stream_ws.subscribed_tickers.update(subscribed_tickers)
+                    getattr(self.stream_ws, 'desired_tickers', self.stream_ws.subscribed_tickers).update(subscribed_tickers)
                     await self._connect_and_resubscribe()
 
                     self.connected = True
@@ -447,7 +484,7 @@ class KalshiAsyncClient:
             # backoff until it reconnects or the client closes. Until then
             # books age out, so no entry trades on a stale book.
             logger.error("Failed to reconnect after 3 attempts; retrying in the background with backoff")
-            self.stream_ws.subscribed_tickers.update(subscribed_tickers)
+            getattr(self.stream_ws, 'desired_tickers', self.stream_ws.subscribed_tickers).update(subscribed_tickers)
             self.connected = True
             self.stream_ws_task = asyncio.create_task(self._stream_ws_loop())
 
@@ -516,10 +553,13 @@ class KalshiAsyncClient:
         endpoint: str,
         method: str,
         path: str,
-        priority: bool = False,
+        priority: WritePriority = WritePriority.NORMAL,
         max_retries: int = 5,
         initial_delay: float = 1.0,
         max_delay: float = 60.0,
+        deadline: Optional[float] = None,
+        retry_if: Callable[[Exception], bool] = retryable_rest_error,
+        exchange_index: int = 0,
     ) -> Any:
         """Run one authenticated REST operation, reacquiring tokens on each retry."""
         async def _attempt():
@@ -535,20 +575,31 @@ class KalshiAsyncClient:
                     method=method,
                     path=path,
                     priority=priority,
+                    exchange_index=exchange_index,
                 )
             else:
                 raise ValueError(f"Unknown rate-limit bucket: {bucket}")
 
-            return await operation()
+            async with asyncio.timeout(self.rest_request_timeout_seconds):
+                return await operation()
 
         try:
-            result = await exponential_backoff(
-                _attempt,
-                max_retries=max_retries,
-                initial_delay=initial_delay,
-                max_delay=max_delay,
-                exceptions=(Exception,)
-            )
+            operation_deadline = time.monotonic() + self.rest_operation_timeout_seconds
+            if deadline is not None:
+                operation_deadline = min(operation_deadline, deadline)
+            # Includes token waits and backoff, not just socket time.
+            async with asyncio.timeout_at(operation_deadline):
+                if time.monotonic() >= operation_deadline:
+                    raise TimeoutError("Kalshi REST operation deadline expired")
+                result = await exponential_backoff(
+                    _attempt,
+                    max_retries=min(max_retries, 3),
+                    initial_delay=min(initial_delay, 0.05),
+                    max_delay=min(max_delay, 0.5),
+                    exceptions=(Exception,),
+                    retry_if=retry_if,
+                    jitter=True,
+                )
         except Exception as e:
             self._notify_api_error(endpoint, e)
             raise
@@ -661,6 +712,8 @@ class KalshiAsyncClient:
 
             payload = self._ws_payload(response)
             markets = self._extract_list_payload(payload, "markets", "market")
+            for market in markets:
+                self.remember_market_shard(market)
 
             if series_ticker:
                 # The SDK's Market model need not expose series_ticker. The
@@ -765,6 +818,7 @@ class KalshiAsyncClient:
         if use_cache:
             cached_market = await self.market_cache.get_market(ticker)
             if cached_market:
+                self.remember_market_shard(cached_market)
                 logger.debug(f"Cache hit: market {ticker}")
                 return cached_market
 
@@ -792,6 +846,7 @@ class KalshiAsyncClient:
                 )
 
             # Cache market
+            self.remember_market_shard(market)
             await self.market_cache.set_market(market)
 
             return market
@@ -834,6 +889,7 @@ class KalshiAsyncClient:
         client_order_id: Optional[str] = None,
         time_in_force: Optional[str] = None,
         post_only: bool = False,
+        exchange_index: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Create an order using Kalshi API V2.
@@ -923,6 +979,17 @@ class KalshiAsyncClient:
             else:
                 time_in_force = "good_till_canceled"
         
+        try:
+            resolved_index = await self.resolve_exchange_index(ticker)
+            if exchange_index is not None and valid_exchange_index(exchange_index) != resolved_index:
+                raise ValueError('Order shard disagrees with market metadata')
+            exchange_index = resolved_index
+            # Entry groups may be triggered or belong to another shard. Exits
+            # must still be able to reduce inventory after a kill switch.
+            group_id = await self.group_for_exchange(exchange_index) if action == 'buy' else None
+        except Exception as exc:
+            return {'error': str(exc), 'not_submitted': True}
+
         order_request = CreateOrderV2Request(
             ticker=ticker,
             client_order_id=client_order_id,
@@ -933,15 +1000,22 @@ class KalshiAsyncClient:
             self_trade_prevention_type="taker_at_cross",  # Cancel taker on self-trade
             expiration_time=expiration_ts,  # V2 uses expiration_time not expiration_ts
             post_only=post_only,
-            reduce_only=False,
+            # Exchange-side cap at the held position for immediate exits.
+            # Kalshi rejects reduce_only unless time_in_force is IOC, so
+            # resting maker exits rely on local quantity reservations.
+            reduce_only=action == "sell" and time_in_force == "immediate_or_cancel",
             cancel_order_on_pause=True,  # Cancel if trading paused
             subaccount=self.subaccount,
-            order_group_id=self.order_group_id,
-            exchange_index=0
+            order_group_id=group_id,
+            exchange_index=exchange_index
         )
         
         submission_attempted = False
         attempt_number = 0
+        deadline = (
+            self.order_submission_deadline(client_order_id)
+            if action == "buy" and self.order_submission_deadline is not None else None
+        )
 
         async def _create_order_v2():
             nonlocal submission_attempted, attempt_number
@@ -973,6 +1047,8 @@ class KalshiAsyncClient:
             blocked = self._blocked_order_result(action, submission_attempted=submission_attempted)
             if blocked is not None:
                 return blocked
+            if deadline is not None and time.monotonic() >= deadline:
+                return {'error': 'entry_expired', 'not_submitted': True}
             submission_attempted = True
             attempt_number += 1
             request_payload = order_request.to_dict()
@@ -985,14 +1061,18 @@ class KalshiAsyncClient:
                 if tracker:
                     tracker.stage(client_order_id, 'http_attempt_failed',
                                   attempt=attempt_number, error_type=type(exc).__name__)
-                status = getattr(exc, 'status', None)
-                if (post_only and isinstance(status, int) and 400 <= status < 500
-                        and status != 408):
-                    # Single attempt, so the exchange answered this request
-                    # itself: no order was created (e.g. it would have crossed).
+                status = http_status(exc)
+                if status == 429:
+                    # Explicit throttling confirms this attempt was rejected.
+                    submission_attempted = False
+                    raise
+                if status is not None and 400 <= status < 500 and status not in (408, 409):
+                    submission_attempted = False
                     return {'error': f'order_rejected_{status}: {getattr(exc, "body", None) or exc}',
                             'not_submitted': True, 'rejected': True}
-                raise
+                # A disconnect, timeout, conflict or server failure does not
+                # establish that no order exists. Never replay this POST here.
+                raise SubmissionUncertain(f"Reconcile Kalshi order {client_order_id}") from exc
             if tracker:
                 tracker.stage(client_order_id, 'http_response_received', attempt=attempt_number)
             return response
@@ -1002,14 +1082,17 @@ class KalshiAsyncClient:
                 _create_order_v2,
                 bucket="write",
                 endpoint="create_order_v2",
+                exchange_index=exchange_index,
                 method="POST",
                 path="/portfolio/events/orders",
-                priority=True,
+                priority=WritePriority.URGENT if action == "sell" else WritePriority.ENTRY,
                 # A resting maker exit is optional: never retry it into a moving
                 # book. The bot falls back to an immediate exit instead.
                 max_retries=0 if post_only else 5,
                 initial_delay=2.0,
                 max_delay=120.0,
+                deadline=deadline,
+                retry_if=lambda error: http_status(error) == 429,
             )
 
             if isinstance(response, dict) and "error" in response:
@@ -1025,28 +1108,38 @@ class KalshiAsyncClient:
                 f"✓ Order created: {ticker} {book_side} {count_fp} @ "
                 f"{price_dollars} (client_order_id: {client_order_id})"
             )
-            return response.to_dict()
+            result = response.to_dict()
+            order = self._as_dict(result.get('order')) or result
+            if order.get('order_id'):
+                self.restore_order_route({**order, 'ticker': ticker, 'exchange_index': exchange_index})
+            return result
         except Exception as e:
             logger.error(f"Error creating order (client_order_id: {client_order_id}): {e}")
-            if not self._closing and "connection" in str(e).lower():
-                await self._reconnect()
+            if not submission_attempted:
+                return {'error': 'entry_expired' if deadline is not None and time.monotonic() >= deadline
+                        else f'order_not_submitted: {type(e).__name__}', 'not_submitted': True}
+            if isinstance(e, TimeoutError):
+                raise SubmissionUncertain(f"Timed out submitting Kalshi order {client_order_id}") from e
             raise
     
     async def cancel_order(self, order_id: str) -> Dict[str, Any]:
         """Cancel an order with rate limiting and exponential backoff."""
         self._update_activity()
+        index = await self.order_exchange_index(order_id)
 
         async def _cancel_order():
-            return await self.client.cancel_order_v2(order_id=order_id, subaccount=self.subaccount)
+            return await self.client.cancel_order_v2(
+                order_id=order_id, subaccount=self.subaccount, exchange_index=index)
         
         try:
             response = await self._execute_with_rate_limit(
                 _cancel_order,
                 bucket="write",
                 endpoint="cancel_order_v2",
+                exchange_index=index,
                 method="DELETE",
                 path="/portfolio/events/orders/{order_id}",
-                priority=True,
+                priority=WritePriority.URGENT,
                 max_retries=5,
                 initial_delay=2.0,
                 max_delay=120.0,
@@ -1088,6 +1181,7 @@ class KalshiAsyncClient:
             orders = self._extract_list_payload(response, "orders", "order")
 
             for order in orders:
+                self.remember_market_shard(order)
                 order_id = order.get("order_id") or order.get("id")
                 if order_id:
                     self.orders_by_id[str(order_id)] = order
@@ -1116,6 +1210,7 @@ class KalshiAsyncClient:
             )
             payload = self._ws_payload(response)
             order = self._as_dict(payload.get("order")) or payload
+            self.remember_market_shard(order)
             found_order_id = order.get("order_id") or order.get("id")
             if found_order_id:
                 self.orders_by_id[str(found_order_id)] = order
@@ -1193,13 +1288,15 @@ class KalshiAsyncClient:
             logger.error(f"Error getting user-data timestamp: {e}")
             raise
     
-    async def get_balance(self) -> Dict[str, Any]:
+    async def get_balance(self, exchange_index: Optional[int] = None) -> Dict[str, Any]:
         """Get account balance via documented REST/SDK path."""
         self._update_activity()
         try:
             async def _get_balance():
                 return await self.client.get_balance(
-                    subaccount=self.subaccount
+                    subaccount=self.subaccount,
+                    **({'exchange_index': valid_exchange_index(exchange_index)}
+                       if exchange_index is not None else {}),
                 )
 
             response = await self._execute_with_rate_limit(
@@ -1214,7 +1311,19 @@ class KalshiAsyncClient:
             )
             payload = self._ws_payload(response)
             balance = self._as_dict(payload.get("balance")) or payload
-            if balance:
+            if exchange_index is None:
+                # Restricted keys omit the breakdown; query known shards explicitly.
+                cash = shard_cash(balance)
+                if cash is None:
+                    cash = {}
+                for index in set(self.market_shards.values()) - cash.keys():
+                    scoped = await self.get_balance(exchange_index=index)
+                    cents = Decimal(str(scoped['balance']))
+                    if not cents.is_finite() or cents < 0:
+                        raise ValueError('Invalid scoped Kalshi balance')
+                    cash[index] = float(cents / 100)
+                balance['shard_cash_dollars'] = cash
+            if balance and exchange_index is None:
                 self.latest_balance = balance
             return balance
         except Exception as e:
@@ -1354,6 +1463,7 @@ class KalshiAsyncClient:
         state = self._as_dict(response)
         if "is_auto_cancel_enabled" not in state:
             raise RuntimeError("Malformed order-group response")
+        valid_exchange_index(state.get('exchange_index'))
         self.order_group_state = {
             **state,
             "order_group_id": self.order_group_id,
@@ -1366,14 +1476,16 @@ class KalshiAsyncClient:
         if not self.order_group_id:
             raise RuntimeError("KALSHI_ORDER_GROUP_ID is not configured")
 
+        state = self.order_group_state or await self.get_order_group()
+        index = valid_exchange_index(state.get('exchange_index'))
         async def _trigger():
             return await self.client.trigger_order_group(
-                self.order_group_id, subaccount=self.subaccount, exchange_index=0, body={}
+                self.order_group_id, subaccount=self.subaccount, exchange_index=index, body={}
             )
 
         await self._execute_with_rate_limit(
             _trigger, bucket="write", endpoint="trigger_order_group", method="POST",
-            path="/portfolio/order_groups/{order_group_id}/trigger", priority=True,
+            path="/portfolio/order_groups/{order_group_id}/trigger", priority=WritePriority.URGENT,
             max_retries=3, initial_delay=0.5, max_delay=5.0,
         )
         self.order_group_state["is_auto_cancel_enabled"] = False
@@ -1457,7 +1569,87 @@ class KalshiAsyncClient:
         await asyncio.sleep(0)
         tickers = sorted(self._pending_resyncs.pop(sid, set()))
         if tickers:
-            await self.stream_ws.request_orderbook_snapshot(tickers, sid=sid)
+            await self._send_snapshot_request(tickers, sid)
+
+    @staticmethod
+    def _snapshot_retry_delay(attempts: int) -> float:
+        return min(SNAPSHOT_RETRY_BASE_SECONDS * 2 ** max(attempts - 1, 0),
+                   SNAPSHOT_RESPONSE_TIMEOUT_SECONDS)
+
+    async def _send_snapshot_request(self, tickers: List[str], sid: Optional[int]):
+        """Send one get_snapshot and track each book until its snapshot arrives."""
+        now = time.monotonic()
+        for ticker in tickers:
+            state = self._snapshot_recovery.setdefault(ticker, {"attempts": 0})
+            state["attempts"] += 1
+            state["deadline"] = now + SNAPSHOT_RESPONSE_TIMEOUT_SECONDS
+        self._ensure_snapshot_watchdog()
+        try:
+            sent = await self.stream_ws.request_orderbook_snapshot(tickers, sid=sid)
+        except Exception as e:
+            logger.error(f"Orderbook snapshot request failed for {len(tickers)} markets: {e}")
+            sent = False
+        if sent is False:
+            self._defer_snapshot_retry(tickers)
+
+    def _defer_snapshot_retry(self, tickers: List[str]):
+        """Retry unsent or rejected requests after a backoff, not the full timeout."""
+        now = time.monotonic()
+        for ticker in tickers:
+            state = self._snapshot_recovery.get(ticker)
+            if state is not None:
+                state["deadline"] = now + self._snapshot_retry_delay(state["attempts"])
+
+    def _handle_snapshot_rejected(self, tickers: List[str]):
+        logger.warning(f"Kalshi rejected orderbook snapshot request for {len(tickers)} markets")
+        self._defer_snapshot_retry(tickers)
+
+    def _ensure_snapshot_watchdog(self):
+        task = self._snapshot_watchdog_task
+        if task is None or task.done():
+            self._snapshot_watchdog_task = asyncio.create_task(self._snapshot_watchdog())
+            self._snapshot_watchdog_task.add_done_callback(self._log_background_task_result)
+
+    async def _snapshot_watchdog(self):
+        while self._snapshot_recovery and not self._closing:
+            await asyncio.sleep(SNAPSHOT_WATCHDOG_INTERVAL_SECONDS)
+            await self._check_snapshot_recovery()
+
+    async def _check_snapshot_recovery(self):
+        """Retry overdue snapshot requests; rebuild the stream once retries run out."""
+        manager = self.orderbook_manager
+        desired = getattr(self.stream_ws, "desired_tickers", None)
+        now = time.monotonic()
+        due: Dict[Any, List[str]] = {}
+        exhausted = []
+        for ticker, state in list(self._snapshot_recovery.items()):
+            if manager.is_ready(ticker) or (desired is not None and ticker not in desired):
+                self._snapshot_recovery.pop(ticker, None)
+            elif now >= state["deadline"]:
+                if state["attempts"] >= SNAPSHOT_MAX_ATTEMPTS:
+                    exhausted.append(ticker)
+                else:
+                    sid = manager.sid_for(ticker) if hasattr(manager, "sid_for") else None
+                    due.setdefault(sid, []).append(ticker)
+        if exhausted:
+            logger.error(
+                f"No orderbook snapshot after {SNAPSHOT_MAX_ATTEMPTS} requests for "
+                f"{', '.join(sorted(exhausted))}; reconnecting the Kalshi stream"
+            )
+            self._snapshot_recovery.clear()
+            await self._restart_stream()
+            return
+        for sid, tickers in due.items():
+            await self._send_snapshot_request(sorted(tickers), sid)
+
+    async def _restart_stream(self):
+        """Drop the stream; the stream loop reconnects and resubscribes."""
+        if self._closing or not self.connected:
+            return
+        try:
+            await self.stream_ws.close()
+        except Exception as e:
+            logger.error(f"Error closing Kalshi stream for snapshot recovery: {e}")
 
     @staticmethod
     def _log_background_task_result(task: asyncio.Task):
@@ -1490,6 +1682,8 @@ class KalshiAsyncClient:
                     callback(update)
                 except Exception as e:
                     logger.error(f"Error in orderbook callback: {e}")
+            if ticker in self._snapshot_recovery and self.orderbook_manager.is_ready(ticker):
+                self._snapshot_recovery.pop(ticker, None)
 
             if self.event_recorder:
                 raw_type = str(update.get("type") or "orderbook")
@@ -1517,7 +1711,8 @@ class KalshiAsyncClient:
         if isinstance(order, dict):
             order_id = order.get("order_id") or order.get("id")
             if order_id:
-                self.orders_by_id[str(order_id)] = dict(order)
+                # Sparse stream updates must not erase a durable routing key.
+                self.orders_by_id[str(order_id)] = {**self.orders_by_id.get(str(order_id), {}), **order}
         if self.event_recorder:
             self.event_recorder.capture_nowait(
                 event_type="kalshi_order_update", source="kalshi",
@@ -1565,6 +1760,7 @@ class KalshiAsyncClient:
         """Dispatch market lifecycle updates without mixing in ticker messages."""
         if update.get("type") != "market_lifecycle_v2":
             return
+        self.remember_market_shard(self._ws_payload(update))
         for callback in self.market_callbacks:
             try:
                 callback(update)
@@ -1683,7 +1879,8 @@ class KalshiAsyncClient:
                 results.append(result)
             except Exception as e:
                 logger.error(f"Error executing batch order: {e}")
-                results.append({'error': str(e), 'params': order_params})
+                results.append({'error': str(e), 'params': order_params,
+                                'submission_uncertain': isinstance(e, SubmissionUncertain)})
         
         logger.info(f"Batch execution complete: {len(results)} orders processed")
         return results
@@ -1707,6 +1904,12 @@ class KalshiAsyncClient:
                 self.order_queue.clear()
 
         async with self.connection_lock:
+            if self._snapshot_watchdog_task:
+                self._snapshot_watchdog_task.cancel()
+                try:
+                    await self._snapshot_watchdog_task
+                except asyncio.CancelledError:
+                    pass
             # Cancel heartbeat
             if self.heartbeat_task:
                 self.heartbeat_task.cancel()

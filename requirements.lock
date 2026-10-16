@@ -1401,9 +1401,9 @@ pluggy==1.6.0 \
     # via
     #   pytest
     #   pytest-cov
-polymarket-client==0.12.0 \
-    --hash=sha256:b563c6f487f86c1f7ac459feb29b438d48c1df3261d75975249c02618d03fb48 \
-    --hash=sha256:f5a56c635aefe23f59dfee9dc0eb778e065027b37d0232f32f9dce18ef8269af
+polymarket-client==0.13.0 \
+    --hash=sha256:6207ad5081ca223ec8552b41ba5aa5e8423a7b140e5c2406b7679f8382b4d1b0 \
+    --hash=sha256:923e691a4bcb1f816852420db0db4abca3d1dda3d08c5384669ae0fac94f5c13
     # via -r requirements.txt
 prometheus-client==0.26.0 \
     --hash=sha256:04a91bcf94e2cf74a44a1a874d651a2e853ed354b6e822f3b7487751465d5c2b \

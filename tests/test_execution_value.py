@@ -1,0 +1,96 @@
+from types import SimpleNamespace
+import pytest
+
+from src.strategy.execution_value import estimate
+from src.venues.fees import QuadraticFeeModel, polymarket_fee_model
+
+
+def value(**changes):
+    fee = QuadraticFeeModel(.05)
+    def net(**k):
+        return (k['edge'] * k['size'] - fee.order_fee(k['price']/100, k['size'])
+                - fee.order_fee(k['exit_price']/100, k['size']))
+    args = dict(ask=50, bid=49, fair=.55, size=100, horizon=0, fill_probability=1,
+                convergence_probability=1, decay_per_second=.1, buffer_cents=0,
+                fee_calculator=SimpleNamespace(calculate_profit_after_fees=net), ticker='PM-test')
+    return estimate(**{**args, **changes})
+
+
+def test_round_trip_fees_and_spread_counted_once():
+    result = value()
+    assert result['expected_exit_bid_cents'] == pytest.approx(54)
+    assert result['round_trip_fees_dollars'] == pytest.approx(2.492)
+    assert result['conditional_net_dollars'] == pytest.approx(1.508)
+
+
+def test_delay_fill_and_adverse_selection_reduce_expected_value():
+    base = value()
+    assert value(fill_probability=.2)['expected_net_dollars'] == pytest.approx(base['expected_net_dollars']*.2)
+    assert value(horizon=5)['expected_net_dollars'] < base['expected_net_dollars']
+    assert value(convergence_probability=.2)['net_per_share'] < 0
+    assert value(buffer_cents=2)['net_per_share'] < 0
+
+
+@pytest.mark.parametrize('changes', [dict(horizon=None), dict(horizon=float('nan')),
+    dict(size=0), dict(bid=None), dict(ask=True), dict(fill_probability=2)])
+def test_missing_or_invalid_inputs_fail_closed(changes):
+    assert value(**changes) is None
+
+
+def test_unknown_fee_schedule_is_not_treated_as_free():
+    assert polymarket_fee_model({'feesEnabled': True}) is None
+    assert polymarket_fee_model({'feeSchedule': {'rate': .05, 'exponent': float('nan')}}) is None
+
+
+def test_execution_value_ranks_above_old_liquidity_weights():
+    from src.strategy.opportunity_scorer import Opportunity, OpportunityScorer
+    scorer = OpportunityScorer()
+    def opportunity(ticker, ev, score):
+        result = Opportunity(ticker, 'yes', 'buy', 50, 100, .1)
+        result.total_score = score
+        result.execution = {'risk_context': {'execution_value': {'expected_net_dollars': ev}}}
+        return result
+    scorer.add_opportunity(opportunity('cheap', 2, .6))
+    scorer.add_opportunity(opportunity('expensive', 1, 1))
+    assert scorer.get_best_opportunities(1)[0].ticker == 'cheap'
+
+
+@pytest.mark.parametrize('clock,expected', [('session', 20), ('other-process', None)])
+def test_submission_timing_requires_same_clock_and_terminal_evidence(clock, expected):
+    from src.strategy.latency_report import build_latency_report
+    stamp = lambda ms: {'monotonic_ns': ms * 1_000_000}
+    context = dict(signal_id='s', clock_session_id='session', ticker='PM-x',
+                   fair_probability=.6, intended_quantity=1, received=stamp(1),
+                   decision_completed=stamp(2))
+    base = dict(signal_id='s', client_order_id='o', clock_session_id=clock)
+    rows = [dict(base, stage='http_attempt_started', observed=stamp(10)),
+            dict(base, stage='fill_processed', observed=stamp(31), received=stamp(30),
+                 fill_id='f', price_cents=50, quantity=1),
+            dict(base, stage='order_terminal', observed=stamp(40),
+                 terminal_reconciled=True, filled_quantity=1)]
+    metrics = build_latency_report([context], rows)['latency_ms']
+    assert metrics['submission_to_first_fill']['p50'] == expected
+    assert metrics['submission_to_terminal_resolution']['p99'] == (30 if expected else None)
+
+
+def test_host_comparison_preserves_returns_and_cohorts():
+    from scripts.compare_latency import summarize
+    result = summarize({'latency_timing': {'latency_ms': {'receipt_to_decision': {}},
+                                          'betfair_cohorts': {'incident': {'signal_count': 2}}},
+                        'realized_returns': {'daily_net_pnl_dollars': -2, 'operating_mode': 'live'},
+                        'benchmark_context': {'region': 'candidate'}})
+    assert result['realized_returns']['daily_net_pnl_dollars'] == -2
+    assert result['benchmark_context']['region'] == 'candidate'
+    assert 'incident' in result['betfair_cohorts']
+
+
+@pytest.mark.asyncio
+async def test_mixed_position_never_credits_exit_to_last_entry_cohort():
+    from src.strategy.position_manager import PositionManager
+    from src.strategy.execution_value import verification_cohort
+    manager = PositionManager(bankroll=1000, max_total_exposure=.5, max_correlated_exposure=.3)
+    for kind in ('incident', 'price'):
+        await manager.add_position('TEST', 'yes', size=1, price=50, edge=.1,
+            risk_context={'betfair_odds_verification': {'verified': True, 'verification_kind': kind}})
+    position = await manager.get_position('TEST', side='yes')
+    assert verification_cohort(position['risk_context']) == 'mixed'

@@ -8,7 +8,7 @@ python-dotenv>=1.0.0
 kalshi-python-async==3.30.0
 
 # Official Polymarket SDK: order signing, CLOB trading, user stream
-polymarket-client==0.12.0
+polymarket-client==0.13.0
 
 # Async support
 aiofiles>=23.2.0

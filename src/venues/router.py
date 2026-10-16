@@ -42,9 +42,9 @@ class VenueRoutingClient:
         return getattr(self.kalshi, name)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        # Hooks the executor installs (submission validator, latency tracker)
-        # must apply to both venues.
-        if name in ("order_submission_validator", "latency_tracker"):
+        # Hooks the executor installs (submission validator, latency tracker,
+        # entry deadline) must apply to both venues.
+        if name in ("order_submission_validator", "latency_tracker", "order_submission_deadline"):
             setattr(self.polymarket, name, value)
         setattr(self.kalshi, name, value)
 

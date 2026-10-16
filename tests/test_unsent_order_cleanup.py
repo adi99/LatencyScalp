@@ -125,17 +125,17 @@ async def test_full_queue_rejects_before_anything_is_persisted():
 @pytest.mark.asyncio
 async def test_queue_filled_while_saving_marks_saved_order_discarded():
     executor = await _executor(max_queue_size=1)
-    real_sync = executor.ledger.sync_runtime_state
+    real_sync = executor.ledger.admit_order
     saving = asyncio.Event()
     proceed = asyncio.Event()
 
-    async def slow_sync(runtime_state, order_rows=()):
-        if any(row.get("client_order_id") == "new" for row in order_rows) and not saving.is_set():
+    async def slow_sync(order, reservation):
+        if order.get("client_order_id") == "new" and not saving.is_set():
             saving.set()
             await proceed.wait()
-        await real_sync(runtime_state, order_rows)
+        await real_sync(order, reservation)
 
-    executor.ledger.sync_runtime_state = slow_sync
+    executor.ledger.admit_order = slow_sync
     task = asyncio.create_task(_buy(executor, "new"))
     await saving.wait()
     executor.order_queue.put_nowait({"client_order_id": "someone-else"})
@@ -154,7 +154,7 @@ async def test_queue_filled_while_saving_marks_saved_order_discarded():
 @pytest.mark.parametrize("error", [ConnectionError("db down"), OSError("disk"), RuntimeError("fence")])
 async def test_persistence_failure_releases_reservation_for_any_error(error):
     executor = await _executor()
-    executor.ledger.sync_runtime_state = AsyncMock(side_effect=error)
+    executor.ledger.admit_order = AsyncMock(side_effect=error)
 
     assert await _buy(executor) is None
 
@@ -166,14 +166,14 @@ async def test_persistence_failure_releases_reservation_for_any_error(error):
 @pytest.mark.asyncio
 async def test_decision_failure_after_save_discards_saved_order():
     executor = await _executor()
-    real_record = executor.ledger.record_decision
+    real_record = executor.ledger._record_decision
 
-    async def fail_accept(decision_id, *args):
+    async def fail_accept(connection, decision_id, *args):
         if decision_id.endswith(":accepted"):
             raise ConnectionError("db down")
-        return await real_record(decision_id, *args)
+        return await real_record(connection, decision_id, *args)
 
-    executor.ledger.record_decision = fail_accept
+    executor.ledger._record_decision = fail_accept
 
     assert await _buy(executor) is None
 
@@ -204,16 +204,16 @@ async def test_restart_does_not_restore_discarded_orders():
     await ledger.initialize()
     executor = await _executor(ledger=ledger)
     assert await _buy(executor, "kept") == "kept"
-    real_record = ledger.record_decision
+    real_record = ledger._record_decision
 
-    async def fail_accept(decision_id, *args):
+    async def fail_accept(connection, decision_id, *args):
         if decision_id == "dropped:accepted":
             raise ConnectionError("db down")
-        return await real_record(decision_id, *args)
+        return await real_record(connection, decision_id, *args)
 
-    ledger.record_decision = fail_accept
+    ledger._record_decision = fail_accept
     assert await _buy(executor, "dropped", ticker="OTHER-MARKET") is None
-    ledger.record_decision = real_record
+    ledger._record_decision = real_record
     orders, _reservations = await _durable(executor)
     assert set(orders) == {"kept", "dropped"}
 

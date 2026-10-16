@@ -113,7 +113,14 @@ def test_rejected_delta_cannot_become_a_price_observation():
     update = delta(2, 64, side='invalid')
     apply(t, update)
     assert len(t.snapshot(context['signal_id'])['book_updates']) == 1
-    assert not t.book_history
+    # A malformed delta now invalidates the book. Keep that uncertainty boundary
+    # in history without recording a price observation or a convergence event.
+    assert not t.books.is_ready('TEST')
+    assert len(t.book_history) == 1
+    assert t.book_history[0]['uncertain_reason'] == 'book_unready_or_sequence_gap'
+    assert 'bid' not in t.book_history[0] and 'ask' not in t.book_history[0]
+    assert t.snapshot(context['signal_id'])['uncertain']
+    assert not t.snapshot(context['signal_id'])['milestones']
 
 
 def test_predecision_update_retains_its_original_observation_time():
@@ -178,6 +185,7 @@ async def test_actual_http_attempts_are_after_waits_and_validation_and_include_r
     client._closing = False
     response = SimpleNamespace(to_dict=lambda: {'order_id': 'exchange'})
     client.client = SimpleNamespace(create_order_v2=AsyncMock(side_effect=[RuntimeError('retry'), response]))
+    client.remember_market_shard({'ticker': 'TEST', 'exchange_index': 0})
     order = []
 
     async def validate(_request):
@@ -290,6 +298,7 @@ async def test_ranked_revalidation_keeps_original_signal_context():
                                   execution={'risk_context': {'latency_signal': context}})
     bot.opportunity_scorer = SimpleNamespace(
         pop_best_opportunities=Mock(return_value=[opportunity]),
+        get_best_opportunities=Mock(return_value=[]),
         should_execute=Mock(return_value=True))
     bot._revalidate_selective_opportunity = AsyncMock(return_value={
         'price': 52, 'size': 5, 'edge': .1, 'sizing_edge': .1,

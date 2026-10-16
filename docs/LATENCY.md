@@ -1,5 +1,12 @@
 # Latency measurement
 
+For directional venue selection, round-trip execution assumptions and a matched-workload
+hosting comparison procedure, see [Execution value](EXECUTION_VALUE.md).
+
+Betfair diagnostics expose rolling p50/p95/p99 distributions over at most 1,000 samples per stage: `source_to_provider` (Betfair `ts` to provider `meta.receivedAt`), `provider_to_local` (provider timestamp to local socket receipt), `source_to_local`, and `frame_application` (validation, cache publication, and index update). The verifier separately exposes `verification_ms`, including rejected checks, plus match-cache hit/size counters. These appear under the existing Betfair status feed/verifier sections alongside rejection outcomes, reconnect reasons, connection state, and provider `buffered_max_bytes` backlog (latest and maximum).
+
+Source/provider/local transport spans cross host clocks and include clock skew; negative samples are counted separately and excluded from percentiles. Snapshot frames have no source-publish span. Frame application and verification durations use a local monotonic performance clock. These bounded runtime windows describe recent work; compare them during busy matches with the durable incident/price cohorts and actual fill outcomes rather than interpreting socket latency alone as trading improvement.
+
 Expected latency, how each stage is measured, and how to validate latency changes before promotion.
 
 The latency tracker follows Kalshi and Polymarket alike; [Polymarket](#polymarket) below lists what differs. Before trading Polymarket, the read-only lag observer described in [POLYMARKET.md](POLYMARKET.md#running-the-observer) measures whether its lag survives the sports matching delay, without placing orders.
@@ -80,6 +87,113 @@ Local stages subtract monotonic clocks from the same process and are precise. Cr
 Supply the actual configured database URL. The command queries existing tables without initializing the bot or submitting orders. `--limit-signals` defaults to the most recent 512 signals; every observation for each selected signal is read. Omit `--run-id` to inspect multiple runs. Missing tables require running the existing migration first.
 
 Order outcomes are `filled_before_gap`, `filled_after_gap`, `mixed_partial_fills`, `unfilled`, `uncertain`, `pending`, `rejected`, and `shadow`. Individual partial fills retain their own classifications. Unfinalized partial orders, missing local fill receipts, unavailable receipt-time books, disconnects, and incompatible process clocks prevent a confident order classification. An HTTP acknowledgement alone never counts as a fill or proves an order was unfilled. Fill-to-gap ordering describes what this process observed. Exchange fill and book timestamps are compared separately when both exist; neither comparison proves that Pinnacle caused Kalshi's reaction. `fair_minus_fill_cents` is gross price advantage against the original fair value, not realized profit after fees.
+
+## Entry submission and ranked draining
+
+Entry submission uses two slots by default (`ENTRY_SUBMISSION_CONCURRENCY=2`;
+set `1` for comparison runs). The dispatcher serializes entries for each market,
+preserves their queue order, and skips busy markets to serve unrelated ones.
+Exits retain their dedicated queue and worker, including exits for a market with
+an entry in flight. Shared rate limits and reservation limits still apply.
+Batch mode retains serial admission to its separate batch scheduler.
+
+The ranking loop takes at most `SELECTIVE_EXECUTION_MAX_PER_FLUSH` candidates per
+pass, limited by available entry capacity. It immediately continues while ranked
+candidates and capacity remain, yielding between passes and after eight passes
+per turn. Full capacity leaves candidates ranked rather than discarding them.
+Submission completion wakes the loop; the configured timer remains a fallback.
+Each candidate still undergoes fresh-book revalidation and the executor's
+deadline/risk checks before submission. Shutdown does not cancel in-flight HTTP
+work and continues to account for all active submission tasks.
+
+Compare concurrency 1 and 2 on busy periods using `queue_to_http` and
+`decision_to_submit` P95/P99, alongside rate-limit errors, uncertain submissions,
+and fills before the gap closes. This change targets burst queueing latency;
+it does not promise a faster individual exchange acknowledgement. Concurrency
+above two is rejected until measurements justify a separate change.
+
+## Order admission persistence
+
+Before an order enters the execution queue, its order row, capital reservation,
+accepted decision, and optional decision capture are committed in one fenced
+SQLite transaction. Admission snapshots only that reservation; it does not
+rewrite positions, unrelated reservations, or daily accounting. Fill processing
+and full-state recovery/cleanup writes retain their existing transaction paths.
+The executor's fill-state lock serializes admission snapshots and commits with
+those paths. Durable intent still precedes submission.
+
+`/status` exposes `admission_timing`, a rolling window of the last 1,000 admission
+attempts with P50/P95/P99 and sample counts. Its monotonic durations separate
+`pool_wait_ms` (connection checkout), `lock_acquire_ms` (`BEGIN IMMEDIATE`, including
+SQLite writer-lock waiting and statement overhead), and `transaction_ms` (after
+lock acquisition through commit or rollback). These are not pure SQLite internal
+wait counters; transaction time includes SQL work, fencing, and durable commit.
+Failed attempts are included and counted separately; a stage never reached has
+no sample. Time awaiting the executor's fill-state lock is outside these ledger
+timings. `/metrics` exports `latency_scalp_admission_<stage>_<statistic>` and
+`latency_scalp_admission_failed_samples`; read zero-valued percentiles together
+with sample counts. No additional database write is used for these measurements.
+
+## Pinnodds callback scheduling
+
+`callback_wait` in latency reports measures validated dispatch to actual callback
+start, including per-event scheduling and global semaphore waits. It uses the
+latest pending update's original enqueue time, not the replaced update's time.
+`/status.runtime_timing.callback_wait_ms` covers all executed async callbacks;
+the signal report covers only callbacks that produced tracked signals.
+
+`/status.runtime_timing.event_loop_lag_ms` samples overshoot of a 100 ms monotonic
+timer. It measures event-loop scheduling delay, not network latency. Both runtime
+windows retain the latest 1,000 samples and expose P50/P95/P99 and counts under
+`latency_scalp_<stage>_<statistic>` metrics. Shutdown cancels the lag sampler.
+
+Admission telemetry also exposes `commit_ms`, measured around the durable SQLite
+commit call, separately from pool wait and writer-lock acquisition. Commit is a
+subset of `transaction_ms`, so do not add them. All these local durations use
+monotonic clocks. Runtime/admission windows are process-local: save snapshots or
+scrape metrics during busy matches to compare runs across restarts. Callback wait
+on tracked signals is retained with the existing durable signal context.
+
+Compare saved `/status` snapshots or existing `scripts/latency_report.py` outputs:
+
+```powershell
+.\.venv\Scripts\python.exe scripts/compare_latency.py baseline.json candidate.json --output comparison.json
+```
+
+The command reads only those JSON files. It reports P50/P95/P99 differences,
+sample counts, fill outcomes, clock skew and incomplete evidence; missing samples
+remain unknown. Use comparable busy periods, sports, entry settings and operating
+modes. Inspect receipt-to-decision, decision-to-submit and HTTP-attempt-to-response
+alongside depth pulled/gap closure and fills, not acknowledgements alone. Do not
+sum stage percentiles or infer benefit from unlike traffic windows.
+
+If dispatch-to-receipt or exchange response time dominates after local waits are
+small, collect comparable measurements from candidate hosting regions using the
+full feed-to-exchange path before migrating. Synchronize host clocks for
+cross-clock stages. Shadow runs can assess feed/decision delay but cannot measure
+actual order acknowledgements or live fills; keep those comparisons separate.
+
+Pinnodds callback dispatch keeps one runner per event and one replaceable pending
+update containing its latest validated state. Source validation and book
+reconstruction run before this coalescing, so intermediate source changes still
+update the cached book. Event runners share the configured callback concurrency
+limit; waiting on an event lock does not occupy that global capacity. New event
+runners are bounded by the existing active-task limit, while updates for an
+already scheduled event can replace its pending state even at capacity. Stream
+statistics expose `coalesced_events`, `callback_events`, and
+`pending_callback_events`. Synchronous callbacks retain their inline behavior
+and should remain nonblocking. This scheduling applies only to Pinnodds callback
+work, not sequence-dependent Kalshi book deltas.
+
+## Kalshi feed processing
+
+Each Kalshi WebSocket message is stamped with monotonic time when it is read and measured again when its handler starts. The difference is the time it waited behind earlier messages. The metrics endpoint reports `latency_scalp_kalshi_ws_dispatch_delay_p95_ms`, `latency_scalp_kalshi_ws_dispatch_delay_p99_ms`, `latency_scalp_kalshi_ws_dispatch_backlog` and `latency_scalp_kalshi_ws_dispatch_backlog_max`, over the last 1,000 messages. A p95 at or above `MAX_PIPELINE_LATENCY_MS` raises the `kalshi_ws_dispatch_delay` alert. At most 1,000 messages wait for dispatch; beyond that the bot stops reading, and the socket pushes back.
+
+Book ages and staleness use monotonic time, so a wall-clock adjustment cannot make a book look fresh or stale. Best bid and ask lookups are O(1), because each book side caches its highest price. To measure lookups and delta application on books of different depths:
+
+```bash
+python scripts/benchmark_orderbook.py
+```
 
 ## Polymarket
 

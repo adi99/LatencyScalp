@@ -380,6 +380,18 @@ class SportsMeldMatcher:
             self._wake.set()
         return PENDING, None
 
+    def warm(self, normalized: Dict[str, Any]) -> None:
+        """Queue discovery without overwriting an identity learned from an alert.
+
+        Alerts still call lookup(), which invalidates changed identities. A
+        slower REST discovery response must not roll that identity backward.
+        """
+        key = str(normalized["event_id"])
+        current = self._pending.get(key) or self._resolved.get(key) or self._no_match.get(key)
+        if current is not None and current.identity != self._identity(normalized):
+            return
+        self.lookup(normalized)
+
     def on_resolved(self, callback: Callable[[str], Any]) -> None:
         """Register ``callback(event_id)``, called after each event is matched."""
         self._resolution_listeners.append(callback)

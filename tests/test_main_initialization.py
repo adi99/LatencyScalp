@@ -50,10 +50,12 @@ def test_latency_bot_initializes_all_production_components(monkeypatch):
     monkeypatch.setattr(main.Config, "SUBMISSIONS_ENABLED", True)
     monkeypatch.setattr(main.Config, "WRITER_LEASE_KEY", "scope")
     monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "enforce")
+    monkeypatch.setattr(main.Config, "SPORTS_TO_MONITOR", ["tennis", "ice_hockey", "rugby"])
 
     bot = main.LatencyBot()
 
     assert bot.betfair_odds_feed is instances["BetfairOddsFeed"]
+    assert main.BetfairOddsFeed.call_args.kwargs["sports"] == ["tennis", "ice hockey"]
     assert bot.betfair_odds_verifier is instances["BetfairOddsVerifier"]
     assert main.BetfairOddsVerifier.call_args.args == (instances["BetfairOddsFeed"],)
     assert bot.writer_lease is instances["DatabaseLeaderLease"]
@@ -119,8 +121,10 @@ def test_betfair_key_selects_pinnodds_rest_policy(monkeypatch, key, enabled):
     monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
     monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", key)
     monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "enforce" if key else "off")
+    # Per-event snapshots exist only on Pro + SSE and Scale (Stream uses live boards).
+    monkeypatch.setattr(main.Config, "PINNODDS_PLAN", "pro_sse")
     bot = main.LatencyBot()
     assert main.PinnoddsSSEClient.call_args.kwargs["rest_snapshots_enabled"] is enabled
-    assert main.PinnoddsSSEClient.call_args.kwargs["outcome_count_provider"] == bot._betfair_outcome_count
+    assert main.PinnoddsSSEClient.call_args.kwargs["outcome_count_provider"] == bot._event_outcome_count
     # Rugby (7) and volleyball (14) keep Pinnodds REST structure: betfair-odds has no data for them.
     assert main.PinnoddsSSEClient.call_args.kwargs["rest_snapshot_sport_ids"] == [7, 14]

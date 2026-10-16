@@ -384,6 +384,10 @@ class FillProcessingMixin:
                 ) if tracker else None
                 trade = dict(runtime_state.get('trades', [])[-1]) if runtime_state.get('trades') else {}
                 trade['operating_mode'] = metadata.get('operating_mode', 'unknown')
+                from .execution_value import verification_cohort
+                cohort_context = ((state.get('position_before') or {}).get('risk_context')
+                                  if action == 'sell' else metadata.get('execution_context'))
+                trade['verification_cohort'] = verification_cohort(cohort_context)
                 trade['sport'] = (metadata.get('execution_context') or {}).get('sport')
                 # Readable name for markets whose ticker is opaque (Polymarket).
                 label = (
@@ -509,6 +513,7 @@ class FillProcessingMixin:
                         predicted_fee_dollars=predicted_fee,
                         actual_fee_dollars=work['reported_fee'],
                         filled_at=work['timestamp'],
+                        simulated=not self.submissions_enabled,
                     )
                 elif step == 'outbox':
                     await self._drain_ledger_outbox()

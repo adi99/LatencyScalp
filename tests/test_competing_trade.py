@@ -116,8 +116,11 @@ def _sent(ws):
 async def test_trade_channel_follows_orderbook_markets_when_enabled():
     ws = _socket(True)
     await ws.subscribe_orderbook(['A'])
-    ws.channel_sids.update(orderbook_delta=1, trade=2)
+    for request, channel, sid in [(1001, 'orderbook_delta', 1), (1002, 'trade', 2)]:
+        await ws._handle_message({'id': request, 'type': 'subscribed', 'msg': {'channel': channel, 'sid': sid}})
     await ws.subscribe_orderbook(['B'])
+    for request, sid in [(1003, 1), (1004, 2)]:
+        await ws._handle_message({'id': request, 'type': 'ok', 'sid': sid, 'msg': {'market_tickers': ['A', 'B']}})
     await ws.unsubscribe('A')
 
     messages = _sent(ws)

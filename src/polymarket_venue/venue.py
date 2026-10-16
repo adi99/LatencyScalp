@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -11,7 +12,7 @@ from src.utils.logger import get_logger
 from src.venues.composite import VenueMarketIndex, VenueOrderbookManager
 from src.matching.sportsmeld_client import SportsMeldClient
 from src.venues.router import VenueRoutingClient
-from src.venues.tickers import asset_id_for
+from src.venues.tickers import asset_id_for, polymarket_ticker
 
 from .catalog import PolymarketCatalog, PolymarketGame, PolymarketOutcome
 from .gateway import SdkPolymarketGateway, check_geoblock
@@ -27,6 +28,12 @@ logger = get_logger(__name__)
 PREFETCH_BEFORE = timedelta(hours=1)
 PREFETCH_AFTER = timedelta(hours=4)
 PREFETCH_INTERVAL_SECONDS = 60
+# Polymarket says to check the geoblock before placing orders, and this
+# machine's IP can change. Recheck every 10 minutes; retry a failed check
+# sooner. A result older than an hour no longer allows entries.
+GEOBLOCK_RECHECK_SECONDS = 600
+GEOBLOCK_RETRY_SECONDS = (5, 15, 30, 60, 120)
+GEOBLOCK_MAX_AGE_SECONDS = 3600
 
 
 class ShadowGateway:
@@ -53,6 +60,44 @@ class PolymarketVenue:
     trading: PolymarketTradingClient
     live: bool
     _prefetch_task: Optional[asyncio.Task] = field(default=None, repr=False)
+    # Async callable returning PM- tickers with a position or pending order
+    # (the bot's position manager); their books are never unsubscribed.
+    held_tickers: Optional[Any] = field(default=None, repr=False)
+    _geoblock_task: Optional[asyncio.Task] = field(default=None, repr=False)
+    # Monotonic time of the last successful geoblock check.
+    _geoblock_checked_at: Optional[float] = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        self.stream.held_assets = self._held_assets
+        self.stream.books.on_market_event(self._on_market_event)
+        # Called with the PM- tickers of each resolved market (settlement monitor).
+        self.resolution_listeners: list = []
+
+    def _on_market_event(self, message: dict) -> None:
+        """React to the market stream's lifecycle events."""
+        if message.get("event_type") == "market_resolved":
+            assets = [str(asset) for asset in (message.get("assets_ids") or message.get("asset_ids") or ())]
+            if not assets:
+                return
+            logger.info("Polymarket market %s resolved; winning outcome %s",
+                        message.get("market"), message.get("winning_asset_id"))
+            # Its books are over; held outcomes stay subscribed until booked.
+            self.stream.expire(assets)
+            tickers = [polymarket_ticker(asset) for asset in assets]
+            for callback in self.resolution_listeners:
+                try:
+                    callback(tickers)
+                except Exception:
+                    logger.exception("Polymarket resolution listener failed")
+        elif message.get("event_type") == "new_market" and _is_sports_game(message):
+            self.catalog.request_refresh()
+
+    async def _held_assets(self) -> set:
+        held = {order["asset_id"] for order in self.trading.orders.values() if not order.get("finished")}
+        held |= {attempt["asset_id"] for attempt in self.trading.uncertain.values()}
+        if self.held_tickers is not None:
+            held |= {asset_id_for(ticker) for ticker in await self.held_tickers()}
+        return held
 
     def routing_client(self, kalshi_client: Any) -> VenueRoutingClient:
         return VenueRoutingClient(kalshi_client, self.trading, orderbook_manager=self.orderbook_manager)
@@ -60,7 +105,7 @@ class PolymarketVenue:
     async def register(self, game: PolymarketGame, outcome: PolymarketOutcome, *, event_ticker: str) -> str:
         """Index an outcome for trading and make sure its book is streaming."""
         ticker = self.index.register(game, outcome, event_ticker=event_ticker)
-        await self.stream.subscribe([o.asset_id for o in game.outcomes])
+        await self.stream.subscribe([o.asset_id for o in game.outcomes], game_start=game.start)
         return ticker
 
     def _find_outcome(self, asset_id: str) -> Optional[tuple[PolymarketGame, PolymarketOutcome]]:
@@ -93,7 +138,9 @@ class PolymarketVenue:
             else:
                 logger.warning("Held Polymarket outcome %s is not in the catalog; indexed exit-only", ticker)
                 self.index.register_held(ticker, event_ticker=event_ticker, label=context.get("market_label"))
-                await self.stream.subscribe([asset_id_for(ticker)])
+                # Already expired: kept only while the position or order is held.
+                expired_start = self.stream.clock() - timedelta(hours=self.stream.max_game_hours)
+                await self.stream.subscribe([asset_id_for(ticker)], game_start=expired_start)
 
     async def _upgrade_held(self) -> None:
         """Replace exit-only entries once the catalog lists their game."""
@@ -108,28 +155,74 @@ class PolymarketVenue:
         await self.stream.start()
         await self.matcher.start()
         if self.live:
-            try:
-                geoblock = await check_geoblock()
-            except Exception:
-                logger.exception("Polymarket geoblock check failed; Polymarket entries are blocked")
-                self.trading.errors.record("geoblock", None, detail="geoblock check failed")
-                self.trading.block_new_entries()
-            else:
-                if geoblock.get("blocked"):
-                    logger.critical("Polymarket blocks trading from %s; Polymarket entries are blocked",
-                                    geoblock.get("country"))
-                    self.trading.errors.record("geoblock", None, "geoblocked",
-                                               f"geoblock: trading blocked from {geoblock.get('country')}")
-                    self.trading.block_new_entries()
+            # Entries wait for the first check; exits never depend on it.
+            await self.check_geoblock_once()
             await self.trading.connect()
+            if self._geoblock_task is None:
+                self._geoblock_task = asyncio.create_task(self._geoblock_loop(), name="polymarket-geoblock")
         if self._prefetch_task is None:
             self._prefetch_task = asyncio.create_task(self._prefetch_loop(), name="polymarket-prefetch")
 
+    async def check_geoblock_once(self) -> bool:
+        """Ask Polymarket whether this IP may open positions; True if it answered.
+
+        A blocked answer blocks entries until a later check says otherwise.
+        A failed check keeps the last answer for up to an hour; with no recent
+        answer, entries are blocked until one arrives.
+        """
+        trading = self.trading
+        try:
+            geoblock = await check_geoblock()
+        except Exception as error:
+            age = None if self._geoblock_checked_at is None else time.monotonic() - self._geoblock_checked_at
+            if age is None or age > GEOBLOCK_MAX_AGE_SECONDS:
+                if trading._geoblock_reason is None:
+                    logger.error("Polymarket geoblock check failed (%s); Polymarket entries are blocked "
+                                 "until it succeeds", error)
+                trading.set_geoblock("geoblock_unchecked")
+            else:
+                logger.warning("Polymarket geoblock check failed (%s); keeping the answer from %.0fs ago",
+                               error, age)
+            trading.errors.record("geoblock", None, detail=f"geoblock check failed: {error}")
+            return False
+        self._geoblock_checked_at = time.monotonic()
+        if geoblock.get("blocked"):
+            if trading._geoblock_reason != "geoblocked":
+                logger.critical("Polymarket blocks trading from %s; Polymarket entries are blocked",
+                                geoblock.get("country"))
+            trading.set_geoblock("geoblocked")
+            trading.errors.record("geoblock", None, "geoblocked",
+                                  f"geoblock: trading blocked from {geoblock.get('country')}")
+        else:
+            if trading._geoblock_reason is not None:
+                logger.warning("Polymarket geoblock check passed; Polymarket entries allowed again")
+            trading.set_geoblock(None)
+            trading.errors.clear("geoblock")
+        return True
+
+    async def _geoblock_loop(self) -> None:
+        failures = 0
+        while True:
+            if failures:
+                delay = GEOBLOCK_RETRY_SECONDS[min(failures, len(GEOBLOCK_RETRY_SECONDS)) - 1]
+            else:
+                delay = GEOBLOCK_RECHECK_SECONDS
+            await asyncio.sleep(delay)
+            try:
+                failures = 0 if await self.check_geoblock_once() else failures + 1
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                failures += 1
+                logger.exception("Polymarket geoblock recheck failed")
+
     async def stop(self) -> None:
-        if self._prefetch_task is not None:
-            self._prefetch_task.cancel()
-            await asyncio.gather(self._prefetch_task, return_exceptions=True)
-            self._prefetch_task = None
+        for name in ("_prefetch_task", "_geoblock_task"):
+            task = getattr(self, name)
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                setattr(self, name, None)
         try:
             await self.trading.close()
         finally:
@@ -139,12 +232,12 @@ class PolymarketVenue:
 
     async def prefetch_once(self, now: Optional[datetime] = None) -> int:
         now = now or datetime.now(timezone.utc)
-        assets = [
-            outcome.asset_id for game in self.catalog.games
-            if now - PREFETCH_AFTER <= game.start <= now + PREFETCH_BEFORE
-            for outcome in game.outcomes
-        ]
-        return len(await self.stream.subscribe(assets))
+        added = 0
+        for game in self.catalog.games:
+            if now - PREFETCH_AFTER <= game.start <= now + PREFETCH_BEFORE:
+                added += len(await self.stream.subscribe(
+                    [outcome.asset_id for outcome in game.outcomes], game_start=game.start))
+        return added
 
     async def _prefetch_loop(self) -> None:
         while True:
@@ -157,6 +250,18 @@ class PolymarketVenue:
             except Exception:
                 logger.exception("Polymarket book prefetch failed")
             await asyncio.sleep(PREFETCH_INTERVAL_SECONDS)
+
+
+def _is_sports_game(message: dict) -> bool:
+    """Whether a new_market event lists a sports game the catalog may want.
+
+    The documented SDK models carry ``sportsMarketType`` and ``gameStartTime``;
+    either spelling is accepted. Markets without them are ignored, so the
+    regular refresh still finds anything missed here.
+    """
+    kind = message.get("sports_market_type") or message.get("sportsMarketType")
+    start = message.get("game_start_time") or message.get("gameStartTime")
+    return (kind is None or str(kind).lower() == "moneyline") and bool(kind or start)
 
 
 def signing_key(config) -> tuple[Optional[str], str, Optional[str]]:
@@ -194,7 +299,8 @@ def build_market_data(
     catalog = PolymarketCatalog(
         base_url=config.POLYMARKET_GAMMA_URL, refresh_seconds=config.POLYMARKET_CATALOG_REFRESH_SECONDS,
     )
-    stream = PolymarketMarketStream(url=config.POLYMARKET_MARKET_WS_URL)
+    stream = PolymarketMarketStream(url=config.POLYMARKET_MARKET_WS_URL,
+                                    max_game_hours=config.POLYMARKET_MAX_GAME_HOURS)
     matcher = PolymarketMatcher(
         catalog, sportsmeld_client or sportsmeld_client_for(config),
         max_events_per_source=config.SPORTSMELD_MAX_EVENTS_PER_SOURCE,
@@ -237,7 +343,12 @@ def build_polymarket_venue(
         settle_grace_seconds=config.POLYMARKET_SETTLE_GRACE_SECONDS,
         settlement_alert_seconds=config.POLYMARKET_SETTLEMENT_ALERT_SECONDS,
         tick_sizes=stream.books.tick_size,
+        heartbeats=bool(getattr(config, "POLYMARKET_ORDER_HEARTBEATS_ENABLED", True)),
     )
+    from .delay import DelayBudget
+    trading.delay_budget = DelayBudget(index.get_market_metadata,
+        request_floor=getattr(config, 'POLYMARKET_REQUEST_TAIL_FLOOR_SECONDS', 1.0),
+        queue_floor=getattr(config, 'POLYMARKET_QUEUE_TAIL_FLOOR_SECONDS', .1))
     orderbook_manager = VenueOrderbookManager(kalshi_books, books)
     trading.orderbook_manager = orderbook_manager
     return PolymarketVenue(

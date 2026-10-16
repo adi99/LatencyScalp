@@ -77,14 +77,15 @@ async def test_sportsmeld_test_checks_the_chosen_plan(monkeypatch, plan, reporte
 ])
 async def test_pinnodds_entitlement_without_stream(monkeypatch, account, state):
     client = client_mock(monkeypatch)
-    replies = [response(), response(data=account)]
+    replies = [response(data=account)]
     client.get.side_effect = replies
     result = await probe('pinnodds', {'PINNODDS_API_KEY': 'test-secret'})
     assert result['sse'] == state
     assert result['ok'] is (state == 'available')
     assert result['rest_ok']
-    assert [call.args[0] for call in client.get.call_args_list] == [
-        'https://pinnodds.com/kit/v1/markets', 'https://pinnodds.com/panel/api/me']
+    # One small account read: no odds board, which would spend the plan's REST allowance.
+    assert [call.args[0] for call in client.get.call_args_list] == ['https://pinnodds.com/panel/api/me']
+    assert client.get.call_args.kwargs['headers'] == {'x-api-key': 'test-secret'}
     for reply in replies:
         reply.release.assert_called()
     assert 'test-secret' not in str(result)
@@ -93,7 +94,9 @@ async def test_pinnodds_entitlement_without_stream(monkeypatch, account, state):
 @pytest.mark.asyncio
 async def test_pinnodds_capability_failure_preserves_rest_result(monkeypatch):
     client = client_mock(monkeypatch)
-    client.get.side_effect = [response(), TimeoutError()]
+    unreadable = response()
+    unreadable.json = AsyncMock(side_effect=ValueError('not json'))
+    client.get.side_effect = [unreadable, TimeoutError()]
     result = await probe('pinnodds', {'PINNODDS_API_KEY': 'test'})
     assert result['rest_ok'] and result['sse'] == 'unknown' and not result['ok']
 
@@ -112,7 +115,7 @@ STREAM_CAPS = {'perMin': 20, 'perHour': 100, 'perDay': 100}
 ])
 async def test_pinnodds_test_reports_the_detected_plan(monkeypatch, account, state, plan, words):
     client = client_mock(monkeypatch)
-    client.get.side_effect = [response(), response(data=account)]
+    client.get.side_effect = [response(data=account)]
     result = await probe('pinnodds', {'PINNODDS_API_KEY': 'test-secret'})
     assert result['sse'] == state and result['plan'] == plan
     assert all(word in result['message'] for word in words), result['message']

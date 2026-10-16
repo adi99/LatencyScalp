@@ -359,6 +359,9 @@ class ReconciliationMixin:
         cash = self._venue_cash_dollars(balance)
         if cash_setter is not None and cash is not None:
             cash_setter(cash)
+        kalshi = balance.get('venues', {}).get('kalshi', balance)
+        if 'shard_cash_dollars' in kalshi:
+            self.position_manager.set_shard_cash(kalshi['shard_cash_dollars'])
         return dollars
 
     @staticmethod

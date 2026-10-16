@@ -14,6 +14,7 @@ and differ only in rate, rounding and maker treatment:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from typing import Any, Mapping, Optional
 
@@ -63,7 +64,7 @@ def polymarket_fee_model(market: Mapping[str, Any]) -> Optional[QuadraticFeeMode
         exponent = float(schedule.get("exponent", 1))
     except (KeyError, TypeError, ValueError):
         return None
-    if not 0 <= rate < 1 or exponent <= 0:
+    if not math.isfinite(rate) or not math.isfinite(exponent) or not 0 <= rate < 1 or exponent <= 0:
         return None
     taker_only = schedule.get("takerOnly", True) is not False
     # A schedule that also charges makers states no maker rate; charge the

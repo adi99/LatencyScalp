@@ -277,6 +277,7 @@ class ExecutionQualityEngine:
         predicted_fee_dollars: float,
         actual_fee_dollars: Optional[float],
         filled_at: Optional[float] = None,
+        simulated: bool = False,
     ) -> Optional[Dict[str, Any]]:
         order = self.orders.get(client_order_id)
         if order is None:
@@ -312,6 +313,7 @@ class ExecutionQualityEngine:
                 if actual_fee_dollars is not None else None
             ),
             "filled_at": now,
+            "simulated": simulated,
         }
         self.fills.append(fill)
         self.fill_latencies_ms.append(latency_ms)
@@ -350,6 +352,12 @@ class ExecutionQualityEngine:
                 "sport": fill["sport"],
                 "mark_price_cents": float(mark),
                 "markout_cents": value,
+                "action": fill['action'], "simulated": fill.get('simulated', False),
+                "quantity": fill['quantity'],
+                "after_entry_fee_cents": (
+                    value - fill['actual_fee_dollars'] * 100 / fill['quantity']
+                    if fill['action'] == 'buy' and fill['actual_fee_dollars'] is not None and fill['quantity'] > 0
+                    else None),
                 "adverse": value < -self.config.adverse_markout_threshold_cents,
             })
             if horizon_ms == self.config.adverse_markout_horizon_ms:
@@ -492,7 +500,24 @@ class ExecutionQualityEngine:
                 **_distribution(values),
                 "adverse_selection_rate": adverse_rate,
             }
+        from ..venues.tickers import is_polymarket_ticker
+        filled_entry_markouts = {}
+        for venue in ('polymarket', 'kalshi'):
+            filled_entry_markouts[venue] = {}
+            for horizon, rows in self.markouts.items():
+                cohort = [row for row in rows if row.get('action') == 'buy' and not row.get('simulated')
+                          and ('polymarket' if is_polymarket_ticker(row['ticker']) else 'kalshi') == venue]
+                net = [row for row in cohort if row.get('after_entry_fee_cents') is not None]
+                quantity = sum(row['quantity'] for row in net)
+                filled_entry_markouts[venue][horizon] = {
+                    'samples': len(cohort), 'known_fee_samples': len(net),
+                    'midpoint_markout_cents': _distribution(row['markout_cents'] for row in cohort),
+                    'after_entry_fee_cents': _distribution(row['after_entry_fee_cents'] for row in net),
+                    'quantity_weighted_after_entry_fee_cents': (
+                        sum(row['after_entry_fee_cents'] * row['quantity'] for row in net) / quantity if quantity else None),
+                }
         return {
+            'actual_filled_entry_markouts_by_venue': filled_entry_markouts,
             "enabled": self.config.enabled,
             "suspended": self.suspended,
             "suspension_reason": self.suspension_reason,

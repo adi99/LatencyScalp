@@ -254,6 +254,7 @@ def _assignment():
 @pytest.mark.asyncio
 async def test_handle_odds_update_happy_path_evaluates_both_teams():
     bot = _bot()
+    bot._execution_value = Mock(return_value={'net_per_share': .02, 'expected_net_dollars': 1})
     bot.circuit_breaker.call.return_value = _assignment()
     bot._validate_entry_orderbook = Mock(return_value=True)
     bot._evaluate_opportunity = AsyncMock()
@@ -380,6 +381,7 @@ async def test_capture_queue_and_fresh_price_helpers():
 @pytest.mark.asyncio
 async def test_evaluate_opportunity_executes_only_profitable_yes(monkeypatch):
     bot = _bot()
+    bot.orderbook_manager.get_best_bid.return_value = 9
     bot._capture_strategy_evaluation = AsyncMock()
     bot._validate_entry_orderbook = Mock(return_value=True)
     monkeypatch.setattr(
@@ -433,6 +435,7 @@ async def test_evaluate_opportunity_rejections(monkeypatch, mode):
 @pytest.mark.parametrize("score_mode", ["execute", "low", "none"])
 async def test_evaluate_opportunity_scoring_paths(monkeypatch, score_mode):
     bot = _bot()
+    bot.orderbook_manager.get_best_bid.return_value = 19
     bot._capture_strategy_evaluation = AsyncMock()
     bot._capture_scored_opportunity = AsyncMock()
     bot._queue_selective_opportunity = Mock()
@@ -563,6 +566,7 @@ async def test_flush_selective_opportunities_filters_and_executes():
     bot.opportunity_scorer = SimpleNamespace(
         pop_best_opportunities=Mock(return_value=[stale, invalid, good]),
         should_execute=Mock(side_effect=[False, True, True]),
+        get_best_opportunities=Mock(return_value=[]),
     )
     bot._revalidate_selective_opportunity = AsyncMock(side_effect=[None, {
         "price": 30, "size": 2, "edge": .2, "sizing_edge": .21,

@@ -22,6 +22,9 @@ class LedgerStub:
     async def sync_runtime_state(self, runtime_state, order_rows=()):
         return None
 
+    async def admit_order(self, order, reservation):
+        return None
+
     async def record_order(self, order):
         return None
 

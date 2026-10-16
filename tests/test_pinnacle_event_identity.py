@@ -143,6 +143,10 @@ def test_invalid_full_event_never_falls_back_to_drop_or_another_period(client, p
     # Deliberately includes a usable raw drop AND NVP to exercise fallthrough.
     payload = complete(periods=periods, nvp=4.0)
     assert client._adapt_to_pipeline_messages(payload) == []
+    # Malformed current evidence invalidates prices without changing identity
+    # or falling back to the embedded raw/NVP fields.
+    before["1001"]["moneyline"] = {}
+    before["1001"]["outcome_updated_at"] = {}
     assert client._event_books == before
 
 

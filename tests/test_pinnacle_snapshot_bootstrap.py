@@ -73,16 +73,18 @@ async def test_snapshot_bootstrap_keeps_observation_separate_from_source(client)
     book = client._event_books['123']
     assert book['observation_received_at'] == 1000
     assert book['source_updated_at'] is None
-    assert book['outcome_updated_at'] == {}
+    assert book['outcome_updated_at'] == {'home': 1000.0}  # Only the triggering SSE side is dated.
     assert client.get_latest_pipeline_event('123', max_age_seconds=5) is None
 
 
 @pytest.mark.asyncio
-async def test_two_way_snapshot_allows_later_nvp_without_confirmation_field(client):
+async def test_two_way_snapshot_allows_later_nvp_without_confirmation_field(client, monkeypatch):
     client.session.get.return_value = response({"events": [event(periods={"num_0": {
         "money_line": {"home": 2, "away": 2}}})]})
     await client._process_sse_data(json.dumps(drop()))
     await drain(client)
+    assert client.get_latest_pipeline_event("123", max_age_seconds=5)["moneyline"] == {"home":100,"away":100}
+    monkeypatch.setattr("src.pinnacle.sse.time.time", lambda: 1001.)
     await client._process_sse_data(json.dumps(drop(nvp=4.0)))
     await drain(client)
     cached = client.get_latest_pipeline_event("123", max_age_seconds=5)
@@ -248,7 +250,7 @@ async def test_prebuy_respects_server_backoff_without_blocking_entry(client):
 async def test_live_stream_is_the_default_and_alerts_are_in_play(client):
     calls = []
     client.on_odds_update(calls.append)
-    assert client._build_sse_url().startswith("https://pinnodds.com/odds-drop?")
+    assert client._build_sse_url().startswith("https://pinnodds.com/odds-drop")
     await client._process_sse_data(json.dumps(drop()))
     await drain(client)
     assert calls == []

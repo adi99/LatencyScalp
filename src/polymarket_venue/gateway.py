@@ -10,6 +10,8 @@ https://docs.polymarket.com/getting-started/python
 from __future__ import annotations
 
 import dataclasses
+import json
+import time
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -21,6 +23,9 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
+HEARTBEAT_PATH = "/v1/heartbeats"
+# At most one log line per this many seconds while rate-limit warnings continue.
+RATE_LIMIT_WARNING_LOG_SECONDS = 60.0
 COLLATERAL_DECIMALS = Decimal("1000000")
 
 
@@ -76,6 +81,10 @@ class SdkPolymarketGateway:
         # redeeming resolved positions. Without it the gateway cannot redeem.
         self._relayer_key = relayer_key
         self.can_redeem = bool(relayer_key)
+        # Latest per-signer rate-limit state from order and cancel responses.
+        self.rate_limit: Dict[str, Any] = {}
+        self.rate_limit_warnings = 0
+        self._rate_limit_logged_at: Optional[float] = None
 
     async def start(self) -> None:
         if self._client is None:
@@ -91,13 +100,36 @@ class SdkPolymarketGateway:
 
                 options["api_key"] = RelayerApiKey(**self._relayer_key)
             self._client = await AsyncSecureClient.create(
-                private_key=self._private_key, wallet=self._wallet, **options,
+                private_key=self._private_key, wallet=self._wallet,
+                on_rate_limit_update=self._on_rate_limit_update, **options,
             )
         # An EOA pays its own gas; smart wallets redeem through the relayer.
         self.can_redeem = bool(self._relayer_key) or str(getattr(self._client, "wallet_type", "")) == "EOA"
         self._private_key = ""
         self._api_credentials = None
         self._relayer_key = None
+
+    def _on_rate_limit_update(self, update: Any) -> None:
+        """Record Polymarket's per-signer rate-limit headers.
+
+        ``warning`` marks a request that live enforcement would reject (the
+        limiter has run in warning mode since July 24, 2026); logged so the
+        bot's order pattern can be adjusted before enforcement starts.
+        https://docs.polymarket.com/api-reference/trading-rate-limits
+        """
+        self.rate_limit = {"remaining": getattr(update, "remaining", None), "reset": getattr(update, "reset", None),
+                           "tier": getattr(update, "tier", None), "warning": bool(getattr(update, "warning", False))}
+        if not self.rate_limit["warning"]:
+            return
+        self.rate_limit_warnings += 1
+        now = time.monotonic()
+        if self._rate_limit_logged_at is None or now - self._rate_limit_logged_at >= RATE_LIMIT_WARNING_LOG_SECONDS:
+            self._rate_limit_logged_at = now
+            logger.warning(
+                "Polymarket rate-limit warning: this request would be rejected under live enforcement "
+                "(tier %s, %s tokens left; %d warnings so far)",
+                self.rate_limit["tier"], self.rate_limit["remaining"], self.rate_limit_warnings,
+            )
 
     @property
     def wallet(self) -> str:
@@ -175,6 +207,31 @@ class SdkPolymarketGateway:
         handle = await self._client.redeem_positions(condition_id=condition_id)
         outcome = await handle.wait()
         return _dump(outcome) if outcome is not None else {}
+
+    async def heartbeat(self, heartbeat_id: str) -> Dict[str, Any]:
+        """Send one order heartbeat; ``{"status", "heartbeat_id", "error"}``.
+
+        Once the first heartbeat is accepted, the CLOB cancels this account's
+        open orders if none arrives for 10 seconds. Each answer names the ID
+        for the next one; a stale ID gets 400 with the expected ID.
+        The SDK has no heartbeat call yet (its docs say "coming soon") and its
+        transport hides the body of a 400, so this signs the request with the
+        SDK's own L2 header resolver and sends it on its CLOB HTTP client.
+        https://docs.polymarket.com/trading/manage-orders#order-heartbeats
+        """
+        transport = self._client._ctx.secure_clob
+        body = json.dumps({"heartbeat_id": heartbeat_id}, separators=(",", ":"))
+        headers = {"Content-Type": "application/json",
+                   **(await transport._header_resolver("POST", HEARTBEAT_PATH, body))}
+        response = await transport._client.request("POST", HEARTBEAT_PATH, content=body.encode(), headers=headers)
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        return {"status": response.status_code, "heartbeat_id": data.get("heartbeat_id"),
+                "error": data.get("error_msg") or data.get("error") or (None if response.is_success else response.text)}
 
     async def user_events(self) -> AsyncIterator[Dict[str, Any]]:
         """Order and trade events for this account, as ``{"type", "payload"}``."""

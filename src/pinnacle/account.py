@@ -124,7 +124,7 @@ def fetch_account(base_url: str, api_key: str, *, timeout_seconds: float = 5.0) 
     """Read ``/panel/api/me`` once (blocking; runs before the event loop starts)."""
     request = urllib.request.Request(
         base_url.rstrip("/") + ACCOUNT_PATH,
-        headers={"x-api-key": api_key, "x-portal-apikey": api_key, "Accept": "application/json"},
+        headers={"x-api-key": api_key, "Accept": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
         return json.loads(response.read().decode("utf-8"))

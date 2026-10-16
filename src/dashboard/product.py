@@ -10,16 +10,22 @@ from src.pinnacle.account import classify_account
 from src.utils.provider_errors import explain
 
 
-async def pinnodds_capability(client, values, rest_ok):
-    """Use the provider panel's read-only account endpoint, never a second SSE socket."""
+async def pinnodds_capability(client, values, rest_ok, account=None):
+    """Use the provider panel's read-only account endpoint, never a second SSE socket.
+
+    ``account`` is the ``/panel/api/me`` body when the caller already read it.
+    """
     state = 'unknown'
     plan = None
     try:
-        response = await client.get('https://pinnodds.com/panel/api/me',
-            headers={'x-api-key': values['PINNODDS_API_KEY'], 'x-portal-apikey': values['PINNODDS_API_KEY']}, allow_redirects=False)
+        response = None
+        if account is None:
+            response = await client.get('https://pinnodds.com/panel/api/me',
+                headers={'x-api-key': values['PINNODDS_API_KEY']}, allow_redirects=False)
         try:
-            if response.status == 200:
-                account = await response.json()
+            if response is None or response.status == 200:
+                if account is None:
+                    account = await response.json()
                 plan = classify_account(account)
                 feature = account.get('plan', {}).get('features', {}).get('sse')
                 expiry = account.get('plan_expires_at')
@@ -31,7 +37,8 @@ async def pinnodds_capability(client, values, rest_ok):
                         elif expiry <= time.time() * 1000:
                             state = 'unavailable'
         finally:
-            response.release()
+            if response is not None:
+                response.release()
     except (ClientError, OSError, asyncio.TimeoutError, ValueError, AttributeError, TypeError):
         pass
     if plan is not None and state == 'unknown' and plan.sse is not None:
@@ -134,8 +141,11 @@ async def probe(name, values):
             path = '/trade-api/v2/portfolio/balance'
             response = await client.get(origin + path, headers=auth.get_headers('GET', path), allow_redirects=False)
         elif name == 'pinnodds':
-            response = await client.get('https://pinnodds.com/kit/v1/markets', params={'sport_id': 1},
-                                        headers={'x-api-key': values['PINNODDS_API_KEY'], 'x-portal-apikey': values['PINNODDS_API_KEY']}, allow_redirects=False)
+            # The account endpoint authenticates the key and names its plan in
+            # one small request; a full odds board would spend the plan's REST
+            # allowance (Stream: 100 a day, counted by Pinnodds across restarts).
+            response = await client.get('https://pinnodds.com/panel/api/me',
+                                        headers={'x-api-key': values['PINNODDS_API_KEY']}, allow_redirects=False)
         elif name == 'sportsmeld':
             # Unlike public demo name pairs, match-events always requires an active token.
             response = await client.post('https://sportsmeld.arbitragex.pro/api/match-events',
@@ -159,8 +169,13 @@ async def probe(name, values):
                     error = explain('pinnodds', response.status, code)
                     return {'ok': False, 'rest_ok': False, 'sse': 'unknown', 'error': error,
                             'message': f"{error['title']}. {error['cause']}"}
-                response.release()
-                return await pinnodds_capability(client, values, ok)
+                try:
+                    account = await response.json(content_type=None)
+                except Exception:
+                    account = None
+                finally:
+                    response.release()
+                return await pinnodds_capability(client, values, ok, account if isinstance(account, dict) else None)
             if name == 'sportsmeld':
                 messages = {
                     401: 'SportsMeld rejected the token: invalid or expired. Use the separate SportsMeld token, not your Pinnodds key.',

@@ -48,7 +48,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 from src.strategy.settlement import resolved_position_row
 from src.utils.logger import get_logger
-from src.utils.provider_errors import ProviderErrorLog
+from src.utils.provider_errors import ROUTINE_CODES, ProviderErrorLog, explain_polymarket
 from src.venues.tickers import asset_id_for, is_polymarket_order_id, polymarket_ticker
 
 logger = get_logger(__name__)
@@ -87,6 +87,23 @@ RESTRICTION_PAUSE_SECONDS = {
 # The CLOB requires at least 180s by its own clock and expires orders 60s early;
 # 300s tolerates two minutes of clock skew and leaves a ~4 minute lifetime.
 ENTRY_EXPIRATION_SECONDS = 300
+# Upper bound on one order post or cancel. The SDK alone waits up to 5s to
+# connect and 10s to read, and Cloudflare queues throttled requests rather than
+# refusing them; exits for both venues share one worker, so a stalled post must
+# not hold up a stop loss. A post that times out has an uncertain outcome.
+ORDER_TIMEOUT_SECONDS = 3.0
+CANCEL_TIMEOUT_SECONDS = 3.0
+# Order heartbeats: the CLOB cancels every open order of the account if none
+# arrives for 10 seconds (checked every 5), so a dead bot leaves no resting
+# entry remainder or maker exit behind. Polymarket asks for one every 5s.
+HEARTBEAT_INTERVAL_SECONDS = 5.0
+# 400 rejections that are market facts (no match, sports delay, market not
+# open), not account faults; identified by Polymarket's documented messages.
+ROUTINE_REJECTIONS = ROUTINE_CODES["polymarket"] | {"market_not_ready"}
+# The same refusals as the SDK names them when the CLOB answers 200 with an
+# error, so both paths report one reason.
+SDK_REJECTION_CODES = {"fak_unmatched": "fak_not_filled", "fok_unfilled": "fok_not_filled",
+                       "crosses_book": "post_only_would_cross"}
 
 
 def _definitive_rejection(error: BaseException) -> Optional[tuple[str, bool]]:
@@ -98,9 +115,11 @@ def _definitive_rejection(error: BaseException) -> Optional[tuple[str, bool]]:
     balance/allowance, closed-only, auth, 425 engine restarting, 429), 503
     (cancel-only / post-only / trading disabled) and 500 "order timed out"
     ("rejected before reaching the order book and can be safely resubmitted").
-    ``expected`` marks exchange-wide restrictions and rate limits, which are
-    not account faults. Anything else (transport errors, other 5xx, 408)
-    leaves the outcome unknown. Matched by class name: the SDK loads lazily.
+    ``expected`` marks exchange-wide restrictions, rate limits and routine
+    market outcomes (a FAK with nothing to match, the sports delay, a market
+    not yet open), which are not account faults. Anything else (transport
+    errors, other 5xx, 408) leaves the outcome unknown. Matched by class name:
+    the SDK loads lazily.
     https://docs.polymarket.com/resources/error-codes
     """
     names = {cls.__name__ for cls in type(error).__mro__}
@@ -121,6 +140,9 @@ def _definitive_rejection(error: BaseException) -> Optional[tuple[str, bool]]:
     if status == 503:
         return "unavailable", True
     if 400 <= status < 500 and status != 408:
+        slug = explain_polymarket(status, getattr(error, "code", None), str(error))["code"]
+        if slug in ROUTINE_REJECTIONS:
+            return SDK_REJECTION_CODES.get(slug, slug), True
         return f"http_{status}", False
     if status == 500 and "order timed out" in str(error).lower():
         return "order_timed_out", True
@@ -192,11 +214,17 @@ class PolymarketTradingClient:
         retention_seconds: float = 3600.0,
         clock: Callable[[], float] = time.time,
         tick_sizes: Optional[Dict[str, float]] = None,
+        order_timeout_seconds: float = ORDER_TIMEOUT_SECONDS,
+        cancel_timeout_seconds: float = CANCEL_TIMEOUT_SECONDS,
+        heartbeats: bool = False,
     ):
         if fill_status not in DELIVERY_STATUSES:
             raise ValueError("fill_status must be CONFIRMED or MINED")
         self.gateway = gateway
         self.market_index = market_index
+        from .delay import DelayBudget
+        self.delay_budget = DelayBudget(lambda ticker: self.market_index.get_market_metadata(ticker)
+                                       if self.market_index is not None else {})
         self.delivery_statuses = DELIVERY_STATUSES[fill_status]
         self.settle_grace_seconds = settle_grace_seconds
         self.settlement_alert_seconds = settlement_alert_seconds
@@ -204,6 +232,18 @@ class PolymarketTradingClient:
         self.fills_lookback_seconds = fills_lookback_seconds
         self.retention_seconds = retention_seconds
         self.clock = clock
+        for value in (order_timeout_seconds, cancel_timeout_seconds):
+            if not 0 < value < float("inf"):
+                raise ValueError("Polymarket order and cancel timeouts must be finite and positive")
+        self.order_timeout_seconds = order_timeout_seconds
+        self.cancel_timeout_seconds = cancel_timeout_seconds
+        self.heartbeats = heartbeats
+        self._heartbeat_id = ""
+        self.heartbeat_failures = 0
+        self.last_heartbeat_at: Optional[float] = None
+        # Set by the executor: client_order_id -> monotonic time an entry must
+        # be sent by (the signal's remaining lifetime), as for Kalshi.
+        self.order_submission_deadline: Optional[Callable[[str], float]] = None
         # Tick sizes by asset ID from the market stream's tick_size_change events.
         self.tick_sizes: Dict[str, float] = tick_sizes if tick_sizes is not None else {}
         self.order_submission_validator = None
@@ -213,9 +253,15 @@ class PolymarketTradingClient:
         self._order_callbacks: List[Callable] = []
         self._error_callbacks: List[Callable] = []
         self._entries_blocked = False
+        # Why Polymarket's geoblock forbids entries from this IP right now, or
+        # None. Kept apart from _entries_blocked because it can lift again.
+        self._geoblock_reason: Optional[str] = None
         # Exchange restrictions (engine restart, post-only, cancel-only, rate limits).
         self._entries_paused_until = 0.0
         self._orders_paused_until = 0.0
+        # Post-only mode (after an engine restart): post-only orders, such as
+        # maker exits, are still accepted while every other order is refused.
+        self._post_only_mode_until = 0.0
         self._pause_reason = ""
         self._closing = False
         self.orders: Dict[str, Dict[str, Any]] = {}
@@ -248,6 +294,8 @@ class PolymarketTradingClient:
             logger.critical("Polymarket account is in closed-only mode; Polymarket entries are blocked")
         self._spawn(self._stream_loop(), "polymarket-user-stream")
         self._spawn(self._poll_loop(), "polymarket-settlement-poll")
+        if self.heartbeats:
+            self._spawn(self._heartbeat_loop(), "polymarket-order-heartbeat")
 
     def _spawn(self, coroutine, name: str) -> None:
         task = asyncio.create_task(coroutine, name=name)
@@ -265,6 +313,10 @@ class PolymarketTradingClient:
 
     def block_new_entries(self) -> None:
         self._entries_blocked = True
+
+    def set_geoblock(self, reason: Optional[str]) -> None:
+        """Block entries for a geoblock reason, or lift the block with None. Exits still run."""
+        self._geoblock_reason = reason
 
     def owns_order(self, order_id: Any) -> bool:
         # Orders placed before a restart are not in memory; their ID format
@@ -293,15 +345,17 @@ class PolymarketTradingClient:
         self._emit(self._error_callbacks, {"venue": "polymarket", "kind": kind, **details})
 
     # ------------------------------------------------------------------ orders
-    def _blocked(self, action: str, *, attempted: bool = False) -> Optional[Dict[str, Any]]:
+    def _blocked(self, action: str, *, attempted: bool = False, post_only: bool = False) -> Optional[Dict[str, Any]]:
         now = self.clock()
         if self._closing:
             reason = "Polymarket client is closing; order submission blocked"
         elif action == "buy" and self._entries_blocked:
             reason = "New entries are blocked; buy order submission blocked"
+        elif action == "buy" and self._geoblock_reason:
+            reason = f"polymarket_{self._geoblock_reason}"
         elif action == "buy" and now < self._entries_paused_until:
             reason = f"polymarket_paused_{self._pause_reason}"
-        elif now < self._orders_paused_until:
+        elif now < self._orders_paused_until and not (post_only and now < self._post_only_mode_until):
             reason = f"polymarket_paused_{self._pause_reason}"
         else:
             return None
@@ -329,6 +383,9 @@ class PolymarketTradingClient:
             self._entries_paused_until, self._pause_reason = until, reason
         if server is not None:
             self._orders_paused_until = max(self._orders_paused_until, now + server)
+        if reason == "restricted_post_only":
+            # Maker exits are post-only, so they may still go out meanwhile.
+            self._post_only_mode_until = max(self._post_only_mode_until, until)
         self.stats[f"paused_{reason}"] += 1
 
     def _learn_min_order_size(self, ticker: str, error: BaseException) -> None:
@@ -350,6 +407,10 @@ class PolymarketTradingClient:
             # An exit must never be blocked by missing metadata (e.g. a position
             # restored after a restart); the CLOB still rejects an off-tick price.
             return "polymarket_market_not_indexed" if action == "buy" else None
+        if action == 'buy':
+            from .delay import seconds_delay
+            if seconds_delay(metadata.get('seconds_delay')) is None:
+                return 'polymarket_delay_unknown'
         # The market stream's latest tick_size_change outranks the catalog's tick.
         tick = _decimal(self.tick_sizes.get(asset_id_for(ticker)) or metadata.get("tick_size"))
         if tick and tick > 0 and price % tick != 0:
@@ -394,9 +455,11 @@ class PolymarketTradingClient:
         if post_only and (action != "sell" or expiration_ts is None):
             # Only maker exits rest, and only until their expiry.
             return {"error": "polymarket_post_only_must_be_expiring_sell", "not_submitted": True}
-        blocked = self._blocked(action)
+        blocked = self._blocked(action, post_only=post_only)
         if blocked is not None:
             return blocked
+        deadline = (self.order_submission_deadline(client_order_id)
+                    if action == "buy" and self.order_submission_deadline is not None else None)
         price_cents = yes_price if yes_price is not None else (100 - no_price if no_price is not None else None)
         price = _decimal(price_cents)
         size = _decimal(count)
@@ -423,9 +486,23 @@ class PolymarketTradingClient:
             })
             if reason:
                 return {"error": reason, "not_submitted": True}
-        blocked = self._blocked(action)
+        blocked = self._blocked(action, post_only=post_only)
         if blocked is not None:
             return blocked
+        timeout = self.order_timeout_seconds
+        remaining = 5.0  # Standalone callers still get a bounded opportunity window.
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"error": "entry_expired", "not_submitted": True}
+            # Never send an entry the signal no longer supports.
+            timeout = min(timeout, remaining)
+        if action == 'buy':
+            reason, budget = self.delay_budget.check(ticker, 0, remaining, queue_complete=True)
+            if reason:
+                return {'error': reason, 'not_submitted': True, 'delay_budget': budget}
+            if tracker is not None:
+                tracker.stage(client_order_id, 'execution_delay_budget', **budget)
 
         poly_side = "BUY" if action == "buy" else "SELL"
         created = self.clock()
@@ -435,13 +512,16 @@ class PolymarketTradingClient:
                                   if poly_side == "BUY" or post_only else ("FAK", None))
         if tracker is not None:
             tracker.stage(client_order_id, "http_attempt_started", attempt=1)
+        request_started = time.monotonic()
         try:
-            response = await self.gateway.place_order(
-                asset_id=asset_id_for(ticker), side=poly_side, price=price, size=size,
-                order_type=order_type, expiration=expiration,
-                **({"post_only": True} if post_only else {}),
-            )
+            async with asyncio.timeout(timeout):
+                response = await self.gateway.place_order(
+                    asset_id=asset_id_for(ticker), side=poly_side, price=price, size=size,
+                    order_type=order_type, expiration=expiration,
+                    **({"post_only": True} if post_only else {}),
+                )
         except Exception as error:
+            self.delay_budget.record(request=time.monotonic() - request_started)
             status = getattr(error, "status", None)
             self.errors.record("order", status if isinstance(status, int) else None,
                                getattr(error, "code", None) if isinstance(getattr(error, "code", None), str) else None,
@@ -473,12 +553,15 @@ class PolymarketTradingClient:
                     "side": poly_side, "price": price, "size": size, "created": created,
                 }
             raise
+        self.delay_budget.record(request=time.monotonic() - request_started)
         if tracker is not None:
             tracker.stage(client_order_id, "http_response_received", attempt=1)
         if not response.get("ok"):
             # Rejected at placement: no order exists, so nothing can fill.
             self.errors.record("order", None, response.get("code"), response.get("message"))
             self.stats[f"rejected_{response.get('code')}"] += 1
+            if response.get("code") == "post_only_mode":
+                self._pause("restricted_post_only", None)
             return {"error": f"polymarket_{response.get('code')}: {response.get('message')}",
                     "not_submitted": True, "rejected": True}
 
@@ -580,7 +663,11 @@ class PolymarketTradingClient:
                           observed_by=observed_by)
 
     async def cancel_order(self, order_id: str) -> Dict[str, Any]:
-        result = await self.gateway.cancel_order(str(order_id))
+        order = self.orders.get(str(order_id))
+        if order and order.get('delayed') and not order.get('delay_resolved'):
+            return {'error': 'polymarket_pending_delay', 'canceled': [], 'not_canceled': {str(order_id): 'pending_delay'}}
+        async with asyncio.timeout(self.cancel_timeout_seconds):
+            result = await self.gateway.cancel_order(str(order_id))
         order = self.orders.get(str(order_id))
         if order is not None and str(order_id) in result.get("canceled", []):
             order["done"] = True
@@ -610,7 +697,8 @@ class PolymarketTradingClient:
                            order["order_id"], error)
 
     async def cancel_all_resting_orders(self) -> Dict[str, Any]:
-        result = await self.gateway.cancel_all()
+        async with asyncio.timeout(self.cancel_timeout_seconds):
+            result = await self.gateway.cancel_all()
         failed = [{"order_id": order_id, "error": error} for order_id, error in result.get("not_canceled", {}).items()]
         return {"cancelled": list(result.get("canceled", [])), "failed": failed}
 
@@ -860,6 +948,48 @@ class PolymarketTradingClient:
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30.0)
 
+    async def heartbeat_once(self) -> bool:
+        """Send one order heartbeat; True when the CLOB accepted it."""
+        for _ in range(2):  # a stale ID is retried once with the one the CLOB expects
+            async with asyncio.timeout(self.cancel_timeout_seconds):
+                result = await self.gateway.heartbeat(self._heartbeat_id)
+            status, next_id = result.get("status"), result.get("heartbeat_id")
+            if status == 200 and next_id:
+                self._heartbeat_id = str(next_id)
+                if self.heartbeat_failures:
+                    logger.info("Polymarket order heartbeats resumed")
+                self.heartbeat_failures = 0
+                self.last_heartbeat_at = self.clock()
+                self.errors.clear("heartbeat")
+                return True
+            if status == 400 and next_id and str(next_id) != self._heartbeat_id:
+                self._heartbeat_id = str(next_id)
+                continue
+            break
+        self._heartbeat_failed(status if isinstance(status, int) else None, result.get("error"))
+        return False
+
+    def _heartbeat_failed(self, status: Optional[int], error: Any) -> None:
+        self.heartbeat_failures += 1
+        self.errors.record("heartbeat", status, None, str(error or "heartbeat failed"))
+        if self.heartbeat_failures == 2:
+            # Two missed beats is past the CLOB's 10s window once armed.
+            logger.critical("Polymarket order heartbeats are failing (%s); the CLOB may cancel resting orders",
+                            error)
+            self._api_error("heartbeat_failed", status=status, error=str(error))
+        else:
+            logger.warning("Polymarket order heartbeat failed (%s): %s", status, error)
+
+    async def _heartbeat_loop(self) -> None:
+        while not self._closing:
+            try:
+                await self.heartbeat_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self._heartbeat_failed(getattr(error, "status", None), f"{type(error).__name__}: {error}")
+            await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+
     async def _poll_loop(self) -> None:
         while not self._closing:
             await asyncio.sleep(self.poll_interval_seconds)
@@ -957,9 +1087,11 @@ class PolymarketTradingClient:
         for order in list(self.orders.values()):
             if order["done"]:
                 continue
-            delay = (self.market_index.get_market_metadata(order["ticker"]) or {}).get("seconds_delay") or 0
+            from .delay import seconds_delay
+            delay = seconds_delay((self.market_index.get_market_metadata(order["ticker"]) or {}).get("seconds_delay"))
             # An entry's remainder must be cancelled promptly once its delay ends.
-            if now - order["created"] < float(delay) + (0.5 if order.get("cancel_rest") else 3):
+            # Unknown delay warrants a status read, never an assumption that matching ended.
+            if delay is not None and now - order["created"] < delay + (0.5 if order.get("cancel_rest") else 3):
                 continue
             remote = await self.gateway.get_order(order["order_id"])
             status = str((remote or {}).get("status") or "").upper()
@@ -1147,5 +1279,11 @@ class PolymarketTradingClient:
         return {"as_of_time": _iso(as_of)}
 
     def get_rate_limit_stats(self) -> Dict[str, Any]:
-        return dict(self.stats)
+        stats: Dict[str, Any] = dict(self.stats)
+        rate_limit = getattr(self.gateway, "rate_limit", None)
+        if isinstance(rate_limit, dict):
+            # Polymarket's per-signer limiter, from the latest order or cancel response.
+            stats["rate_limit"] = dict(rate_limit)
+            stats["rate_limit_warnings"] = getattr(self.gateway, "rate_limit_warnings", 0)
+        return stats
 

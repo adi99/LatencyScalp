@@ -271,6 +271,8 @@ class ExchangePayloadMixin:
             'accepted_at': accepted_at,
             'status': str(status or "open").lower(),
             'reconciled_from_exchange': True,
+            **({'exchange_index': order['exchange_index']}
+               if order.get('exchange_index') is not None else {}),
             # Portfolio reconciliation already includes these historical fills.
             'reconciled_fill_count': self._terminal_fill_count(order) or 0,
         }

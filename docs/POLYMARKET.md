@@ -38,9 +38,39 @@ Add `--json` for machine-readable output. Records are appended to `POLYMARKET_OB
 
 ## What is recorded
 
+Startup now launches budgeted fixture discovery before listening for alerts.
+It reads the documented Pinnodds live and prematch sport boards for monitored
+sports, queues identities through the existing SportsMeld resolver, and never
+publishes those REST prices as signals. Start the bot before the matches begin:
+warmup runs concurrently with the feed, so an alert arriving during startup can
+still encounter a cold mapping. The first-alert lookup described below remains
+the fallback for undiscovered, changed, expired, or unavailable mappings.
+
+Discovery covers starts from four hours ago through the next 24 hours, at most
+5,000 identities per pass. Each pass has a 30-second deadline. Pro + SSE and Scale
+repeat it every five minutes; Stream runs it once at startup, spending up to two
+additional REST requests per monitored sport from the shared allowance. It adds
+no Stream health checks or scheduled REST polling. A restart spends that startup
+allowance again. Exhausted budgets and withheld boards leave discovery incomplete.
+
+Existing venue startup prepares connections and trading prerequisites. The Kalshi
+index loads shard metadata and subscribes to books; Polymarket's catalog loads
+asset IDs, ticks, minimum sizes, fees and delays, and its existing prefetch loop
+subscribes to games within one hour of starting (and four hours after). Catalog
+data and subscription requests do not establish book readiness: validated
+snapshots and all normal entry checks remain mandatory. Warmup does not fund
+shards, approve tokens, invent missing metadata, or declare markets tradeable.
+`market_warmup` in runtime status reports progress and timeouts; its Polymarket
+snapshot count is diagnostic, not an admission gate. Identity checks on each
+alert still invalidate mappings when participants, start time or structure change.
+
+This removes discovery work from the first opportunity only when warmup succeeds;
+it does not save a batching interval on every trade. Endpoint contract:
+[Pinnodds REST markets](https://pinnodds.com/llms-full.txt).
+
 The observer receives each Pinnodds alert after it has been normalized and devigged. That happens whether or not Kalshi has a market for the game. It matches the alert to a Polymarket game through SportsMeld, exactly as Kalshi games are matched: the first alert for a game queues it, SportsMeld resolves it in the background (a 500 ms batching delay plus the API round trips), and that alert is then evaluated as soon as the match lands, against fresh books and the latest fair value (on Kalshi and Polymarket alike). SportsMeld also decides which Polymarket outcome is the home team and which the away team. The outcome structure must agree (a draw on both sides or on neither), exactly one game must match, and a same-teams doubleheader must be separable by start time. Anything doubtful is rejected. There is no local fallback: while SportsMeld is unreachable, no Polymarket game is matched.
 
-Requests follow [SportsMeld's best practices](https://sportsmeld.arbitragex.pro/docs#best-practices), for Kalshi and Polymarket alike: every row carries an id and, when the start is exact, a timestamp, so SportsMeld's 12-hour window keeps different games between the same teams apart. Only venue games starting within 12 hours of a pending Pinnacle event are sent, including games on a neighbouring Eastern date. With Kalshi and Polymarket both on, one resolution loop drives both venues, and each venue sends its own two-source request (Pinnacle + Kalshi, Pinnacle + Polymarket), concurrently. A combined three-source request is not used: SportsMeld does not merge three sources into one cluster, so for a game listed on all three it returns two as `partial` and leaves the third unmatched, losing that venue's match. Each venue checks its own pairing and sides, and both send the newest version of each event any venue queued, so a reschedule seen by one venue applies to both. A game matched on both venues in the same pass is announced only once both have finished, and its waiting alert is then evaluated independently on each venue. Both can enter when their own edge and risk checks pass. All SportsMeld limits come from the plan chosen next to the API key in the dashboard (`SPORTSMELD_PLAN`): requests per second and events per source (every request has two sources, which every plan allows). A lower per-token rate reported by SportsMeld is honoured, but the bot never exceeds the plan. Rows are sorted so repeated requests hit SportsMeld's cache, a 429 waits for `Retry-After`, only the `match` verdict is trusted, and ambiguous names are rejected. To report a wrong match, run `python scripts/sportsmeld_feedback.py` (for example `fp --sport soccer --event "A" "B" --event "C" "D"`).
+Requests follow [SportsMeld's best practices](https://sportsmeld.arbitragex.pro/docs#best-practices), for Kalshi and Polymarket alike: every row carries an id and, when the start is exact, a timestamp, so SportsMeld's 12-hour window keeps different games between the same teams apart. Only venue games starting within 12 hours of a pending Pinnacle event are sent, including games on a neighbouring Eastern date. With Kalshi and Polymarket both on, one resolution loop drives both venues, and each venue sends its own two-source request (Pinnacle + Kalshi, Pinnacle + Polymarket), concurrently. A combined three-source request is not used: SportsMeld does not merge three sources into one cluster, so for a game listed on all three it returns two as `partial` and leaves the third unmatched, losing that venue's match. Each venue checks its own pairing and sides, and both send the newest version of each event any venue queued, so a reschedule seen by one venue applies to both. A game matched on both venues in the same pass is announced only once both have finished, and its waiting alert is then evaluated independently on each venue. Directional routing now selects one venue per alert/outcome using estimated net execution value; see [execution-value assumptions](EXECUTION_VALUE.md). All SportsMeld limits come from the plan chosen next to the API key in the dashboard (`SPORTSMELD_PLAN`): requests per second and events per source (every request has two sources, which every plan allows). A lower per-token rate reported by SportsMeld is honoured, but the bot never exceeds the plan. Rows are sorted so repeated requests hit SportsMeld's cache, a 429 waits for `Retry-After`, only the `match` verdict is trusted, and ambiguous names are rejected. To report a wrong match, run `python scripts/sportsmeld_feedback.py` (for example `fp --sport soccer --event "A" "B" --event "C" "D"`).
 
 SportsMeld matches within one sport. Gamma lists leagues rather than sports, so each game's sport comes from its league's tags (Soccer, Basketball, Hockey, baseball, Tennis, Volleyball, Rugby, american football), from a major-league tag (NBA, WNBA, NCAAB, March Madness, EuroLeague, NFL, CFB, MLB, NHL), or from a short override list for untagged leagues. Games in a league that cannot be classified (for example cricket or esports) are never matched.
 
@@ -79,7 +109,16 @@ Polymarket outcomes are addressed by tickers of the form `PM-<asset_id>`. The ex
 - **Fees.** Polymarket charges takers `rate × p × (1 − p)` per share (5% for sports) in cash: on a buy the fee is paid on top, so the full share count is received; on a sell it is deducted from the proceeds. Entry decisions use the bot's fee calculator, which rounds each order's fee up to the cent: slightly conservative. Each fill records the exact fee.
 - **Reconciliation.** Positions, open orders, recent fills and balances from both venues are merged and compared with the ledger. While trades are settling, or within `POLYMARKET_SETTLE_GRACE_SECONDS` of a fill, differences are classified as expected lag rather than divergence.
 - **Market resolution.** A position still held when its market resolves (for example a remainder below the minimum order size) is booked at the resolution payout: $1 a share if it won, $0 if it lost, $0.50 for a 50/50 resolution, with no fee. Booking happens once, through the ordinary fill path, so P&L, trade history and the dashboard include it. Until it is booked, reconciliation treats the market as settling rather than as a divergence. Kalshi positions held to settlement are booked the same way once the market is `finalized`. Winning shares are then redeemed for pUSD automatically when the bot signs with the wallet private key and has a relayer API key (`POLYMARKET_RELAYER_API_KEY` and `POLYMARKET_RELAYER_API_KEY_ADDRESS`). A session key cannot redeem; without a relayer key, redeem on polymarket.com.
-- **Safety at startup.** The bot checks Polymarket's geoblock and the account's close-only mode. If either applies, Polymarket entries are blocked; exits still run.
+- **Safety at startup.** The bot checks the account's close-only mode and Polymarket's geoblock. If either applies, Polymarket entries are blocked; exits still run.
+- **Geoblock rechecks.** Polymarket says to check the geoblock before placing orders, and this machine's IP can change. The bot rechecks every 10 minutes, and retries a failed check after 5, 15, 30, 60 and then every 120 seconds. Entries wait for the first successful check. After that, a failed check keeps the last answer for up to an hour; beyond that, entries are blocked until a check succeeds. A block lifts when a later check allows trading, but other entry blocks, such as the kill switch or close-only mode, are unaffected.
+- **Market lifecycle events.** The market stream subscribes with `custom_feature_enabled`. When Polymarket reports a market resolved, the settlement monitor checks held positions at once instead of waiting for its 60-second sweep, and that market's books are unsubscribed unless still held. When a new moneyline sports game is listed, the catalog refreshes early, at most once every two minutes, instead of waiting up to 15 minutes. The `best_bid_ask` events are not used.
+- **Rate-limit warnings.** Polymarket has per-signer order and cancel limits, which have run in warning mode since July 24, 2026. A response that live enforcement would reject logs a warning, at most once a minute. The latest limit state and the warning count appear in the Polymarket client's rate-limit stats.
+- **Time limits.** An order post or cancel that gets no answer within 3 seconds is abandoned. A post that timed out may still have reached the exchange, so it is handled like any other uncertain submission: its risk stays reserved until the order is identified from its terms. An entry is also never sent after its signal's deadline (the same one Kalshi entries use), and that deadline shortens the time limit too. The limits matter because Cloudflare queues throttled requests rather than refusing them, and Kalshi and Polymarket exits share one worker.
+- **Routine rejections.** Refusals that describe the market rather than the account (a FAK or FOK order with nothing to match, the sports delay, a market not yet open, a post-only order that would cross) are recognised by Polymarket's documented messages and do not count toward the kill switch's API-error limit. Balance, signing, wallet and unknown refusals still count.
+- **Book subscriptions.** Each outcome's book streams until its game is over (start plus `POLYMARKET_MAX_GAME_HOURS`) and is then unsubscribed, once a minute, unless the ledger holds a position or pending order on it or the trading client has an open or uncertain order. This keeps the market-channel subscription from filling up over a long run.
+- **Out-of-sync books.** The market channel has no sequence numbers, but every `price_change` carries the exchange's best bid and ask after the change. A book whose own best prices disagree has missed an update: it is marked unready (no entries, and exits wait for a fresh bid) and resubscribed for a new snapshot. If none arrives within about 10 seconds, the connection is rebuilt. Keep-alive `PONG` frames do not count as book data, so they never keep a book fresh.
+- **Order heartbeats.** In live mode the bot sends Polymarket's order heartbeat every 5 seconds (`POLYMARKET_ORDER_HEARTBEATS_ENABLED`, on by default). If the bot stops, the CLOB cancels all of the wallet's resting orders, such as entry remainders and maker exits, within 10-15 seconds, much as Kalshi's order group does. This also applies to a normal shutdown, and to anything else resting on the same wallet. Two missed heartbeats in a row raise a critical log and count once toward the kill switch's API-error limit.
+- **Post-only mode.** For about two minutes after a matching-engine restart, Polymarket accepts only post-only orders. Entries and taker exits pause, but maker exits, which are post-only, still go out.
 
 ### Shared executor adapter contract
 
@@ -144,8 +183,46 @@ With a session key, `POLYMARKET_WALLET_ADDRESS` must be your Deposit Wallet (the
 ### Known limits
 
 - **Crash during submission.** Polymarket has no client order ID. If the bot crashes after posting an order but before recording the exchange's order ID, the resulting fill cannot be linked. Reconciliation flags it as unrecoverable and blocks entries until you review it.
-- **Latency telemetry.** Polymarket's market channel has no sequence numbers, so a missed update cannot be detected the way a Kalshi sequence gap is; books are trusted from their snapshot until the connection drops. Fill timing counts from when a trade arrives on the user stream; fills found only by polling get no receipt time. See [LATENCY.md](LATENCY.md#polymarket).
+- **Latency telemetry.** Polymarket's market channel has no sequence numbers, so a missed update is caught only when the exchange's reported best prices disagree with the local book (see **Out-of-sync books** above). A missed change below the top of the book goes unnoticed until it reaches the top. Fill timing counts from when a trade arrives on the user stream; fills found only by polling get no receipt time. See [LATENCY.md](LATENCY.md#polymarket).
 - **Windows App Control.** The SDK depends on `pycryptodome`, whose native files some Windows policies (Smart App Control) block. The dashboard's connection test reports this. Allow the files in Windows Security, or run the bot in Docker or WSL.
+
+## Delay-aware admission and measurement
+
+Missing, nonfinite, negative, Boolean or malformed `secondsDelay` is unknown,
+not zero. Unknown delay blocks new buys, including direct trading-client calls;
+explicit zero remains valid. Held outcomes with missing catalog data retain
+unknown delay and remain exit-only.
+
+Admission and submission require the complete execution budget to fit strictly
+inside the signal's remaining lifetime. The budget includes elapsed local work
+and queue time, a rolling p99 request allowance, and the configured exchange
+delay. The existing fresh-price/fee/depth revalidation still runs. Queue and
+request estimates use at most 512 samples from the last ten minutes, measured
+with monotonic clocks. Floors are `POLYMARKET_REQUEST_TAIL_FLOOR_SECONDS=1.0`
+and `POLYMARKET_QUEUE_TAIL_FLOOR_SECONDS=0.1`. Measure before lowering them.
+Request timing includes SDK preparation and any server-side hold included in
+the response; adding the configured hold can therefore overestimate the
+budget conservatively. A standalone client without an executor deadline uses
+a five-second allowance. This deadline gate does not predict future prices.
+
+Enable `POLYMARKET_OBSERVER_ENABLED` to collect full-horizon quote-survival
+evidence. When trading and observing together, they share the latency estimates.
+Each observation records its horizon and component allowances; the lag report
+separates `survived_execution_horizon` from the older exchange-delay-only metric.
+Unknown delays and horizons beyond the observation window remain unmeasured,
+not successful. Survival requires sufficient reference-size depth and the
+fee-adjusted edge at the later checkpoint, with no observed earlier gap closure
+or stream interruption. Static source fair values and discrete observations
+still limit what this evidence can establish; it is not an execution simulation.
+
+Execution-quality diagnostics expose `actual_filled_entry_markouts_by_venue`
+at 100 ms, 1 s, 5 s and 30 s after delivered fills. Simulated fills and unfilled
+orders are excluded. Reports include midpoint markouts, markouts after known
+actual entry fees, quantity-weighted results and missing-fee sample counts.
+These are unrealized midpoint returns: exit spread, fees and execution risk
+remain. Use the existing venue-filtered realized trade history for net P&L;
+quote survival alone is not profitability evidence. Pending delayed orders
+are status-polled and cannot be canceled until the delay resolves.
 
 ## Dashboard
 

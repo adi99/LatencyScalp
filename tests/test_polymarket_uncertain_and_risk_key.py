@@ -260,6 +260,8 @@ async def test_a_reported_matched_size_still_finishes_immediately_and_cancels_ge
     await trading.create_order(PM, "yes", "buy", 10, yes_price=48, client_order_id="c2")
     # The cancelled order's matched size is unreadable: it settles on trades after the grace.
     gateway.get_order = AsyncMock(return_value=None)
+    # Cancellation is only possible once matching has left the pending delay.
+    trading._note_delay_resolved(trading.orders['o2'], 'LIVE', 'user_stream')
     await trading.cancel_order("o2")
     await trading.poll_once()
     assert not trading.orders["o2"]["finished"]

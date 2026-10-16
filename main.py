@@ -45,7 +45,8 @@ from src.strategy.settlement import KalshiSettlements, PolymarketSettlements, Se
 from src.strategy.portfolio_risk import PortfolioRiskEngine, PortfolioRiskLimits
 from src.storage import DatabaseLeaderLease, LeaseUnavailable, TransactionalLedger
 from src.replay import DeterministicEventRecorder, configuration_fingerprint, git_commit_sha
-from src.utils.logger import get_logger, register_secrets, set_log_context
+from src.utils.logger import get_logger, register_secrets, set_log_context, logging_stats, shutdown_logging
+from src.utils.runtime_timing import EventLoopLag
 from src.utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpenError
 from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager
 from src.utils.orderbook_guard import OrderbookGuard
@@ -157,6 +158,9 @@ class LatencyBot:
                 write_rate_limit=Config.KALSHI_WRITE_RATE_LIMIT,
                 read_token_capacity=Config.KALSHI_READ_TOKEN_CAPACITY,
                 write_token_capacity=Config.KALSHI_WRITE_TOKEN_CAPACITY,
+                rest_connect_timeout_seconds=Config.KALSHI_REST_CONNECT_TIMEOUT_SECONDS,
+                rest_request_timeout_seconds=Config.KALSHI_REST_REQUEST_TIMEOUT_SECONDS,
+                rest_operation_timeout_seconds=Config.KALSHI_REST_OPERATION_TIMEOUT_SECONDS,
                 orderbook_manager=self.orderbook_manager,
                 subaccount=Config.KALSHI_SUBACCOUNT,
                 order_group_id=Config.KALSHI_ORDER_GROUP_ID,
@@ -167,9 +171,12 @@ class LatencyBot:
             self.kalshi_client = DisabledKalshiClient(self.orderbook_manager)
         
         logger.info("Pinnodds SSE feed enabled")
-        # Every Pinnodds REST call (snapshots, entry verification, /health)
-        # shares the plan's request allowance.
-        self.pinnodds_rest_budget = PinnoddsRestBudget(PINNODDS_PLANS[Config.PINNODDS_PLAN])
+        # Every Pinnodds REST call shares the plan's request allowance. On Stream
+        # it is spent on live sport boards;
+        # Pro + SSE and Scale also use backfill, snapshots and entry verification.
+        pinnodds_plan = PINNODDS_PLANS[Config.PINNODDS_PLAN]
+        self.pinnodds_rest_budget = PinnoddsRestBudget(pinnodds_plan)
+        boards_only = pinnodds_plan.rest_boards_only
         # Latest Pinnodds failures (stream, snapshots, /health, volleyball
         # board), explained for the dashboard.
         self.pinnodds_errors = ProviderErrorLog("pinnodds")
@@ -183,18 +190,45 @@ class LatencyBot:
             )
         parsed_sse_url = urlparse(Config.PINNODDS_SSE_URL)
         pinnodds_base_url = f"{parsed_sse_url.scheme}://{parsed_sse_url.netloc}"
-        # Pro + SSE and Scale: the live volleyball board tells volleyball from
-        # handball in sport 10 "Other" alerts. Not used when replaying.
-        self.pinnodds_sport_board = None
-        if (Config.OPERATING_MODE != "replay" and board_runs_on(Config.PINNODDS_PLAN)
-                and VOLLEYBALL_SPORT_ID in resolve_pinnodds_sports(self.pinnodds_sports)):
-            self.pinnodds_sport_board = PinnoddsSportBoard(
+        monitored_sport_ids = resolve_pinnodds_sports(self.pinnodds_sports)
+
+        def sport_board(sport_id: int) -> PinnoddsSportBoard:
+            # Stream: refreshed at startup, then only when an alert names an
+            # event the board does not list; never on a schedule.
+            return PinnoddsSportBoard(
                 base_url=pinnodds_base_url,
                 api_key=Config.PINNODDS_API_KEY or "",
                 budget=self.pinnodds_rest_budget,
-                refresh_seconds=Config.PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS,
+                sport_id=sport_id,
+                refresh_seconds=None if boards_only else Config.PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS,
+                min_refresh_gap_seconds=(Config.PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS if boards_only
+                                         else 10.0),
                 errors=self.pinnodds_errors,
             )
+
+        # Live boards tell how many outcomes each live event has (Stream only:
+        # the other plans read that from per-event snapshots). Soccer drops
+        # carry their own three-way no-vig price, and sports betfair-odds
+        # covers take their structure from it, so neither needs a board.
+        self.pinnodds_structure_boards: Dict[int, PinnoddsSportBoard] = {}
+        if Config.OPERATING_MODE != "replay" and boards_only:
+            for sport_id in monitored_sport_ids:
+                if sport_id in (1, 10):  # soccer; "Other" (resolved via the volleyball board)
+                    continue
+                if Config.BETFAIR_ODDS_API_KEY and covers_sport(sport_id):
+                    continue
+                self.pinnodds_structure_boards[sport_id] = sport_board(sport_id)
+        # The live volleyball board also tells volleyball apart in sport 10
+        # "Other" alerts, which carry no sub-sport. Not used when replaying.
+        self.pinnodds_sport_board = None
+        if (Config.OPERATING_MODE != "replay" and board_runs_on(Config.PINNODDS_PLAN)
+                and VOLLEYBALL_SPORT_ID in monitored_sport_ids):
+            self.pinnodds_sport_board = (self.pinnodds_structure_boards.get(VOLLEYBALL_SPORT_ID)
+                                         or sport_board(VOLLEYBALL_SPORT_ID))
+        self.pinnodds_boards = list({id(board): board for board in (
+            *self.pinnodds_structure_boards.values(),
+            *([self.pinnodds_sport_board] if self.pinnodds_sport_board else []),
+        )}.values())
         self.pinnodds_feed = PinnoddsSSEClient(
             sse_url=Config.PINNODDS_SSE_URL,
             api_key=Config.PINNODDS_API_KEY,
@@ -203,24 +237,28 @@ class LatencyBot:
             drop_book_coherence_seconds=Config.PINNODDS_DROP_BOOK_COHERENCE_SECONDS,
             source_max_age_seconds=Config.PINNODDS_STALENESS_SECONDS,
             stream_idle_seconds=Config.PINNODDS_STREAM_IDLE_SECONDS,
+            connect_timeout_seconds=Config.PINNODDS_CONNECT_TIMEOUT_SECONDS,
             sport_board=self.pinnodds_sport_board,
             errors=self.pinnodds_errors,
             snapshot_min_interval_seconds=Config.PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS,
             snapshot_retry_delay_seconds=Config.PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS,
-            rest_snapshots_enabled=not bool(Config.BETFAIR_ODDS_API_KEY),
-            outcome_count_provider=self._betfair_outcome_count,
+            # Stream: event structure comes from live boards, never per-event snapshots.
+            rest_snapshots_enabled=not boards_only and not bool(Config.BETFAIR_ODDS_API_KEY),
+            outcome_count_provider=self._event_outcome_count,
             # betfair-odds has no data for these sports, so their event
             # structure keeps coming from Pinnodds REST snapshots.
-            rest_snapshot_sport_ids=[
+            rest_snapshot_sport_ids=[] if boards_only else [
                 sport_id for sport_id in PINNODDS_SPORTSMELD_SPORTS if not covers_sport(sport_id)
             ],
             rest_budget=self.pinnodds_rest_budget,
+            backfill_enabled=not boards_only,
+            bootstrap_max_age_seconds=Config.entry_reference_max_age(),
         )
         # The drop stream has no freshness signal of its own; Pinnodds /health
         # says whether the live feed behind it is current
-        # (https://pinnodds.com/docs#staleness). Not used when replaying.
+        # (https://pinnodds.com/docs#staleness). Disabled for replay and Stream.
         self.pinnodds_health = None
-        if Config.OPERATING_MODE != "replay":
+        if Config.OPERATING_MODE != "replay" and not boards_only:
             self.pinnodds_health = PinnoddsHealthMonitor(
                 base_url=pinnodds_base_url,
                 api_key=Config.PINNODDS_API_KEY or "",
@@ -236,10 +274,13 @@ class LatencyBot:
         self.betfair_odds_feed = None
         self.betfair_odds_verifier = None
         if Config.BETFAIR_ODDS_VERIFICATION_MODE != "off" and Config.OPERATING_MODE != "replay":
+            from src.betfair_odds.verifier import BETFAIR_ODDS_SPORTS
             self.betfair_odds_feed = BetfairOddsFeed(
                 api_key=Config.BETFAIR_ODDS_API_KEY, ws_url=Config.BETFAIR_ODDS_WS_URL,
                 mode=Config.BETFAIR_ODDS_WS_MODE,
                 max_message_bytes=Config.BETFAIR_ODDS_MAX_MESSAGE_BYTES,
+                sports=[BETFAIR_ODDS_SPORTS[sport_id] for sport_id in monitored_sport_ids
+                        if sport_id in BETFAIR_ODDS_SPORTS],
             )
             self.betfair_odds_verifier = BetfairOddsVerifier(
                 self.betfair_odds_feed, min_edge=Config.BETFAIR_ODDS_MIN_EDGE,
@@ -305,6 +346,8 @@ class LatencyBot:
             )
             self._venue_market_index = self.polymarket.market_index
             self.orderbook_manager = self.polymarket.orderbook_manager
+            # Finished games are unsubscribed, but never one still held.
+            self.polymarket.held_tickers = self._held_polymarket_tickers
         
         # Initialize circuit breaker for market mapping pipeline
         circuit_config = CircuitBreakerConfig(
@@ -399,6 +442,7 @@ class LatencyBot:
             use_batch=False,  # Set to True to enable batch order execution
             ledger=self.ledger,
             max_concurrent_orders=Config.EFFECTIVE_MAX_OPEN_ORDER_COUNT,
+            entry_submission_concurrency=Config.ENTRY_SUBMISSION_CONCURRENCY,
             read_only=Config.INSTANCE_ROLE == "standby",
             simulate_fills=False if Config.OPERATING_MODE in {"shadow", "replay"} else None,
             submission_guard=(
@@ -441,6 +485,8 @@ class LatencyBot:
                 Config, kalshi_quote=self._kalshi_quote, market_data=shared,
                 sportsmeld_client=self.mapping_pipeline.sportsmeld_client,
             )
+            if self.polymarket:
+                self.polymarket_observer.delay_budget = self.polymarket.trading.delay_budget
         if self.polymarket_observer or self.polymarket:
             self.mapping_pipeline.on_normalized = self._on_normalized
         self.mapping_pipeline.on_index_rebuilt = self._subscribe_new_orderbooks
@@ -459,6 +505,16 @@ class LatencyBot:
         # The client's book-maintenance callback is registered first, so exit
         # checks see the applied snapshot/delta rather than the previous book.
         self.kalshi_client.on_orderbook_update(self.exit_monitor.on_orderbook_update)
+        from src.matching.warmup import MarketWarmup
+        warm_matchers = ([self.mapping_pipeline.matcher] if Config.KALSHI_TRADING_ENABLED else [])
+        if polymarket_market_data is not None:
+            warm_matchers.append(polymarket_market_data.matcher.sportsmeld)
+        self.market_warmup = MarketWarmup(
+            base_url=pinnodds_base_url, api_key=Config.PINNODDS_API_KEY or "",
+            budget=self.pinnodds_rest_budget, sports=monitored_sport_ids,
+            matchers=warm_matchers, polymarket=polymarket_market_data,
+            recurring=not boards_only,
+        ) if warm_matchers and Config.OPERATING_MODE != "replay" else None
         self.nvp_tracker = NvpMoveTracker()
         self.latency_tracker = (
             LatencyTracker(
@@ -531,6 +587,8 @@ class LatencyBot:
         )
         self.executor.settlement_probe = self.settlement_monitor.is_settling
         self.kalshi_client.on_market_update(self.settlement_monitor.on_market_update)
+        if self.polymarket:
+            self.polymarket.resolution_listeners.append(self.settlement_monitor.on_polymarket_resolved)
         if Config.OPERATING_MODE != 'replay':
             # An alert that found its game pending is evaluated once SportsMeld answers.
             self.mapping_pipeline.matcher.on_resolved(
@@ -563,6 +621,8 @@ class LatencyBot:
         
         # Cache cleanup task
         self.cache_cleanup_task = None
+        self.event_loop_lag = EventLoopLag()
+        self.event_loop_lag_task = None
         
         # Exit monitor task
         self.exit_monitor_task = None
@@ -1624,10 +1684,21 @@ class LatencyBot:
             ticker=ticker,
         )
 
+        execution_value = self._execution_value(ticker, fair_prob, ask,
+            self.orderbook_manager.get_best_bid(ticker, side), size, odds_data)
+        if execution_value is None or execution_value['net_per_share'] < Config.MIN_PROFIT_AFTER_FEES:
+            await self._capture_strategy_evaluation(
+                {**evaluated, 'execution_value': execution_value}, 'rejected', 'execution_value_insufficient')
+            return
+        expected_value = execution_value['expected_net_dollars']
+        risk_context['execution_value'] = execution_value
+
         tracker = self.latency_tracker
         if tracker:
             try:
                 alert = (odds_data or {}).get('_latency_alert') or alert_context(odds_data or {})
+                if betfair_odds is not None:
+                    alert = {**alert, 'betfair_odds_verification': betfair_odds.as_dict()}
                 risk_context['latency_signal'] = tracker.begin(
                     alert, ticker=ticker, side=side, fair_prob=fair_prob,
                     size=size, price=ask,
@@ -1637,7 +1708,7 @@ class LatencyBot:
                 logger.exception('Could not register latency signal')
 
         if (not self.opportunity_scorer or
-                (betfair_odds is not None and betfair_odds.reason == "verified_suspension")):
+                (betfair_odds is not None and betfair_odds.incident_supported)):
             # Incident-confirmed latency entries submit without ranking delay.
             await self.executor.execute_trade(
                 ticker=ticker,
@@ -1939,25 +2010,67 @@ class LatencyBot:
     async def _evaluate_routed(
         self, role: str, routed: set, odds_data: Dict[str, Any], kalshi: Dict[str, Any],
     ) -> None:
-        """Evaluate one outcome on Kalshi and, when Polymarket lists it, there too.
-
-        Each venue is judged on its own fee-adjusted exit edge against
-        MIN_EDGE_THRESHOLD in ``_evaluate_opportunity``; the venues are not
-        compared, so an outcome trades on every venue whose edge clears it.
-        Positions on both venues count toward the game's one portfolio-risk
-        event, so event and correlated exposure limits cover them together.
-        """
+        """Choose one directional venue; never construct complementary legs."""
         routed.add(role)
         candidate = await self._polymarket_candidate(odds_data, role)
-        if candidate is not None:
-            await self._capture_strategy_evaluation({
-                'event_id': self._pinnacle_event_id_from_odds(odds_data), 'role': role,
-                'kalshi_ticker': kalshi['ticker'], 'kalshi_edge': self._candidate_edge(kalshi),
-                'polymarket_ticker': candidate['ticker'], 'polymarket_edge': self._candidate_edge(candidate),
-            }, 'routed', None)
-        await self._evaluate_opportunity(**kalshi)
-        if candidate is not None:
-            await self._evaluate_opportunity(**candidate)
+        await self._select_directional_venue(odds_data, role, [kalshi, candidate])
+
+    def _execution_value(self, ticker, fair, ask, bid, size, odds_data):
+        from src.strategy.execution_value import estimate
+        elapsed = 0.0
+        stamp = (odds_data or {}).get('alert_received_monotonic_ns')
+        if isinstance(stamp, int):
+            elapsed = max(0.0, (time.monotonic_ns() - stamp) / 1e9)
+        horizon = elapsed + Config.EXECUTION_REQUEST_TAIL_SECONDS
+        if is_polymarket_ticker(ticker):
+            metadata = self.market_index.get_market_metadata(ticker) or {}
+            from src.polymarket_venue.delay import seconds_delay
+            delay = seconds_delay(metadata.get('seconds_delay'))
+            if delay is None:
+                return None
+            horizon = self.polymarket.trading.delay_budget.horizon(delay, elapsed=elapsed)
+        return estimate(ask=ask, bid=bid, fair=fair, size=size, horizon=horizon,
+            fill_probability=(Config.POLYMARKET_EXECUTION_FILL_PROBABILITY if is_polymarket_ticker(ticker)
+                              else Config.KALSHI_EXECUTION_FILL_PROBABILITY),
+            convergence_probability=Config.EXECUTION_CONVERGENCE_PROBABILITY,
+            decay_per_second=Config.EXECUTION_DECAY_PER_SECOND,
+            buffer_cents=Config.EXECUTION_RISK_BUFFER_CENTS,
+            fee_calculator=self.fee_calculator, ticker=ticker)
+
+    async def _select_directional_venue(self, odds_data, role, candidates):
+        ranked, evidence = [], []
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            ticker, ask = candidate['ticker'], candidate['kalshi_yes_ask']
+            if not isinstance(ask, (int, float)) or isinstance(ask, bool) or not 0 < ask < 100:
+                continue
+            bid = self.orderbook_manager.get_best_bid(ticker, 'yes')
+            # Compare equal reference capital, capped by both entry and exit depth.
+            size, depth = self._cap_size_to_liquidity(ticker, 'yes', ask, max(1, int(10000 / ask)))
+            value = self._execution_value(ticker, candidate['fair_prob'], ask, bid, size, odds_data)
+            evidence.append(dict(ticker=ticker, depth=depth, execution_value=value))
+            if (value and value['net_per_share'] >= Config.MIN_PROFIT_AFTER_FEES
+                    and self._validate_entry_orderbook(ticker=ticker, side='yes', price=ask, size=size)):
+                ranked.append((value['expected_net_dollars'], candidate))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        if not ranked:
+            await self._capture_strategy_evaluation({'venues': evidence}, 'rejected', 'no_executable_venue')
+            return
+        chosen = ranked[0][1]
+        key = (self._pinnacle_event_id_from_odds(odds_data), role,
+               str((odds_data or {}).get('alert_id') or (odds_data or {}).get('source_updated_at')))
+        selections = getattr(self, '_venue_selections', None)
+        if selections is None:
+            selections = self._venue_selections = OrderedDict()
+        if key in selections:
+            return  # Includes late resolution of the other venue and unknown submissions.
+        selections[key] = chosen['ticker']
+        while len(selections) > 5000:
+            selections.popitem(last=False)
+        await self._capture_strategy_evaluation(
+            {'venues': evidence, 'selected_ticker': chosen['ticker'], 'role': role}, 'routed', 'expected_net_execution_value')
+        await self._evaluate_opportunity(**chosen)
 
     async def _evaluate_polymarket_only(self, odds_data: Dict[str, Any], routed: set) -> None:
         """Outcomes Kalshi could not evaluate (unmapped, closing, bad book) on Polymarket."""
@@ -1968,7 +2081,7 @@ class LatencyBot:
                 continue
             candidate = await self._polymarket_candidate(odds_data, role)
             if candidate is not None:
-                await self._evaluate_opportunity(**candidate)
+                await self._select_directional_venue(odds_data, role, [candidate])
 
     async def _live_fair_value(self, ticker: str, side: str) -> Optional[float]:
         """Fair probability of a held YES contract from fresh Pinnacle odds."""
@@ -2138,6 +2251,11 @@ class LatencyBot:
         )
         if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
             return "entry_edge_expired"
+        original_receipt = (signal.get('received') or {}).get('monotonic_ns')
+        value = self._execution_value(ticker, fair_prob, price, bid, size,
+            {**event, **({'alert_received_monotonic_ns': original_receipt} if original_receipt else {})})
+        if value is None or value['net_per_share'] < Config.MIN_PROFIT_AFTER_FEES:
+            return 'execution_value_expired'
         if self._betfair_enforced(event.get("sport_id")):
             betfair_odds = await self._betfair_odds_check(
                 event, ticker=ticker, fair_prob=fair_prob, ask=price, stage="submission", size=size,
@@ -2178,6 +2296,39 @@ class LatencyBot:
         """Stale-signal REST refresh: always without betfair-odds, and with it
         only for sports it does not carry (Pinnodds REST supplies their structure)."""
         return not Config.BETFAIR_ODDS_API_KEY or cls._betfair_uncovered_sport(sport)
+
+    # Alerts seen without `limit` before PINNACLE_MIN_LIMIT is reported as unusable.
+    LIMIT_FIELD_SAMPLE = 20
+
+    def _pinnacle_limit_field_missing(self) -> Optional[Dict[str, Any]]:
+        """Details when a minimum stake limit is set but no alert has carried ``limit``."""
+        if not Config.pinnacle_min_limit_enabled():
+            return None
+        feed = self.pinnodds_feed
+        present = getattr(feed, "limit_present_count", 0)
+        missing = getattr(feed, "limit_missing_count", 0)
+        if not isinstance(present, int) or not isinstance(missing, int):
+            return None
+        if present or missing < self.LIMIT_FIELD_SAMPLE:
+            return None
+        if not getattr(self, "_limit_field_warning_logged", False):
+            self._limit_field_warning_logged = True
+            logger.critical(
+                "PINNACLE_MIN_LIMIT is set, but none of the last %d Pinnodds alerts carried `limit`: "
+                "every entry is rejected as pinnacle_limit_missing. Set PINNACLE_MIN_LIMIT=0 "
+                "(and PINNACLE_MIN_LIMIT_BY_SPORT empty) unless the feed sends the field.", missing)
+        return {"alerts_without_limit": missing, "alerts_with_limit": present}
+
+    def _event_outcome_count(self, pinnacle_event: Dict[str, Any]) -> Optional[int]:
+        """Moneyline outcome count: betfair-odds first, then the sport's live Pinnodds board."""
+        count = self._betfair_outcome_count(pinnacle_event)
+        if count is not None:
+            return count
+        board = getattr(self, "pinnodds_structure_boards", {}).get(pinnacle_event.get("sport_id"))
+        event_id = pinnacle_event.get("event_id", pinnacle_event.get("id"))
+        if board is None or event_id is None:
+            return None
+        return board.outcome_count(event_id)
 
     def _betfair_outcome_count(self, pinnacle_event: Dict[str, Any]) -> Optional[int]:
         """Read winner-market structure from the complete Betfair WS cache."""
@@ -2360,10 +2511,15 @@ class LatencyBot:
     async def _flush_selective_opportunities(self):
         """Execute only the highest-ranked fresh opportunities in the queue."""
         if not self.opportunity_scorer:
-            return
+            return False
+
+        capacity_fn = getattr(self.executor, 'entry_admission_capacity', None)
+        capacity = capacity_fn() if capacity_fn else Config.SELECTIVE_EXECUTION_MAX_PER_FLUSH
+        if capacity <= 0:
+            return False
 
         opportunities = self.opportunity_scorer.pop_best_opportunities(
-            limit=Config.SELECTIVE_EXECUTION_MAX_PER_FLUSH
+            limit=min(Config.SELECTIVE_EXECUTION_MAX_PER_FLUSH, capacity)
         )
         for opportunity in opportunities:
             if not self.opportunity_scorer.should_execute(opportunity):
@@ -2407,6 +2563,9 @@ class LatencyBot:
                     f"edge={validated['edge']:.2%})"
                 )
 
+        return bool(opportunities and self.opportunity_scorer.get_best_opportunities(limit=1)
+                    and (capacity_fn is None or capacity_fn() > 0))
+
     async def _selective_execution_loop(self):
         """Batch scored opportunities briefly, then execute the best ranked candidates."""
         logger.info("Started selective execution ranking loop")
@@ -2423,7 +2582,15 @@ class LatencyBot:
                 else:
                     await asyncio.sleep(interval)
 
-                await self._flush_selective_opportunities()
+                # Bound each drain turn and yield so feed/exit tasks stay responsive.
+                for _ in range(8):
+                    more = await self._flush_selective_opportunities()
+                    if more is not True:
+                        break
+                    await asyncio.sleep(0)
+                else:
+                    if self._opportunity_flush_event:
+                        self._opportunity_flush_event.set()
             except asyncio.CancelledError:
                 logger.info("Selective execution ranking loop cancelled")
                 break
@@ -2612,6 +2779,11 @@ class LatencyBot:
             'pinnodds_last_message_at': pinnodds_last_message_at,
         }
 
+    async def _wait_for_shutdown(self, poll_seconds: float = 1.0):
+        """Keep a standby's background monitoring running until shutdown is requested."""
+        while not self._shutdown_requested:
+            await asyncio.sleep(poll_seconds)
+
     def request_shutdown(self):
         """Signal-safe entry barrier; let run() unwind without cancelling tracking."""
         if self._shutdown_requested:
@@ -2711,6 +2883,13 @@ class LatencyBot:
                 break
             except Exception as e:
                 logger.error(f"Error in kill switch monitor: {e}", exc_info=True)
+
+    async def _held_polymarket_tickers(self) -> set:
+        """PM- tickers with a position or pending order in the ledger."""
+        positions = await self.position_manager.get_all_positions()
+        pending_orders = await self.position_manager.get_pending_orders()
+        return {row.get('ticker') for row in [*positions, *pending_orders]
+                if is_polymarket_ticker(row.get('ticker'))}
 
     async def _restore_polymarket_markets(self):
         """Re-index Polymarket outcomes held across a restart, before exits resume.
@@ -2861,6 +3040,9 @@ class LatencyBot:
             if now - timestamp <= 60
         )
         gap_count = int(getattr(self.orderbook_manager, "sequence_gap_count", 0))
+        # Time Kalshi messages wait between arriving and being handled.
+        dispatch_stats = getattr(getattr(self.kalshi_client, "stream_ws", None), "dispatch_stats", None)
+        dispatch = dispatch_stats.snapshot() if dispatch_stats is not None else {}
 
         alerts = []
         def alert(condition: bool, code: str, details: Any) -> None:
@@ -2874,6 +3056,15 @@ class LatencyBot:
         # Stale upstream data is pinnodds_upstream_degraded (/health) below.
         alert(stream_age is not None and stream_age > Config.PINNODDS_STREAM_IDLE_SECONDS,
               "pinnodds_stream_silent", stream_age)
+        # PINNACLE_MIN_LIMIT relies on the alerts' `limit` field, which the
+        # Pinnodds reference does not list: when the feed does not send it,
+        # every alert is rejected as pinnacle_limit_missing.
+        limit_missing = self._pinnacle_limit_field_missing()
+        alert(limit_missing is not None, "pinnacle_limit_field_missing", limit_missing)
+        # Pinnodds refused the key or plan (on connect or mid-stream): the feed
+        # has stopped and no odds will arrive until the key or plan is fixed.
+        feed_disabled = getattr(self.pinnodds_feed, "disabled_reason", None)
+        alert(isinstance(feed_disabled, str) and bool(feed_disabled), "pinnodds_access_denied", feed_disabled)
         pinnodds_health = self.pinnodds_health
         pinnodds_health_status = pinnodds_health.status() if pinnodds_health is not None else None
         alert(bool(pinnodds_health_status and pinnodds_health_status["degraded"]),
@@ -2883,6 +3074,7 @@ class LatencyBot:
         alert(daily_loss_utilization >= 0.8, "daily_loss_utilization", daily_loss_utilization)
         alert(pipeline_p95 >= Config.MAX_PIPELINE_LATENCY_MS, "pipeline_latency", {"p95_ms": pipeline_p95, "p99_ms": pipeline_p99})
         alert(ack_p95 >= Config.MAX_PIPELINE_LATENCY_MS, "order_ack_latency", {"p95_ms": ack_p95, "p99_ms": ack_p99})
+        alert(dispatch.get("delay_p95_ms", 0) >= Config.MAX_PIPELINE_LATENCY_MS, "kalshi_ws_dispatch_delay", dispatch)
         alert(self.executor.persistence_failure_count > 0, "state_persistence_failure", self.executor.persistence_failure_count)
         alert(
             bool(execution_quality.get("suspended")),
@@ -2938,6 +3130,14 @@ class LatencyBot:
         ready = not reasons
         latency_tracker = self.latency_tracker
         latency_timing = latency_tracker.report() if latency_tracker else None
+        ledger = getattr(self, 'ledger', None)
+        admission_timing = (ledger.admission_timing_report()
+                            if hasattr(ledger, 'admission_timing_report') else None)
+        runtime_timing = {'event_loop_lag_ms': self.event_loop_lag.report()}
+        callback_timing = self.pinnodds_feed.get_stats().get('callback_wait_ms')
+        if isinstance(callback_timing, dict):
+            runtime_timing['callback_wait_ms'] = callback_timing
+        diagnostic_logging = logging_stats()
         metric_values = {
             "latency_scalp_ready": int(ready),
             "latency_scalp_open_positions": len(positions),
@@ -2955,6 +3155,10 @@ class LatencyBot:
             "latency_scalp_state_persistence_failures_total": self.executor.persistence_failure_count,
             "latency_scalp_disk_free_bytes": disk_free,
             "latency_scalp_active_alerts": len(alerts),
+            "latency_scalp_kalshi_ws_dispatch_delay_p95_ms": dispatch.get("delay_p95_ms", 0),
+            "latency_scalp_kalshi_ws_dispatch_delay_p99_ms": dispatch.get("delay_p99_ms", 0),
+            "latency_scalp_kalshi_ws_dispatch_backlog": dispatch.get("backlog", 0),
+            "latency_scalp_kalshi_ws_dispatch_backlog_max": dispatch.get("max_backlog", 0),
             "latency_scalp_execution_quality_suspended": int(
                 bool(execution_quality.get("suspended"))
             ),
@@ -2983,6 +3187,16 @@ class LatencyBot:
             "latency_scalp_portfolio_turnover": portfolio_risk.get("turnover", 0),
             "latency_scalp_portfolio_fee_spend": portfolio_risk.get("fee_spend", 0),
         }
+        for stage, values in runtime_timing.items():
+            for statistic, value in values.items():
+                metric_values[f'latency_scalp_{stage}_{statistic}'] = value or 0
+        for name, value in diagnostic_logging.items():
+            metric_values[f'latency_scalp_logging_{name}'] = int(value)
+        if admission_timing:
+            for stage in ('pool_wait_ms', 'lock_acquire_ms', 'transaction_ms', 'commit_ms'):
+                for statistic, value in admission_timing[stage].items():
+                    metric_values[f'latency_scalp_admission_{stage}_{statistic}'] = value or 0
+            metric_values['latency_scalp_admission_failed_samples'] = admission_timing['failed']
         if latency_timing:
             for stage, values in latency_timing['latency_ms'].items():
                 for percentile in ('p50', 'p95', 'p99'):
@@ -3001,6 +3215,7 @@ class LatencyBot:
                 'exit_requested': f"{p['ticker']}:{p['side']}" in getattr(self.exit_monitor, 'operator_exit_positions', set()),
             } for p in positions},
             "shutdown_requested": bool(self._shutdown_requested),
+            "market_warmup": dict(self.market_warmup.stats) if getattr(self, "market_warmup", None) else None,
             "emergency_exit_requested": bool(getattr(self.exit_monitor, 'emergency_requested', False)),
             "operating_mode": Config.OPERATING_MODE,
             "position_marks": self._monitoring_marks(positions),
@@ -3021,7 +3236,12 @@ class LatencyBot:
             "risk": risk,
             "portfolio_risk": portfolio_risk,
             "execution_quality": execution_quality,
+            "realized_returns": {"daily_net_pnl_dollars": daily_pnl,
+                                 "operating_mode": Config.OPERATING_MODE},
             "latency_timing": latency_timing,
+            "admission_timing": admission_timing,
+            "runtime_timing": runtime_timing,
+            "diagnostic_logging": diagnostic_logging,
             "trading_venues": Config.TRADING_VENUES,
             "provider_errors": self._provider_errors(),
             "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "pinnodds_health": pinnodds_health_status, "pinnodds_volleyball_board": (self.pinnodds_sport_board.status() if self.pinnodds_sport_board else None), "books_synchronized": books_synchronized},
@@ -3093,6 +3313,7 @@ class LatencyBot:
             
             # Start cache cleanup task
             self.cache_cleanup_task = asyncio.create_task(self._cache_cleanup_loop())
+            self.event_loop_lag_task = asyncio.create_task(self.event_loop_lag.run())
             logger.info("Started cache cleanup background task")
             
             # Start periodic stats logging task
@@ -3105,6 +3326,7 @@ class LatencyBot:
 
             if self.opportunity_scorer:
                 self._opportunity_flush_event = asyncio.Event()
+                self.executor.entry_capacity_callback = self._opportunity_flush_event.set
                 self.opportunity_execution_task = asyncio.create_task(
                     self._selective_execution_loop()
                 )
@@ -3133,10 +3355,21 @@ class LatencyBot:
                 f"{sports_to_monitor}"
             )
             
+            if Config.INSTANCE_ROLE == "standby":
+                # Pinnodds allows one drop stream per key and evicts the older
+                # one, so a standby on the writer's key would keep knocking the
+                # writer off its stream. A standby never trades, so it opens no
+                # stream and spends none of the plan's shared REST budget.
+                logger.info("Standby instance: not opening the Pinnodds drop stream")
+                await self._wait_for_shutdown()
+                return
+
             if self.pinnodds_health:
                 await self.pinnodds_health.start()
-            if self.pinnodds_sport_board:
-                await self.pinnodds_sport_board.start()
+            for board in self.pinnodds_boards:
+                await board.start()
+            if self.market_warmup:
+                await self.market_warmup.start()
 
             # Run Pinnodds feed listener/poller
             self._pinnodds_started = True
@@ -3203,6 +3436,8 @@ class LatencyBot:
         # The barrier must precede every await: already-running opportunity
         # callbacks may still try to enqueue trades after their feed is closed.
         self.executor.block_new_entries()
+        if getattr(self, "market_warmup", None):
+            await self.market_warmup.stop()
         reevaluations = list(self._reevaluation_tasks)
         for task in reevaluations:
             task.cancel()
@@ -3232,6 +3467,12 @@ class LatencyBot:
             logger.warning("Pipeline was never started, skipping stop()")
         
         # Cancel cache cleanup task
+        if self.event_loop_lag_task:
+            self.event_loop_lag_task.cancel()
+            try:
+                await self.event_loop_lag_task
+            except asyncio.CancelledError:
+                pass
         if self.cache_cleanup_task:
             self.cache_cleanup_task.cancel()
             try:
@@ -3259,8 +3500,8 @@ class LatencyBot:
         await self.pinnodds_feed.close()
         if self.pinnodds_health:
             await self.pinnodds_health.stop()
-        if self.pinnodds_sport_board:
-            await self.pinnodds_sport_board.stop()
+        for board in getattr(self, "pinnodds_boards", ()):
+            await board.stop()
         if self.betfair_odds_feed:
             await self.betfair_odds_feed.close()
         if self.polymarket_observer:
@@ -3433,6 +3674,8 @@ def main():
         record_failure(e)
         logger.error(f"Fatal error: {e}", exc_info=True)
         sys.exit(1)
+    finally:
+        shutdown_logging()
 
 
 if __name__ == "__main__":

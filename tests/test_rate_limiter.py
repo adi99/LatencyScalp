@@ -111,7 +111,8 @@ class _FailOnce:
     async def __call__(self, *args, **kwargs):
         self.calls += 1
         if self.calls == 1:
-            raise RuntimeError("429 too many requests")
+            from kalshi_python_async.exceptions import ApiException
+            raise ApiException(status=429, reason="too many requests")
         return self.response
 
 
@@ -144,6 +145,7 @@ async def test_retried_read_reacquires_tokens(fast_retry):
 @pytest.mark.asyncio
 async def test_retried_write_reacquires_tokens(fast_retry):
     client = make_kalshi_client()
+    client.restore_order_route({'order_id': 'order-1', 'ticker': 'TEST', 'exchange_index': 0})
     client.rate_limiter = RateLimiter(read_limit=200, write_limit=100, read_capacity=200, write_capacity=100)
     client.api_error_callbacks = []
     cancel_order = _FailOnce(_Response({"order_id": "order-1"}))
@@ -159,6 +161,7 @@ async def test_retried_write_reacquires_tokens(fast_retry):
 @pytest.mark.asyncio
 async def test_create_order_v2_allows_ioc_limit_orders(fast_retry):
     client = make_kalshi_client()
+    client.remember_market_shard({'ticker': 'TEST', 'exchange_index': 0})
     client.rate_limiter = RateLimiter(read_limit=200, write_limit=100, read_capacity=200, write_capacity=100)
     client.api_error_callbacks = []
     client._closing = False

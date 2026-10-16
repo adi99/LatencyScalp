@@ -9,7 +9,10 @@ Implements exponential backoff for:
 
 import asyncio
 import time
-from typing import Callable, Any, Optional, Type, Tuple, Dict, List
+import random
+from collections import Counter
+from enum import IntEnum
+from typing import Callable, Any, Optional, Type, Tuple, Dict, List, Union
 
 from .logger import get_logger
 
@@ -26,6 +29,13 @@ class RateLimitError(Exception):
     pass
 
 
+class WritePriority(IntEnum):
+    """Service order at the shared write-token bucket; lower goes first."""
+    URGENT = 0  # exits, cancels and the order-group kill switch
+    ENTRY = 1   # new positions
+    NORMAL = 2  # any other write
+
+
 async def exponential_backoff(
     func: Callable,
     *args,
@@ -34,6 +44,8 @@ async def exponential_backoff(
     max_delay: float = 60.0,
     multiplier: float = 2.0,
     exceptions: Tuple[Type[Exception], ...] = (Exception,),
+    retry_if: Optional[Callable[[Exception], bool]] = None,
+    jitter: bool = False,
     **kwargs
 ) -> Any:
     """
@@ -71,6 +83,8 @@ async def exponential_backoff(
         
         except exceptions as e:
             last_exception = e
+            if retry_if is not None and not retry_if(e):
+                raise
             
             # Check if this is the last attempt
             if attempt >= max_retries:
@@ -100,7 +114,7 @@ async def exponential_backoff(
                 )
             
             # Wait with exponential backoff
-            await asyncio.sleep(delay)
+            await asyncio.sleep(random.uniform(delay / 2, delay) if jitter else delay)
             
             # Increase delay for next attempt
             delay = min(delay * multiplier, max_delay)
@@ -146,6 +160,8 @@ class RateLimiter:
         write_capacity: Optional[float] = None,
         default_cost: float = 10,
         endpoint_costs: Optional[Dict[str, float]] = None,
+        write_reserve_tokens: float = 20,
+        write_fairness_limit: int = 8,
     ):
         """
         Initialize rate limiter.
@@ -158,6 +174,10 @@ class RateLimiter:
             write_capacity: Maximum write tokens that can accumulate
             default_cost: Default token cost for endpoints not listed
             endpoint_costs: Optional endpoint-specific token costs
+            write_reserve_tokens: Write tokens only URGENT requests may spend,
+                so an exit or cancel never waits for a burst of entries to refill
+            write_fairness_limit: Higher-priority grants a waiting request may
+                be passed over by before it is served regardless
         """
         self.read_limit = float(read_limit)
         self.write_limit = float(write_limit)
@@ -180,9 +200,16 @@ class RateLimiter:
         self.write_total_tokens_spent = 0.0
         self.read_wait_count = 0
         self.write_wait_count = 0
-        self._priority_write_waiters = 0
+        if write_reserve_tokens < 0 or write_fairness_limit < 1:
+            raise ValueError("Write reserve must be >= 0 and fairness limit >= 1")
+        self.write_reserve_tokens = float(write_reserve_tokens)
+        self.write_fairness_limit = int(write_fairness_limit)
+        # Waiting write requests, and grants each level has been passed over by.
+        self._write_waiters: Counter = Counter()
+        self._write_passed_over: Counter = Counter()
 
         self._lock = asyncio.Lock()
+        self._shard_writes: Dict[int, 'RateLimiter'] = {}
 
         logger.info(
             f"Initialized Kalshi token limiter: "
@@ -215,6 +242,9 @@ class RateLimiter:
 
         self.read_tokens = min(self.read_tokens, self.read_capacity)
         self.write_tokens = min(self.write_tokens, self.write_capacity)
+
+        for child in self._shard_writes.values():
+            child.configure_limits(write_limit=self.write_limit, write_capacity=self.write_capacity)
 
         logger.info(
             f"Updated Kalshi token limits: "
@@ -261,11 +291,68 @@ class RateLimiter:
         path: Optional[str] = None,
         cost: Optional[float] = None,
         item_count: int = 1,
-        priority: bool = False,
+        priority: Union[bool, int] = False,
+        exchange_index: int = 0,
     ):
-        """Acquire write-budget tokens for a REST write."""
+        """Acquire write-budget tokens for a REST write.
+
+        ``priority`` is a WritePriority; True means URGENT and False NORMAL.
+        """
+        if type(exchange_index) is not int or exchange_index < 0:
+            raise ValueError('Write budget requires an explicit exchange_index')
+        if exchange_index:
+            # Only single order writes use shard buckets; callers leave other
+            # endpoints (including groups and batches) in the unscoped bucket.
+            child = self._shard_writes.get(exchange_index)
+            if child is None:
+                child = RateLimiter(
+                    read_limit=self.read_limit, write_limit=self.write_limit,
+                    write_capacity=self.write_capacity,
+                    write_reserve_tokens=self.write_reserve_tokens,
+                    write_fairness_limit=self.write_fairness_limit,
+                )
+                self._shard_writes[exchange_index] = child
+            if (child.write_limit, child.write_capacity) != (self.write_limit, self.write_capacity):
+                child.configure_limits(write_limit=self.write_limit, write_capacity=self.write_capacity)
+            token_cost = self.get_endpoint_cost(endpoint, method=method, path=path, cost=cost, item_count=item_count)
+            await child.acquire_write(endpoint, method=method, path=path, cost=token_cost, priority=priority)
+            return
         token_cost = self.get_endpoint_cost(endpoint, method=method, path=path, cost=cost, item_count=item_count)
-        await self._acquire("write", token_cost, endpoint or path or "write", priority=priority)
+        await self._acquire("write", token_cost, endpoint or path or "write",
+                            priority=self._write_priority(priority))
+
+    @staticmethod
+    def _write_priority(priority: Union[bool, int]) -> WritePriority:
+        if isinstance(priority, bool):
+            return WritePriority.URGENT if priority else WritePriority.NORMAL
+        return WritePriority(priority)
+
+    def _write_blocked(self, level: WritePriority) -> bool:
+        """Whether ``level`` must yield to another waiting write.
+
+        Higher priorities go first, but a level passed over
+        ``write_fairness_limit`` times is starved: it stops yielding, and the
+        levels above it hold back until it has been served once.
+        """
+        if self._write_passed_over[level] >= self.write_fairness_limit:
+            return False
+        if any(self._write_waiters[lower] and self._write_passed_over[lower] >= self.write_fairness_limit
+               for lower in WritePriority if lower > level):
+            return True
+        return any(self._write_waiters[higher] for higher in WritePriority if higher < level)
+
+    def _write_reserve(self, level: WritePriority, cost: float) -> float:
+        """Tokens a non-urgent write must leave behind for urgent ones."""
+        if level == WritePriority.URGENT:
+            return 0.0
+        # Never reserve so much that a lower-priority write could never fit.
+        return min(self.write_reserve_tokens, max(self.write_capacity - cost, 0.0))
+
+    def _note_write_grant(self, level: WritePriority) -> None:
+        self._write_passed_over[level] = 0
+        for lower in WritePriority:
+            if lower > level and self._write_waiters[lower]:
+                self._write_passed_over[lower] += 1
 
     def get_endpoint_cost(
         self,
@@ -293,12 +380,14 @@ class RateLimiter:
 
         return self.default_cost * max(item_count, 1)
 
-    async def _acquire(self, bucket: str, cost: float, endpoint: str, priority: bool):
+    async def _acquire(self, bucket: str, cost: float, endpoint: str,
+                       priority: WritePriority = WritePriority.NORMAL):
         if cost <= 0:
             return
 
-        if bucket == "write" and priority:
-            self._priority_write_waiters += 1
+        write = bucket == "write"
+        if write:
+            self._write_waiters[priority] += 1
 
         try:
             while True:
@@ -326,13 +415,10 @@ class RateLimiter:
                             f"for endpoint cost {cost:.0f}"
                         )
 
-                    normal_write_blocked = (
-                        bucket == "write" and
-                        not priority and
-                        self._priority_write_waiters > 0
-                    )
+                    blocked = write and self._write_blocked(priority)
+                    reserve = self._write_reserve(priority, cost) if write else 0.0
 
-                    if tokens >= cost and not normal_write_blocked:
+                    if tokens - cost >= reserve and not blocked:
                         if bucket == "read":
                             self.read_tokens -= cost
                             self.read_total_tokens_spent += cost
@@ -341,14 +427,15 @@ class RateLimiter:
                             self.write_tokens -= cost
                             self.write_total_tokens_spent += cost
                             self.write_spend_history.append((now, cost, endpoint))
+                            self._note_write_grant(priority)
                         return
 
-                    if normal_write_blocked:
+                    if blocked:
                         wait_time = 0.01
                     elif refill_rate <= 0:
                         raise RateLimitError(f"{bucket} token refill rate must be positive")
                     else:
-                        wait_time = max((cost - tokens) / refill_rate, 0.001)
+                        wait_time = max((cost + reserve - tokens) / refill_rate, 0.001)
 
                     if bucket == "read":
                         self.read_wait_count += 1
@@ -361,8 +448,11 @@ class RateLimiter:
                 )
                 await asyncio.sleep(wait_time)
         finally:
-            if bucket == "write" and priority:
-                self._priority_write_waiters = max(0, self._priority_write_waiters - 1)
+            if write:
+                self._write_waiters[priority] -= 1
+                if self._write_waiters[priority] <= 0:
+                    del self._write_waiters[priority]
+                    self._write_passed_over.pop(priority, None)
 
     def _refill(self, now: float):
         elapsed = max(now - self._last_refill, 0.0)
@@ -424,6 +514,9 @@ class RateLimiter:
             'write_token_capacity': self.write_capacity,
             'write_total_tokens_spent': self.write_total_tokens_spent,
             'write_wait_count': self.write_wait_count,
+            'write_reserve_tokens': self.write_reserve_tokens,
+            'write_waiters': {level.name.lower(): count for level, count in self._write_waiters.items()},
             'default_cost': self.default_cost,
+            'shard_writes': {index: child.get_stats() for index, child in self._shard_writes.items()},
         }
 

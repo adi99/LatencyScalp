@@ -2,6 +2,58 @@
 
 Ledger durability, reconciliation, writer fencing, replay, exchange risk controls, the control plane, shutdown and kill switches.
 
+## Kalshi subscription acknowledgements
+
+Desired markets survive reconnects; confirmed markets and channel subscription
+IDs are updated only by replies matching an outstanding request ID. Initial
+subscriptions and market additions/removals are serialized per channel, in
+batches of at most 100 markets. Concurrent requests coalesce while an
+acknowledgement is pending. The same acknowledgement tracking covers fills,
+user orders, lifecycle events and optional public trades.
+
+A watchdog checks acknowledgement deadlines even when no data arrives (5 seconds
+by default). Rejected, malformed or missing acknowledgements trigger a
+`list_subscriptions` request and stop publishing order-book updates while state
+is uncertain. Inventory checks also run every 60 seconds when idle. Kalshi's
+inventory reports channel/SID pairs, not market membership: after a lost
+acknowledgement the client reconnects and replays desired subscriptions rather
+than assuming which additions or removals succeeded. An unanswered inventory
+request also closes the socket so the existing reconnect loop can recover.
+Unsolicited, duplicate and prior-connection replies cannot confirm subscriptions.
+
+## Invalid Kalshi order-book data
+
+Malformed prices, quantities, sides or supplied sequence numbers invalidate the
+affected book and request a fresh snapshot. Rejected updates do not renew feed
+freshness, change stored levels, or increment the applied-update count. An
+unidentifiable market invalidates the known subscription's books; if no
+subscription can be identified, all stored books are invalidated.
+
+Snapshots are validated completely before replacing either side. Invalid rows,
+negative sizes, malformed arrays and duplicate prices reject the entire
+snapshot. Empty sides remain valid. Deltas that subtract more than the available
+depth are rejected; a delta that removes exactly the remaining depth deletes
+the level. A rejected book stays unavailable to trading until a valid snapshot
+arrives, and an invalid resync snapshot requests another replacement.
+
+## Snapshot recovery and exit protection
+
+Every book awaiting a resync snapshot is tracked until that snapshot is applied.
+A request that cannot be sent, or that Kalshi answers with an error, is retried
+after a short doubling delay; one that gets no snapshot within 2 seconds is
+sent again. After three requests the stream is closed and the reconnect loop
+resubscribes, which delivers a fresh snapshot of every book. The book stays
+unavailable for entries throughout.
+
+Immediate-or-cancel sells are sent with `reduce_only`, so Kalshi caps them at
+the held position even if local state is stale. Kalshi rejects `reduce_only` on
+any other time in force, so resting maker exits rely on local reservations.
+
+All Kalshi writes share one token bucket, served in priority order: exits,
+cancels and the order-group trigger first, then entries. Entries cannot spend
+the last 20 write tokens, which are reserved for urgent writes. A waiting entry
+passed over eight times is served next, so entries cannot starve.
+
 ## Startup
 
 Startup initializes the connection and market index of each venue in `TRADING_VENUES` (Kalshi, Polymarket, or both) before opening the Pinnodds feed. Polymarket startup also checks the geoblock and the account's close-only mode and blocks Polymarket entries if either applies. It also subscribes to order and fill updates, reconciles existing exchange state, restores exit monitoring, and starts the cache, statistics, selective-execution, and kill-switch tasks.

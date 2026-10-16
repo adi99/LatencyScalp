@@ -47,15 +47,126 @@ Keepalive:
 import asyncio
 import json
 import time
+import math
+from collections import deque
+from decimal import Decimal, InvalidOperation
 from typing import Callable, Optional, Dict, Any, List
 import websockets
 from websockets.exceptions import WebSocketException
 
 from .auth import KalshiAuth
+from .subscriptions import SubscriptionState
 from ..utils.logger import get_logger
 from ..utils.provider_errors import ProviderErrorLog, explain_kalshi
 
 logger = get_logger(__name__)
+
+
+# Received messages waiting for dispatch. A full queue stops reading, so the
+# socket applies backpressure instead of buffering without bound.
+DISPATCH_QUEUE_SIZE = 1000
+
+
+class DispatchStats:
+    """Receive-to-dispatch delay and backlog of one WebSocket stream.
+
+    A message is stamped (monotonic) when the socket yields it and measured
+    when its handler starts, so the delay is time spent queued behind earlier
+    messages. Delays are kept for the most recent ``window`` messages.
+    """
+
+    def __init__(self, window: int = 1000):
+        self.delays_ms = deque(maxlen=window)
+        self.backlog = 0
+        self.max_backlog = 0
+        self.max_delay_ms = 0.0
+        self.dispatched = 0
+
+    def note_received(self, backlog: int) -> None:
+        self.backlog = backlog
+        self.max_backlog = max(self.max_backlog, backlog)
+
+    def note_dispatched(self, delay_ms: float, backlog: int) -> None:
+        self.delays_ms.append(delay_ms)
+        self.max_delay_ms = max(self.max_delay_ms, delay_ms)
+        self.dispatched += 1
+        self.backlog = backlog
+
+    def snapshot(self) -> Dict[str, Any]:
+        ordered = sorted(self.delays_ms)
+
+        def percentile(q):
+            return ordered[min(len(ordered) - 1, int(q * len(ordered)))] if ordered else 0.0
+
+        return {
+            'dispatched': self.dispatched,
+            'backlog': self.backlog,
+            'max_backlog': self.max_backlog,
+            'delay_p50_ms': percentile(.5),
+            'delay_p95_ms': percentile(.95),
+            'delay_p99_ms': percentile(.99),
+            'max_delay_ms': self.max_delay_ms,
+        }
+
+
+class _PriceLevels(dict):
+    """One side's {price: size}, with its highest price cached.
+
+    Most deltas change a price other than the best, so best-price reads are
+    O(1); removing the best level rescans the side once.
+    """
+
+    __slots__ = ('_best',)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._best = max(self, default=None)
+
+    def best(self):
+        return self._best
+
+    def __setitem__(self, price, size):
+        super().__setitem__(price, size)
+        if self._best is None or price > self._best:
+            self._best = price
+
+    def __delitem__(self, price):
+        super().__delitem__(price)
+        if price == self._best:
+            self._best = max(self, default=None)
+
+    def pop(self, price, *default):
+        result = super().pop(price, *default)
+        if price == self._best:
+            self._best = max(self, default=None)
+        return result
+
+    def _rescan(self):
+        self._best = max(self, default=None)
+
+    def update(self, *args, **kwargs):
+        super().update(*args, **kwargs)
+        self._rescan()
+
+    def setdefault(self, price, default=None):
+        result = super().setdefault(price, default)
+        self._rescan()
+        return result
+
+    def popitem(self):
+        result = super().popitem()
+        self._rescan()
+        return result
+
+    def clear(self):
+        super().clear()
+        self._best = None
+
+
+def _best_price(levels) -> Optional[float]:
+    if isinstance(levels, _PriceLevels):
+        return levels.best()
+    return max(levels, default=None)
 
 
 class KalshiWebSocket:
@@ -105,6 +216,9 @@ class KalshiWebSocket:
         self.balance_callbacks = []
         self.disconnect_callbacks = []
         self.sequence_ack_callbacks = []
+        self.snapshot_rejected_callbacks = []
+        # Outstanding get_snapshot commands on this connection, by request id.
+        self.snapshot_requests: Dict[int, List[str]] = {}
 
         # Subscriptions tracking
         self.subscribed_tickers = set()
@@ -113,6 +227,12 @@ class KalshiWebSocket:
         self.trade_stream = False
         
         self.request_id = 1000
+        self.subscriptions = SubscriptionState(self)
+        self.dispatch_stats = DispatchStats()
+
+    @property
+    def desired_tickers(self):
+        return self.subscriptions.desired.setdefault('orderbook_delta', set())
 
     def on_orderbook_update(self, callback: Callable[[Dict[str, Any]], None]):
         """Register callback for orderbook updates."""
@@ -142,6 +262,10 @@ class KalshiWebSocket:
         """Register a callback for command acknowledgements that carry a seq."""
         self.sequence_ack_callbacks.append(callback)
 
+    def on_snapshot_rejected(self, callback: Callable[[List[str]], None]):
+        """Register callback for get_snapshot commands Kalshi answered with an error."""
+        self.snapshot_rejected_callbacks.append(callback)
+
     def on_disconnect(self, callback: Callable[[], None]):
         """Register callback run when a connection ends or is replaced."""
         self.disconnect_callbacks.append(callback)
@@ -151,6 +275,7 @@ class KalshiWebSocket:
 
     def _notify_disconnect(self):
         """Tell listeners that data from the previous connection is no longer live."""
+        self.snapshot_requests.clear()
         for callback in self.disconnect_callbacks:
             try:
                 callback()
@@ -161,6 +286,7 @@ class KalshiWebSocket:
         """Establish WebSocket connection with authentication."""
         # Nothing received on an earlier connection is confirmed by a new one.
         self._notify_disconnect()
+        self.subscriptions.reset_connection()
         try:
             # Generate authentication headers for WebSocket handshake
             auth_headers = self.auth.get_headers("GET", "/trade-api/ws/v2")
@@ -194,7 +320,7 @@ class KalshiWebSocket:
     
     async def subscribe_orderbook(self, tickers: List[str]):
         """
-        Subscribe to orderbook updates for markets.
+        Request orderbook updates; confirmation arrives through the listener.
         
         Per Kalshi docs: orderbook_delta is a private channel that requires authentication.
         The channel provides incremental orderbook updates after an initial snapshot.
@@ -205,34 +331,7 @@ class KalshiWebSocket:
         if not self.websocket:
             raise RuntimeError("WebSocket not connected")
         
-        orderbook_sid = self.channel_sids.get("orderbook_delta")
-        if orderbook_sid:
-            # Update existing subscription by adding more markets
-            subscribe_msg = {
-                "id": self._get_request_id(),
-                "cmd": "update_subscription",
-                "params": {
-                    "sids": [orderbook_sid],
-                    "market_tickers": tickers,
-                    "action": "add_markets"
-                }
-            }
-        else:
-            # Create new subscription
-            # Note: Use market_tickers (plural) for multiple markets
-            subscribe_msg = {
-                "id": self._get_request_id(),
-                "cmd": "subscribe",
-                "params": {
-                    "channels": ["orderbook_delta"],
-                    "market_tickers": tickers,
-                    "use_yes_price": True
-                }
-            }
-        
-        await self.websocket.send(json.dumps(subscribe_msg))
-        self.subscribed_tickers.update(tickers)
-        logger.info(f"Subscribed to orderbook_delta for {len(tickers)} markets")
+        await self.subscriptions.desire('orderbook_delta', tickers)
         if self.trade_stream:
             await self._subscribe_trades(tickers)
 
@@ -241,32 +340,25 @@ class KalshiWebSocket:
 
         https://docs.kalshi.com/websockets/public-trades
         """
-        trade_sid = self.channel_sids.get("trade")
-        if trade_sid:
-            params = {"sids": [trade_sid], "market_tickers": tickers, "action": "add_markets"}
-            command = "update_subscription"
-        else:
-            params = {"channels": ["trade"], "market_tickers": tickers}
-            command = "subscribe"
-        await self.websocket.send(json.dumps({
-            "id": self._get_request_id(), "cmd": command, "params": params,
-        }))
+        await self.subscriptions.desire('trade', tickers)
 
-    async def request_orderbook_snapshot(self, tickers: List[str], sid: Optional[int] = None):
+    async def request_orderbook_snapshot(self, tickers: List[str], sid: Optional[int] = None) -> bool:
         """
         Request fresh orderbook snapshots for existing subscriptions.
 
         Used after a sequence gap because orderbook deltas are incremental and
-        cannot be safely applied once a message has been missed.
+        cannot be safely applied once a message has been missed. Returns False
+        when nothing was sent; a failed send raises. Completion is the snapshot
+        itself, which the caller watches for.
         """
         if not self.websocket:
             logger.warning("WebSocket not connected; cannot request orderbook snapshot")
-            return
+            return False
 
         orderbook_sid = sid or self.channel_sids.get("orderbook_delta")
         if not orderbook_sid:
             logger.warning("No orderbook_delta subscription sid available; cannot request snapshot")
-            return
+            return False
 
         snapshot_msg = {
             "id": self._get_request_id(),
@@ -278,24 +370,21 @@ class KalshiWebSocket:
             }
         }
 
-        await self.websocket.send(json.dumps(snapshot_msg))
+        self.snapshot_requests[snapshot_msg["id"]] = list(tickers)
+        try:
+            await self.websocket.send(json.dumps(snapshot_msg))
+        except BaseException:
+            self.snapshot_requests.pop(snapshot_msg["id"], None)
+            raise
         logger.info(f"Requested orderbook snapshot resync for {len(tickers)} markets")
+        return True
     
     async def subscribe_orders(self):
         """Subscribe to authenticated user-order updates."""
         if not self.websocket:
             raise RuntimeError("WebSocket not connected")
         
-        subscribe_msg = {
-            "id": self._get_request_id(),
-            "cmd": "subscribe",
-            "params": {
-                "channels": ["user_orders"]
-            }
-        }
-        
-        await self.websocket.send(json.dumps(subscribe_msg))
-        logger.info("Subscribed to user_order updates")
+        await self.subscriptions.desire('user_orders')
     
     async def subscribe_fills(self):
         """
@@ -307,28 +396,13 @@ class KalshiWebSocket:
         if not self.websocket:
             raise RuntimeError("WebSocket not connected")
         
-        subscribe_msg = {
-            "id": self._get_request_id(),
-            "cmd": "subscribe",
-            "params": {
-                "channels": ["fill"]
-            }
-        }
-        
-        await self.websocket.send(json.dumps(subscribe_msg))
-        logger.info("Subscribed to fill notifications")
+        await self.subscriptions.desire('fill')
     
     async def subscribe_market_lifecycle(self):
         """Subscribe to activation, pause, close, determination, and settlement events."""
         if not self.websocket:
             raise RuntimeError("WebSocket not connected")
-        subscribe_msg = {
-            "id": self._get_request_id(),
-            "cmd": "subscribe",
-            "params": {"channels": ["market_lifecycle_v2"]},
-        }
-        await self.websocket.send(json.dumps(subscribe_msg))
-        logger.info("Subscribed to market_lifecycle_v2 updates")
+        await self.subscriptions.desire('market_lifecycle_v2')
     
     def _get_request_id(self) -> int:
         """Generate unique request ID."""
@@ -337,33 +411,7 @@ class KalshiWebSocket:
     
     async def unsubscribe(self, ticker: str):
         """Unsubscribe from a market."""
-        if not self.websocket:
-            return
-
-        orderbook_sid = self.channel_sids.get("orderbook_delta")
-        if not orderbook_sid:
-            logger.warning("No orderbook_delta subscription sid available; cannot unsubscribe cleanly")
-            return
-        
-        unsubscribe_msg = {
-            "id": self._get_request_id(),
-            "cmd": "update_subscription",
-            "params": {
-                "sids": [orderbook_sid],
-                "market_tickers": [ticker],
-                "action": "delete_markets"
-            }
-        }
-        
-        await self.websocket.send(json.dumps(unsubscribe_msg))
-        self.subscribed_tickers.discard(ticker)
-        trade_sid = self.channel_sids.get("trade")
-        if trade_sid:
-            await self.websocket.send(json.dumps({
-                "id": self._get_request_id(), "cmd": "update_subscription",
-                "params": {"sids": [trade_sid], "market_tickers": [ticker], "action": "delete_markets"},
-            }))
-        logger.debug(f"Unsubscribed from: {ticker}")
+        await self.subscriptions.remove_market(ticker)
     
     async def listen(self):
         """
@@ -375,22 +423,47 @@ class KalshiWebSocket:
         if not self.websocket:
             raise RuntimeError("WebSocket not connected")
         
+        watchdog = asyncio.create_task(self.subscriptions.watch())
+        queue: asyncio.Queue = asyncio.Queue(maxsize=DISPATCH_QUEUE_SIZE)
+        dispatcher = asyncio.create_task(self._dispatch_loop(queue))
         try:
             async for message in self.websocket:
-                try:
-                    data = json.loads(message)
-                    await self._handle_message(data)
-                
-                except json.JSONDecodeError as e:
-                    logger.error(f"Failed to parse WebSocket message: {e}")
-                except Exception as e:
-                    logger.error(f"Error handling message: {e}", exc_info=True)
-        
+                await queue.put((time.monotonic(), message))
+                self.dispatch_stats.note_received(queue.qsize())
+
+        except asyncio.CancelledError:
+            dispatcher.cancel()
+            await asyncio.gather(dispatcher, return_exceptions=True)
+            raise
         except WebSocketException as e:
             logger.error(f"WebSocket error: {e}")
             raise
         finally:
+            if not dispatcher.done():
+                # Handle what was already received before announcing the loss.
+                await queue.put(None)
+                await dispatcher
+            watchdog.cancel()
+            await asyncio.gather(watchdog, return_exceptions=True)
             self._notify_disconnect()
+            self.subscriptions.reset_connection(disconnected=True)
+
+    async def _dispatch_loop(self, queue: asyncio.Queue):
+        """Handle received messages in order, measuring how long each waited."""
+        while True:
+            item = await queue.get()
+            if item is None:
+                self.dispatch_stats.backlog = 0
+                return
+            received_at, message = item
+            self.dispatch_stats.note_dispatched(
+                (time.monotonic() - received_at) * 1000, queue.qsize())
+            try:
+                await self._handle_message(json.loads(message))
+            except json.JSONDecodeError as e:
+                logger.error(f"Failed to parse WebSocket message: {e}")
+            except Exception as e:
+                logger.error(f"Error handling message: {e}", exc_info=True)
 
     async def _handle_message(self, data: Dict[str, Any]):
         """
@@ -411,6 +484,8 @@ class KalshiWebSocket:
         msg_type = data.get('type')
         # Handle streaming updates
         if msg_type in ('orderbook_snapshot', 'orderbook_delta'):
+            if self.subscriptions.reconciling:
+                return
             # Orderbook update
             # Note: orderbook_delta may include 'client_order_id' field when
             # the update was caused by your own order
@@ -465,14 +540,21 @@ class KalshiWebSocket:
             # on its subscription; unseen, the next delta would look like a gap
             # and resync every book on it, sending yet more commands.
             self._forward_sequence_ack(data)
+            rejected = self.snapshot_requests.pop(data.get('id'), None)
+            if rejected is not None:
+                for callback in self.snapshot_rejected_callbacks:
+                    try:
+                        callback(rejected)
+                    except Exception as e:
+                        logger.error(f"Snapshot rejection callback failed: {e}", exc_info=True)
+                return
+            await self.subscriptions.acknowledge(data)
 
         elif msg_type in ('subscribed', 'ok'):
-            self._error_log().clear("websocket_command")
+            # An accepted get_snapshot is complete only once its snapshot arrives.
+            self.snapshot_requests.pop(data.get('id'), None)
             self._forward_sequence_ack(data)
-            # Handle subscription confirmation
-            if self._record_subscription_sids(data):
-                return
-            logger.debug(f"Subscription/OK response: {data}")
+            await self.subscriptions.acknowledge(data)
         
         else:
             logger.debug(f"Unknown message type: {msg_type}")
@@ -492,25 +574,6 @@ class KalshiWebSocket:
             except Exception as e:
                 logger.error(f"Sequence acknowledgement callback failed: {e}", exc_info=True)
 
-    def _record_subscription_sids(self, data: Dict[str, Any]) -> bool:
-        """Extract channel -> sid mappings from subscribed/ok responses."""
-        raw_msg = data.get('msg')
-        entries = raw_msg if isinstance(raw_msg, list) else [raw_msg]
-        recorded = False
-
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-
-            channel = entry.get('channel') or data.get('channel')
-            sid = entry.get('sid') or data.get('sid')
-            if channel and sid is not None:
-                self.channel_sids[channel] = int(sid)
-                logger.info(f"Subscription confirmed: channel={channel}, sid={sid}")
-                recorded = True
-
-        return recorded
-    
     async def _dispatch_callbacks(self, callbacks: List[Callable], data: Dict[str, Any]):
         """Dispatch message to registered callbacks."""
         for callback in callbacks:
@@ -526,6 +589,7 @@ class KalshiWebSocket:
         """Close WebSocket connection."""
         self.running = False
         self._notify_disconnect()
+        self.subscriptions.reset_connection(disconnected=True)
         if self.websocket:
             await self.websocket.close()
             self.websocket = None
@@ -545,17 +609,21 @@ class KalshiOrderbookManager:
     1. Initial: orderbook_snapshot with full state
     2. Incremental: orderbook_delta with changes only
     
-    Local state maintained in sorted dictionaries for O(1) best bid/ask lookup.
+    Each side is a _PriceLevels dict that caches its best price, so best
+    bid/ask lookups are O(1); scripts/benchmark_orderbook.py measures them.
     """
     
     def __init__(self):
-        """Initialize orderbook manager with sorted dictionaries."""
-        # Orderbooks stored as: {ticker: {'yes': SortedDict, 'no': SortedDict}}
-        # SortedDict: {price: size} for O(log n) insert/delete, O(1) best bid/ask
+        """Initialize an empty orderbook manager."""
+        # Orderbooks stored as: {ticker: {'yes': _PriceLevels, 'no': _PriceLevels}}
+        # _PriceLevels: {price: size} with O(1) set/delete and a cached best price
         self.orderbooks: Dict[str, Dict[str, Dict[int, int]]] = {}
         self.snapshot_received: Dict[str, bool] = {}
-        # Time each book last changed (snapshot or delta).
+        # Monotonic time each book last changed (snapshot or delta); ages
+        # must not jump with wall-clock adjustments. Wall time is kept only
+        # for display.
         self.last_update: Dict[str, float] = {}
+        self.last_update_wall: Dict[str, float] = {}
         # Kalshi numbers orderbook messages per subscription (sid), across
         # all of its markets, so sequences are tracked per sid. Messages
         # without a sid fall back to per-ticker tracking.
@@ -594,11 +662,14 @@ class KalshiOrderbookManager:
         if seq is None:
             return None
 
-        try:
-            return int(seq)
-        except (TypeError, ValueError):
-            logger.warning(f"Invalid orderbook seq value: {seq!r}")
-            return None
+        if (isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0
+                or isinstance(seq, str) and seq.isascii() and seq.isdigit()):
+            try:
+                return int(seq)
+            except ValueError:
+                pass
+        logger.warning(f"Invalid orderbook seq value: {seq!r}")
+        return None
 
     def _request_resync(self, ticker: str):
         """Mark a book unsafe and request a fresh snapshot once."""
@@ -632,6 +703,9 @@ class KalshiOrderbookManager:
         so every ready book on it is resynced.
         """
         sid = data.get('sid')
+        if data.get('seq') is not None and self._get_seq(data) is None:
+            self._reject_book_update(data, "Invalid sequence", ticker)
+            return False
         try:
             sid = int(sid) if sid is not None else None
         except (TypeError, ValueError):
@@ -709,7 +783,19 @@ class KalshiOrderbookManager:
         msg = data.get('msg')
         if not isinstance(msg, dict):
             return None
-        return msg.get('market_ticker')
+        ticker = msg.get('market_ticker')
+        return ticker if isinstance(ticker, str) and ticker.strip() else None
+
+    def _reject_book_update(self, data, reason, ticker=None):
+        """Invalidate identifiable books without publishing partial state."""
+        logger.warning("Rejected Kalshi orderbook update for %s: %s", ticker, reason)
+        affected = {ticker} if ticker else self.sid_tickers.get(
+            f"sid:{data.get('sid')}", set(self.orderbooks))
+        for market in sorted(affected):
+            # An invalid snapshot may be the response to an earlier resync;
+            # request its replacement. Deltas cannot repair an invalid book.
+            if not self.pending_resync.get(market) or data.get('type') == 'orderbook_snapshot':
+                self._request_resync(market)
 
     @staticmethod
     def _price_to_cents(value: Any) -> Optional[int]:
@@ -720,7 +806,7 @@ class KalshiOrderbookManager:
         try:
             from ..utils.fixed_point import cents
             return cents(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, InvalidOperation, OverflowError):
             logger.warning(f"Invalid orderbook price value: {value!r}")
             return None
 
@@ -744,33 +830,42 @@ class KalshiOrderbookManager:
         return price
 
     @staticmethod
-    def _size_to_contracts(value: Any) -> float:
+    def _size_to_contracts(value: Any) -> Optional[float]:
         """Convert Kalshi sizes and signed deltas at 0.01-contract precision."""
         try:
             from ..utils.fixed_point import quantity
-            return quantity(value, signed=True)
-        except (TypeError, ValueError):
+            size = quantity(value, signed=True)
+            if not math.isfinite(size):
+                raise ValueError("Nonfinite orderbook quantity")
+            return size
+        except (TypeError, ValueError, InvalidOperation, OverflowError):
             logger.warning(f"Invalid orderbook size value: {value!r}")
-            return 0
+            return None
 
     @classmethod
     def _parse_snapshot_levels(cls, payload: Dict[str, Any], side: str) -> Dict[int, int]:
-        """Parse official fixed-point snapshot levels."""
+        """Validate every level before publishing either side of a snapshot."""
         levels: Dict[int, int] = {}
 
         fixed_point_key = f"{side}_dollars_fp"
-        raw_levels = payload.get(fixed_point_key)
-        if raw_levels is None:
-            return levels
+        raw_levels = payload.get(fixed_point_key, [])
+        if not isinstance(raw_levels, list):
+            raise ValueError(f"{fixed_point_key} must be an array")
+        seen = set()
 
         for level in raw_levels:
-            if not isinstance(level, (list, tuple)) or len(level) < 2:
-                continue
+            if not isinstance(level, (list, tuple)) or len(level) != 2:
+                raise ValueError(f"Invalid {side} snapshot level")
             price = cls._price_to_cents(level[0])
             if price is not None:
                 price = cls._yes_price_to_internal_bid_cents(price, side)
             size = cls._size_to_contracts(level[1])
-            if price is not None and size > 0:
+            if price is None or size is None or size < 0:
+                raise ValueError(f"Invalid {side} snapshot price or quantity")
+            if price in seen:
+                raise ValueError(f"Duplicate {side} snapshot price")
+            seen.add(price)
+            if size > 0:
                 levels[price] = size
 
         return levels
@@ -784,27 +879,29 @@ class KalshiOrderbookManager:
         """
         payload = data.get('msg')
         if not isinstance(payload, dict):
-            logger.warning("Snapshot missing msg payload")
+            self._reject_book_update(data, "Snapshot missing msg payload")
             return
         ticker = self._get_ticker(data)
         if not ticker:
-            logger.warning("Snapshot missing ticker")
+            self._reject_book_update(data, "Snapshot missing ticker")
             return
-        self._check_sequence(data, ticker, snapshot=True)
+        if not self._check_sequence(data, ticker, snapshot=True):
+            return
 
-        # Initialize orderbook with snapshot data
-        self.orderbooks[ticker] = {
-            'yes': {},  # {price: size}
-            'no': {}    # {price: size}
-        }
-        
-        # Parse YES bids
-        self.orderbooks[ticker]['yes'] = self._parse_snapshot_levels(payload, 'yes')
-        self.orderbooks[ticker]['no'] = self._parse_snapshot_levels(payload, 'no')
+        try:
+            replacement = {
+                side: _PriceLevels(self._parse_snapshot_levels(payload, side))
+                for side in ('yes', 'no')
+            }
+        except ValueError as error:
+            self._reject_book_update(data, str(error), ticker)
+            return
+        self.orderbooks[ticker] = replacement
         
         self.snapshot_received[ticker] = True
         self.book_epoch[ticker] = self._epoch
-        self.last_update[ticker] = self.clock.time()
+        self.last_update[ticker] = self.clock.monotonic()
+        self.last_update_wall[ticker] = self.clock.time()
         self.pending_resync[ticker] = False
         self.applied_updates[ticker] = self.applied_updates.get(ticker, 0) + 1
         
@@ -824,11 +921,11 @@ class KalshiOrderbookManager:
         """
         payload = data.get('msg')
         if not isinstance(payload, dict):
-            logger.warning("Delta missing msg payload")
+            self._reject_book_update(data, "Delta missing msg payload")
             return
         ticker = self._get_ticker(data)
         if not ticker:
-            logger.warning("Delta missing ticker")
+            self._reject_book_update(data, "Delta missing ticker")
             return
         if not self._check_sequence(data, ticker, snapshot=False):
             return
@@ -845,26 +942,35 @@ class KalshiOrderbookManager:
 
         side = payload.get('side')
         if side not in ('yes', 'no'):
-            logger.warning(f"Delta has invalid side for {ticker}: {side!r}")
+            self._reject_book_update(data, "Delta has invalid side", ticker)
             return
 
         price = self._price_to_cents(payload.get('price_dollars'))
         if price is None:
+            self._reject_book_update(data, "Delta has invalid price", ticker)
             return
         price = self._yes_price_to_internal_bid_cents(price, side)
         if price is None:
+            self._reject_book_update(data, "Delta price outside valid range", ticker)
             return
 
         delta = self._size_to_contracts(payload.get('delta_fp'))
+        if delta is None:
+            self._reject_book_update(data, "Delta has invalid quantity", ticker)
+            return
         current_size = self.orderbooks[ticker][side].get(price, 0)
-        new_size = round(current_size + delta, 2)
+        new_size = float(Decimal(str(current_size)) + Decimal(str(delta)))
+        if not math.isfinite(new_size) or new_size < 0:
+            self._reject_book_update(data, "Delta produces invalid depth", ticker)
+            return
 
-        if new_size <= 0:
+        if new_size == 0:
             self.orderbooks[ticker][side].pop(price, None)
         else:
             self.orderbooks[ticker][side][price] = new_size
 
-        self.last_update[ticker] = self.clock.time()
+        self.last_update[ticker] = self.clock.monotonic()
+        self.last_update_wall[ticker] = self.clock.time()
         self.applied_updates[ticker] = self.applied_updates.get(ticker, 0) + 1
         return True
     
@@ -876,11 +982,11 @@ class KalshiOrderbookManager:
         Args:
             data: Orderbook message (snapshot or delta)
         """
-        msg_type = data.get('type')
         self.last_update_applied = False
-
-        if msg_type in ('orderbook_snapshot', 'orderbook_delta'):
-            self.feed_alive_at = self.clock.time()
+        if not isinstance(data, dict):
+            self._reject_book_update({}, "Invalid message envelope")
+            return
+        msg_type = data.get('type')
 
         if msg_type == 'orderbook_snapshot':
             self.last_update_applied = bool(self.handle_snapshot(data))
@@ -888,6 +994,8 @@ class KalshiOrderbookManager:
             self.last_update_applied = bool(self.handle_delta(data))
         else:
             logger.warning(f"Ignoring non-orderbook message type: {msg_type}")
+        if self.last_update_applied:
+            self.feed_alive_at = self.clock.monotonic()
     
     def get_orderbook(self, ticker: str) -> Optional[Dict[str, Any]]:
         """
@@ -901,7 +1009,7 @@ class KalshiOrderbookManager:
     def get_best_bid(self, ticker: str, side: str = 'yes') -> Optional[int]:
         """
         Get best bid price (highest price buyers willing to pay).
-        O(1) lookup from sorted dictionary.
+        O(1): each side caches its highest price (see _PriceLevels).
         
         Args:
             ticker: Market ticker
@@ -919,7 +1027,7 @@ class KalshiOrderbookManager:
             return None
         
         # Best bid = highest price
-        return max(levels.keys())
+        return _best_price(levels)
     
     def get_best_ask(self, ticker: str, side: str = 'yes') -> Optional[int]:
         """
@@ -929,7 +1037,7 @@ class KalshiOrderbookManager:
         - A YES bid at price P implies a NO ask at (100 - P)
         - A NO bid at price P implies a YES ask at (100 - P)
         
-        O(1) lookup from sorted dictionary.
+        O(1): each side caches its highest price (see _PriceLevels).
         
         Args:
             ticker: Market ticker
@@ -950,13 +1058,13 @@ class KalshiOrderbookManager:
             return None
         
         # Best ask for YES = 100 - best bid for NO
-        best_opposite_bid = max(opposite_levels.keys())
+        best_opposite_bid = _best_price(opposite_levels)
         return round(100 - best_opposite_bid, 2)
     
     def get_best_bid_ask(self, ticker: str, side: str = 'yes') -> tuple[Optional[int], Optional[int]]:
         """
         Get best bid and ask prices.
-        Zero network round-trips - instant O(1) lookup from local state.
+        Zero network round-trips; O(1) lookups from local state.
         
         Args:
             ticker: Market ticker
@@ -1088,13 +1196,13 @@ class KalshiOrderbookManager:
             else self._epoch_alive_at.get(epoch)
         )
         confirmed_at = last_change if alive is None else max(last_change, alive)
-        return self.clock.time() - confirmed_at
+        return self.clock.monotonic() - confirmed_at
 
     def get_quiet_seconds(self, ticker: str) -> Optional[float]:
         """Seconds since the book last changed."""
         if ticker not in self.last_update:
             return None
-        return self.clock.time() - self.last_update[ticker]
+        return self.clock.monotonic() - self.last_update[ticker]
     
     def get_orderbook_snapshot(self, ticker: str) -> Optional[Dict[str, Any]]:
         """
@@ -1184,7 +1292,7 @@ class KalshiOrderbookManager:
         return {
             'ticker': ticker,
             'ready': self.is_ready(ticker),
-            'last_update': self.last_update.get(ticker),
+            'last_update': self.last_update_wall.get(ticker),
             'last_seq': self.last_seq.get(self.sequence_keys.get(ticker, ticker)),
             'pending_resync': self.pending_resync.get(ticker, False),
             'sequence_gap_count': self.sequence_gap_count,

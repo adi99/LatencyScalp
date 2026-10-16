@@ -82,6 +82,8 @@ async def test_control_plane_authenticates_mutating_routes_and_exposes_metrics()
 async def test_live_order_carries_selected_account_routing(sub, group, expected):
     from src.utils.account_routing import account_routing
     client = make_kalshi_client()
+    client.remember_market_shard({'ticker': 'TEST', 'exchange_index': 0})
+    client.order_group_state = {'exchange_index': 0, 'is_auto_cancel_enabled': True}
     client.subaccount, client.order_group_id = account_routing(sub, group)
     client._entries_blocked = False
     client._closing = False

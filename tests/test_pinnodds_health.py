@@ -20,30 +20,73 @@ HEALTHY = {"status": "healthy", "degraded_reason": None, "live_write_age_ms": 54
 # --- the plan's REST budget -------------------------------------------------------------
 
 
-def test_stream_plan_keeps_part_of_each_window_for_health():
+def test_stream_plan_keeps_full_minute_budget_for_boards():
     clock = Clock(now=1_800_000_000.0)  # start of a UTC minute
     budget = PinnoddsRestBudget(PLANS["stream"], clock=clock)
-    # 20/min with 2 kept for /health: 18 snapshot or verification requests.
-    assert sum(budget.try_acquire() for _ in range(20)) == 18
-    assert budget.try_acquire(health=True) and budget.try_acquire(health=True)
-    assert not budget.try_acquire(health=True)  # the minute itself is full
+    assert PLANS["stream"].rest_boards_only and PLANS["stream"].health_reserve == {}
+    assert sum(budget.try_acquire() for _ in range(21)) == 20
     assert budget.used() == {"minute": 20, "hour": 20, "day": 20}
-    assert budget.denied == 3
+    assert budget.denied == 1
 
 
-def test_stream_plan_day_budget_leaves_fifty_requests_for_health():
+def test_stream_plan_day_budget_is_available_to_boards():
     clock = Clock(now=1_800_000_000.0)
     budget = PinnoddsRestBudget(PLANS["stream"], clock=clock)
     allowed = 0
     for _ in range(200):
         clock.advance(61)  # a new minute each time; the hour and day fill up
         allowed += budget.try_acquire()
-    assert allowed == 50  # 100/hour and 100/day, with 50 kept for /health
-    health = 0
-    for _ in range(200):
-        clock.advance(61)
-        health += budget.try_acquire(health=True)
-    assert health == 50  # the day's 100 is reached; Pinnodds would answer 429 until midnight UTC
+    assert allowed == 100
+
+
+@pytest.mark.parametrize("plan", ["pro_sse", "scale"])
+def test_per_second_plans_use_health_and_backfill(plan):
+    assert not PLANS[plan].rest_boards_only and PLANS[plan].health_reserve == {"second": 1}
+
+
+def test_a_429_stops_every_request_until_the_server_says():
+    clock = Clock(now=1_800_000_000.0)
+    budget = PinnoddsRestBudget(PLANS["pro_sse"], clock=clock)
+    budget.note_rate_limited(41.052)
+    assert not budget.try_acquire() and not budget.try_acquire(health=True)
+    assert budget.blocked_for == pytest.approx(41.052) and budget.rate_limited == 1
+    clock.advance(41.1)
+    assert budget.try_acquire() and budget.blocked_for == 0
+    budget.note_rate_limited(10)
+    budget.note_rate_limited(5)  # a shorter wait never shortens the block
+    assert budget.blocked_for == pytest.approx(10)
+
+
+@pytest.mark.parametrize("headers, body, expected", [
+    ({"Retry-After": "30"}, {"retry_after_ms": 41052}, 30.0),
+    ({}, {"error": "rate_limited", "window": "minute", "limit": 20, "retry_after_ms": 41052}, 41.052),
+    ({"Retry-After": "soon"}, None, 60.0),
+    ({}, {"retry_after_ms": "x"}, 60.0),
+])
+def test_retry_after_reads_the_header_then_the_body(headers, body, expected):
+    assert health_module.retry_after_seconds(headers, body) == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_a_429_from_health_blocks_the_budget():
+    class Response:
+        status = 429
+        headers = {}
+
+        async def json(self, content_type=None):
+            return {"error": "rate_limited", "retry_after_ms": 30000}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    budget = fast_budget()
+    mon, _, _ = monitor(budget=budget, session=SimpleNamespace(get=Mock(return_value=Response())))
+    await mon.check()
+    assert budget.blocked_for == pytest.approx(30) and not budget.try_acquire()
+    assert mon.state == "unknown"
 
 
 def test_windows_reset_on_their_boundaries():
@@ -56,6 +99,11 @@ def test_windows_reset_on_their_boundaries():
 
 
 # --- the /health verdict -------------------------------------------------------------------
+
+
+def fast_budget():
+    """A plan that checks /health every few seconds, so the 30 s lifetime applies."""
+    return PinnoddsRestBudget(PLANS["pro_sse"], clock=Clock(now=1_800_000_000.0))
 
 
 def monitor(**kwargs):
@@ -130,7 +178,8 @@ def test_checks_at_start_on_schedule_on_silence_and_while_degraded():
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure', ['http', 'budget'])
 async def test_failed_or_skipped_attempts_never_renew_health_evidence(failure):
-    mon, clock, _ = monitor(session=SimpleNamespace(get=Mock(return_value=FakeResponse(503, {}))))
+    mon, clock, _ = monitor(session=SimpleNamespace(get=Mock(return_value=FakeResponse(503, {}))),
+                            budget=fast_budget())
     assert mon.state == 'unknown' and mon.degraded
     mon._apply(HEALTHY)
     succeeded = mon.status()['last_successful_monotonic']
@@ -153,7 +202,7 @@ async def test_failed_or_skipped_attempts_never_renew_health_evidence(failure):
 async def test_unusable_health_blocks_queued_buys_without_stopping_exit_monitor(state):
     from tests.test_main_orchestration import _bot
     bot = _bot()
-    mon, clock, _ = monitor()
+    mon, clock, _ = monitor(budget=fast_budget())
     if state != 'unknown':
         mon._apply(HEALTHY if state == 'expired' else {**HEALTHY, 'source': 'rest'})
     if state == 'expired':
@@ -190,7 +239,7 @@ def test_invalid_health_evidence_ttl(ttl):
 
 def test_wall_clock_corrections_do_not_extend_health_evidence():
     wall = Clock(now=1000)
-    mon, clock, _ = monitor(wall_clock=wall)
+    mon, clock, _ = monitor(wall_clock=wall, budget=fast_budget())
     mon._apply(HEALTHY)
     wall.advance(-500)
     clock.advance(30)
@@ -222,7 +271,7 @@ async def test_check_reads_health_with_the_key_and_applies_it():
     await mon.check()
     url = session.get.call_args.args[0]
     assert url == "https://pinnodds.example/health"
-    assert session.get.call_args.kwargs["headers"] == {"x-api-key": "key", "x-portal-apikey": "key"}
+    assert session.get.call_args.kwargs["headers"] == {"x-api-key": "key"}
     assert mon.degraded and mon.stats["checks"] == 1
 
 
@@ -334,16 +383,54 @@ def test_the_engine_checks_health_except_when_replaying(monkeypatch):
     _replace_components(monkeypatch)
     monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
     monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
-    monkeypatch.setattr(main.Config, "PINNODDS_PLAN", "stream")
+    monkeypatch.setattr(main.Config, "PINNODDS_PLAN", "pro_sse")
     monkeypatch.setattr(main.Config, "PINNODDS_SSE_URL", "https://pinnodds.com/odds-drop")
     bot = main.LatencyBot()
     assert isinstance(bot.pinnodds_health, PinnoddsHealthMonitor)
     assert bot.pinnodds_health._url == "https://pinnodds.com/health"
-    assert bot.pinnodds_rest_budget.plan is PLANS["stream"]
-    assert main.PinnoddsSSEClient.call_args.kwargs["rest_budget"] is bot.pinnodds_rest_budget
+    assert bot.pinnodds_rest_budget.plan is PLANS["pro_sse"]
+    kwargs = main.PinnoddsSSEClient.call_args.kwargs
+    assert kwargs["rest_budget"] is bot.pinnodds_rest_budget and kwargs["backfill_enabled"] is True
 
     monkeypatch.setattr(main.Config, "OPERATING_MODE", "replay")
     assert main.LatencyBot().pinnodds_health is None
+
+
+def test_the_stream_plan_uses_boards_without_health_checks(monkeypatch):
+    from tests.test_main_initialization import _replace_components
+
+    _replace_components(monkeypatch)
+    monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
+    monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
+    monkeypatch.setattr(main.Config, "PINNODDS_PLAN", "stream")
+    monkeypatch.setattr(main.Config, "OPERATING_MODE", "shadow")
+    monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", None)
+    monkeypatch.setattr(main.Config, "SPORTS_TO_MONITOR", ["soccer", "tennis", "basketball"])
+    bot = main.LatencyBot()
+    assert bot.pinnodds_health is None
+    kwargs = main.PinnoddsSSEClient.call_args.kwargs
+    assert kwargs["backfill_enabled"] is False
+    assert kwargs["rest_snapshots_enabled"] is False and kwargs["rest_snapshot_sport_ids"] == []
+    # Soccer drops carry their own three-way price; the others get a live board.
+    assert sorted(bot.pinnodds_structure_boards) == [2, 3]
+    board = bot.pinnodds_structure_boards[2]
+    assert board.refresh_seconds is None and board._budget is bot.pinnodds_rest_budget
+    assert board.min_refresh_gap_seconds == main.Config.PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS
+    assert set(map(id, bot.pinnodds_boards)) == set(map(id, bot.pinnodds_structure_boards.values()))
+
+
+def test_outcome_counts_come_from_betfair_then_the_live_board(monkeypatch):
+    from tests.test_main_orchestration import _bot
+
+    bot = _bot()
+    bot._betfair_outcome_count = Mock(return_value=None)
+    board = SimpleNamespace(outcome_count=Mock(return_value=2))
+    bot.pinnodds_structure_boards = {2: board}
+    assert bot._event_outcome_count({"sport_id": 2, "id": "77"}) == 2
+    board.outcome_count.assert_called_once_with("77")
+    assert bot._event_outcome_count({"sport_id": 3, "id": "78"}) is None
+    bot._betfair_outcome_count = Mock(return_value=3)
+    assert bot._event_outcome_count({"sport_id": 2, "id": "79"}) == 3
 
 
 @pytest.mark.asyncio
@@ -373,18 +460,91 @@ async def test_status_reports_and_alerts_on_upstream_health(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_starts_and_shutdown_stops_the_health_monitor(monkeypatch):
+    bot = _lifecycle_bot()
+    bot.pinnodds_feed.run = AsyncMock()
+    monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "writer")
+    await bot.run()
+    bot.pinnodds_feed.run.assert_awaited_once()
+    bot.pinnodds_health.start.assert_awaited_once()
+    bot.pinnodds_health.stop.assert_awaited_once()
+    for board in bot.pinnodds_boards:
+        board.start.assert_awaited_once()
+        board.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_standby_opens_no_drop_stream_and_spends_no_rest_budget(monkeypatch):
+    # Pinnodds keeps one drop stream per key: a standby on the writer's key
+    # would evict the writer's stream.
+    bot = _lifecycle_bot()
+    bot.pinnodds_feed.run = AsyncMock()
+    monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
+    original_wait = bot._wait_for_shutdown
+    bot._wait_for_shutdown = lambda: original_wait(poll_seconds=0.01)
+    task = asyncio.create_task(bot.run())
+    await asyncio.sleep(0.05)
+    assert not task.done()  # it keeps monitoring until asked to stop
+    bot._shutdown_requested = True
+    await asyncio.wait_for(task, timeout=5)
+    bot.pinnodds_feed.run.assert_not_awaited()
+    bot.pinnodds_health.start.assert_not_awaited()
+    for board in bot.pinnodds_boards:
+        board.start.assert_not_awaited()
+
+
+def _lifecycle_bot():
     from tests.test_main_orchestration import _bot
 
     bot = _bot()
     bot.pinnodds_health = Mock(start=AsyncMock(), stop=AsyncMock())
-    # The live volleyball board follows the same lifecycle.
+    # The live boards (volleyball, and Stream's structure boards) follow the same lifecycle.
     bot.pinnodds_sport_board = Mock(start=AsyncMock(), stop=AsyncMock())
+    bot.pinnodds_boards = [bot.pinnodds_sport_board, Mock(start=AsyncMock(), stop=AsyncMock())]
     bot.load_kalshi_markets = AsyncMock()
     for name in ("_cache_cleanup_loop", "_stats_logging_loop", "_kill_switch_loop", "_restore_exit_monitor_state"):
         setattr(bot, name, AsyncMock())
-    monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
-    await bot.run()
-    bot.pinnodds_health.start.assert_awaited_once()
-    bot.pinnodds_health.stop.assert_awaited_once()
-    bot.pinnodds_sport_board.start.assert_awaited_once()
-    bot.pinnodds_sport_board.stop.assert_awaited_once()
+    return bot
+
+
+# --- plan-aware evidence lifetime -----------------------------------------------------------
+
+
+SLOW_PLAN = health_module.PinnoddsPlan(
+    "Slow", None, 20, 100, 100, health_reserve={"minute": 2, "hour": 50, "day": 50},
+    check_interval_seconds=3600.0, min_check_gap_seconds=900.0, min_evidence_ttl_seconds=3600.0 + 120.0)
+
+
+def test_a_slow_plan_trusts_a_healthy_answer_until_the_next_scheduled_check():
+    # /health about once an hour: no current plan does this, but the lifetime rule stands.
+    mon, clock, silence = monitor(budget=PinnoddsRestBudget(SLOW_PLAN, clock=Clock(now=1_800_000_000.0)))
+    assert mon.evidence_ttl_seconds == 3720 and mon.configured_evidence_ttl_seconds == 30
+    silence["value"] = 1.0  # odds are flowing
+    healthy = 0
+    for _ in range(3600):
+        if mon._due():
+            mon._last_check = clock()
+            mon._apply(HEALTHY)
+        healthy += mon.state == "healthy"
+        clock.advance(1)
+    assert healthy == 3600  # before: about 120 seconds an hour
+    assert mon.status()["evidence_ttl_seconds"] == 3720
+
+
+def test_slow_plan_answers_still_expire_when_the_next_check_never_succeeds():
+    mon, clock, _ = monitor(budget=PinnoddsRestBudget(SLOW_PLAN, clock=Clock(now=1_800_000_000.0)))
+    mon._apply(HEALTHY)
+    clock.advance(3719)
+    assert mon.state == "healthy"
+    clock.advance(1)
+    assert mon.state == "expired" and mon.degraded
+
+
+@pytest.mark.parametrize("plan", ["pro_sse", "scale"])
+def test_fast_plans_keep_the_configured_lifetime(plan):
+    mon, _, _ = monitor(budget=PinnoddsRestBudget(PLANS[plan], clock=Clock(now=1_800_000_000.0)))
+    assert mon.evidence_ttl_seconds == 30
+
+
+def test_a_longer_configured_lifetime_is_kept():
+    mon, _, _ = monitor(evidence_ttl_seconds=7200)
+    assert mon.evidence_ttl_seconds == 7200

@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
+from collections import OrderedDict
 import re
 import math
 import time
@@ -25,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .feed import LIVE_FEED
 from src.utils.liquidity_filter import FeeCalculator
+from src.utils.runtime_timing import TimingWindow
 
 # Pinnodds sport ids (src/pinnacle/sports.py) to betfair-odds sport names.
 # Pinnodds sports betfair-odds does not cover (rugby, volleyball) have nothing
@@ -76,12 +78,21 @@ class VerificationResult:
     kalshi_round_trip_fee_per_contract: Optional[float] = None
     feed_age_seconds: Optional[float] = None
     quote_age_seconds: Optional[float] = None
+    price_change_age_seconds: Optional[float] = None
     observation_age_seconds: Optional[float] = None
     commission_rate: Optional[float] = None
     verification_kind: Optional[str] = None
     suspension_reason: Optional[str] = None
     suspension_age_seconds: Optional[float] = None
     alert_suspension_gap_seconds: Optional[float] = None
+
+    @property
+    def price_verified(self) -> bool:
+        return self.verified and self.verification_kind == "price"
+
+    @property
+    def incident_supported(self) -> bool:
+        return self.verified and self.verification_kind == "incident"
 
     @property
     def contradicts(self) -> bool:
@@ -93,7 +104,8 @@ class VerificationResult:
         return self.reason == "betfair_odds_disagrees"
 
     def as_dict(self) -> Dict[str, Any]:
-        return {key: value for key, value in asdict(self).items() if value is not None}
+        return {**{key: value for key, value in asdict(self).items() if value is not None},
+                "price_verified": self.price_verified, "incident_supported": self.incident_supported}
 
 
 def clean_name(name: Any) -> str:
@@ -237,13 +249,18 @@ class BetfairOddsVerifier:
         # Pinnodds event id -> (feed, betfair-odds event id, team1 is Pinnacle home).
         self._matches: Dict[str, Tuple[str, str, bool]] = {}
         self.outcomes: Dict[str, int] = {}
+        self._match_cache = OrderedDict()
+        self._verification_timing = TimingWindow()
+        self.match_cache_hits = 0
 
     # Matching -----------------------------------------------------------
 
-    def _candidates(self, feed: str, sport: str, pinnacle: Dict[str, Any]):
+    def _candidates(self, feed: str, sport: str, pinnacle: Dict[str, Any], event_ids=None):
         entity_type = "player" if sport == "tennis" else "team"
         starts = _parse_time(pinnacle.get("starts"))
-        for event_id, event in self.feed.events(feed).items():
+        board = self.feed.events(feed)
+        for event_id in board if event_ids is None else event_ids:
+            event = board[event_id]
             if event.get("sport") != sport:
                 continue
             opens = _parse_time(event.get("openTimestamp"))
@@ -266,10 +283,23 @@ class BetfairOddsVerifier:
         sport = BETFAIR_ODDS_SPORTS.get(pinnacle.get("sport_id"))
         if sport is None:
             return None, "unsupported_sport"
-        # Re-evaluate the current board, including competing candidates. An ID
-        # surviving an update or reconnect does not establish event identity.
-        # The strategy trades in-play only, so only the live feed is searched.
-        candidates = sorted(self._candidates(LIVE_FEED, sport, pinnacle), reverse=True)
+        event_ids = None
+        cache_key = None
+        starts = _parse_time(pinnacle.get("starts"))
+        window = getattr(self.feed, "candidate_window", None)
+        if window is not None and starts is not None:
+            version, event_ids = window(sport, starts.timestamp(), self.start_tolerance_seconds)
+            cache_key = (version, sport, starts, str(pinnacle.get("home")), str(pinnacle.get("away")), self.start_tolerance_seconds)
+        if cache_key is not None and cache_key in self._match_cache:
+            self.match_cache_hits += 1
+            candidates = self._match_cache[cache_key]
+            self._match_cache.move_to_end(cache_key)
+        else:
+            candidates = sorted(self._candidates(LIVE_FEED, sport, pinnacle, event_ids), reverse=True)
+            if cache_key is not None:
+                self._match_cache[cache_key] = candidates[:2]
+                if len(self._match_cache) > 2048:
+                    self._match_cache.popitem(last=False)
         if not candidates:
             return None, "no_betfair_odds_event"
         if len(candidates) > 1 and candidates[1][0] >= candidates[0][0] - 0.05:
@@ -278,6 +308,8 @@ class BetfairOddsVerifier:
         match = (LIVE_FEED, event_id, home_is_team1)
         if key:
             self._matches[key] = match
+            if len(self._matches) > 2048:
+                self._matches.pop(next(iter(self._matches)))
         return match, "matched"
 
     # Market selection ---------------------------------------------------
@@ -297,7 +329,7 @@ class BetfairOddsVerifier:
             for market_id, rows in self._markets(event).items():
                 if rows[0].get("marketType") != market_type:
                     continue
-                if any(float(row.get("handicap") or 0) != 0 for row in rows):
+                if any(type(row.get("handicap")) not in (int, float) or row["handicap"] != 0 for row in rows):
                     continue
                 draws = sum(is_draw(row.get("runner")) for row in rows)
                 if len(rows) == outcome_count and draws == (1 if outcome_count == 3 else 0):
@@ -333,7 +365,12 @@ class BetfairOddsVerifier:
         """
         mids = {}
         for row in rows:
-            back, lay = float(row.get("backOdds") or 0), float(row.get("layOdds") or 0)
+            try:
+                if any(isinstance(row.get(field), bool) for field in ("backOdds", "layOdds")):
+                    return None, "incomplete_book"
+                back, lay = float(row.get("backOdds") or 0), float(row.get("layOdds") or 0)
+            except (TypeError, ValueError, OverflowError):
+                return None, "incomplete_book"
             if not math.isfinite(back) or not math.isfinite(lay) or back <= 1 or lay <= 1 or lay < back:
                 return None, "incomplete_book"
             sizes = []
@@ -366,15 +403,21 @@ class BetfairOddsVerifier:
         size: Optional[int] = None, ticker: Optional[str] = None,
         fee_calculator=None,
     ) -> VerificationResult:
-        result = self._verify(pinnacle, role=role, pinnacle_prob=pinnacle_prob,
-                              ask_cents=ask_cents, bid_cents=bid_cents,
-                              size=size, ticker=ticker, fee_calculator=fee_calculator)
+        started = time.perf_counter()
+        try:
+            result = self._verify(pinnacle, role=role, pinnacle_prob=pinnacle_prob,
+                                  ask_cents=ask_cents, bid_cents=bid_cents,
+                                  size=size, ticker=ticker, fee_calculator=fee_calculator)
+        finally:
+            self._verification_timing.add((time.perf_counter() - started) * 1000)
         self.outcomes[result.reason] = self.outcomes.get(result.reason, 0) + 1
         return result
 
     def _suspension_confirmation(self, pinnacle, event, market_id, role, base):
         """Corroborate a recent incident, without pricing the suspended book."""
-        if not self.suspension_confirmation or event.get("inPlay") is not True or pinnacle.get("liveStatus") != 1:
+        if (not self.suspension_confirmation
+                or event.get("_market_in_play", {}).get(market_id) is not True
+                or pinnacle.get("liveStatus") != 1):
             return VerificationResult(False, "suspended", **base)
         incident = event.get("_market_suspensions", {}).get(market_id)
         drop = pinnacle.get("pinnodds_drop")
@@ -450,6 +493,10 @@ class BetfairOddsVerifier:
             return VerificationResult(False, "no_comparable_market", **base)
         market_id, rows = market
         base.update(market_id=market_id, market_type=rows[0].get("marketType"))
+        if (event.get("_market_in_play", {}).get(market_id) is False
+                or event.get("_unscoped_market_in_play") is False
+                or ("_market_in_play" not in event and event.get("inPlay") is False)):
+            return VerificationResult(False, "market_not_in_play", **base)
         if event.get("_unscoped_market_status"):
             return VerificationResult(False, "market_status_unknown", **base)
         status = event.get("_market_status", {}).get(market_id)
@@ -463,6 +510,9 @@ class BetfairOddsVerifier:
             return VerificationResult(False, "market_not_open", **base)
         base["observation_age_seconds"] = self.feed.observation_age_seconds(feed, event_id, rows)
         quote_age = self.feed.quote_age_seconds(feed, event_id, rows)
+        price_age = getattr(self.feed, "price_change_age_seconds", None)
+        if price_age is not None:
+            base["price_change_age_seconds"] = price_age(feed, event_id, rows)
         if quote_age is not None:
             base["quote_age_seconds"] = quote_age
         if quote_age is None or not math.isfinite(quote_age) or quote_age < 0 or quote_age > self.max_quote_age_seconds:
@@ -494,7 +544,9 @@ class BetfairOddsVerifier:
         # arithmetic residue at break-even without a size-dependent allowance.
         if edge < self.min_edge and not math.isclose(edge, self.min_edge, rel_tol=0.0, abs_tol=1e-12):
             return VerificationResult(False, "betfair_odds_disagrees", **base)
-        return VerificationResult(True, "verified", **base)
+        return VerificationResult(True, "verified", **base, verification_kind="price")
 
     def get_stats(self) -> Dict[str, Any]:
-        return {"matched_events": len(self._matches), "outcomes": dict(self.outcomes)}
+        return {"matched_events": len(self._matches), "outcomes": dict(self.outcomes),
+                "match_cache_hits": self.match_cache_hits, "match_cache_size": len(self._match_cache),
+                "verification_ms": self._verification_timing.report()}

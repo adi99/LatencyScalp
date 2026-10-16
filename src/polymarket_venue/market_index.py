@@ -91,7 +91,7 @@ class PolymarketMarketIndex:
             "event_ticker": event_ticker,
             "series_ticker": "polymarket",
             "close_time_utc": None,
-            "seconds_delay": 0,
+            "seconds_delay": None,
             "volume_24h": 0,
             "fee": MarketFee(fee_type="unpriceable", multiplier=0.0),
             "held_only": True,

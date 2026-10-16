@@ -14,6 +14,10 @@ each outcome's Polymarket book at alert receipt and how it moves over the next
 - ``first_ask_change_ms`` / ``gap_closed_ms`` / ``converged_ms``: when the ask
   first moved, when the edge fell below the threshold, and when the mid
   reached fair value.
+- ``survived_execution_horizon``: the fee-adjusted edge and reference-size
+  liquidity remained at the full queue + request-tail + exchange-delay horizon.
+  Missing delay or a horizon outside the observation window remains unknown.
+  This is a quote observation, never a claimed fill or realized profit.
 
 When the same event's Kalshi market is known, Kalshi is sampled at the same
 checkpoints for a side-by-side comparison. Records are appended as JSON lines;
@@ -34,6 +38,7 @@ from src.utils.logger import get_logger
 from src.venues.base import BookTop, net_scalp_edge
 
 from .catalog import PolymarketCatalog
+from .delay import DelayBudget
 from .market_stream import PolymarketMarketStream
 from .matcher import PolymarketMatch, PolymarketMatcher
 
@@ -74,6 +79,7 @@ class PolymarketLagObserver:
         self.reference_size = reference_size
         self.max_active = max_active
         self.kalshi_quote = kalshi_quote
+        self.delay_budget = DelayBudget()
         self.stats: Counter = Counter()
         self._active: set[asyncio.Task] = set()
         self._watchers: Dict[str, List[Callable[[], None]]] = {}
@@ -182,7 +188,8 @@ class PolymarketLagObserver:
         alert = pinnacle_event.get("_latency_alert") or {}
         receipt_ns = pinnacle_event.get("alert_received_monotonic_ns") or time.monotonic_ns()
         elapsed = lambda: (time.monotonic_ns() - receipt_ns) / 1e9  # noqa: E731
-        await self.stream.subscribe([outcome.asset_id for outcome in match.game.outcomes])
+        await self.stream.subscribe([outcome.asset_id for outcome in match.game.outcomes],
+                                    game_start=match.game.start)
 
         tracks: Dict[str, Dict[str, Any]] = {}
         watchers: List[Tuple[str, Callable[[], None]]] = []
@@ -200,6 +207,11 @@ class PolymarketLagObserver:
                 "tradeable_at_receipt": self._tradeable(baseline),
                 "first_ask_change_ms": None, "gap_closed_ms": None, "converged_ms": None,
                 "survived_delay": None, "ask_at_delay": None, "edge_after_delay": None,
+                "execution_horizon_seconds": self.delay_budget.horizon(outcome.seconds_delay, elapsed()),
+                "request_tail_seconds": self.delay_budget.tail(self.delay_budget.requests, self.delay_budget.request_floor),
+                "queue_tail_seconds": self.delay_budget.tail(self.delay_budget.queues, self.delay_budget.queue_floor),
+                "survived_execution_horizon": None, "edge_at_execution_horizon": None,
+                "execution_horizon_sample_seconds": None,
             }
             if not baseline["ready"]:
                 self.stats["book_not_ready"] += 1
@@ -215,7 +227,9 @@ class PolymarketLagObserver:
                 fee = self._poly_fee(match.outcomes[role])
                 watchers.append((asset_id, self._watch(asset_id, self._watcher(track, track["fair"], fee, elapsed))))
             delays = {track["seconds_delay"] for track in tracks.values() if track["seconds_delay"]}
-            for checkpoint in sorted({*CHECKPOINTS, *delays}):
+            horizons = {track['execution_horizon_seconds'] for track in tracks.values()
+                        if track['execution_horizon_seconds'] is not None}
+            for checkpoint in sorted({*CHECKPOINTS, *delays, *horizons}):
                 if checkpoint > self.window_seconds:
                     break
                 await asyncio.sleep(max(0.0, checkpoint - elapsed()))
@@ -228,6 +242,17 @@ class PolymarketLagObserver:
                     track["samples"].append(sample)
                     if checkpoint == track["seconds_delay"]:
                         self._record_delay(track, sample)
+                    if checkpoint == track['execution_horizon_seconds']:
+                        track['execution_horizon_sample_seconds'] = sample['t']
+                        track['edge_at_execution_horizon'] = sample['edge']
+                        if track['tradeable_at_receipt']:
+                            track['survived_execution_horizon'] = bool(
+                                not track.get('stream_interrupted') and sample['ready']
+                                and self._tradeable(sample)
+                                and sample['ask'] <= track['samples'][0]['ask'] + 1e-9
+                                and sample['ask_size'] >= self.reference_size
+                                and (track['gap_closed_ms'] is None
+                                     or track['gap_closed_ms'] > checkpoint * 1000))
                     if "kalshi" in track:
                         later = self._kalshi_sample(
                             str(normalized.get("event_id")), role, track["fair"], elapsed())

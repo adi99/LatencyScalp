@@ -2,17 +2,36 @@
 
 Important settings and their defaults. `.env.example` and `config.py` hold the complete list and validation rules.
 
+Kalshi REST calls use `KALSHI_REST_CONNECT_TIMEOUT_SECONDS=1`,
+`KALSHI_REST_REQUEST_TIMEOUT_SECONDS=2`, and
+`KALSHI_REST_OPERATION_TIMEOUT_SECONDS=5`. They must be finite, positive, and
+ordered connect <= request <= operation. The operation budget includes token
+waits, validation and all retry backoffs; entry signals can impose an earlier
+deadline. These defaults are safeguards, not measurements. Tune them from the
+deployment's observed acknowledgement/cancellation P95/P99 and opportunity
+lifetimes, leaving headroom for normal variation. Changing a timeout does not
+replace the measured live latency gate.
+
+Transient REST failures have at most three retries, starting with a jittered
+25–50 ms backoff, doubling with a 500 ms cap and bounded by the operation
+deadline. Authentication/validation failures do not retry. Order creation retries
+only explicit 429 rejections, with the same client order ID and fresh validation.
+A timeout, connection loss, 408, 409 or server error after submission is uncertain:
+the bot retains its reservation and reconciles that original ID instead of
+resending the order. A deadline reached before submission releases the unsent
+intent. Cancels and account reads remain bounded and can retry transient errors.
+
 | Variable | Default | Purpose |
 | --- | ---: | --- |
 | `OPERATING_MODE` | `shadow` | `live`, `demo`, `shadow`, or `replay` |
 | `INSTANCE_ROLE` | `writer` | `writer` owns the lease; `standby` is exchange-monitoring-only |
-| `SPORTS_TO_MONITOR` | `soccer,tennis,basketball,ice_hockey,american_football,baseball,rugby,volleyball` | All eight SportsMeld sports; comma-separated sports requested from Pinnodds |
+| `SPORTS_TO_MONITOR` | `soccer,tennis,basketball,ice_hockey,american_football,baseball,rugby,volleyball` | All eight SportsMeld sports; comma-separated sports requested from Pinnodds. Only these eight are accepted: games are matched to venue markets through SportsMeld, so any other sport (MMA, boxing, esports, golf, handball, sport 10 "Other") or an unknown name is a configuration error |
 | `SPORTSMELD_API_KEY` | unset | SportsMeld token; required except in replay mode |
 | `SPORTSMELD_PLAN` | `bettor` | Your SportsMeld plan: `bettor`, `scout` or `custom` (also chosen with the API key in the dashboard). Every SportsMeld limit comes from the plan: Bettor 3 requests/s, 2 sources and 50 events per source; Scout 15, 5 and 500 |
 | `SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND`, `SPORTSMELD_CUSTOM_MAX_SOURCES`, `SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE` | empty | Required with the `custom` plan: the limits SportsMeld assigned to your token |
 | `SPORTSMELD_BATCH_INTERVAL_SECONDS` | `0.5` | How long newly queued events gather into one SportsMeld batch. An event SportsMeld cannot match is asked again only when a rebuild of the venue's market list changes the games it could be, or the event is rescheduled. Events whose request SportsMeld refused (400/422) are retried after 60 seconds |
 | `KALSHI_MARKET_INDEX_REFRESH_SECONDS` | `600` | How often the Kalshi market list is rebuilt (at least 60), so games listed during the day are matched and their order books followed. Mappings whose markets are unchanged survive a rebuild |
-| `PINNACLE_MIN_LIMIT` | `0` | Minimum Pinnacle max stake (the alert's `limit`) for an entry; `0` records limits without filtering |
+| `PINNACLE_MIN_LIMIT` | `0` | Minimum Pinnacle max stake (the alert's `limit`) for an entry; `0` records limits without filtering. `limit` is not in the Pinnodds field reference: check `limit_present` in the feed stats before setting this. If it is set and 20 alerts arrive without the field, the `pinnacle_limit_field_missing` alert is raised |
 | `PINNACLE_MIN_LIMIT_BY_SPORT` | unset | Per-sport overrides such as `soccer:2000,tennis:500` |
 | `PINNACLE_LIMIT_RANK_WEIGHT` | `0.2` | Selective-execution ranking bonus for the largest queued Pinnacle limit; reorders only |
 | `PINNACLE_MIN_NVP_MOVE` | `0` | Minimum rise in the alerted outcome's no-vig probability since its previous alert; `0` records without filtering |
@@ -38,11 +57,14 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 | `MAKER_EXITS_ENABLED` | `false` | Convergence and break-even exits first rest a post-only sell at the ask instead of selling at the bid (see [STRATEGY.md](STRATEGY.md#maker-exits)) |
 | `MAKER_EXIT_TIMEOUT_SECONDS` | `5` | Seconds (1–30) before a resting maker exit expires (Kalshi) or is cancelled by the bot (Polymarket); the remainder then sells at the bid |
 | `POLYMARKET_MAKER_EXITS_ENABLED` | `true` | Maker exits on Polymarket, independent of `MAKER_EXITS_ENABLED`; `false` always sells at the bid (see [POLYMARKET.md](POLYMARKET.md#trading)) |
-| `PINNODDS_PLAN` | `stream` | Pinnodds plan behind the key: `stream`, `pro_sse` or `scale` (plans with the SSE drop stream). At engine start the plan is read from the key's account (`/panel/api/me`) and used instead, with a warning if this setting disagrees; this value applies only when the account cannot be read or its plan is not recognised. A plan without the SSE stream (Trial) or an expired one stops startup with an upgrade/renew message. Sets the REST budget shared by snapshots, entry verification and `/health`, and how often `/health` is checked (see [SIGNAL_VERIFICATION.md](SIGNAL_VERIFICATION.md#pinnodds-upstream-health)). On `stream`, REST entry verification is never used and volleyball is not monitored (see `PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS`) |
+| `POLYMARKET_ORDER_HEARTBEATS_ENABLED` | `true` | Live only: send order heartbeats every 5 s, so the CLOB cancels all of the wallet's resting orders within 10–15 s if the bot stops |
+| `PINNODDS_PLAN` | `stream` | Pinnodds plan behind the key: `stream`, `pro_sse` or `scale` (plans with the SSE drop stream). At engine start the plan is read from the key's account (`/panel/api/me`) and used instead, with a warning if this setting disagrees; this value applies only when the account cannot be read or its plan is not recognised. A plan without the SSE stream (Trial) or an expired one stops startup with an upgrade/renew message. Sets the REST budget and what it is spent on (see [SIGNAL_VERIFICATION.md](SIGNAL_VERIFICATION.md#pinnodds-upstream-health)). On `stream` it is available entirely to live sport boards: no `/health`, gap backfill, per-event snapshots or entry verification. On `pro_sse` and `scale` it covers all of them, with part of each second kept for `/health` |
 | `PINNODDS_DATA_SILENCE_SECONDS` | `180` | After this long without an odds data frame on the drop stream, `/health` is checked |
 | `PINNODDS_PLAN_DETECTION` | `true` | Read the plan from the key's account at engine start (one request, not counted against the REST budget's windows the bot tracks); `false` always uses `PINNODDS_PLAN` |
-| `PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS` | `60` | `pro_sse` and `scale` only: how often the live volleyball board (`/kit/v1/markets?sport_id=14`) is fetched. Stream alerts file volleyball and handball together under sport 10 "Other" with no sub-sport label; an alert is treated as volleyball only when its event is on that board, and an alert for an unknown event triggers an early refresh (at most every 10 s). The `stream` plan cannot afford the requests, so volleyball is dropped from `SPORTS_TO_MONITOR` there with a startup warning |
-| `PINNODDS_STREAM_IDLE_SECONDS` | `60` | Reconnect the drop stream after this long without any bytes; the kill switch stops trading if it stays silent for this plus `DISCONNECT_GRACE_SECONDS` |
+| `PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS` | `60` | `pro_sse` and `scale` only: how often the live volleyball board (`/kit/v1/markets?sport_id=14`) is fetched. Stream alerts file volleyball and handball together under sport 10 "Other" with no sub-sport label; an alert is treated as volleyball only when its event is on that board, and an alert for an unknown event triggers an early refresh (at most every 10 s). On `stream` the board has no schedule (see `PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS`) |
+| `PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS` | `60` | `stream` only: live sport boards (the plan's only odds REST use) are fetched at startup and then only when an alert names a game they do not list, at most this often per sport |
+| `PINNODDS_CONNECT_TIMEOUT_SECONDS` | `5` | Total SSE establishment/error-body deadline; independent of the established stream read-idle timeout |
+| `PINNODDS_STREAM_IDLE_SECONDS` | `180` | Reconnect the drop stream after this long without any bytes; the kill switch stops trading if it stays silent for this plus `DISCONNECT_GRACE_SECONDS`. Pinnodds does not document stream keep-alives, so a quiet market can be this silent; the feed stats report `idle_timeout_count` and `keepalive_comments`, and the first idle reconnect with no keep-alive seen logs a warning |
 | `PINNODDS_SSE_URL` | `https://pinnodds.com/odds-drop` | Live drop stream; streams drops of 5% or more (Pinnodds default). Append `?min_drop=N` (floor 1) to change the threshold |
 | `KELLY_FRACTION` | `0.25` | Fraction of full settlement Kelly used to size entries, in (0, 1]. The bankroll is read from the accounts (see `MAX_TOTAL_EXPOSURE`) |
 | `MAX_ENTRY_TO_BID_DEPTH_RATIO` | `1.0` | Largest entry relative to the contracts resting at the current bid |
@@ -109,3 +131,52 @@ Important settings and their defaults. `.env.example` and `config.py` hold the c
 `MAX_CORRELATED_EXPOSURE` (above) is the sixth exposure cap. Exposure for a Polymarket entry is grouped under the game's Kalshi event when it has one, otherwise under the Pinnacle event, so the same game on both venues shares one limit.
 
 See `.env.example` and `config.py` for the complete list, validation rules, endpoint settings, rate limits, fee assumptions, and kill-switch thresholds.
+
+## Entry submission concurrency
+
+`ENTRY_SUBMISSION_CONCURRENCY` defaults to `2` and accepts only `1` or `2`.
+It limits concurrent entry processing across distinct markets, independently
+of `MAX_CONCURRENT_ORDERS` (outstanding reserved orders). Entries for the same
+market are serialized; exits have a dedicated worker. Batch mode uses one entry
+slot. Use `1` for a latency baseline; compare burst queue delay, rate limiting,
+and uncertain execution outcomes before retaining `2` in live operation.
+
+## Diagnostic logging
+
+`LOG_QUEUE_CAPACITY=4096` bounds the shared background console/file logging
+queue. Producers never wait for a sink; overflow is dropped and counted.
+`LOG_SAMPLE_BURST=10` permits the first ten INFO/DEBUG messages per call site in
+each `LOG_SAMPLE_WINDOW_SECONDS=1` window. Warnings and errors bypass sampling,
+but still obey the queue bound. Sampling keys are capped at 2,048. Positive
+values are required. `/status.diagnostic_logging` and
+`latency_scalp_logging_*` metrics expose sampled, overflow, enqueued, emitted,
+sink-error and shutdown-drop counts, queue depth, capacity and listener state.
+These best-effort diagnostic logs never replace transactional trading records.
+
+## Kalshi exchange shards
+
+Orders use the authoritative `exchange_index` from market metadata. Unknown
+or malformed routing rejects submission instead of assuming shard 0. The
+index is saved with the order intent and capital reservation before queueing;
+cancellation recovers it from saved orders or an authoritative order read.
+Portfolio reads remain aggregated across shards.
+
+Fund the required exchange shard and configured subaccount before trading.
+The bot does not transfer funds automatically. Balance breakdown amounts are
+dollars; the aggregate balance is cents. Restricted keys without a breakdown
+use explicitly scoped balance reads for discovered shards. Entries cannot use
+another shard's cash, and missing funding evidence prevents admission.
+These funding checks apply to live/demo submissions; paper mode retains its
+synthetic bankroll behavior.
+
+`KALSHI_ORDER_GROUP_ID` remains a single configured group. Its server-reported
+shard must match each entry; markets on other shards are rejected rather than
+submitted without the configured protection. Configure a group on the shard
+you intend to trade. The kill switch targets that group's actual shard. Exits
+omit the entry group so a triggered group cannot prevent reducing inventory.
+
+Single order creates/cancels use independent write budgets per nonzero shard,
+including the urgent-exit token reserve. Other writes retain the unscoped
+budget. Rate-limit diagnostics include `shard_writes`; cash diagnostics include
+`kalshi:<exchange_index>` buckets. After metadata discovers a new shard, its
+balance must be observed before entries there can be admitted.

@@ -98,7 +98,6 @@ Everything binds to `127.0.0.1` and is for a single local operator.
 
 ```powershell
 .\scripts\install-local.ps1        # once: Python 3.13 virtual environment and pinned dependencies
-npm ci --prefix dashboard           # once per UI change in a git checkout (Node.js 22+);
 npm run build --prefix dashboard    #   the release ZIP already contains the built UI
 .\scripts\start-local.ps1          # starts the supervisor and dashboard, prints the login token
 ```

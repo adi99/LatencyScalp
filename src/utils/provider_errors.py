@@ -238,8 +238,8 @@ _KALSHI_WS_CODES = {
     8: ("Kalshi unknown channel", "Unknown channel name. " + _BOT_COMMAND, _REPORT),
     9: ("Kalshi channel needs authentication", "Authentication required: the channel needs a "
         "signed-in connection or access this API key was not granted.",
-        "Check the Kalshi API key ID and private key under Connections (demo and production keys "
-        "are separate), and that the key has trading access."),
+        "Check the Kalshi API key ID and private key under Connections, and that the key has "
+        "trading access."),
     10: ("Kalshi channel error", "An internal Kalshi error started or stopped a subscription.",
          "Kalshi-side. The engine resubscribes; if it persists, contact support@kalshi.com."),
     11: ("Kalshi rejected a parameter", "Invalid parameter, such as a malformed market ticker. "
@@ -279,10 +279,9 @@ _KALSHI_HTTP = {
           "price, size or market it does not accept.",
           "Usually one order; the bot skips it. If every order fails, check the market is open."),
     401: ("Kalshi authentication failed", "Kalshi did not accept the API key ID and signature. The key "
-          "may be wrong, revoked, for the other environment (demo vs production), or this computer's "
+          "may be wrong, revoked, created for Kalshi's demo exchange, or this computer's "
           "clock is off, which invalidates signed requests.",
-          "Check the Kalshi key ID and private key under Connections for the mode you run (demo or "
-          "live), and sync the system clock."),
+          "Check the Kalshi key ID and private key under Connections, and sync the system clock."),
     403: ("Kalshi refused access", "The key is valid but not allowed to do this, for example trading "
           "is not enabled for the account or the subaccount does not belong to it.",
           "Check the account's API permissions and KALSHI_SUBACCOUNT on kalshi.com."),

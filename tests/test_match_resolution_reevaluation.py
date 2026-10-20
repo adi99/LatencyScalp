@@ -112,7 +112,12 @@ async def test_the_answer_evaluates_the_pending_alert_on_that_venue_only(venue):
     bot._evaluate_alert = AsyncMock()
     bot._on_match_resolved(venue, "e1")
     await asyncio.gather(*list(bot._reevaluation_tasks))
-    bot._evaluate_alert.assert_awaited_once_with(ALERT, only_venue=venue)
+    bot._evaluate_alert.assert_awaited_once()
+    evaluated = bot._evaluate_alert.await_args
+    assert evaluated.kwargs == {"only_venue": venue}
+    # The alert waited for this match, so it carries when the match landed.
+    matched_at = evaluated.args[0].pop("_market_matched_at")
+    assert isinstance(matched_at, float) and evaluated.args[0] == ALERT
     assert not bot._pending_alerts and not bot._reevaluation_tasks
     capture = bot.event_recorder.capture.await_args
     assert capture.args[0] == "match_resolved_reevaluation" and capture.kwargs["payload"]["venue"] == venue
@@ -160,6 +165,10 @@ async def test_shutdown_cancels_reevaluations_in_flight(monkeypatch):
     for name in ("_cache_cleanup_loop", "_stats_logging_loop", "_kill_switch_loop", "_restore_exit_monitor_state"):
         setattr(bot, name, AsyncMock())
     monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
+    # Standby stays alive until shutdown is requested (covered by
+    # test_a_standby_opens_no_drop_stream_and_spends_no_rest_budget); this
+    # test exercises startup and cleanup, not that wait.
+    bot._wait_for_shutdown = AsyncMock()
     await bot.run()
     assert task.cancelled()
 
@@ -188,3 +197,19 @@ def test_replay_mode_keeps_its_recorded_decisions(monkeypatch):
     monkeypatch.setattr(main.Config, "OPERATING_MODE", "replay")
     main.LatencyBot()
     instances["MarketMappingPipeline"].matcher.on_resolved.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_evaluations_record_operating_mode_and_the_alerts_sport():
+    bot = _engine()
+
+    async def evaluate(odds_data, *, only_venue=None):
+        await bot._capture_rejection("edge_below_threshold", ticker="T")
+    bot._evaluate_alert_venues = evaluate
+    await bot._evaluate_alert({**ALERT, "sport_id": 3})
+    recorded = bot.event_recorder.capture.await_args.kwargs["normalized"]
+    assert recorded["sport"] == "basketball"
+    assert recorded["operating_mode"] == main.Config.OPERATING_MODE
+    # The sport is scoped to that alert's evaluation.
+    await bot._capture_rejection("outside_an_alert")
+    assert bot.event_recorder.capture.await_args.kwargs["normalized"]["sport"] is None

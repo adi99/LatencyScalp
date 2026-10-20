@@ -20,7 +20,7 @@ def _context(signal_id, sport, ticker='KXNBA-BOS-NYK'):
     return {'signal_id': signal_id, 'context': {
         'signal_id': signal_id, 'clock_session_id': CLOCK, 'fair_probability': .65,
         'intended_quantity': 10, 'approved_entry_price_cents': 54, 'ticker': ticker,
-        'sport': sport, 'mode': 'demo',
+        'sport': sport, 'mode': 'replay',
         'received': {'wall_time': 1000.0, 'monotonic_ns': 1_000_000_000},
         'decision_completed': {'wall_time': 1000.01, 'monotonic_ns': 1_010_000_000},
     }}
@@ -109,7 +109,7 @@ async def test_report_includes_competition_from_the_ledger(reader):  # noqa: F81
             db.execute('INSERT INTO latency_observations(event_id,signal_id,details) VALUES(?,?,?)',
                        (event['event_id'], 's1', json.dumps(event)))
 
-    report = analytics.report(reader, analytics.filters({'mode': 'demo'}))
+    report = analytics.report(reader, analytics.filters({'mode': 'replay'}))
 
     assert report['competition']['competing_trade_signals'] == 1
     assert report['competition']['beaten']['orders'] == 1

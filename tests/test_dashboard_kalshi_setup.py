@@ -2,7 +2,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.dashboard.kalshi_setup import discover_account, account_fields
+from src.dashboard.kalshi_setup import discover_account, ACCOUNT_FIELDS
 from src.dashboard.preferences import Preferences, load_startup_preferences
 
 
@@ -30,14 +30,11 @@ def group(name='group-one', enabled=True, shard=0):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('name,prefix,origin', [
-    ('kalshi_production', 'KALSHI_PROD', 'https://external-api.kalshi.com'),
-    ('kalshi_demo', 'KALSHI_DEMO', 'https://external-api.demo.kalshi.co'),
-])
-async def test_discover_unique_existing_pair(monkeypatch, name, prefix, origin):
+async def test_discover_unique_existing_pair(monkeypatch):
+    origin = 'https://external-api.kalshi.com'
     client = mock_api(monkeypatch, [0, 1, 1], [group()])
-    result = await discover_account(name, {prefix+'_API_KEY_ID': 'test', prefix+'_PRIVATE_KEY': 'test'}, {})
-    sub, gid = account_fields(name)
+    result = await discover_account({'KALSHI_PROD_API_KEY_ID': 'test', 'KALSHI_PROD_PRIVATE_KEY': 'test'}, {})
+    sub, gid = ACCOUNT_FIELDS
     assert result == {sub: 1, gid: 'group-one'}
     assert client.get.call_args.kwargs['params'] == {'subaccount': 1}
     for call in client.get.call_args_list:
@@ -57,14 +54,14 @@ async def test_discover_unique_existing_pair(monkeypatch, name, prefix, origin):
 async def test_no_guessing(monkeypatch, accounts, groups, preferred, reason):
     mock_api(monkeypatch, accounts, groups)
     with pytest.raises(ValueError, match=reason):
-        await discover_account('kalshi_production', {'KALSHI_PROD_API_KEY_ID': 'test', 'KALSHI_PROD_PRIVATE_KEY': 'test'}, preferred)
+        await discover_account({'KALSHI_PROD_API_KEY_ID': 'test', 'KALSHI_PROD_PRIVATE_KEY': 'test'}, preferred)
 
 
 @pytest.mark.asyncio
 async def test_preferred_pair_is_revalidated(monkeypatch):
     client = mock_api(monkeypatch, [1, 2], [group('a'), group('b')])
     preferred = {'KALSHI_SUBACCOUNT': 2, 'KALSHI_ORDER_GROUP_ID': 'b'}
-    assert await discover_account('kalshi_production', {'KALSHI_PROD_API_KEY_ID': 'test', 'KALSHI_PROD_PRIVATE_KEY': 'test'}, preferred) == preferred
+    assert await discover_account({'KALSHI_PROD_API_KEY_ID': 'test', 'KALSHI_PROD_PRIVATE_KEY': 'test'}, preferred) == preferred
     assert client.get.call_args.kwargs['params'] == {'subaccount': 2}
 
 
@@ -72,12 +69,11 @@ async def test_preferred_pair_is_revalidated(monkeypatch):
 async def test_api_error_is_redacted(monkeypatch):
     mock_api(monkeypatch, [], [], 403)
     with pytest.raises(ValueError, match='HTTP 403'):
-        await discover_account('kalshi_production', {'KALSHI_PROD_API_KEY_ID': 'secret', 'KALSHI_PROD_PRIVATE_KEY': 'secret'}, {})
+        await discover_account({'KALSHI_PROD_API_KEY_ID': 'secret', 'KALSHI_PROD_PRIVATE_KEY': 'secret'}, {})
 
 
-@pytest.mark.parametrize('mode,expected', [('live', ('2','prod')), ('demo', ('0',''))])
-def test_startup_routes_separate_environments(tmp_path, monkeypatch, mode, expected):
-    # Production routing never leaks into demo, which uses the primary account.
+@pytest.mark.parametrize('mode', ['live', 'shadow'])
+def test_startup_applies_saved_account_routing(tmp_path, monkeypatch, mode):
     store = Preferences(tmp_path / 'settings.json')
     store.save({'KALSHI_SUBACCOUNT': 2, 'KALSHI_ORDER_GROUP_ID': 'prod'}, '')
     monkeypatch.setattr('src.dashboard.preferences.Preferences', lambda: store)
@@ -86,7 +82,7 @@ def test_startup_routes_separate_environments(tmp_path, monkeypatch, mode, expec
     monkeypatch.setenv('KALSHI_ORDER_GROUP_ID', '')
     load_startup_preferences()
     import os
-    assert (os.environ['KALSHI_SUBACCOUNT'], os.environ['KALSHI_ORDER_GROUP_ID']) == expected
+    assert (os.environ['KALSHI_SUBACCOUNT'], os.environ['KALSHI_ORDER_GROUP_ID']) == ('2', 'prod')
 
 
 @pytest.mark.parametrize('name', [

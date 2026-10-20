@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Optional, List, Dict, Any, Tuple
 from ..utils.logger import get_logger
 from ..utils.timestamps import parse_timestamp
+from ..storage.bankroll import venue_bankroll
 
 # Shares the executor's logger so log records keep their existing name.
 logger = get_logger("src.strategy.executor")
@@ -334,7 +335,7 @@ class ReconciliationMixin:
         every trading venue (the routing client merges Kalshi and Polymarket).
         Each venue's cash is recorded too, so no order spends more than the
         venue it is sent to holds.
-        With order submission enabled (demo, live) it is authoritative, even
+        With order submission enabled (live) it is authoritative, even
         at zero, which stops new entries. Without it (shadow, replay) an
         unfunded account keeps MAX_TOTAL_EXPOSURE as a paper bankroll so
         decisions can still be sized. An unreadable balance changes nothing.
@@ -660,6 +661,9 @@ class ReconciliationMixin:
             "submissions_enabled": True,
         }
         self.account_balance = snapshot["balance"]
+        summary['venue_bankroll'] = venue_bankroll(
+            self.account_balance, self._config_value('OPERATING_MODE', 'unknown'),
+            self._config_value('TRADING_VENUES', 'kalshi'), summary['user_data_as_of'])
         self._update_bankroll(self.account_balance)
         self.last_reconciliation = summary
         await self.ledger.record_reconciliation(summary, discrepancies)

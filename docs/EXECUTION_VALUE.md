@@ -36,8 +36,8 @@ refreshed source quote does not reset the original receipt clock when available.
 
 Defaults are deliberately explicit assumptions: fill probability 0.5,
 convergence probability 0.5, decay 0.1 per second, risk buffer 0.5 cents/share,
-and Kalshi request-tail allowance 1 second. Configure `EXECUTION_*` settings in
-`.env.example`; per-venue `KALSHI_EXECUTION_FILL_PROBABILITY` and
+and Kalshi request-tail allowance 1 second. Override `EXECUTION_*` settings in
+`.env` only after measuring fills; per-venue `KALSHI_EXECUTION_FILL_PROBABILITY` and
 `POLYMARKET_EXECUTION_FILL_PROBABILITY` allow different measured fill rates.
 Do not interpret these priors as measured probabilities. Calibrate on comparable
 actual fills and rejected/unfilled submissions, separating sports, delays,

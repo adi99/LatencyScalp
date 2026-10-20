@@ -277,6 +277,10 @@ async def test_run_starts_and_shutdown_stops_the_resolver(monkeypatch):
     for name in ("_cache_cleanup_loop", "_stats_logging_loop", "_kill_switch_loop", "_restore_exit_monitor_state"):
         setattr(bot, name, AsyncMock())
     monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
+    # Standby stays alive until shutdown is requested (covered by
+    # test_a_standby_opens_no_drop_stream_and_spends_no_rest_budget); this
+    # test exercises startup and cleanup, not that wait.
+    bot._wait_for_shutdown = AsyncMock()
     await bot.run()
     bot.sportsmeld_resolver.start.assert_awaited_once()
     bot.sportsmeld_resolver.stop.assert_awaited_once()

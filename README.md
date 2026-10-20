@@ -9,7 +9,7 @@ LatencyScalp is an asynchronous Python bot for in-play sports latency arbitrage 
 It is built to fail conservatively: ambiguous matches, stale or thin order books, incoherent odds, markets near close and breached risk limits are rejected rather than guessed through. A local web dashboard runs and monitors it.
 
 > [!CAUTION]
-> This software can place real-money orders in `OPERATING_MODE=live`. Trading can lose money, and software safeguards cannot eliminate execution, liquidity, API, or market risk. Start in shadow or demo mode, inspect the logs, and independently verify the strategy and configuration before enabling live trading.
+> This software can place real-money orders in `OPERATING_MODE=live`. Trading can lose money, and software safeguards cannot eliminate execution, liquidity, API, or market risk. Start in shadow mode, inspect the logs, and independently verify the strategy and configuration before enabling live trading.
 
 ## How it works
 
@@ -67,13 +67,13 @@ Choose the venues with `TRADING_VENUES` (`kalshi` by default) or in the dashboar
 
 | Choice | What it trades | Needs | Modes |
 | --- | --- | --- | --- |
-| `kalshi` | Kalshi markets | Pinnodds, SportsMeld, Kalshi keys | shadow, demo, live |
+| `kalshi` | Kalshi markets | Pinnodds, SportsMeld, Kalshi keys | shadow, live |
 | `polymarket` | Polymarket markets only; Kalshi is never contacted | Pinnodds and SportsMeld keys, plus a Polymarket wallet private key or session key for live | shadow, live |
 | `both` | Selects one directional venue per alert/outcome by estimated net execution value | All of the above | shadow, live |
 
 Polymarket outcomes use tickers of the form `PM-<asset_id>`, and they go through the same executor, ledger, position manager, exit monitor, kill switches and reconciliation as Kalshi tickers. Differences to know before trading Polymarket:
 
-- **No demo exchange.** Use shadow mode, which records Polymarket decisions without a key, then go live.
+- **Paper trading first.** Shadow mode paper-trades Polymarket without a key; then go live.
 - **Sports matching delay.** Unknown or invalid `secondsDelay` blocks latency-sensitive entries. Admission includes elapsed processing/queue time, request/queue tail estimates and the configured exchange delay; orders cannot be canceled while pending inside that delay. The read-only lag observer measures survival over the complete estimated interval (`POLYMARKET_OBSERVER_ENABLED=true`, then `python scripts/polymarket_lag_report.py`). Quote survival alone does not establish profitable fills.
 - **Orders.** Entries are share-sized GTD limit orders whose unfilled remainder is canceled when the exchange permits it after any pending delay; exits sell as fill-and-kill. Orders below a market's minimum size are not sent. With `POLYMARKET_MAKER_EXITS_ENABLED` (on by default), convergence and break-even exits first rest a post-only sell at the ask.
 - **Settlement.** Fills are booked at `POLYMARKET_FILL_CONFIRMATION` (`CONFIRMED` by default). Positions held to resolution are booked at the payout and, with the wallet private key and a relayer key, redeemed automatically.
@@ -99,10 +99,21 @@ Everything binds to `127.0.0.1` and is for a single local operator.
 ```powershell
 .\scripts\install-local.ps1        # once: Python 3.13 virtual environment and pinned dependencies
 npm run build --prefix dashboard    #   the release ZIP already contains the built UI
-.\scripts\start-local.ps1          # starts the supervisor and dashboard, prints the login token
+.\scripts\start-local.ps1          # first run: create the admin login; then starts the supervisor and dashboard
 ```
 
-Open http://127.0.0.1:8080 and enter the printed token.
+Open http://127.0.0.1:8080 and sign in with the admin username and password.
+
+### Signing in
+
+Only one admin account can sign in. The first `.\scripts\start-local.ps1` asks, in that terminal, for a username and a password (at least 12 characters, typed twice, never shown). Only a scrypt hash of the password is stored, in the Windows Credential Manager (macOS Keychain or Secret Service elsewhere); the password itself is never saved, printed or logged. Creating the account at the terminal means whoever opens the page first cannot claim it.
+
+- **Sign in** with that username and password. A wrong attempt is answered slowly and after 10 failures a minute the page asks you to wait, but the correct password always works, so nobody can lock you out by guessing.
+- **Idle sign-out.** A session ends after 30 minutes without you using the page (the page's own refreshes do not count), and after 8 hours regardless.
+- **Password again for risky actions.** A live (real-money) start, an emergency exit, and saving or removing a credential each ask for the password again. One confirmation covers one action within 60 seconds.
+- **Change password** in the sidebar. It needs the current password and signs every session out.
+- **Forgot it?** At this computer run `.\.venv\Scripts\python.exe -m src.dashboard.admin reset` (or `status` to see the account name). Anyone at the terminal can already read the credential store, so local access is the recovery path; open sessions end within seconds.
+- **On a VPS** create or reset the account from your own machine with `python scripts/vps.py set-admin …`; only the password hash travels over SSH ([docs/VPS.md](docs/VPS.md)).
 
 To run the dashboard by itself, use the virtual environment's Python: `.\.venv\Scripts\python.exe -m src.dashboard`. Plain `python` works only after activating the environment (`.\.venv\Scripts\Activate.ps1`). Running it with the system Python fails with `ModuleNotFoundError: No module named 'aiohttp'` because the dependencies are installed only in `.venv`.
 
@@ -114,9 +125,9 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 | **Active positions** | Contracts held, entry price, current bid, target and lot age, with a venue filter and a confirmed per-position **Exit** button. Polymarket rows show the outcome and game instead of the asset ID. |
 | **Orders** | Every recorded order with limit, requested and filled size, fees, status, mode and venue (Kalshi or Polymarket); searchable and paginated. |
 | **Trade history** | One row per executed sell fill, including partial exits, positions booked at market resolution, and their realized P&L, with a venue filter. |
-| **Connections** | Save and test Pinnodds, SportsMeld, Betfair, Kalshi (demo and production) and Polymarket (wallet private key or session key) credentials. Connections the chosen venues need are marked and listed first. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. A failed Pinnodds, SportsMeld, Kalshi or Polymarket test shows the provider's error code, its cause and the fix. |
+| **Connections** | Save and test Pinnodds, SportsMeld, Betfair, Kalshi and Polymarket (wallet private key or session key) credentials. Connections the chosen venues need are marked and listed first. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. A failed Pinnodds, SportsMeld, Kalshi or Polymarket test shows the provider's error code, its cause and the fix. |
 | **Settings** | Trading venues (Kalshi, Polymarket, or both), Polymarket options (lag observer, fill confirmation, maker exits, minimum volume, entry cut-off), sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. Only values you change are saved; everything else follows `.env`, and each saved value can be reset to `.env`. |
-| **Operations** | Start the engine in shadow, demo (Kalshi only) or live mode (live asks for confirmation and names every real-money account), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. |
+| **Operations** | Start the engine in paper trading (the engine's `shadow` mode) or live mode (live asks for confirmation and names every real-money account; without a valid latency baseline it starts at the tiny stage to collect one), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. |
 | **Analytics** | Performance by date, sport, mode, venue and Pinnacle price age, skipped-entry reasons, CSV export, execution-timing percentiles, competition (how often someone else bought the target ask before our order, and how that affects fills) and verification outcomes. |
 
 **Things to know**
@@ -124,7 +135,6 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 - Saved settings and credentials apply on the next engine start. The engine then starts with entries paused and needs an explicit **Resume** once feeds, books and reconciliation are ready.
 - **Pause** stops new entries; exits and reconciliation keep running.
 - **Safe shutdown** resolves open orders and positions before stopping. **Emergency exit** sells at available bids first; it cannot guarantee fills.
-- A `DASHBOARD_TOKEN` you set yourself must be at least 16 characters and hard to guess (roughly 80 bits; a long random value). The correct token always works, so a flood of guesses cannot lock you out; the token's strength is what stops guessing. Without one, the launcher generates and keeps a random token.
 - If the engine crashes on startup, Operations shows the end of `data/engine-stderr.log`. The supervisor's own output is in `data/supervisor.log`.
 
 See [dashboard/README.md](dashboard/README.md) for setup, accounting rules and APIs, and [dashboard/OPERATIONS.md](dashboard/OPERATIONS.md) for the release package, command guarantees and backups.
@@ -140,17 +150,26 @@ python -m pip install -r requirements.txt
 cp .env.example .env                # PowerShell: Copy-Item .env.example .env
 ```
 
-Minimum `.env` for Kalshi:
+`.env.example` is a short template with only the settings you are expected to choose, in four commented sections:
+
+| Section | Settings |
+| --- | --- |
+| Credentials | `SECRET_PROVIDER`, `KALSHI_PROD_API_KEY_ID`, `KALSHI_PROD_PRIVATE_KEY`, `PINNODDS_API_KEY`, `SPORTSMELD_API_KEY`, `BETFAIR_ODDS_API_KEY`, `POLYMARKET_SESSION_KEY` / `POLYMARKET_PRIVATE_KEY`, `POLYMARKET_WALLET_ADDRESS` |
+| What the bot does | `OPERATING_MODE`, `TRADING_VENUES`, `SPORTS_TO_MONITOR`, `PINNODDS_PLAN`, `SPORTSMELD_PLAN` |
+| Money and risk | `MIN_EDGE_THRESHOLD`, `KELLY_FRACTION`, `MAX_DAILY_LOSS`, `MAX_CORRELATED_EXPOSURE` |
+| Betfair cross-check | `BETFAIR_ODDS_VERIFICATION_MODE`, `BETFAIR_ODDS_MIN_EDGE` |
+
+Fill in the credentials for the venues you trade and leave anything else unset: every setting the file omits uses its built-in default, and a line that only repeats a default does nothing. Add a setting from [docs/CONFIGURATION.md](docs/CONFIGURATION.md) or `config.py` only when you mean to change it. The smallest working `.env` for Kalshi in shadow mode is:
 
 ```env
-KALSHI_DEMO_API_KEY_ID=your-demo-key-id
-KALSHI_DEMO_PRIVATE_KEY=./kalshi-demo-private-key.pem
+KALSHI_PROD_API_KEY_ID=your-key-id
+KALSHI_PROD_PRIVATE_KEY=./kalshi-private-key.pem
 PINNODDS_API_KEY=your-pinnodds-key
 SPORTSMELD_API_KEY=your-sportsmeld-key
 OPERATING_MODE=shadow
 ```
 
-To add Polymarket in shadow mode, set `TRADING_VENUES=both` (or `polymarket` to skip Kalshi). Shadow mode needs no Polymarket key. For live Polymarket trading, store `POLYMARKET_SESSION_KEY` and `POLYMARKET_WALLET_ADDRESS` (or `POLYMARKET_PRIVATE_KEY`) in the dashboard's Connections tab or with `SECRET_PROVIDER=keyring` or `file`, not in `.env`.
+To add Polymarket in shadow mode, set `TRADING_VENUES=both` (or `polymarket` to skip Kalshi). Shadow mode needs no Polymarket key. For live trading, store credentials in the dashboard's Connections tab or with `SECRET_PROVIDER=keyring` or `file`, not in `.env`: live mode rejects `SECRET_PROVIDER=environment`.
 
 ```bash
 python config.py   # validate configuration
@@ -161,10 +180,11 @@ python main.py     # run; logs go to logs/bot.log
 
 | Mode | Behavior |
 | --- | --- |
-| `shadow` | Live feeds and full strategy; orders are recorded, never sent |
-| `demo` | Submits to Kalshi's demo exchange; Kalshi only, since Polymarket has no demo |
+| `shadow` | Live feeds and full strategy against a paper exchange: orders fill against live books after a simulated round trip, positions are held and exited, and P&L goes to a separate shadow ledger. Nothing is sent to an exchange ([details](docs/STRATEGY.md#shadow-paper-trading)) |
 | `live` | Real money on the configured venues; requires the control plane and risk validations |
 | `replay` | Replays a captured session deterministically |
+
+Kalshi's demo exchange is not supported: practise in `shadow`, then go `live`. Kalshi endpoints are always production, and validation rejects a `KALSHI_BASE_URL` or `KALSHI_WS_URL` that points at the demo exchange. A live start from the dashboard without a valid measured latency baseline runs at the `tiny_production` stage (`PRODUCTION_ALLOCATION_FRACTION`, 1% by default) so it can collect one; full production needs the baseline ([docs/LATENCY.md](docs/LATENCY.md#dashboard-baseline-workflow)). Older ledger records from the removed demo mode are shown as **Unknown**, never as live.
 
 Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain orders are resolved, so don't force-kill it. Docker: `docker compose up --build`.
 
@@ -184,7 +204,7 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | `ENTRY_SUBMISSION_CONCURRENCY` | `2` | Concurrent independent-market entry workers; supports 1 or 2 |
 | `MAX_BID_ASK_SPREAD` | `0.03` | Widest spread accepted for entries |
 | `KELLY_FRACTION` | `0.25` | Fraction of full Kelly staked. The bankroll is the accounts' equity, read from Kalshi and Polymarket automatically |
-| `MAX_TOTAL_EXPOSURE` | `1000` | Paper bankroll for shadow mode when the accounts hold nothing; demo and live use the measured equity |
+| `MAX_TOTAL_EXPOSURE` | `1000` | Shadow mode's paper starting balance (paper equity adds realized shadow P&L); live uses the measured equity |
 | `MAX_DAILY_LOSS` | `500` | Stop new entries after this UTC-day loss |
 | `MAX_HOLD_TIME_SECONDS` | `60` | Sell after this long |
 | `MAX_LOSS_CENTS` | `5` | Stop-loss distance per contract |
@@ -198,7 +218,7 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | `BETFAIR_ODDS_VERIFICATION_MODE` | `observe` with a key | `off`, `observe` or `enforce` Betfair cross-checks |
 | `SPORTS_TO_MONITOR` | all eight | Soccer, tennis, basketball, ice hockey, American football, baseball, rugby, volleyball |
 
-[docs/CONFIGURATION.md](docs/CONFIGURATION.md) lists the important settings; `.env.example` and `config.py` have the complete list and validation rules.
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md) lists the important settings and `config.py` has the complete list and validation rules. `.env.example` is a short template: anything it leaves out uses the built-in default.
 
 ## Execution measurements and hosting comparisons
 
@@ -251,6 +271,7 @@ CI runs the full suite on every push and pull request to `main`. It requires 100
 | [docs/POLYMARKET.md](docs/POLYMARKET.md) | Polymarket trading, venue routing, signing keys, lag observer and dashboard support |
 | [dashboard/README.md](dashboard/README.md), [dashboard/OPERATIONS.md](dashboard/OPERATIONS.md) | Dashboard setup, APIs and operations |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | Production deployment |
+| [docs/VPS.md](docs/VPS.md) | VPS install, SSH tunnel, admin account setup, updates and backups |
 | [src/matching/README.md](src/matching/README.md) | Matching pipeline design |
 
 Documentation and example figures are not guarantees of profitability or future results.

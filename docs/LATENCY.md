@@ -78,7 +78,7 @@ Order intent and original signal context are saved with reservations. Before eac
 | `alert_to_competing_trade` | Alert receipt → first public trade buying the same contract at or below the approved entry price | Local monotonic |
 | `sports_delay` | Polymarket order response marked `delayed` → the user stream reports it matched, rested or was killed | Local monotonic |
 
-Local stages subtract monotonic clocks from the same process and are precise. Cross-clock stages subtract another host's wall clock from ours, so they include any clock offset; keep the host clock NTP-synchronized. A negative cross-clock result is counted in `clock_skew_samples` instead of being reported as latency. Pinnodds `alerted` has whole-second resolution, so `source_to_decision` can be off by up to 1 s per sample; read it as a distribution, not per alert. Fills found only by REST reconciliation have no local receipt and contribute no fill timing. `depth_pulled` is a book milestone alongside `gap_closed` and `converged`: the first time the original ask still stands but offers fewer contracts than the order, which is how market makers often withdraw before repricing. Depth at the ask is read as the opposite side's bids, as the entry guard does. Observation stops when the order is first sent, because the bot's own fills would also thin the ask, so live and demo runs show size pulled *before* submission and shadow runs show the whole timeline. Each order in the report records `depth_pulled_before_submit` (`null` when it was never sent or evidence is incomplete), and `depth_pulled_signals` counts affected signals. It is measurement only and never changes a trading decision. `competing_trade` is the same kind of milestone from Kalshi's public [`trade` channel](https://docs.kalshi.com/websockets/public-trades), which the bot subscribes to for the markets it follows whenever latency tracking runs: the first non-block trade whose taker bought the signal's contract at or below the approved entry price, meaning someone else took the liquidity first. It is observed from the decision until the order is sent, records the trade's price, size and Kalshi `ts_ms`, and is reported as `competing_trade_signals` and each order's `competing_trade_before_submit`. It is also measurement only. `/metrics` exports the corresponding `latency_scalp_<stage>_<percentile>_ms` and sample gauges, order outcome counts, observed fill rate, and dropped/publication-failure counts. Empty distributions are `null` in JSON; exported zero gauges must be read together with their sample count. This is a bounded current-process view. Use the ledger report for evidence across restarts: Each `/odds-drop` alert also carries the millisecond stamps `flushed_ms` and `dispatched_ms` ([Pinnodds docs](https://pinnodds.com/docs)), so `dispatch_to_receipt` and `dispatch_to_decision` measure the feed path without that rounding; they have no samples for alerts without the stamps and for REST snapshot books. The stamps feed timing telemetry only: alert freshness checks still use `alerted` and `age_s`.
+Local stages subtract monotonic clocks from the same process and are precise. Cross-clock stages subtract another host's wall clock from ours, so they include any clock offset; keep the host clock NTP-synchronized. A negative cross-clock result is counted in `clock_skew_samples` instead of being reported as latency. Pinnodds `alerted` has whole-second resolution, so `source_to_decision` can be off by up to 1 s per sample; read it as a distribution, not per alert. Fills found only by REST reconciliation have no local receipt and contribute no fill timing. `depth_pulled` is a book milestone alongside `gap_closed` and `converged`: the first time the original ask still stands but offers fewer contracts than the order, which is how market makers often withdraw before repricing. Depth at the ask is read as the opposite side's bids, as the entry guard does. Observation stops when the order is first sent, because the bot's own fills would also thin the ask, so live runs show size pulled *before* submission and shadow runs show the whole timeline. Each order in the report records `depth_pulled_before_submit` (`null` when it was never sent or evidence is incomplete), and `depth_pulled_signals` counts affected signals. It is measurement only and never changes a trading decision. `competing_trade` is the same kind of milestone from Kalshi's public [`trade` channel](https://docs.kalshi.com/websockets/public-trades), which the bot subscribes to for the markets it follows whenever latency tracking runs: the first non-block trade whose taker bought the signal's contract at or below the approved entry price, meaning someone else took the liquidity first. It is observed from the decision until the order is sent, records the trade's price, size and Kalshi `ts_ms`, and is reported as `competing_trade_signals` and each order's `competing_trade_before_submit`. It is also measurement only. `/metrics` exports the corresponding `latency_scalp_<stage>_<percentile>_ms` and sample gauges, order outcome counts, observed fill rate, and dropped/publication-failure counts. Empty distributions are `null` in JSON; exported zero gauges must be read together with their sample count. This is a bounded current-process view. Use the ledger report for evidence across restarts: Each `/odds-drop` alert also carries the millisecond stamps `flushed_ms` and `dispatched_ms` ([Pinnodds docs](https://pinnodds.com/docs)), so `dispatch_to_receipt` and `dispatch_to_decision` measure the feed path without that rounding; they have no samples for alerts without the stamps and for REST snapshot books. The stamps feed timing telemetry only: alert freshness checks still use `alerted` and `age_s`.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/latency_report.py --database-url "sqlite+aiosqlite:///data/ledger.db" --run-id YOUR_RUN_ID --output latency-report.json
@@ -215,20 +215,21 @@ Validate changes in this sequence:
 
 1. Run offline replay and regression checks: `python -m pytest -q tests/test_latency_evidence.py tests/test_latency_tracker.py tests/test_event_driven_exits.py tests/test_terminal_order_reconciliation.py`. Tests cover YES/NO fills on either side of a book reaction, partial fills, fill-before-ack, retries, duplicate messages, gaps, restart recovery, and atomic fill/evidence rollback at every transaction checkpoint.
 2. Collect a shadow run with real feeds and no submissions. Confirm original signal IDs, receipt-time book coverage, gap milestones, shadow order outcomes, and zero evidence drops/failures. Shadow mode cannot measure actual alert-to-fill latency.
-3. Collect a demo run using the existing demo configuration and restricted sizing. Require reconciled terminal counts, actual fill samples, and separately reported local/exchange ordering. Inspect the ledger report for that run. Demo latency describes the demo environment.
+3. Collect a `tiny_production` live run with restricted sizing. Require reconciled terminal counts, actual fill samples, and separately reported local/exchange ordering. Inspect the ledger report for that run.
 4. Advance through the existing tiny-production and production stages only after measuring the target deployment. The deployment CLI accepts `--require-latency-evidence`, `--latency-min-signals`, `--latency-min-fills`, `--latency-max-uncertain-fraction`, and `--latency-max-p95-ms`. The evidence policy requires stage-appropriate samples and complete evidence in addition to existing health/reconciliation checks; failure uses the existing rollback path. Production additionally requires the calibrated budgets described below. Set sample requirements and latency budgets from measured targets. Allow enough observation time before requesting a gated promotion; a fresh process without samples fails the gate.
 
-Implementation and offline tests do not establish a live speed advantage. Shadow/demo collection and deployment are separate operational steps.
+Implementation and offline tests do not establish a live speed advantage. Shadow and tiny-production collection and deployment are separate operational steps.
 
 ### Calibrated deployment budgets
 
 `tiny_production` and `production` promotions through `scripts/deploy.py` now
 require `--latency-budgets FILE --clock-evidence FILE`. The library rollout API
 also rejects production promotion without both its evidence policy and calibrated
-budgets, before migration/deployment. Shadow and demo may opt into the same gates.
+budgets, before migration/deployment. Shadow may opt into the same gates.
 These are deployment checks; they do not replace runtime signal TTLs or
-execution-quality entry suspension. Dashboard live starts and resumes also
-require a qualifying saved baseline, as described below.
+execution-quality entry suspension. Dashboard live Resume requires a qualifying
+saved baseline, as described below. Production startup does not require a baseline
+and starts with new entries paused.
 
 Save a representative `/status` response from one baseline run, including
 `latency_timing` and `execution_quality`. Obtain separate, current host time-sync
@@ -263,8 +264,8 @@ No budgets are fabricated or automatically relaxed when the candidate fails.
 
 ### Dashboard baseline workflow
 
-Operations displays **Live latency gate** and its blocking reasons. With a
-qualifying demo or existing live engine running, use **Capture measured baseline**.
+Operations displays **Production Resume latency gate** and its blocking reasons. With a
+qualifying live engine running, use **Capture measured baseline**. Without a valid baseline, a dashboard live start runs at the `tiny_production` stage (`PRODUCTION_ALLOCATION_FRACTION`, 1% by default), whose Resume needs no baseline, so it can collect one.
 The authenticated supervisor fetches `/status` itself, validates at least 20
 signals and fill samples with reconciled orders, calibrates the budgets, and
 saves `data/latency-baseline.json` atomically. Submitted browser evidence is
@@ -274,15 +275,26 @@ The engine must have loaded the current saved settings. The baseline is bound
 to the saved revision and effective dashboard settings, must cover the selected
 venues, and expires after 24 hours. Keep `data/clock-sync.json` updated by the
 host's time monitor using the clock schema above. Both capture and every live
-Start/Resume validate current clock evidence. Missing, expired, mismatched or
+Resume validate current clock evidence. Missing, expired, mismatched or
 failing evidence blocks the command on the server, including requests sent
 directly to the supervisor or via Settings' Resume control.
 
-Shadow and demo starts, pause, shutdown and emergency exit do not need a
-baseline. No orders are placed by capture. Real measurements remain mandatory:
-shadow cannot supply fill/cancellation evidence, and Kalshi demo cannot qualify
-Polymarket. A first Polymarket deployment needs evidence from a separately
-commissioned live run; there is no fabricated baseline or automatic bypass.
+**Capture from last recorded run** does the same from the ledger after the engine
+has stopped. Live runs persist their acknowledgement, cancellation and
+markout samples (`execution_samples`) alongside their latency observations, and the
+supervisor rebuilds the newest run's evidence with the engine's own windows (512
+signals, `EXECUTION_QUALITY_WINDOW_SIZE` samples). The run must have loaded the
+current saved settings, and a run that lost any sample (a `gap` record) or any
+latency observation never qualifies. Such a baseline expires 24 hours after the run's
+last sample, not after the capture, so a stopped live run can be restarted the same
+day without a second engine.
+
+Shadow starts, tiny-production live Resume, pause, shutdown and emergency exit
+do not need a baseline. No orders are placed by capture. Real measurements
+remain mandatory for full production: shadow cannot supply fill/cancellation
+evidence, so a first deployment collects its baseline from a tiny-production
+live run; after that, its own recorded runs can qualify restarts. There is no
+fabricated baseline, and full-production Resume has no bypass.
 # Lower-threshold Pinnodds shadow experiment
 
 `scripts/pinnodds_shadow.py` is an isolated SSE measurement tool with no order

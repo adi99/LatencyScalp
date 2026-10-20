@@ -15,7 +15,6 @@ from .latency_gates import LatencyBudgets
 class DeploymentStage(str, Enum):
     REPLAY = "replay"
     SHADOW = "shadow"
-    DEMO = "demo"
     TINY_PRODUCTION = "tiny_production"
     PRODUCTION = "production"
 

@@ -20,11 +20,9 @@ def _variant(**values):
 
 
 def test_polymarket_trading_settings_are_validated():
-    assert _variant(POLYMARKET_TRADING_ENABLED=False, OPERATING_MODE="demo")._validate_polymarket_trading() == []
+    assert _variant(POLYMARKET_TRADING_ENABLED=False, OPERATING_MODE="live")._validate_polymarket_trading() == []
     assert _variant(POLYMARKET_TRADING_ENABLED=True, OPERATING_MODE="replay")._validate_polymarket_trading() == []
     assert _variant(POLYMARKET_TRADING_ENABLED=True, OPERATING_MODE="shadow")._validate_polymarket_trading() == []
-    demo = _variant(POLYMARKET_TRADING_ENABLED=True, OPERATING_MODE="demo")._validate_polymarket_trading()
-    assert any("no demo exchange" in error for error in demo)
     missing = _variant(POLYMARKET_TRADING_ENABLED=True, OPERATING_MODE="live", POLYMARKET_PRIVATE_KEY=None,
                        POLYMARKET_SESSION_KEY=None)
     assert any("needs POLYMARKET_PRIVATE_KEY or POLYMARKET_SESSION_KEY" in e
@@ -54,7 +52,11 @@ def test_trading_wires_polymarket_into_books_index_executor_and_kill_switch(monk
     bot, instances = _init(monkeypatch)
     assert bot.polymarket is not None and not bot.polymarket.live
     client = main.TradeExecutor.call_args.kwargs["kalshi_client"]
-    assert isinstance(client, VenueRoutingClient) and client.kalshi is instances["KalshiAsyncClient"]
+    # Shadow paper trading wraps the routing client; it supplies market data only.
+    from src.shadow.paper_exchange import PaperTradingClient
+    assert isinstance(client, PaperTradingClient)
+    routing = client._real
+    assert isinstance(routing, VenueRoutingClient) and routing.kalshi is instances["KalshiAsyncClient"]
     assert bot.orderbook_manager is bot.polymarket.orderbook_manager
     assert bot.market_index is bot.polymarket.market_index
     assert bot.polymarket.trading.latency_tracker is bot.latency_tracker
@@ -200,13 +202,6 @@ async def test_routing_selects_one_venue(candidate, values, expected):
         assert bot._evaluate_opportunity.await_count == 1  # late resolution cannot buy both
 
 
-def test_candidate_edge_uses_fee_adjusted_exit_edge():
-    bot = _bot()
-    bot._fee_adjusted_exit_edge = Mock(return_value=(.1, 50, .08))
-    assert bot._candidate_edge(KALSHI) == .08
-    bot._fee_adjusted_exit_edge.assert_called_once_with(.6, 45, 44, "yes", ticker="KX")
-
-
 @pytest.mark.asyncio
 async def test_polymarket_only_evaluation():
     bot = _bot()
@@ -240,6 +235,10 @@ async def test_run_starts_and_shutdown_stops_polymarket(monkeypatch):
                  "_restore_exit_monitor_state"):
         setattr(bot, loop, AsyncMock())
     monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
+    # Standby stays alive until shutdown is requested (covered by
+    # test_a_standby_opens_no_drop_stream_and_spends_no_rest_budget); this
+    # test exercises startup and cleanup, not that wait.
+    bot._wait_for_shutdown = AsyncMock()
     await bot.run()
     await asyncio.sleep(0)
     bot.polymarket.start.assert_awaited_once()

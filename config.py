@@ -96,12 +96,6 @@ def _secret_file(name: str) -> Optional[str]:
         return None
 
 
-def _derive_kalshi_ws_url(rest_url: str) -> str:
-    if "demo" in (rest_url or "").lower():
-        return "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
-    return "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
-
-
 def _resolve_project_path(path_value: Optional[str]) -> Optional[Path]:
     if not path_value:
         return None
@@ -157,14 +151,13 @@ class Config:
 
     OPERATING_MODE = os.getenv("OPERATING_MODE", "shadow").strip().lower()
     INSTANCE_ROLE = os.getenv("INSTANCE_ROLE", "writer").strip().lower()
-    SUBMISSIONS_ENABLED = INSTANCE_ROLE == "writer" and OPERATING_MODE in {"live", "demo"}
+    SUBMISSIONS_ENABLED = INSTANCE_ROLE == "writer" and OPERATING_MODE == "live"
     SECRET_PROVIDER = SECRET_PROVIDER
-    CREDENTIAL_ENVIRONMENT = "demo" if OPERATING_MODE == "demo" else "production"
     KALSHI_KEY_ACCESS = (
         os.getenv("KALSHI_KEY_ACCESS", "read_only" if INSTANCE_ROLE == "standby" else "trading")
         .strip().lower()
     )
-    _KALSHI_PROFILE = "KALSHI_DEMO" if CREDENTIAL_ENVIRONMENT == "demo" else "KALSHI_PROD"
+    _KALSHI_PROFILE = "KALSHI_PROD"
     if INSTANCE_ROLE == "standby":
         _KALSHI_PROFILE += "_READ_ONLY"
     
@@ -178,14 +171,11 @@ class Config:
         else ""
     )
     KALSHI_BASE_URL = os.getenv(
-        "KALSHI_BASE_URL",
-        (
-            "https://external-api.demo.kalshi.co/trade-api/v2"
-            if OPERATING_MODE == "demo"
-            else "https://external-api.kalshi.com/trade-api/v2"
-        )
+        "KALSHI_BASE_URL", "https://external-api.kalshi.com/trade-api/v2"
     ).rstrip("/")
-    KALSHI_WS_URL = os.getenv("KALSHI_WS_URL", _derive_kalshi_ws_url(KALSHI_BASE_URL)).rstrip("/")
+    KALSHI_WS_URL = os.getenv(
+        "KALSHI_WS_URL", "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
+    ).rstrip("/")
     # Dedicated routing requires both settings; incomplete pairs use primary (0)
     # without an exchange order group.
     KALSHI_SUBACCOUNT = int(os.getenv("KALSHI_SUBACCOUNT", "0") or "0")
@@ -341,7 +331,7 @@ class Config:
 
     # Polymarket trading (docs/POLYMARKET.md). Off by default. Shadow mode
     # evaluates and records Polymarket entries without credentials; live mode
-    # signs FAK orders with this wallet key. Polymarket has no demo exchange.
+    # signs FAK orders with this wallet key.
     # Which venues the bot trades: kalshi, polymarket, or both. Polymarket-only
     # needs no Kalshi credentials; SportsMeld matches games for every venue.
     TRADING_VENUES = _trading_venues(os.getenv("TRADING_VENUES"))
@@ -408,7 +398,7 @@ class Config:
     MAX_ENTRY_TO_BID_DEPTH_RATIO = float(os.getenv("MAX_ENTRY_TO_BID_DEPTH_RATIO", "1.0"))
     # Bankroll and total-exposure cap until the account balances are read,
     # and the paper bankroll in shadow or replay mode when the accounts hold
-    # nothing. Demo and live always size against the measured equity.
+    # nothing. Live always sizes against the measured equity.
     MAX_TOTAL_EXPOSURE = int(os.getenv("MAX_TOTAL_EXPOSURE", "1000"))
     # User-friendly aliases are resolved to Pinnodds dropping-odds sport_id values.
     SPORTS_TO_MONITOR = os.getenv("SPORTS_TO_MONITOR", DEFAULT_SPORTS_TO_MONITOR).split(",")
@@ -418,6 +408,10 @@ class Config:
     # home/draw/away books. Power matches Pinnodds' own nvp (the power method),
     # which three-way alert prices use directly, so both paths agree.
     DEVIG_METHOD_THREE_WAY = os.getenv("DEVIG_METHOD_THREE_WAY", "power")
+    # Three-way entries must also clear MIN_EDGE_THRESHOLD with this second
+    # method, so an edge that only one devig method produces is refused
+    # ("devig_sensitive_edge"). "off" disables the check.
+    DEVIG_CHECK_METHOD_THREE_WAY = os.getenv("DEVIG_CHECK_METHOD_THREE_WAY", "multiplicative").strip().lower()
     # Accepted range for the sum of raw implied probabilities of a Pinnacle book.
     # Books outside it are rejected before de-vigging (which would hide them).
     MIN_PINNACLE_OVERROUND = float(os.getenv("MIN_PINNACLE_OVERROUND", "0.98"))
@@ -611,17 +605,32 @@ class Config:
     # Every mode uses a persistent local SQLite file on one trading host.
     # The path is not a secret; old file/keyring settings remain readable so an
     # obsolete backend is rejected explicitly rather than silently abandoned.
-    LEDGER_DATABASE_URL = _resolve_ledger_url(
+    LIVE_LEDGER_DATABASE_URL = _resolve_ledger_url(
         os.getenv("LEDGER_DATABASE_URL")
         or _secret_value("LEDGER_DATABASE_URL", "sqlite+aiosqlite:///./data/ledger.db")
     )
+    # Shadow mode trades against a paper exchange (src/shadow): orders fill
+    # against live books after a simulated round trip, and positions are held
+    # and exited. Its fills and positions go to their own ledger, so paper
+    # holdings are never restored as real ones or counted toward live limits.
+    # SHADOW_PAPER_TRADING=false records orders without filling them.
+    SHADOW_PAPER_TRADING = os.getenv("SHADOW_PAPER_TRADING", "true").strip().lower() == "true"
+    SHADOW_LEDGER_DATABASE_URL = _resolve_ledger_url(
+        os.getenv("SHADOW_LEDGER_DATABASE_URL", "sqlite+aiosqlite:///./data/ledger-shadow.db")
+    )
+    # Defaults assume a VPS in Ohio (AWS us-east-2, near Kalshi) or Chicago; measure and override.
+    SHADOW_KALSHI_LATENCY_MS = float(os.getenv("SHADOW_KALSHI_LATENCY_MS", "20"))
+    SHADOW_POLYMARKET_LATENCY_MS = float(os.getenv("SHADOW_POLYMARKET_LATENCY_MS", "100"))
+    SHADOW_LATENCY_JITTER = float(os.getenv("SHADOW_LATENCY_JITTER", "0.35"))
+    PAPER_TRADING = OPERATING_MODE == "shadow" and SHADOW_PAPER_TRADING
+    LEDGER_DATABASE_URL = SHADOW_LEDGER_DATABASE_URL if PAPER_TRADING else LIVE_LEDGER_DATABASE_URL
     CONTROL_PLANE_ENABLED = os.getenv("CONTROL_PLANE_ENABLED", "false").lower() == "true"
     CONTROL_PLANE_HOST = os.getenv("CONTROL_PLANE_HOST", "127.0.0.1")
     CONTROL_PLANE_PORT = int(os.getenv("CONTROL_PLANE_PORT", "9090"))
     CONTROL_PLANE_TOKEN = _secret_value("CONTROL_PLANE_TOKEN", "")
     DEPLOYMENT_STAGE = os.getenv(
         "DEPLOYMENT_STAGE",
-        {"replay": "replay", "shadow": "shadow", "demo": "demo", "live": "tiny_production"}.get(
+        {"replay": "replay", "shadow": "shadow", "live": "tiny_production"}.get(
             OPERATING_MODE, "shadow"
         ),
     ).strip().lower()
@@ -867,8 +876,6 @@ class Config:
         if not cls.POLYMARKET_TRADING_ENABLED or cls.OPERATING_MODE == "replay":
             return []
         errors = []
-        if cls.OPERATING_MODE == "demo":
-            errors.append("Polymarket trading needs shadow or live mode: Polymarket has no demo exchange")
         if cls.OPERATING_MODE == "live":
             if not (cls.POLYMARKET_PRIVATE_KEY or cls.POLYMARKET_SESSION_KEY):
                 errors.append(
@@ -1184,8 +1191,8 @@ class Config:
         if cls.MAX_CORRELATED_EXPOSURE <= 0:
             errors.append(f"MAX_CORRELATED_EXPOSURE must be positive, got {cls.MAX_CORRELATED_EXPOSURE}")
         
-        if cls.OPERATING_MODE not in {"live", "shadow", "demo", "replay"}:
-            errors.append("OPERATING_MODE must be live, shadow, demo, or replay")
+        if cls.OPERATING_MODE not in {"live", "shadow", "replay"}:
+            errors.append("OPERATING_MODE must be live, shadow, or replay")
         if cls.INSTANCE_ROLE not in {"writer", "standby"}:
             errors.append("INSTANCE_ROLE must be writer or standby")
         if not 0 <= cls.KALSHI_SUBACCOUNT <= 63:
@@ -1228,24 +1235,19 @@ class Config:
             errors.append("CONTROL_PLANE_TOKEN still contains an example placeholder")
         if cls.SUBMISSIONS_ENABLED and not cls.CONTROL_PLANE_ENABLED:
             errors.append("Live trading requires CONTROL_PLANE_ENABLED=true")
-        # Demo trades on Kalshi's demo exchange; shadow and live watch the real
-        # market. REST and WebSocket must be on the same environment.
-        rest_is_demo = "demo" in cls.KALSHI_BASE_URL.lower()
-        if cls.OPERATING_MODE == "demo" and not rest_is_demo:
-            errors.append("Demo mode requires the Kalshi demo REST environment")
-        if cls.OPERATING_MODE in {"live", "shadow"} and rest_is_demo:
-            errors.append(
-                f"{cls.OPERATING_MODE.title()} mode cannot use the Kalshi demo REST environment"
-            )
-        if cls.OPERATING_MODE != "replay" and rest_is_demo != ("demo" in cls.KALSHI_WS_URL.lower()):
-            errors.append("KALSHI_WS_URL must use the same Kalshi environment as KALSHI_BASE_URL")
+        # Shadow and live both watch the real market; Kalshi's demo exchange
+        # is not supported.
+        if cls.OPERATING_MODE != "replay" and any(
+            "demo" in url.lower() for url in (cls.KALSHI_BASE_URL, cls.KALSHI_WS_URL)
+        ):
+            errors.append("KALSHI_BASE_URL and KALSHI_WS_URL must use Kalshi production")
         stage_modes = {
-            "replay": "replay", "shadow": "shadow", "demo": "demo",
+            "replay": "replay", "shadow": "shadow",
             "tiny_production": "live", "production": "live",
         }
         if cls.DEPLOYMENT_STAGE not in stage_modes:
             errors.append(
-                "DEPLOYMENT_STAGE must be replay, shadow, demo, tiny_production, or production"
+                "DEPLOYMENT_STAGE must be replay, shadow, tiny_production, or production"
             )
         elif stage_modes[cls.DEPLOYMENT_STAGE] != cls.OPERATING_MODE:
             errors.append("DEPLOYMENT_STAGE does not match OPERATING_MODE")
@@ -1412,7 +1414,17 @@ class Config:
             sqlite_database_path(cls.LEDGER_DATABASE_URL)
         except ValueError as exc:
             errors.append(str(exc))
+        if cls.PAPER_TRADING and cls.SHADOW_LEDGER_DATABASE_URL == cls.LIVE_LEDGER_DATABASE_URL:
+            errors.append("SHADOW_LEDGER_DATABASE_URL must differ from LEDGER_DATABASE_URL: "
+                          "paper positions must never share the live ledger")
+        for name in ("SHADOW_KALSHI_LATENCY_MS", "SHADOW_POLYMARKET_LATENCY_MS"):
+            value = getattr(cls, name)
+            if not math.isfinite(value) or not 0 <= value <= 60000:
+                errors.append(f"{name} must be between 0 and 60000 milliseconds")
         
+        if not math.isfinite(cls.SHADOW_LATENCY_JITTER) or not 0 <= cls.SHADOW_LATENCY_JITTER <= 2:
+            errors.append("SHADOW_LATENCY_JITTER must be between 0 and 2")
+
         # Devig method (must be valid)
         valid_devig_methods = ["multiplicative", "power", "additive", "shin"]
         if cls.DEVIG_METHOD not in valid_devig_methods:
@@ -1421,6 +1433,11 @@ class Config:
             errors.append(
                 f"DEVIG_METHOD_THREE_WAY must be one of {valid_devig_methods}, "
                 f"got {cls.DEVIG_METHOD_THREE_WAY}"
+            )
+        if cls.DEVIG_CHECK_METHOD_THREE_WAY not in valid_devig_methods + ["off"]:
+            errors.append(
+                f"DEVIG_CHECK_METHOD_THREE_WAY must be one of {valid_devig_methods + ['off']}, "
+                f"got {cls.DEVIG_CHECK_METHOD_THREE_WAY}"
             )
         if not 0 < cls.MIN_PINNACLE_OVERROUND <= 1.0 <= cls.MAX_PINNACLE_OVERROUND:
             errors.append(
@@ -1458,7 +1475,6 @@ class Config:
         print("=" * 60)
         print("KALSHI LATENCY BOT CONFIGURATION")
         print("=" * 60)
-        print(f"Credential Environment: {cls.CREDENTIAL_ENVIRONMENT}")
         print(f"Credential Provider: {cls.SECRET_PROVIDER}")
         print(f"Kalshi Key Access: {cls.KALSHI_KEY_ACCESS}")
         print(f"Kalshi Credentials Loaded: {bool(cls.KALSHI_API_KEY_ID and cls.KALSHI_PRIVATE_KEY_PATH)}")

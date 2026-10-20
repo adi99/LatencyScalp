@@ -2,6 +2,8 @@
 .github
 .venv
 .env
+.env.*
+!.env.example
 .deploy
 .pytest_cache
 __pycache__
@@ -21,3 +23,16 @@ junit.xml
 logs
 data
 tests
+secrets
+**/node_modules
+dashboard/dist
+dashboard/test-results
+dashboard/playwright-report
+.pytest-tmp
+.ledger-test-data
+.ci-artifact
+.claude
+.codex
+.agents
+*.secret
+*.tar.gz

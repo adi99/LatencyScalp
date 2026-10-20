@@ -11,7 +11,7 @@ from src.dashboard.preferences import Preferences
 from src.dashboard.private_keys import validate_pem
 from src.dashboard.server import create_app
 from tests.test_dashboard_product import Vault
-from tests.dashboard_session import login
+from tests.dashboard_session import login, admin_store, confirm
 
 
 @pytest.fixture(scope='module')
@@ -20,8 +20,8 @@ def pem():
     return key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()).decode()
 
 
-@pytest.mark.parametrize('name,prefix',[('kalshi_production','KALSHI_PROD'),('kalshi_demo','KALSHI_DEMO')])
-def test_import_creates_and_links_rsa_file_without_exposing_pem(tmp_path,pem,name,prefix):
+def test_import_creates_and_links_rsa_file_without_exposing_pem(tmp_path,pem):
+    name,prefix='kalshi_production','KALSHI_PROD'
     store=Preferences(tmp_path/'settings.json',vault=Vault())
     saved=store.save_credential(name,{prefix+'_API_KEY_ID':'test-id'},'',pem)
     credential=store.credential(name)
@@ -39,7 +39,7 @@ def test_replacement_keeps_running_engine_key_and_failed_save_rolls_back(tmp_pat
     store=Preferences(tmp_path/'settings.json',vault=Vault())
     first=store.save_credential('kalshi_production',{'KALSHI_PROD_API_KEY_ID':'one'},'',pem)
     old_path=Path(store.credential('kalshi_production')['KALSHI_PROD_PRIVATE_KEY'])
-    second=store.save_credential('kalshi_demo',{'KALSHI_DEMO_API_KEY_ID':'demo'},first['revision'],pem)
+    second=store.save_credential('kalshi_production',{'KALSHI_PROD_API_KEY_ID':'one'},first['revision'],pem)
     assert old_path.exists()
     before=set((tmp_path/'private-keys').iterdir())
     refs=dict(store.vault.values)
@@ -53,14 +53,14 @@ def test_replacement_keeps_running_engine_key_and_failed_save_rolls_back(tmp_pat
 def test_vault_failure_removes_new_file(tmp_path,pem):
     vault=Vault();vault.set_password=Mock(side_effect=RuntimeError('vault unavailable'))
     store=Preferences(tmp_path/'settings.json',vault=vault)
-    with pytest.raises(RuntimeError):store.save_credential('kalshi_demo',{'KALSHI_DEMO_API_KEY_ID':'test'},'',pem)
+    with pytest.raises(RuntimeError):store.save_credential('kalshi_production',{'KALSHI_PROD_API_KEY_ID':'test'},'',pem)
     assert not list((tmp_path/'private-keys').glob('*.pem'))
     assert not store.path.exists()
 
 
 def test_stale_revision_never_writes_keys(tmp_path,pem):
     store=Preferences(tmp_path/'settings.json',vault=Vault())
-    with pytest.raises(ValueError):store.save_credential('kalshi_demo',{'KALSHI_DEMO_API_KEY_ID':'test'},'stale',pem)
+    with pytest.raises(ValueError):store.save_credential('kalshi_production',{'KALSHI_PROD_API_KEY_ID':'test'},'stale',pem)
     assert not (tmp_path/'private-keys').exists()
 
 
@@ -90,10 +90,13 @@ async def test_import_api_auth_redaction_and_startup_path_compatibility(tmp_path
     store=Preferences(tmp_path/'settings.json',vault=Vault())
     saved=store.save({'KALSHI_SUBACCOUNT': sub, 'KALSHI_ORDER_GROUP_ID': group}, '')
     body={'revision':saved['revision'],'values':{'KALSHI_PROD_API_KEY_ID':'test'},'private_key_pem':pem}
-    async with TestClient(TestServer(create_app(None,'login',preferences=store))) as client:
+    async with TestClient(TestServer(create_app(None, admin_store('login'),preferences=store))) as client:
         assert (await client.put('/api/connections/kalshi_production',json=body)).status==401
         await login(client, 'login')
         assert (await client.put('/api/connections/kalshi_production',json=body,headers={'Origin':'https://other.example'})).status==403
+        # Saving a credential needs the password again.
+        assert (await client.put('/api/connections/kalshi_production',json=body)).status==428
+        await confirm(client, 'login')
         response=await client.put('/api/connections/kalshi_production',json=body)
         assert response.status==200
         assert store.read()['values']['KALSHI_SUBACCOUNT'] == 0
@@ -116,8 +119,9 @@ async def test_discovery_failure_preserves_explicit_routing(tmp_path,pem,monkeyp
     store=Preferences(tmp_path/'settings.json',vault=Vault())
     previous=store.save({'KALSHI_SUBACCOUNT': 1, 'KALSHI_ORDER_GROUP_ID': 'old-prod'}, '')
     body={'revision':previous['revision'],'values':{'KALSHI_PROD_API_KEY_ID':'replacement'},'private_key_pem':pem}
-    async with TestClient(TestServer(create_app(None,'login',preferences=store))) as client:
+    async with TestClient(TestServer(create_app(None, admin_store('login'),preferences=store))) as client:
         await login(client, 'login')
+        await confirm(client, 'login')
         response=await client.put('/api/connections/kalshi_production',json=body)
         assert response.status==200
         result=await response.json()
@@ -125,24 +129,26 @@ async def test_discovery_failure_preserves_explicit_routing(tmp_path,pem,monkeyp
         assert store.credential('kalshi_production')['KALSHI_PROD_API_KEY_ID']=='replacement'
         values=store.read()['values']
         assert values['KALSHI_SUBACCOUNT']==1 and values['KALSHI_ORDER_GROUP_ID']=='old-prod'
-        assert discover.call_args.args[2]['KALSHI_ORDER_GROUP_ID']=='old-prod'
+        assert discover.call_args.args[1]['KALSHI_ORDER_GROUP_ID']=='old-prod'
+        assert (await client.put('/api/connections/kalshi_production',json=body)).status==428  # One confirmation, one action
+        await confirm(client, 'login')
         stale=await client.put('/api/connections/kalshi_production',json=body)
         assert stale.status==400
         assert discover.await_count==1
 
 
 @pytest.mark.asyncio
-async def test_demo_credentials_use_primary_account_without_discovery(tmp_path,pem,monkeypatch):
+async def test_kalshi_demo_connection_no_longer_exists(tmp_path,pem,monkeypatch):
     from unittest.mock import AsyncMock
     discover = AsyncMock()
     monkeypatch.setattr('src.dashboard.kalshi_setup.discover_account', discover)
     store=Preferences(tmp_path/'settings.json',vault=Vault())
     previous=store.save({'KALSHI_SUBACCOUNT': 2, 'KALSHI_ORDER_GROUP_ID': 'prod'}, '')
     body={'revision':previous['revision'],'values':{'KALSHI_DEMO_API_KEY_ID':'demo-key'},'private_key_pem':pem}
-    async with TestClient(TestServer(create_app(None,'login',preferences=store))) as client:
+    async with TestClient(TestServer(create_app(None, admin_store('login'),preferences=store))) as client:
         await login(client, 'login')
-        result=await (await client.put('/api/connections/kalshi_demo',json=body)).json()
-    assert result['saved'] and 'Demo uses the primary account (0)' in result['message']
+        response=await client.put('/api/connections/kalshi_demo',json=body)
+    assert response.status==400
+    assert 'kalshi_demo' not in store.public()['connections']
     discover.assert_not_awaited()
-    values=store.read()['values']
-    assert values['KALSHI_SUBACCOUNT']==2 and values['KALSHI_ORDER_GROUP_ID']=='prod'
+    assert not (tmp_path/'private-keys').exists()

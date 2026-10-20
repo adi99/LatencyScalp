@@ -4,7 +4,6 @@ import asyncio
 import hmac
 import hashlib
 import json
-import math
 import os
 import secrets
 import time
@@ -14,7 +13,6 @@ from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
-from src.storage.sqlite import sqlite_database_path
 from src.utils.logger import get_logger
 from .queries import LedgerReader
 
@@ -24,30 +22,36 @@ SECURITY_HEADERS = {
     'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'",
 }
-# A wrong token is answered slowly; the right one never waits or is locked out.
-# Since the right token always works, these only slow casual guessing; the real
-# protection is the token's strength (see token_problem).
+# A wrong password is answered slowly; the right one never waits or is locked
+# out, so a flood of local guesses cannot lock the admin out. Guessing is
+# bounded by the password rules (admin.password_problem) and the scrypt cost.
 FAILED_LOGIN_DELAY_SECONDS = 0.5
 FAILED_LOGIN_LIMIT = 10
-MIN_DASHBOARD_TOKEN_LENGTH = 16
-MIN_DASHBOARD_TOKEN_BITS = 80
+SESSION_LIFETIME_SECONDS = 8 * 3600
+# Signed out after this long without the operator touching the page; the
+# page's own refreshes do not count (see /api/session/activity).
+IDLE_TIMEOUT_SECONDS = 30 * 60
+# A re-entered password authorizes one sensitive request within this window.
+CONFIRM_WINDOW_SECONDS = 60
 SESSION_KEY_HEADER = 'X-Dashboard-Key'
 SESSION_KEY_PROTOCOL = 'key.'
 WS_PROTOCOL = 'latencyscalp'
 
 
-def token_problem(token):
-    """Why a configured DASHBOARD_TOKEN is too weak, or None."""
-    if len(token) < MIN_DASHBOARD_TOKEN_LENGTH:
-        return f'must be at least {MIN_DASHBOARD_TOKEN_LENGTH} characters'
-    alphabet = sum(size for test, size in ((str.islower, 26), (str.isupper, 26), (str.isdigit, 10),
-                                           (lambda c: not c.isalnum(), 33)) if any(test(c) for c in token))
-    if len(set(token)) < 10 or len(token) * math.log2(alphabet) < MIN_DASHBOARD_TOKEN_BITS:
-        return 'is too easy to guess; use a long random value'
-    return None
+async def _sensitive(request, action):
+    """Requests that move real money or change credentials need the password again."""
+    if action == 'command.submit':
+        try:
+            body = await request.json()  # aiohttp keeps the body for the handler
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(body, dict):
+            return False
+        return body.get('action') == 'emergency_exit' or (body.get('action') == 'start' and body.get('mode') == 'live')
+    return action == 'deployment.submit' or (action.startswith('connection.') and not action.endswith('.test'))
 
 
-def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_token='', interval=2, preferences=None,
+def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_token='', interval=2, preferences=None,
                journal=None, supervisor_url='http://127.0.0.1:9091'):
     from .operations import Journal
     from .preferences import Preferences
@@ -56,6 +60,31 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
     app = web.Application(client_max_size=32768)
     sessions = {}
     peers = {}
+    # The admin account is re-read every few seconds, so a reset from the
+    # terminal signs every session out without restarting the dashboard.
+    account = {'value': None, 'read_at': None}
+    account_refresh_seconds = 5
+
+    async def current_account(force=False):
+        now = time.monotonic()
+        if force or account['read_at'] is None or now - account['read_at'] >= account_refresh_seconds:
+            try:
+                account['value'] = await asyncio.to_thread(admin.load)
+            except Exception:
+                logger.exception('Dashboard admin account could not be read')
+                account['value'] = None
+            account['read_at'] = now
+        return account['value']
+
+    def live_session(cookie):
+        """The session behind a cookie while it is unexpired, recently used and current."""
+        session = sessions.get(cookie or '')
+        now = time.monotonic()
+        current = account['value']
+        if (not session or session['expires'] <= now or now - session['active'] > IDLE_TIMEOUT_SECONDS
+                or current is None or session['account'] != current.fingerprint):
+            return None
+        return session
     snapshot = {'sequence': 0, 'ledger_available': False, 'engine_online': False, 'error': 'Connecting to ledger',
                 'positions': [], 'orders': {'items': [], 'total': 0}, 'trades': {'items': [], 'total': 0}, 'feeds': {}}
 
@@ -63,8 +92,8 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
         # Browsers send the cookie to every port on this host, so the cookie
         # alone is not enough: the page also proves it holds the session key,
         # which other origins cannot read.
-        session = sessions.get(request.cookies.get('monitor_session', ''))
-        if not session or session['expires'] <= time.monotonic():
+        session = live_session(request.cookies.get('monitor_session'))
+        if session is None:
             return False
         supplied = request.headers.get(SESSION_KEY_HEADER, '')
         if not supplied and request.path == '/api/stream':
@@ -74,7 +103,7 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
         return hmac.compare_digest(supplied.encode(), session['key'].encode())
 
     def session_expired(cookie):
-        return (sessions.get(cookie) or {}).get('expires', 0) <= time.monotonic()
+        return live_session(cookie) is None
 
     def origin_ok(request):
         origin = request.headers.get('Origin')
@@ -100,14 +129,21 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
             raise web.HTTPForbidden()
         if not origin_ok(request):
             raise web.HTTPForbidden()
+        await current_account()
         if request.path.startswith('/api/') and request.path != '/api/session' and not authorized(request):
             raise web.HTTPUnauthorized()
+        session = live_session(request.cookies.get('monitor_session'))
+        if session is not None and request.method in ('POST', 'PUT', 'DELETE'):
+            session['active'] = time.monotonic()  # Changes are always the operator's own
         request['actor'] = 'session:' + hashlib.sha256(request.cookies.get('monitor_session', '').encode()).hexdigest()[:16]
         action = None
         if request.method in ('POST', 'PUT', 'DELETE'):
             if request.path == '/api/settings': action = 'settings.save'
             elif request.path == '/api/session': action = 'session.login' if request.method == 'POST' else 'session.logout'
+            elif request.path == '/api/session/confirm': action = 'session.confirm'
+            elif request.path == '/api/account/password': action = 'account.password'
             elif request.path == '/api/commands': action = 'command.submit'
+            elif request.path == '/api/deployment/jobs': action = 'deployment.submit'
             elif request.path == '/api/positions/exit': action = 'position.exit'
             elif request.path.startswith('/api/connections/'):
                 from .preferences import CONNECTIONS
@@ -119,6 +155,11 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
                 action = 'control.' + request.path.rsplit('/', 1)[1]
         if action:
             await asyncio.to_thread(journal.audit, request['actor'], action, 'requested')
+        if action and session is not None and await _sensitive(request, action):
+            if session['confirmed_until'] <= time.monotonic():
+                await asyncio.to_thread(journal.audit, request['actor'], action, 'confirmation_required')
+                raise web.HTTPPreconditionRequired(text='Re-enter your password to confirm this action')
+            session['confirmed_until'] = 0  # One confirmation, one action
         try:
             response = await handler(request)
         except web.HTTPException as exc:
@@ -141,26 +182,41 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
     app.middlewares.append(security)
     failed_logins = []
 
-    async def login(request):
-        # The correct token is checked first so that a flood of bad guesses
-        # from any local process can never lock the operator out. That means
-        # guessing is bounded only by the token's strength (enforced at
-        # startup); the delay and 429 just slow casual attempts.
+    async def json_body(request):
         try:
             body = await request.json()
         except (ValueError, TypeError):
             raise web.HTTPBadRequest(text='Expected a JSON object')
         if not isinstance(body, dict):
-            raise web.HTTPBadRequest()
-        supplied = body.get('token', '')
-        if not isinstance(supplied, str) or not hmac.compare_digest(supplied.encode(), token.encode()):
-            now = time.monotonic()
-            failed_logins[:] = [t for t in failed_logins[-1000:] if t > now - 60]
-            failed_logins.append(now)
-            await asyncio.sleep(FAILED_LOGIN_DELAY_SECONDS)
-            if len(failed_logins) > FAILED_LOGIN_LIMIT:
-                raise web.HTTPTooManyRequests(text='Too many failed logins; the correct token still works')
-            raise web.HTTPUnauthorized()
+            raise web.HTTPBadRequest(text='Expected a JSON object')
+        return body
+
+    async def check_password(username, password, wrong=web.HTTPUnauthorized):
+        """Verify against the current account. Failures are slowed and counted.
+
+        A signed-in re-check answers 403 for a wrong password, so the page can
+        tell it from an expired session (401).
+        """
+        current = await current_account(force=True)
+        if current is None:
+            raise web.HTTPServiceUnavailable(
+                text='No admin account. Run: python -m src.dashboard.admin setup')
+        # The correct password is checked first so that a flood of bad
+        # guesses from any local process can never lock the admin out; the
+        # delay and 429 only slow casual attempts.
+        if await asyncio.to_thread(current.verify, username, password):
+            return current
+        now = time.monotonic()
+        failed_logins[:] = [t for t in failed_logins[-1000:] if t > now - 60]
+        failed_logins.append(now)
+        await asyncio.sleep(FAILED_LOGIN_DELAY_SECONDS)
+        if len(failed_logins) > FAILED_LOGIN_LIMIT:
+            raise web.HTTPTooManyRequests(text='Too many failed attempts; the correct password still works')
+        raise wrong(text='Wrong username or password')
+
+    async def login(request):
+        body = await json_body(request)
+        current = await check_password(body.get('username'), body.get('password'))
         now = time.monotonic()
         for cookie in list(sessions):
             if sessions[cookie]['expires'] <= now:
@@ -169,11 +225,47 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
             del sessions[next(iter(sessions))]
         session = secrets.token_urlsafe(32)
         key = secrets.token_urlsafe(32)
-        sessions[session] = {'expires': now + 8 * 3600, 'key': key}
+        sessions[session] = {'expires': now + SESSION_LIFETIME_SECONDS, 'key': key, 'active': now,
+                             'account': current.fingerprint, 'confirmed_until': 0}
         # The page keeps the key in this origin's storage and sends it with
         # every request; see authorized().
-        response = web.json_response({'authenticated': True, 'key': key})
-        response.set_cookie('monitor_session', session, httponly=True, samesite='Strict', max_age=8*3600)
+        response = web.json_response({'authenticated': True, 'key': key, 'username': current.username,
+                                      'idle_timeout_seconds': IDLE_TIMEOUT_SECONDS})
+        response.set_cookie('monitor_session', session, httponly=True, samesite='Strict',
+                            max_age=SESSION_LIFETIME_SECONDS)
+        return response
+
+    async def activity(request):
+        # Sent by the page while the operator is using it (the middleware
+        # records the time); background refreshes never call this, so an
+        # unattended page signs out.
+        return web.json_response({'idle_timeout_seconds': IDLE_TIMEOUT_SECONDS})
+
+    async def confirm(request):
+        body = await json_body(request)
+        current = account['value']
+        await check_password(current.username if current else None, body.get('password'), web.HTTPForbidden)
+        session = live_session(request.cookies.get('monitor_session'))
+        session['confirmed_until'] = time.monotonic() + CONFIRM_WINDOW_SECONDS
+        return web.json_response({'confirmed': True, 'expires_in_seconds': CONFIRM_WINDOW_SECONDS})
+
+    async def change_password(request):
+        from .admin import create_account
+        body = await json_body(request)
+        current = account['value']
+        await check_password(current.username if current else None, body.get('current_password'), web.HTTPForbidden)
+        new = body.get('new_password')
+        if not isinstance(new, str):
+            raise web.HTTPBadRequest(text='Enter a new password')
+        try:
+            replacement = create_account(current.username, new)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from None
+        await asyncio.to_thread(admin.save, replacement)
+        await current_account(force=True)
+        sessions.clear()  # Every session, this one included, signs in again
+        response = web.json_response({'changed': True})
+        response.del_cookie('monitor_session')
         return response
 
     async def logout(request):
@@ -231,21 +323,49 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
     refresh_lock = asyncio.Lock()
     viewers = asyncio.Event()
 
+    async def engine_status():
+        try:
+            async with http.get(control_url + '/status', headers={'Authorization': f'Bearer {control_token}'}) as response:
+                response.raise_for_status()
+                return await response.json()
+        except Exception:
+            return None
+
+    async def choose_ledger(status):
+        """Follow the engine to the ledger it writes: shadow paper trading has its own."""
+        select = getattr(reader, 'select', None)
+        if select is None:
+            return
+        if status is not None:
+            # Engines that do not report a ledger write to the live one.
+            select(status.get('ledger') or 'live')
+            return
+        try:  # Engine offline: the last supervised run decides.
+            async with http.get(supervisor_url + '/status', headers={'Authorization': f'Bearer {control_token}'}) as response:
+                response.raise_for_status()
+                mode = ((await response.json()).get('process') or {}).get('mode')
+        except Exception:
+            return
+        paper = os.getenv('SHADOW_PAPER_TRADING', 'true').strip().lower() == 'true'
+        select('shadow' if mode == 'shadow' and paper else 'live')
+
     async def collect():
+        status = await engine_status()
+        await choose_ledger(status)
         try:
             data = await asyncio.to_thread(reader.snapshot)
         except Exception:
             data = {'ledger_available': False, 'positions': [], 'positions_total': None,
                     'orders': {'items': [], 'total': 0}, 'trades': {'items': [], 'total': 0},
                     'error': 'Ledger unavailable. Start or configure the bot; existing data is never created or migrated by this service.'}
+        data.setdefault('ledger', getattr(reader, 'active', 'live'))
         from .readiness import readiness
         data.update(readiness=readiness(None), engine_online=False, mode='unknown', trading_mode='offline', ready=False, feeds={},
                     provider_errors=[])
         try:
-            async with http.get(control_url + '/status', headers={'Authorization': f'Bearer {control_token}'}) as response:
-                response.raise_for_status()
-                status = await response.json()
-            data.update(readiness=readiness(status), engine_online=True, mode=status.get('operating_mode', 'unknown'),
+            if status is None:
+                raise RuntimeError('Engine unavailable')
+            data.update(readiness=readiness(status), engine_online=True, engine_observed_at=time.time(), mode=status.get('operating_mode', 'unknown'),
                 process_instance=status.get('process_instance'),
                 trading_mode=status.get('trading_mode', 'unknown'), ready=bool(status.get('ready')),
                 trading_venues=status.get('trading_venues', 'kalshi'),
@@ -257,12 +377,32 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
                 control = status.get('position_controls', {}).get(p['id'], {})
                 p['exit_token'] = control.get('token')
                 p['pending_exit'] = p['pending_exit'] or bool(control.get('exit_requested'))
+                p['exit_state'] = control.get('exit_state', 'Unavailable (engine update required)')
+                p['uncertain_orders'] = control.get('uncertain_orders')
                 mark = status.get('position_marks', {}).get(p['id'])
-                if mark and time.time() - mark['observed_at'] <= 3 and Decimal(str(mark['quantity'])) == Decimal(p['quantity']):
+                if (mark and p['mode'] == status.get('operating_mode') and p['mode'] != 'unknown'
+                        and 0 <= time.time() - mark['observed_at'] <= 3
+                        and Decimal(str(mark['quantity'])) == Decimal(p['quantity'])):
                     p['bid'] = mark['bid_cents']
                     p['quote_status'] = 'Fresh'
                     if p['entry_fees'] is not None:
                         p['unrealized_pnl'] = str(Decimal(p['quantity']) * Decimal(str(p['bid'])) / 100 - Decimal(p['cost']) - Decimal(str(p['entry_fees'])) - Decimal(str(mark['exit_fee'])))
+            for row in data.get('venue_exposure', []):
+                cash = (status.get('risk', {}).get('venue_cash') or {}).get(row['venue'], {})
+                row['available_cash'] = str(cash['available']) if cash.get('available') is not None else None
+                row['cash_observed_at'] = cash.get('observed_at')
+            data['uncertain_order_count'] = status.get('risk', {}).get('uncertain_orders')
+            reconciliation = status.get('reconciliation') or {}
+            equity = (reconciliation.get('equity') or {}).get('account_equity_cents')
+            if equity is not None and status.get('operating_mode') == 'live':
+                value = Decimal(str(equity)) / 100
+                if value.is_finite() and value >= 0:
+                    data['account_equity'] = {
+                        'value': str(value), 'mode': status['operating_mode'],
+                        'venues': status.get('trading_venues', 'kalshi'),
+                        'as_of': reconciliation.get('user_data_as_of'),
+                        'reconciliation_status': reconciliation.get('status', 'unknown'),
+                    }
         except Exception:
             # History remains available when the engine is stopped.
             pass
@@ -301,7 +441,26 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
         nonlocal http
         http = ClientSession(timeout=ClientTimeout(total=1))
         task = asyncio.create_task(run_updates())
+        async def monitor_incidents():
+            from .incidents import observations
+            while True:
+                status = None
+                try:
+                    async with http.get(control_url + '/status', headers={'Authorization': f'Bearer {control_token}'}) as response:
+                        response.raise_for_status()
+                        status = await response.json()
+                except Exception:
+                    pass
+                try:
+                    await asyncio.to_thread(journal.observe_incidents, observations(status))
+                except Exception:
+                    logger.warning('Incident observations could not be persisted')
+                await asyncio.sleep(5)
+        incident_task = asyncio.create_task(monitor_incidents())
         yield
+        incident_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await incident_task
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
@@ -312,14 +471,43 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
     app.cleanup_ctx.append(lifecycle)
     app.router.add_post('/api/session', login)
     app.router.add_delete('/api/session', logout)
+    app.router.add_post('/api/session/activity', activity)
+    app.router.add_post('/api/session/confirm', confirm)
+    app.router.add_post('/api/account/password', change_password)
     app.router.add_get('/api/snapshot', state)
     app.router.add_get('/api/{view:orders|trades}', page)
     app.router.add_get('/api/stream', stream)
     from .product import register_product
     register_product(app, control_url=control_url, control_token=control_token, preferences=preferences)
+    from .deployment import register_deployment
+    register_deployment(app, preferences)
     from .release import register_release
     register_release(app, reader, journal, supervisor_url=supervisor_url, token=control_token,
-                     preferences=preferences)
+                     preferences=preferences, control_url=control_url)
+    async def incident_history(request):
+        from .incidents import safe_commands
+        data = await asyncio.to_thread(journal.incidents)
+        data['commands'] = safe_commands(await asyncio.to_thread(journal.commands))
+        return web.json_response(data)
+    async def diagnostics(request):
+        from .incidents import diagnostic_bundle
+        settings = await asyncio.to_thread(preferences.public)
+        bundle = diagnostic_bundle(settings, await asyncio.to_thread(journal.incidents), await asyncio.to_thread(journal.commands))
+        from .incidents import revision
+        from .settings_evidence import safe_values
+        bundle.update(loaded_revision=None, loaded_settings={}, engine_evidence_available=False)
+        try:
+            async with http.get(control_url + '/status', headers={'Authorization': f'Bearer {control_token}'}) as response:
+                response.raise_for_status()
+                state = await response.json()
+            bundle.update(loaded_revision=revision(state.get('dashboard_revision')),
+                          loaded_settings=safe_values(state.get('loaded_settings') or {}), engine_evidence_available=True)
+        except Exception:
+            pass
+        return web.Response(body=json.dumps(bundle, indent=2).encode(), content_type='application/json',
+                            headers={'Content-Disposition': 'attachment; filename="latencyscalp-diagnostics.json"'})
+    app.router.add_get('/api/incidents', incident_history)
+    app.router.add_get('/api/diagnostics', diagnostics)
     app.router.add_get('/', index)
     assets = ROOT / 'dashboard' / 'dist' / 'assets'
     if assets.exists():
@@ -329,21 +517,23 @@ def create_app(reader, token, *, control_url='http://127.0.0.1:9090', control_to
 
 def main():
     load_dotenv(ROOT / '.env')
+    from .admin import AdminStore
+    if os.getenv('CONTROL_PLANE_TOKEN_FILE') or os.getenv('DASHBOARD_CREDENTIAL_BACKEND') == 'file':
+        from .credential_store import load_admin_tokens
+        load_admin_tokens()
     parser = argparse.ArgumentParser(description='Local LatencyScalp dashboard')
     parser.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
-    configured = os.getenv('DASHBOARD_TOKEN')
-    problem = token_problem(configured) if configured else None
-    if problem:
-        raise SystemExit(f'DASHBOARD_TOKEN {problem}; remove it to have a random token generated')
-    token = configured or secrets.token_urlsafe(24)
-    if not configured:
-        print('Dashboard access token:', token)
-    path = Path(sqlite_database_path(os.getenv('LEDGER_DATABASE_URL', 'sqlite+aiosqlite:///./data/ledger.db')))
-    if not path.is_absolute():
-        path = ROOT / path
+    admin = AdminStore()
+    if admin.load() is None:
+        # Still serve: the page explains how to create the account, and a
+        # VPS can be set up while the service runs.
+        print('No dashboard admin account. Run: python -m src.dashboard.admin setup')
     from .operations import Journal
-    app = create_app(LedgerReader(path), token, journal=Journal(None),
+    from .queries import ledger_path
+    from .queries import ActiveLedgerReader, SHADOW_LEDGER
+    ledgers = ActiveLedgerReader(LedgerReader(ledger_path(ROOT)), LedgerReader(ledger_path(ROOT, SHADOW_LEDGER)))
+    app = create_app(ledgers, admin, journal=Journal(None),
         supervisor_url=f"http://127.0.0.1:{int(os.getenv('SUPERVISOR_PORT', '9091'))}",
         control_url=f"http://127.0.0.1:{os.getenv('CONTROL_PLANE_PORT', '9090')}",
         control_token=os.getenv('CONTROL_PLANE_TOKEN', ''))

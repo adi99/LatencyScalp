@@ -8,13 +8,13 @@ Virtual environments are machine-specific. Recreate `.venv` after moving or copy
 
 ## Configuration validation fails
 
-Run `python config.py` and address every reported error. Demo and production credentials use separate `KALSHI_DEMO_*` and `KALSHI_PROD_*` names. Production must use a container secret mount or the OS credential store; see [DEPLOYMENT.md](../DEPLOYMENT.md) for rotation, immutable builds, staged promotion, and automatic rollback.
+Run `python config.py` and address every reported error. Kalshi credentials use the `KALSHI_PROD_*` names. Production must use a container secret mount or the OS credential store; see [DEPLOYMENT.md](../DEPLOYMENT.md) for rotation, immutable builds, staged promotion, and automatic rollback.
 
 Portfolio admissions enforce cross-event concentration, strategy budgets, volatility
 and drawdown sizing, loss cooldowns, fee/turnover budgets, and settlement risk. See
 [CONFIGURATION.md](CONFIGURATION.md#portfolio-risk) for the sizing order and limits.
 
-Polymarket settings are validated only when Polymarket is chosen in `TRADING_VENUES` (or the lag observer is on). Demo mode requires `TRADING_VENUES=kalshi`, because Polymarket has no demo exchange. Live Polymarket trading needs `POLYMARKET_PRIVATE_KEY` or `POLYMARKET_SESSION_KEY`; a session key also needs `POLYMARKET_WALLET_ADDRESS`.
+Polymarket settings are validated only when Polymarket is chosen in `TRADING_VENUES` (or the lag observer is on). Live Polymarket trading needs `POLYMARKET_PRIVATE_KEY` or `POLYMARKET_SESSION_KEY`; a session key also needs `POLYMARKET_WALLET_ADDRESS`.
 
 ## No events are matched
 

@@ -13,8 +13,6 @@ def _variant(**values):
 
 
 def test_configuration_helpers_cover_every_path(tmp_path: Path):
-    assert "demo" in config._derive_kalshi_ws_url("https://demo.example")
-    assert "demo" not in config._derive_kalshi_ws_url("https://prod.example")
     assert config._resolve_project_path(None) is None
     assert config._resolve_project_path(str(tmp_path)) == tmp_path
     assert config._resolve_project_path("relative.pem") == config.PROJECT_ROOT / "relative.pem"
@@ -241,7 +239,7 @@ def test_validate_conditional_credentials_and_modes(monkeypatch, tmp_path: Path)
     assert any("not readable" in error for error in unreadable.validate())
 
 
-def test_validate_live_demo_replay_and_alternate_ranges(tmp_path: Path):
+def test_validate_live_replay_and_alternate_ranges(tmp_path: Path):
     live = _variant(
         OPERATING_MODE="live",
         SUBMISSIONS_ENABLED=True,
@@ -263,7 +261,7 @@ def test_validate_live_demo_replay_and_alternate_ranges(tmp_path: Path):
     assert "KALSHI_SUBACCOUNT must be between 0 and 63" in errors
     assert any("ORDER_GROUP_ID" in error and "placeholder" in error for error in errors)
     assert any("CONTROL_PLANE_TOKEN" in error and "placeholder" in error for error in errors)
-    assert any("demo REST" in error for error in errors)
+    assert "KALSHI_BASE_URL and KALSHI_WS_URL must use Kalshi production" in errors
     assert any("too high" in error for error in errors)
 
     no_subaccount = _variant(
@@ -278,8 +276,8 @@ def test_validate_live_demo_replay_and_alternate_ranges(tmp_path: Path):
     assert "Live trading requires KALSHI_ORDER_GROUP_ID" not in no_subaccount_errors
     assert "Live trading requires CONTROL_PLANE_ENABLED=true" in no_subaccount_errors
 
-    demo = _variant(OPERATING_MODE="demo", KALSHI_BASE_URL="https://prod.example")
-    assert "Demo mode requires the Kalshi demo REST environment" in demo.validate()
+    demo = _variant(OPERATING_MODE="demo")
+    assert "OPERATING_MODE must be live, shadow, or replay" in demo.validate()
 
     replay = _variant(
         OPERATING_MODE="replay",
@@ -316,8 +314,11 @@ def test_validate_secret_access_and_deployment_stage_guards():
     submitting_read_only = _variant(SUBMISSIONS_ENABLED=True, KALSHI_KEY_ACCESS="read_only")
     assert "Order submission requires a trading-enabled Kalshi key" in submitting_read_only.validate()
 
-    mismatched = _variant(OPERATING_MODE="shadow", DEPLOYMENT_STAGE="demo")
+    mismatched = _variant(OPERATING_MODE="shadow", DEPLOYMENT_STAGE="replay")
     assert "DEPLOYMENT_STAGE does not match OPERATING_MODE" in mismatched.validate()
+    retired_stage = _variant(OPERATING_MODE="shadow", DEPLOYMENT_STAGE="demo")
+    assert ("DEPLOYMENT_STAGE must be replay, shadow, tiny_production, or production"
+            in retired_stage.validate())
 
     oversized_canary = _variant(
         OPERATING_MODE="live",
@@ -402,32 +403,23 @@ def test_maker_exit_timeout_is_bounded(timeout, valid):
     assert (message not in errors) is valid
 
 
-def test_kalshi_endpoints_follow_the_operating_mode():
+def test_kalshi_endpoints_must_be_production():
     demo_rest = "https://external-api.demo.kalshi.co/trade-api/v2"
     demo_ws = "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
     prod_rest = "https://external-api.kalshi.com/trade-api/v2"
     prod_ws = "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
-    assert config._derive_kalshi_ws_url(demo_rest) == demo_ws
-    assert config._derive_kalshi_ws_url(prod_rest) == prod_ws
+    production = "KALSHI_BASE_URL and KALSHI_WS_URL must use Kalshi production"
 
     def endpoint_errors(mode, rest, ws):
         return [error for error in _variant(
             OPERATING_MODE=mode, KALSHI_BASE_URL=rest, KALSHI_WS_URL=ws,
-        ).validate() if "Kalshi" in error and ("environment" in error)]
+        ).validate() if "KALSHI_BASE_URL" in error]
 
-    assert endpoint_errors("demo", demo_rest, demo_ws) == []
     assert endpoint_errors("shadow", prod_rest, prod_ws) == []
     assert endpoint_errors("live", prod_rest, prod_ws) == []
-    assert endpoint_errors("shadow", demo_rest, demo_ws) == [
-        "Shadow mode cannot use the Kalshi demo REST environment"]
-    assert endpoint_errors("live", demo_rest, demo_ws) == [
-        "Live mode cannot use the Kalshi demo REST environment"]
-    assert endpoint_errors("demo", prod_rest, prod_ws) == [
-        "Demo mode requires the Kalshi demo REST environment"]
-    mixed = "KALSHI_WS_URL must use the same Kalshi environment as KALSHI_BASE_URL"
-    assert endpoint_errors("shadow", prod_rest, demo_ws) == [mixed]
-    assert endpoint_errors("demo", demo_rest, prod_ws) == [mixed]
-    assert endpoint_errors("replay", prod_rest, demo_ws) == []
+    assert endpoint_errors("shadow", demo_rest, prod_ws) == [production]
+    assert endpoint_errors("live", prod_rest, demo_ws) == [production]
+    assert endpoint_errors("replay", demo_rest, demo_ws) == []
 
 
 @pytest.mark.parametrize("requested,api_key,expected", [

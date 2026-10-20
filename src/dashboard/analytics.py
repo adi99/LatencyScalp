@@ -6,11 +6,11 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import io
 import json
-from .queries import VENUES, iso, market_label, obj, venue_of, venue_sql
+from .queries import RECORDED_MODES, VENUES, iso, market_label, mode_sql, obj, recorded_mode, venue_of, venue_sql
 from src.strategy.latency_report import build_latency_report, distribution, elapsed
 
 LIMIT = 50000
-MODES = ('all', 'unknown', 'shadow', 'demo', 'live', 'replay')
+MODES = ('all', 'unknown', *RECORDED_MODES)
 EXPORT_COLUMNS = ('id', 'time', 'ticker', 'sport', 'mode', 'side', 'quantity', 'exit_price',
                   'entry_cost', 'entry_fees', 'exit_fees', 'net_pnl', 'reason', 'status', 'venue', 'market',
                   'reference_age_seconds')
@@ -47,7 +47,7 @@ def clause(f, time_column, mode_column, sport_column, ticker_column=None):
     conditions = [f'julianday({time_column}) >= julianday(?)', f'julianday({time_column}) < julianday(?)']
     args = [f['start'], (date.fromisoformat(f['end']) + timedelta(days=1)).isoformat()]
     if f['mode'] != 'all':
-        conditions.append(f"coalesce({mode_column}, 'unknown') = ?")
+        conditions.append(f"{mode_sql(mode_column)} = ?")
         args.append(f['mode'])
     if f['sport']:
         conditions.append(f"lower(coalesce({sport_column}, 'Unknown')) = ?")
@@ -106,7 +106,7 @@ def exits(db, f):
         details = obj(row['details'])
         accounting = details.get('exit_accounting') or {}
         result.append({'id': row['exchange_fill_id'], 'time': iso(row['processed_at']), 'ticker': row['ticker'],
-            'sport': details.get('sport') or 'Unknown', 'mode': details.get('operating_mode') or 'unknown',
+            'sport': details.get('sport') or 'Unknown', 'mode': recorded_mode(details.get('operating_mode')),
             'side': row['side'], 'quantity': str(row['size']), 'exit_price': str(row['price_cents']),
             'entry_cost': accounting.get('entry_cost'), 'entry_fees': accounting.get('entry_fees'),
             'exit_fees': str(row['fee']) if row['fee'] is not None else None, 'net_pnl': accounting.get('net_pnl'),
@@ -132,7 +132,8 @@ def skips(db, f, tables):
             f"AND json_extract(details,'$.stage')='submission' AND {where} GROUP BY reason", args)]
     if 'captured_events' in tables:
         where, args = clause(f, 'wall_time', "json_extract(normalized,'$.operating_mode')",
-                             "json_extract(normalized,'$.sport')", "json_extract(normalized,'$.ticker')")
+                             "json_extract(normalized,'$.sport')",
+                             "coalesce(json_extract(normalized,'$.ticker'),json_extract(normalized,'$.selected_ticker'))")
         counts += [('evaluation', r[0], r[1]) for r in db.execute(
             f"SELECT json_extract(normalized,'$.reason'), count(*) FROM captured_events "
             f"WHERE event_type='strategy_evaluation' AND json_extract(normalized,'$.decision')='rejected' "
@@ -250,7 +251,7 @@ def report(reader, f):
                 for row in rows:
                     data = obj(row['normalized'])
                     key = (row['event_type'], data.get('stage', 'unknown'), data.get('mode', 'unknown'),
-                           data.get('operating_mode', 'unknown'), data.get('reason', 'unknown'), data.get('verified') is True)
+                           recorded_mode(data.get('operating_mode')), data.get('reason', 'unknown'), data.get('verified') is True)
                     grouped[key] += 1
                 result['verification'] = [{'provider': k[0], 'stage': k[1], 'verification_mode': k[2], 'mode': k[3],
                                           'reason': k[4], 'verified': k[5], 'count': count} for k, count in sorted(grouped.items())]

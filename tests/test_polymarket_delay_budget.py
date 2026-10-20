@@ -108,19 +108,19 @@ async def test_observer_full_horizon_detects_edge_lost_after_exchange_delay(tmp_
 
 
 @pytest.mark.asyncio
-async def test_actual_fill_cohort_excludes_paper_and_nonfills(monkeypatch):
+async def test_actual_fill_cohort_excludes_nonfills(monkeypatch):
     from src.strategy.execution_quality import ExecutionQualityEngine, ExecutionQualityConfig
     async def immediate(_):
         pass
     monkeypatch.setattr('src.strategy.execution_quality.asyncio.sleep', immediate)
     engine = ExecutionQualityEngine(ExecutionQualityConfig(), mark_provider=lambda *_: 53)
-    for cid in ('real', 'paper', 'unfilled'):
+    for cid in ('real', 'unfilled'):
         engine.record_submission(cid, ticker='PM-a', side='yes', action='buy',
                                  expected_price_cents=50, quantity=2)
         if cid != 'unfilled':
             engine.record_fill(fill_id=cid, client_order_id=cid, order_id=cid,
                                realized_price_cents=50, quantity=2, predicted_fee_dollars=.02,
-                               actual_fee_dollars=.02, simulated=cid == 'paper')
+                               actual_fee_dollars=.02)
     await asyncio.gather(*engine._markout_tasks)
     report = engine.snapshot()['actual_filled_entry_markouts_by_venue']['polymarket'][1000]
     assert report['samples'] == 1

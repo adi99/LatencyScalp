@@ -108,7 +108,9 @@ async def test_entry_fee_checks_receive_expected_exit_price(monkeypatch):
     yes_adjust = bot.fee_calculator.adjust_edge_for_fees.call_args_list[0].kwargs
     assert yes_adjust["exit_price"] == 59
     assert liquidity.call_args.kwargs["exit_price"] == 59
-    assert bot.fee_calculator.calculate_profit_after_fees.call_args.kwargs["exit_price"] == 59
+    # The first profit check is the strategy's own; the execution-value
+    # estimate then prices its modelled exit bid separately.
+    assert bot.fee_calculator.calculate_profit_after_fees.call_args_list[0].kwargs["exit_price"] == 59
 
 
 @pytest.mark.asyncio

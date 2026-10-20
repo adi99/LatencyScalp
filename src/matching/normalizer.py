@@ -92,6 +92,7 @@ class PinnacleNormalizer:
         sport_mappings: Optional[Dict[int, str]] = None,
         min_overround: float = 0.98,
         max_overround: float = 1.10,
+        devig_check_method_three_way: Optional[str] = "multiplicative",
     ):
         """
         Initialize normalizer.
@@ -111,6 +112,10 @@ class PinnacleNormalizer:
             max_overround: Highest accepted sum. Books above it are corrupt
                           or mix stale and fresh sides, and de-vigging them
                           would produce confident but wrong probabilities.
+            devig_check_method_three_way: Second method applied to complete
+                          three-way books (``check_fair_*_prob``), so an edge
+                          that exists only under one method can be refused.
+                          None, or the same method as three-way devig, skips it.
 
         Examples:
             >>> normalizer = PinnacleNormalizer(devig_method="power")
@@ -124,6 +129,11 @@ class PinnacleNormalizer:
         self.filter_live_events = filter_live_events
         self.devig_method = devig_method
         self.devig_method_three_way = devig_method_three_way
+        self.devig_check_method_three_way = (
+            devig_check_method_three_way
+            if devig_check_method_three_way and devig_check_method_three_way != devig_method_three_way
+            else None
+        )
         self.min_overround = min_overround
         self.max_overround = max_overround
 
@@ -628,6 +638,10 @@ class PinnacleNormalizer:
             if odds_result["is_three_way_market"]:
                 normalized["draw_odds"] = odds_result["draw_odds"]
                 normalized["fair_draw_prob"] = odds_result["fair_draw_prob"]
+                for field in ("devig_check_method", "check_fair_home_prob",
+                              "check_fair_draw_prob", "check_fair_away_prob"):
+                    if field in odds_result:
+                        normalized[field] = odds_result[field]
             
             await self._increment_stat("successful")
             # Only log successful normalizations if debug is enabled (hot path optimization)
@@ -857,7 +871,34 @@ class PinnacleNormalizer:
         if is_three_way:
             result["draw_odds"] = draw_odds
             result["fair_draw_prob"] = fair_draw_prob
+            check = self._check_three_way(home_decimal, draw_decimal, away_decimal)
+            if check is not None:
+                result.update(devig_check_method=self.devig_check_method_three_way,
+                              check_fair_home_prob=check[0], check_fair_draw_prob=check[1],
+                              check_fair_away_prob=check[2])
         return result
+
+    def _check_three_way(self, home_decimal, draw_decimal, away_decimal):
+        """(home, draw, away) fair probabilities under the check method, or None.
+
+        The book has already passed the overround and validity checks; a
+        method that cannot price it simply leaves the edge unchecked.
+        """
+        if self.devig_check_method_three_way is None:
+            return None
+        try:
+            fair = self.vig_remover.remove_vig_three_way(
+                home_decimal, draw_decimal, away_decimal, method=self.devig_check_method_three_way)
+        except Exception:
+            logger.warning("Check devig (%s) failed", self.devig_check_method_three_way, exc_info=True)
+            return None
+        if any(odds is None or not 1.0 < odds <= 1000 for odds in fair):
+            return None
+        probabilities = [self.vig_remover.decimal_to_probability(odds) for odds in fair]
+        total = sum(probabilities)
+        if not 0.99 <= total <= 1.01:
+            return None
+        return tuple(p / total for p in probabilities)
 
     @staticmethod
     def _extract_game_number(pinnacle_message: Dict) -> int:

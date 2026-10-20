@@ -7,7 +7,9 @@ start, pause/resume, safe shutdown and emergency exit. See [deployment and opera
 for the milestone 3 release workflow, command guarantees, backups and milestone 4 analytics.
 Settings' pause/resume go through the supervisor's command queue, like Operations, with
 inline results. Active positions offers individual Exit requests with confirmation and
-position identity checks. Use `scripts/start-local.ps1` to start the dashboard and supervisor.
+position identity checks. Use `scripts/start-local.ps1` to start the dashboard and supervisor;
+its first run asks in the terminal for the admin username and password. The engine runs
+in paper trading (`shadow`) or live mode; Kalshi's demo exchange is not supported.
 Ledger access remains read-only; no schema migration is performed.
 
 ## Run with your ledger
@@ -20,17 +22,30 @@ npm run build --prefix dashboard
 .\.venv\Scripts\python.exe -m src.dashboard
 ```
 
-Open http://127.0.0.1:8080 and enter the access token printed by the server.
-Optionally set `DASHBOARD_TOKEN` in your environment or `.env` to retain the token
-across service restarts. This is a dashboard token, not an exchange API key.
+Create the admin account once with `.\.venv\Scripts\python.exe -m src.dashboard.admin setup`
+(the launcher does this on first run), then open http://127.0.0.1:8080 and sign in.
+`admin reset` replaces a forgotten password and `admin status` names the account.
+Only a scrypt hash of the password is stored, in the OS credential store.
 A session is an HttpOnly, same-site cookie plus a session key that the page stores in this
 origin's local storage and sends as the `X-Dashboard-Key` header (or, for the WebSocket,
 as a `key.` subprotocol). Browsers send cookies to every port on 127.0.0.1, so another
 local web app could receive the cookie, but it cannot read this origin's storage; neither
-half works alone. Sessions last eight hours. The access token and exchange credentials
-are never stored in the browser.
+half works alone. Sessions end after 30 minutes without operator activity (the page
+reports real use to `POST /api/session/activity`; its background refreshes do not count)
+and after eight hours regardless. A live start, an emergency exit and saving or removing a
+connection answer `428` until the password is re-entered at `POST /api/session/confirm`;
+one confirmation covers one action within 60 seconds. `POST /api/account/password`
+changes the password and ends every session. The password and exchange credentials are
+never stored in the browser.
 
-The server reads `LEDGER_DATABASE_URL` and `CONTROL_PLANE_PORT` from `.env`.
+The server reads `LEDGER_DATABASE_URL`, `SHADOW_LEDGER_DATABASE_URL` and `CONTROL_PLANE_PORT` from `.env`.
+The dashboard calls the engine's `shadow` mode **Paper trading**: orders fill on a paper exchange
+against live books, positions are held and exited, and nothing reaches an exchange. The engine,
+ledger records, API and command history keep the value `shadow`.
+Every view reads the ledger the engine writes, as the engine reports it: paper trading
+keeps its fills and positions in the shadow ledger, everything else in the live one. With the
+engine offline, the last supervised run's mode decides. The operating bar shows which ledger
+is shown ("Paper ledger" or "Live ledger").
 It opens SQLite with `mode=ro` and `query_only=ON` in a separate thread.
 Missing databases remain missing; the UI reports that the ledger is unavailable.
 The bot's existing control plane provides current health and optional position marks.
@@ -40,10 +55,50 @@ exit-accounting enrichment. Do not restart a trading engine with unresolved expo
 just to enable the dashboard; use its normal shutdown/recovery procedure.
 
 Only localhost requests are accepted. Remote hosting and multi-user access are not
-part of this release. Use one ledger per account/environment; historical records
-without a mode are explicitly labelled `unknown`, never relabelled as the current mode.
+part of this release. Use one ledger per account/environment. Mode filters offer all,
+live, paper trading, replay and unknown. Historical records without a mode, or from the
+removed Kalshi demo mode, are labelled `unknown` and never relabelled as the current
+mode; bankroll history shows live accounts only.
 
 ## Included views
+
+- **Opportunities:** paginated, filterable signal and captured-evaluation records.
+  Inspect the eight-stage progression, decision prices, source-to-receipt age,
+  modeled execution value, recorded venue alternatives, submission rejection
+  reasons, gap/fill timing and explicitly linked orders/fills. Missing timestamps
+  remain unrecorded. Capture records without signal IDs stay separate. Exit P&L
+  is attributed only through an explicit signal/order link; historical exit
+  orders often lack it, so a matching ticker or nearby timestamp is insufficient.
+  Signal detail rejects evidence above 5,000 rows rather than silently truncating.
+  New engine runs retain routing comparisons and execution-value assumptions in
+  their signal context; old records are not backfilled. Market matched shows when a
+  pending SportsMeld match landed for that alert, or that the mapping was already cached
+  before the alert arrived. Evaluations record operating mode and sport, so the mode and
+  sport filters include them; records without a ticker match only the "all" venue filter.
+- **Exposure:** Active positions shows available cash with observation times,
+  ledger-wide reserved buy principal and open cost by venue, shared-game gross
+  exposure, pending exits, uncertain orders and missing fresh quotes. Optional
+  grouping uses recorded game identity and keeps modes separate. Reserved principal
+  excludes fees; available cash already deducts pending buys. New engine telemetry
+  distinguishes maker-pending/resting, cancel-pending, partial exits and recent
+  liquidity deferrals; offline or older engine evidence remains unavailable.
+  Load new engine telemetry only through the normal safe shutdown/restart workflow.
+
+Every authenticated page includes a sticky operating bar with mode, venues,
+engine state, the age of the last successful engine observation, and saved versus
+loaded configuration status. Dashboard connectivity, engine readiness and entry
+permission are shown separately. Missing or stale evidence never confirms that
+the engine stopped or is trading. An engine observation older than ten seconds
+is marked stale; successful dashboard refreshes do not reset that age.
+
+The bar offers Pause and an emergency-exit confirmation with last reported engine
+position/order counts and separately labelled ledger open cost. Commands use the
+supervisor journal and uncertain requests retry their original ID. Expand Review
+readiness on any page for prioritized issues, next actions and links to Settings,
+Connections or Operations. Passed checks are collapsed. Configuration mismatches
+show both revisions; a setting-by-setting historical diff is not available.
+Saving settings does not pause an already running strategy. The live latency gate
+applies to full-production live Resume, not paper trading, a tiny-stage live run or an automatic trading halt.
 
 - Overview: today's persisted net accounting (UTC day, all modes in this ledger),
   remaining position cost, estimated unrealized P&L with valuation coverage,
@@ -105,28 +160,38 @@ Read APIs: `GET /api/snapshot`, `GET /api/orders`, `GET /api/trades`,
 `GET /api/stream` (WebSocket). History accepts `limit` (1–100), `offset`,
 `search` (literal ticker or market-name substring), `mode`, and `venue`
 (`all`, `kalshi` or `polymarket`).
-Session endpoints: `POST /api/session` with `{ "token": "..." }` and
-`DELETE /api/session`. Logout invalidates the session and its WebSocket connections.
+Session endpoints:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/session` | Sign in with `{ "username": "...", "password": "..." }`. Sets an HttpOnly session cookie and returns a session key, sent afterwards as `X-Dashboard-Key`. `401` for wrong credentials, `429` after 10 failures a minute, `503` when no admin account exists yet. |
+| `DELETE /api/session` | Sign out; ends the session and its WebSocket connections. |
+| `POST /api/session/activity` | Reports that the operator is using the page, which resets the 30-minute idle limit. |
+| `POST /api/session/confirm` | Re-enter `{ "password": "..." }` before a request that answered `428`; `403` for a wrong password. |
+| `POST /api/account/password` | `{ "current_password": "...", "new_password": "..." }`; ends every session. |
+
+The browser's `apiFetch` helper sends the session key and, on a `428`, asks for the
+password and retries the request once. The internal `CONTROL_PLANE_TOKEN` is not a
+dashboard login credential.
 
 
 ## Milestone 2: local operation
 
-Connections and Settings are available after login. The original single-operator token
-login is retained, with eight-hour two-part sessions (see above), logout and a delay on
-failed logins. The correct token always works, so a configured DASHBOARD_TOKEN must be
-strong (about 80 bits); weak tokens are refused at startup.
-Set a stable DASHBOARD_TOKEN to retain your login credential across dashboard restarts.
+Connections and Settings are available after login with the admin account (see above):
+two-part sessions, idle sign-out, logout and a delay on failed logins. The correct
+password always works, so password rules (12+ characters) and the scrypt cost are what
+stop guessing.
 Both the dashboard and engine must use the same CONTROL_PLANE_TOKEN and port. The engine
 must have CONTROL_PLANE_ENABLED=true. An offline engine does not prevent configuration
 or history access. Engine start/stop and process supervision are provided by milestone 3.
 
-- **Connections:** save Pinnodds, SportsMeld, Betfair Odds, separate Kalshi demo/production,
-  and Polymarket credentials. Connections the chosen trading venues need are marked and
+- **Connections:** save Pinnodds, SportsMeld, Betfair Odds, Kalshi and Polymarket
+  credentials. Connections the chosen trading venues need are marked and
   listed first. Saved values never return from the server to the browser. Entered values
   remain in page memory after saving until navigation or refresh; testing uses the saved
   copy, so save edits before testing. The dashboard uses Windows Credential
   Manager, macOS Keychain, or Secret Service via keyring; unsupported/plaintext backends fail
-  closed. Both Kalshi connections accept an uploaded PEM file, a pasted PEM private key,
+  closed. The Kalshi connection accepts an uploaded PEM file, a pasted PEM private key,
   or an existing local file path. Imported unencrypted RSA (2048+ bits) or Ed25519 keys are validated,
   saved under `data/private-keys` with restricted permissions and linked automatically.
   Only the API key ID and local key-file reference go into keyring; private-key contents
@@ -138,9 +203,7 @@ or history access. Engine start/stop and process supervision are provided by mil
   the explicit pair so startup checks can reject it rather than switch accounts.
   Primary mode skips exchange order-group checks/triggers but retains entry blocking,
   risk limits, reconciliation, and explicit cancellation of the selected account's orders.
-  Production uses `KALSHI_SUBACCOUNT` / `KALSHI_ORDER_GROUP_ID`. Demo always uses the
-  primary account (0) without an order group; production routing is never applied to it.
-  Older saved demo routing values are ignored. Settings shows the minimum net edge as a
+  Production uses `KALSHI_SUBACCOUNT` / `KALSHI_ORDER_GROUP_ID`. Settings shows the minimum net edge as a
   percentage (5 = 5%) and stores it as a fraction (`MIN_EDGE_THRESHOLD=0.05`).
   Group verification supports exchange shard zero, matching the engine's controls.
   Polymarket offers two cards, and either key is enough: **Polymarket session key**
@@ -168,6 +231,8 @@ or history access. Engine start/stop and process supervision are provided by mil
   revision checks. This file contains settings and opaque credential references, not keys.
   Saved overrides take precedence over .env on the next engine startup. Other configuration
   stays in .env; operating mode and trading-account selection are not changed by this UI.
+  `.env.example` lists only credentials and the settings you are expected to choose;
+  anything unset in both `.env` and Settings uses its built-in default from `config.py`.
 - **Apply behavior:** all settings and credential changes require an explicit engine restart.
   The page distinguishes saved from loaded revisions. Saving does not mutate the running
   strategy or its existing exits. Finish open exposure before changing accounts or exit
@@ -201,7 +266,51 @@ Configuration and operator regression tests:
 
 ## Milestones 3 and 4
 
+Settings shows a draft change summary, units/descriptions, saved and actual loaded
+values, per-override environment resets, and a controlled restart checklist with
+positions, orders and uncertain submissions. The settings file atomically keeps
+the last 100 configuration saves with the revision change; credential material,
+account identifiers and paths are excluded from this history. External edits to
+the environment are not revision-history events. Older engines without loaded
+setting evidence show unavailable values rather than assuming the saved revision.
+
+Incidents samples engine status every five seconds while the dashboard **service**
+is running, even without a browser connected. It records state transitions in the
+operator journal (10,000 retained; latest 200 displayed), separates venue feeds,
+books and shared engine conditions, and distinguishes acknowledgement from completed
+commands. Timestamps are observation times; downtime, short events between samples,
+and unproven causal relationships are not reconstructed. `/api/incidents` and
+`/api/diagnostics` require the normal authenticated local session. The diagnostic
+JSON includes structured incident logs, safe configuration/revision history, loaded
+settings when reachable, and supervised command states; raw engine logs, free-text
+provider/command errors, credentials, account identifiers, balances and file paths
+are intentionally excluded. This is an evidence bundle, not a full log archive.
+
+Venue bankroll history shows Kalshi and Polymarket cash, holdings value and their
+sum separately for live accounts. The engine persists venue balances in
+its existing reconciliation records; no dashboard tab or external scheduled job
+is required. The graph selects the latest reported account timestamp per UTC day
+over the last 90 days. Today's point changes with reconciliation; missing days
+remain gaps. Existing records without per-venue evidence cannot be backfilled.
+Collection begins after the updated engine is loaded and reconciles accounts.
+An offline engine cannot obtain new daily balances. Balance changes include
+funding and valuation changes and must not be read as trading P&L.
+
+Overview has a separate performance mode selector covering its P&L cards, recent
+exit chart and holdings. Realized exit P&L sums recorded exit accounting over all
+history for that mode, with accounted/total fill coverage; partial exits count.
+Daily ledger P&L is the stored UTC-day aggregate. The ledger has no daily mode
+breakdown, so this card is unavailable for a single-mode selection. Missing
+accounting is never treated as zero. Open-position estimates use fresh bids and
+fees, show fresh-quote and valuation coverage, and require the engine mode to
+match the recorded holding. Account equity uses venue cash plus marked holdings
+from reconciliation, with its account timestamp, venue scope and live mode;
+it includes the whole account and is never replaced by a paper sizing bankroll.
+
 Operations shows process status, durable command history and a paginated operator audit.
+It starts the engine in paper trading or live mode. A live start without a valid measured
+latency baseline runs at the `tiny_production` stage to collect one; Resume for full
+production needs the baseline. Live starts and emergency exits ask for the password again.
 Analytics provides UTC date, sport, operating-mode and venue filters, recorded exit-fill performance
 (including by venue and by Pinnacle price age), skipped-entry reasons, CSV export, execution timing percentiles, competition (who traded the target ask before us)
 and captured verification outcomes. Missing historical

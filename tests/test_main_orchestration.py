@@ -175,7 +175,9 @@ def _bot():
         force_exit_only=Mock(),
         snapshot=Mock(return_value={"state": "TRADING"}),
     )
-    bot.ledger = SimpleNamespace(initialize=AsyncMock(), close=AsyncMock())
+    bot.ledger = SimpleNamespace(initialize=AsyncMock(), close=AsyncMock(),
+                                 fill_counts_by_order=AsyncMock(return_value={}),
+                                 realized_pnl_total=AsyncMock(return_value=0))
     bot.pinnodds_feed.verify_rest_event = AsyncMock(side_effect=lambda event, **_: {
         **event, "source_updated_at": None, "observation_received_at": main.time.time(),
         "observation_monotonic": main.time.monotonic(), "board_age_seconds": 0,

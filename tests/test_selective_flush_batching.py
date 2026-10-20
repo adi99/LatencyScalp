@@ -25,6 +25,9 @@ def _bot_with_queueing_evaluations(scores):
     bot._opportunity_flush_event = asyncio.Event()
     bot.opportunity_scorer = OpportunityScorer(min_total_score=0)
     bot._validate_entry_orderbook = Mock(return_value=True)
+    # Venue routing's execution-value gate is covered by its own tests; every
+    # outcome passes it here so ranking of the whole update can be checked.
+    bot._execution_value = Mock(return_value={"net_per_share": 1.0, "expected_net_dollars": 1.0})
     bot.mapping_pipeline.process = AsyncMock(return_value=_assignment())
 
     async def call(func, *args):

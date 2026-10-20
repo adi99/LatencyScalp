@@ -28,3 +28,20 @@ import src.dashboard.preferences as _preferences  # noqa: E402
 
 _preferences.PATH = Path(tempfile.mkdtemp(prefix="latencyscalp-test-settings-")) / "dashboard-settings.json"
 _preferences.Preferences.__init__.__defaults__ = (_preferences.PATH,)
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _drain_diagnostic_logging():
+    """Write each test's queued log lines before pytest closes its output capture.
+
+    Diagnostics are written by a background thread. A line still being written
+    when the next test's capture starts split multi-byte characters such as the
+    fee calculator's "×", and pytest then failed that test and the following
+    ones with UnicodeDecodeError.
+    """
+    yield
+    from src.utils.logger import drain_logging
+    drain_logging(timeout=2.0)

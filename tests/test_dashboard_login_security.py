@@ -8,14 +8,14 @@ import src.dashboard.server as server
 from src.dashboard.operations import Journal
 from src.dashboard.server import create_app
 from tests.test_dashboard import reader
-from tests.dashboard_session import login
+from tests.dashboard_session import login, admin_store
 
 
 TOKEN = "correct-dashboard-token"
 
 
 def _app(reader, **kwargs):
-    return create_app(reader, TOKEN, control_url="http://127.0.0.1:1", interval=60, **kwargs)
+    return create_app(reader, admin_store(TOKEN), control_url="http://127.0.0.1:1", interval=60, **kwargs)
 
 
 def _assert_security_headers(response):
@@ -52,16 +52,6 @@ async def test_wrong_token_is_answered_slowly_and_right_one_is_not(reader, monke
         assert time.monotonic() - started < 0.2
 
 
-def test_short_configured_dashboard_token_is_refused(monkeypatch):
-    monkeypatch.setenv("DASHBOARD_TOKEN", "short")
-    monkeypatch.setattr("sys.argv", ["dashboard"])
-
-    def started(*args, **kwargs):  # Fail rather than serve forever on regression
-        raise AssertionError("dashboard started with a short token")
-
-    monkeypatch.setattr(server.web, "run_app", started)
-    with pytest.raises(SystemExit, match="at least 16 characters"):
-        server.main()
 
 
 @pytest.mark.asyncio

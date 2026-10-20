@@ -6,16 +6,13 @@ from aiohttp import ClientSession, ClientTimeout
 from src.kalshi.auth import KalshiAuth
 
 
-def account_fields(name):
-    prefix = 'KALSHI_DEMO' if name == 'kalshi_demo' else 'KALSHI'
-    return prefix + '_SUBACCOUNT', prefix + '_ORDER_GROUP_ID'
+ACCOUNT_FIELDS = ('KALSHI_SUBACCOUNT', 'KALSHI_ORDER_GROUP_ID')
 
 
-async def discover_account(name, credentials, preferred):
-    prefix = 'KALSHI_DEMO' if name == 'kalshi_demo' else 'KALSHI_PROD'
-    origin = 'https://external-api.demo.kalshi.co' if name == 'kalshi_demo' else 'https://external-api.kalshi.com'
-    sub_field, group_field = account_fields(name)
-    auth = await asyncio.to_thread(KalshiAuth, credentials[prefix + '_API_KEY_ID'], credentials[prefix + '_PRIVATE_KEY'])
+async def discover_account(credentials, preferred):
+    origin = 'https://external-api.kalshi.com'
+    sub_field, group_field = ACCOUNT_FIELDS
+    auth = await asyncio.to_thread(KalshiAuth, credentials['KALSHI_PROD_API_KEY_ID'], credentials['KALSHI_PROD_PRIVATE_KEY'])
     async with ClientSession(timeout=ClientTimeout(total=8)) as client:
         async def get(path, **params):
             path = '/trade-api/v2' + path

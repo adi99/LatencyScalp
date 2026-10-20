@@ -13,15 +13,16 @@ from src.dashboard import operations
 from src.dashboard.operations import Journal
 from src.dashboard.preferences import Preferences
 from src.dashboard.queries import LedgerReader
-from src.dashboard.server import SESSION_KEY_HEADER, create_app, token_problem
-from tests.dashboard_session import login
+from src.dashboard.admin import password_problem
+from src.dashboard.server import SESSION_KEY_HEADER, create_app
+from tests.dashboard_session import login, admin_store
 from tests.test_dashboard import reader  # noqa: F401  (fixture)
 
 TOKEN = 'Correct-Dashboard-Token-42'
 
 
 def _app(reader, **kwargs):
-    return create_app(reader, TOKEN, control_url='http://127.0.0.1:1', **kwargs)
+    return create_app(reader, admin_store(TOKEN), control_url='http://127.0.0.1:1', **kwargs)
 
 
 # --- Session key: the cookie alone is not enough ----------------------------
@@ -29,7 +30,7 @@ def _app(reader, **kwargs):
 @pytest.mark.asyncio
 async def test_cookie_without_session_key_is_rejected(reader):
     async with TestClient(TestServer(_app(reader, interval=60))) as client:
-        response = await client.post('/api/session', json={'token': TOKEN})
+        response = await client.post('/api/session', json={'username': 'admin', 'password': TOKEN})
         key = (await response.json())['key']
         # What another localhost port would see: the cookie, but not the key.
         assert (await client.get('/api/snapshot')).status == 401
@@ -44,25 +45,32 @@ async def test_cookie_without_session_key_is_rejected(reader):
         await ws.close()
 
 
-@pytest.mark.parametrize('token,problem', [
-    ('short', 'at least 16'),
-    ('a' * 40, 'too easy'),
-    ('abcdefghijklmnop', 'too easy'),            # 16 lowercase letters: about 75 bits
-    ('abababababababababababab', 'too easy'),    # long but only two distinct characters
-    ('abcdefghijklmnopqrst', None),              # 20 lowercase letters: about 94 bits
-    ('Xk3-vQ9_pL2mR7tW', None),
+@pytest.mark.parametrize('password,problem', [
+    ('short', 'at least 12'),
+    ('a' * 300, 'at most 256'),
+    ('admin-account', None),
+    ('Admin-Account', None),
+    ('ADMIN', 'at least 12'),
+    ('abababababab', 'too easy'),     # long enough but only two distinct characters
+    ('correct horse battery', None),
 ])
-def test_token_strength(token, problem):
-    result = token_problem(token)
+def test_password_rules(password, problem):
+    result = password_problem('admin', password)
     assert (result is None) if problem is None else (problem in result)
 
 
-def test_weak_configured_dashboard_token_is_refused(monkeypatch):
-    monkeypatch.setenv('DASHBOARD_TOKEN', 'a' * 40)
+def test_password_equal_to_username_is_refused():
+    assert 'too easy' in password_problem('operator-desk', 'Operator-Desk')
+
+
+def test_dashboard_serves_without_an_admin_account_and_explains_setup(monkeypatch, capsys):
     monkeypatch.setattr('sys.argv', ['dashboard'])
-    monkeypatch.setattr(server.web, 'run_app', Mock(side_effect=AssertionError('started')))
-    with pytest.raises(SystemExit, match='too easy to guess'):
-        server.main()
+    monkeypatch.setattr('src.dashboard.admin.AdminStore.load', lambda self: None)
+    run = Mock()
+    monkeypatch.setattr(server.web, 'run_app', run)
+    server.main()
+    run.assert_called_once()
+    assert 'python -m src.dashboard.admin setup' in capsys.readouterr().out
 
 
 # --- Ledger and engine are polled only while someone watches ----------------
@@ -160,7 +168,8 @@ def test_launcher_keeps_supervisor_output(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher, 'load_dotenv', lambda path: None)
     monkeypatch.setattr(launcher, 'locked', lambda path: False)
     monkeypatch.setenv('CONTROL_PLANE_TOKEN', 'control-token-for-test')
-    monkeypatch.setenv('DASHBOARD_TOKEN', TOKEN)
+    from src.dashboard.admin import Account
+    monkeypatch.setattr('src.dashboard.admin.ensure_account', lambda: Account.create('admin', TOKEN))
     popen = Mock()
     monkeypatch.setattr(launcher.subprocess, 'Popen', popen)
     monkeypatch.setattr('src.dashboard.server.main', lambda: None)

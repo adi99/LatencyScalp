@@ -102,7 +102,7 @@ Drawdown includes fees as soon as they are incurred. Each realized exit fill upd
 
 A writer must atomically acquire an account/subaccount-scoped database lease before connecting. The lease issues a monotonically increasing fencing token, and every persisted strategy decision and captured event carries that token. A healthy owner makes a second writer refuse startup. Failed renewal immediately blocks entries, and stale-token writes are rejected in the database. Run the trading account on one host, with all its instances pointing to the same local SQLite file. Separate files or hosts cannot coordinate the writer lease. Database transactions acquire the SQLite write lock before checking ownership, so concurrent writers cannot race the fencing check. Set `INSTANCE_ROLE=standby` for a read-only process that continuously monitors exchange positions, orders, and balance but cannot write state, resume entries, or submit orders.
 
-The capture stream stores normalized Pinnodds updates, Kalshi order-book snapshots/deltas, order/fill updates, strategy inputs and rejection reasons, wall and monotonic clocks, a secret-free configuration fingerprint, and the Git commit SHA. `shadow` runs the live feeds and strategy but records deterministic orders without submission. `demo` submits to Kalshi's separate demo API. `replay` reads a capture in durable sequence order and advances a simulated clock through the same registered callbacks.
+The capture stream stores normalized Pinnodds updates, Kalshi order-book snapshots/deltas, order/fill updates, strategy inputs and rejection reasons, wall and monotonic clocks, a secret-free configuration fingerprint, and the Git commit SHA. `shadow` runs the live feeds and strategy and trades against a paper exchange that matches orders on live books ([STRATEGY.md](STRATEGY.md#shadow-paper-trading)); with `SHADOW_PAPER_TRADING=false` it records deterministic orders without filling them. `replay` reads a capture in durable sequence order and advances a simulated clock through the same registered callbacks.
 
 Replay factories use `package.module:function` syntax and receive `clock=`. They return either the normal bot-like object or an event-handler mapping:
 
@@ -215,7 +215,7 @@ prediction error; and empirical fill probability grouped by queue position and
 book depth.
 
 While orders rest, the bot samples Kalshi's [queue-position endpoint](https://docs.kalshi.com/api-reference/orders/get-queue-positions-for-orders).
-The rolling thresholds in `.env.example` automatically pause new entries when
+The rolling `EXECUTION_QUALITY_*` thresholds (see `config.py`) automatically pause new entries when
 execution quality degrades. Position exits, fill reconciliation, and market-data
 tracking remain active. An authenticated operator resume clears the suspension;
 the engine will pause entries again if the rolling window still breaches a

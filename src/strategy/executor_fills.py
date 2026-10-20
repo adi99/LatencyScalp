@@ -513,7 +513,6 @@ class FillProcessingMixin:
                         predicted_fee_dollars=predicted_fee,
                         actual_fee_dollars=work['reported_fee'],
                         filled_at=work['timestamp'],
-                        simulated=not self.submissions_enabled,
                     )
                 elif step == 'outbox':
                     await self._drain_ledger_outbox()

@@ -104,7 +104,7 @@ def test_bot_passes_the_sizing_settings(monkeypatch):
 
 @pytest.mark.parametrize("submissions_enabled,expected", [(True, 0.0), (False, 1000.0)])
 def test_bankroll_starts_empty_when_orders_are_sent(monkeypatch, submissions_enabled, expected):
-    # Demo and live size only against equity read from the accounts; shadow
+    # Live sizes only against equity read from the accounts; shadow
     # and replay start from the paper bankroll.
     from tests.test_main_initialization import _replace_components
     _replace_components(monkeypatch)

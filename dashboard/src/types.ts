@@ -1,4 +1,9 @@
 export type Position = {
+  game_id?: string | null;
+  game_id_source?: string;
+  outcome?: string | null;
+  exit_state?: string;
+  uncertain_orders?: number | null;
   id: string;
   venue: string;
   market: string;
@@ -62,15 +67,24 @@ export type Page<T> = {
   offset: number;
 };
 export type Snapshot = {
+  bankroll_history?: {start: string; end: string; points: BankrollPoint[]};
+  pnl_scopes?: Record<string, {exit_count: number; accounted_exits: number; realized_exit_pnl: string | null; recent_exits: Trade[]}>;
+  daily_accounting_count?: number | null;
+  account_equity?: {value: string; mode: string; venues: string; as_of: string | null; reconciliation_status: string};
+  uncertain_order_count?: number | null;
+  venue_exposure?: {venue: string; open_cost: string; reserved_principal: string; available_cash: string | null; cash_observed_at: number | null}[];
   readiness?: import('./Readiness').Evidence[];
   sequence: number;
   observed_at: number;
   ledger_available: boolean;
   engine_online: boolean;
+  engine_observed_at?: number;
   process_instance?: string;
   mode: string;
   trading_mode: string;
   trading_venues?: string;
+  // Which ledger every view reads: shadow paper trading has its own.
+  ledger?: "live" | "shadow";
   ready: boolean;
   positions: Position[];
   positions_total: number | null;
@@ -85,6 +99,8 @@ export type Snapshot = {
   provider_errors?: ProviderError[];
   error?: string;
 };
+
+export type BankrollPoint = {venue: string; mode: string; day: string; as_of: string; cash: string; holdings: string; equity: string};
 
 /** A Pinnodds, SportsMeld, Kalshi or Polymarket failure with its documented cause (src/utils/provider_errors.py). */
 export type ProviderError = {

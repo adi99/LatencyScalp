@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from decimal import Decimal
+from tests.dashboard_session import admin_store
 import json
 
 import pytest
@@ -223,7 +224,7 @@ async def test_connection_test_route_passes_the_saved_wallet(tmp_path, monkeypat
         return {"ok": True, "message": "checked"}
 
     monkeypatch.setattr(product, "probe", fake_probe)
-    async with TestClient(TestServer(create_app(None, "login", preferences=store))) as client:
+    async with TestClient(TestServer(create_app(None, admin_store("login"), preferences=store))) as client:
         await login(client, "login")
         response = await client.post("/api/connections/polymarket/test")
         assert (await response.json())["message"] == "checked"

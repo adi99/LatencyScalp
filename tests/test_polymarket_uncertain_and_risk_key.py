@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -143,8 +143,16 @@ async def test_kalshi_entry_is_evaluated_whatever_polymarket_holds():
     bot._polymarket_candidate = AsyncMock(return_value=None)
     bot._evaluate_opportunity = AsyncMock()
     bot._capture_rejection = AsyncMock()
+    bot.orderbook_manager.get_best_bid = Mock(return_value=KALSHI["kalshi_yes_bid"])
+    bot._validate_entry_orderbook = Mock(return_value=True)
+    # The execution-value gate is covered by the routing tests; Kalshi passes it here.
+    bot._execution_value = Mock(return_value={"net_per_share": 1.0, "expected_net_dollars": 1.0})
     await bot._evaluate_routed("home", set(), ODDS, KALSHI)
-    bot._evaluate_opportunity.assert_awaited_once_with(**KALSHI)
+    bot._evaluate_opportunity.assert_awaited_once()
+    evaluated = dict(bot._evaluate_opportunity.await_args.kwargs)
+    # Routing adds its evidence to the alert; the Kalshi candidate is otherwise unchanged.
+    routing = evaluated.pop("odds_data")["_routing_evidence"]
+    assert evaluated == KALSHI and routing["selected_ticker"] == "KX"
     bot._capture_rejection.assert_not_awaited()
 
 

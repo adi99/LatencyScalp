@@ -79,6 +79,9 @@ async def test_three_way_event_maps_the_draw_to_the_tie_market(ready):
     assert set(assignment["team_codes"]) == {"NEW", "COV", "TIE"}
     total = sum(entry["fair_prob"] for entry in assignment["team_assignments"].values())
     assert total == pytest.approx(1.0)
+    # Every outcome also carries its fair value under the robustness-check method.
+    check = sum(entry["check_fair_prob"] for entry in assignment["team_assignments"].values())
+    assert check == pytest.approx(1.0)
 
 
 @pytest.mark.asyncio

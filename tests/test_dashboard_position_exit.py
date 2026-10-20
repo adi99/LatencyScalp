@@ -9,7 +9,7 @@ from src.dashboard.server import create_app
 from src.dashboard.preferences import Preferences, validate
 from src.utils.health_check import ControlPlaneServer
 from tests.test_emergency_exits import setup
-from tests.dashboard_session import login
+from tests.dashboard_session import login, admin_store
 from tests.factories import make_bot
 
 
@@ -51,7 +51,7 @@ async def test_manual_exit_is_idempotent_scoped_and_depth_bounded(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('field,value', [('instance','old'), ('mode','demo'), ('position_token','stale'), ('side','no')])
+@pytest.mark.parametrize('field,value', [('instance','old'), ('mode','replay'), ('position_token','stale'), ('side','no')])
 async def test_manual_exit_rejects_stale_engine_position_and_unsupported_side(monkeypatch,field,value):
     bot, request, _, _ = bot_and_request(monkeypatch)
     with pytest.raises(RuntimeError):await bot._operator_exit_position({**request,field:value})
@@ -83,7 +83,7 @@ async def test_authenticated_dashboard_exit_reaches_engine_without_supervisor(mo
         position_exit_handler=bot._operator_exit_position)
     async with TestClient(TestServer(control.app)) as engine:
         assert (await engine.post('/exit_position',json=request)).status==401
-        app=create_app(None,'login',control_url=str(engine.make_url('')).rstrip('/'),control_token='control',
+        app=create_app(None, admin_store('login'),control_url=str(engine.make_url('')).rstrip('/'),control_token='control',
                        preferences=Preferences(tmp_path/'settings.json'),supervisor_url='http://127.0.0.1:1')
         async with TestClient(TestServer(app)) as client:
             assert (await client.post('/api/positions/exit',json=request)).status==401
@@ -98,17 +98,22 @@ async def test_authenticated_dashboard_exit_reaches_engine_without_supervisor(mo
             assert any(r['action']=='position.exit' and r['outcome']=='accepted' for r in audit['items'])
 
 
-def test_production_start_uses_production_endpoint_pair_and_keeps_risk_limits(tmp_path,monkeypatch):
+@pytest.mark.parametrize('baseline_ready,stage', [(True, 'production'), (False, 'tiny_production')])
+def test_production_start_uses_production_endpoint_pair_and_keeps_risk_limits(tmp_path,monkeypatch,baseline_ready,stage):
     from tests.test_dashboard_release import supervisor, command
     service=supervisor(tmp_path)
     popen=Mock();monkeypatch.setattr('src.dashboard.supervisor.subprocess.Popen',popen)
+    monkeypatch.setattr(service.latency_gate,'status',lambda: {'ready': baseline_ready, 'reasons': []})
     monkeypatch.setenv('KALSHI_BASE_URL','https://external-api.demo.kalshi.co/trade-api/v2')
-    monkeypatch.setenv('DEPLOYMENT_STAGE','demo')
+    monkeypatch.setenv('DEPLOYMENT_STAGE','shadow')
     monkeypatch.setenv('MAX_DAILY_LOSS','25')
     service.launch(command(mode='live'))
     env=popen.call_args.kwargs['env']
-    assert env['OPERATING_MODE']=='live' and env['DEPLOYMENT_STAGE']=='production'
-    assert 'demo' not in env['KALSHI_BASE_URL'] and 'demo' not in env['KALSHI_WS_URL']
+    # Without a valid baseline, live collects one at the tiny stage.
+    assert env['OPERATING_MODE']=='live' and env['DEPLOYMENT_STAGE']==stage
+    assert service.child_stage==stage
+    assert env['KALSHI_BASE_URL']=='https://external-api.kalshi.com/trade-api/v2'
+    assert env['KALSHI_WS_URL']=='wss://external-api-ws.kalshi.com/trade-api/ws/v2'
     assert env['MAX_DAILY_LOSS']=='25' and env['DASHBOARD_START_PAUSED']=='true'
 
 

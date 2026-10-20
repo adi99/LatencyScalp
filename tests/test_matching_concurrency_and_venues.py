@@ -205,7 +205,10 @@ async def test_both_venues_answering_together_trigger_one_evaluation_across_venu
     bot._on_match_resolved("polymarket", "e1")  # same pass: joins the evaluation not yet started
     await asyncio.gather(*list(bot._reevaluation_tasks))
 
-    bot._evaluate_alert.assert_awaited_once_with(alert, only_venue=None)
+    bot._evaluate_alert.assert_awaited_once()
+    evaluated = bot._evaluate_alert.await_args
+    assert evaluated.kwargs == {"only_venue": None}
+    assert {k: v for k, v in evaluated.args[0].items() if k != "_market_matched_at"} == alert
     payload = bot.event_recorder.capture.await_args.kwargs["payload"]
     assert payload["venue"] == "all" and payload["venues"] == ["kalshi", "polymarket"]
     assert not bot._resolved_venues and not bot._pending_alerts

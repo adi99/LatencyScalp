@@ -1,0 +1,84 @@
+name: VPS approved release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vps-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Verify supply chain and backend
+        run: |
+          python -m pip install --require-hashes -r requirements.lock
+          python scripts/verify_supply_chain.py
+          python -m pytest
+          python scripts/recovery_drills.py --output recovery-drills.xml
+      - name: Verify dashboard
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm test -- --maxWorkers=2 --pool=threads
+          npm run build
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - name: Build and smoke test the complete release image
+        env:
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          docker build --build-arg RELEASE_VERSION="$RELEASE_COMMIT" -t latencyscalp-release .
+          bash scripts/smoke_vps.sh latencyscalp-release
+          bash scripts/smoke_vps_lifecycle.sh latencyscalp-release
+          docker save latencyscalp-release | gzip > vps-image.tar.gz
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: verified-vps-image
+          path: vps-image.tar.gz
+          retention-days: 3
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: vps-release
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Download the exact tested image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          gh run download "$RUN_ID" --name verified-vps-image
+          gunzip -c vps-image.tar.gz | docker load
+      - name: Publish immutable image and release manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${RELEASE_REPOSITORY,,}/vps"
+          tag="vps-${RELEASE_COMMIT:0:12}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$RELEASE_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1' EXIT
+          docker tag latencyscalp-release "$image:$RELEASE_COMMIT"
+          docker push "$image:$RELEASE_COMMIT"
+          digest="$(docker inspect "$image:$RELEASE_COMMIT" | python -c 'import json,sys; prefix=sys.argv[1]+"@sha256:"; print(next(d for d in json.load(sys.stdin)[0]["RepoDigests"] if d.startswith(prefix)))' "$image")"
+          python -m scripts.release_manifest --image "$digest" --commit "$RELEASE_COMMIT" --output releases.json
+          gh release create "$tag" releases.json --target "$RELEASE_COMMIT" --title "$tag" \
+            --notes 'Tested Linux amd64 VPS image. Dashboard starts with engine stopped. See releases.json for immutable digest and migration policy. Rollback is subject to runtime schema checks.'

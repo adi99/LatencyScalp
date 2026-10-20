@@ -18,9 +18,27 @@ def money(value):
 VENUES = ('all', 'kalshi', 'polymarket')
 
 
+# Modes the engine records. Anything else (absent, or a retired mode) is unknown.
+RECORDED_MODES = ('live', 'shadow', 'replay')
+
+
+def recorded_mode(value):
+    return value if value in RECORDED_MODES else 'unknown'
+
+
+def mode_sql(expression):
+    """SQL for ``recorded_mode`` of a JSON-extracted mode."""
+    return f"CASE WHEN {expression} IN {RECORDED_MODES} THEN {expression} ELSE 'unknown' END"
+
+
 def venue_sql(column):
-    """Venue of a ledger row: Polymarket tickers are ``PM-<asset_id>``."""
-    return f"(CASE WHEN substr({column}, 1, 3) = 'PM-' THEN 'polymarket' ELSE 'kalshi' END)"
+    """Venue of a ledger row: Polymarket tickers are ``PM-<asset_id>``.
+
+    A record without a ticker (an alert rejected before any market was chosen)
+    has no venue, so it matches only the ``all`` filter.
+    """
+    return (f"(CASE WHEN {column} IS NULL THEN NULL "
+            f"WHEN substr({column}, 1, 3) = 'PM-' THEN 'polymarket' ELSE 'kalshi' END)")
 
 
 def venue_of(ticker):
@@ -45,6 +63,49 @@ def iso(value):
     return parsed.replace(tzinfo=timezone.utc).isoformat() if parsed.tzinfo is None else parsed.isoformat()
 
 
+LIVE_LEDGER = ('LEDGER_DATABASE_URL', 'sqlite+aiosqlite:///./data/ledger.db')
+SHADOW_LEDGER = ('SHADOW_LEDGER_DATABASE_URL', 'sqlite+aiosqlite:///./data/ledger-shadow.db')
+
+
+def ledger_path(root, setting=LIVE_LEDGER):
+    """A configured SQLite ledger file, relative paths resolved from ``root``."""
+    import os
+    from src.storage.sqlite import sqlite_database_path
+    name, default = setting
+    path = Path(sqlite_database_path(os.getenv(name, default)))
+    return path if path.is_absolute() else Path(root) / path
+
+
+class ActiveLedgerReader:
+    """Reads the live or the shadow ledger, whichever the engine is writing.
+
+    Shadow paper trading keeps its fills and positions in a separate ledger,
+    so every dashboard view follows the engine to the one it uses.
+    """
+
+    def __init__(self, live, shadow):
+        self.readers = {'live': live, 'shadow': shadow}
+        self.active = 'live'
+
+    def select(self, ledger):
+        if ledger in self.readers:
+            self.active = ledger
+        return self.active
+
+    @property
+    def path(self):
+        return self.readers[self.active].path
+
+    def connect(self):
+        return self.readers[self.active].connect()
+
+    def page(self, *args, **kwargs):
+        return self.readers[self.active].page(*args, **kwargs)
+
+    def snapshot(self):
+        return {**self.readers[self.active].snapshot(), 'ledger': self.active}
+
+
 class LedgerReader:
     def __init__(self, path):
         self.path = Path(path).resolve()
@@ -66,7 +127,7 @@ class LedgerReader:
             raise ValueError('Unsupported view')
         if not 1 <= limit <= 100 or not 0 <= offset <= 100000 or len(search) > 100:
             raise ValueError('Invalid pagination or search')
-        if mode not in ('all', 'unknown', 'live', 'demo', 'shadow', 'replay'):
+        if mode not in ('all', 'unknown', *RECORDED_MODES):
             raise ValueError('Invalid operating mode')
         if venue not in VENUES:
             raise ValueError('Invalid venue')
@@ -84,7 +145,8 @@ class LedgerReader:
             where.append(f"{venue_sql('f.ticker')} = ?")
             args.append(venue)
         if mode != 'all':
-            where.append(f"coalesce(json_extract({details}, '$.operating_mode'), 'unknown') = ?")
+            mode_column = f"json_extract({details}, '$.operating_mode')"
+            where.append(f'{mode_sql(mode_column)} = ?')
             args.append(mode)
         clause = ' AND '.join(where)
         total = db.execute(f'SELECT count(*) FROM {source} WHERE {clause}', args).fetchone()[0]
@@ -95,7 +157,7 @@ class LedgerReader:
         for row in rows:
             d = obj(row['trade_details'] if is_trade else row['details'])
             context = d.get('execution_context') or {}
-            common = {'ticker': row['ticker'], 'side': row['side'], 'mode': d.get('operating_mode', 'unknown'),
+            common = {'ticker': row['ticker'], 'side': row['side'], 'mode': recorded_mode(d.get('operating_mode')),
                       'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], d, context),
                       'sport': d.get('sport') or context.get('sport') or 'Unknown'}
             if is_trade:
@@ -114,8 +176,30 @@ class LedgerReader:
                     'fees': money(row['fees']), 'status': row['status']})
         return {'items': items, 'total': total, 'limit': limit, 'offset': offset}
 
+    def _pnl_scopes(self, db):
+        # Sum recorded exit accounting, including partial exits, without a page limit.
+        # Keep absent mode/cost basis unknown rather than assigning it to live.
+        modes = ('all', *RECORDED_MODES, 'unknown')
+        totals = {mode: {'total': 0, 'accounted': 0, 'value': Decimal(0)} for mode in modes}
+        for row in db.execute("""SELECT t.details FROM fills f LEFT JOIN trade_records t
+                ON t.exchange_fill_id=f.exchange_fill_id WHERE f.action='sell'"""):
+            details = obj(row['details'])
+            mode = details.get('operating_mode')
+            mode = mode if mode in modes[1:] else 'unknown'
+            value = (details.get('exit_accounting') or {}).get('net_pnl')
+            for scope in ('all', mode):
+                totals[scope]['total'] += 1
+                if value is not None:
+                    totals[scope]['accounted'] += 1
+                    totals[scope]['value'] += Decimal(str(value))
+        return {mode: {'exit_count': row['total'], 'accounted_exits': row['accounted'],
+                       'realized_exit_pnl': str(row['value']) if row['accounted'] else None,
+                       'recent_exits': self._page(db, 'trades', mode=mode)['items']}
+                for mode, row in totals.items()}
+
     def snapshot(self):
         with closing(self.connect()) as db:
+            from .bankroll import daily_bankroll
             positions = []
             exiting = {tuple(r) for r in db.execute(
                 "SELECT DISTINCT ticker, side FROM capital_reservations WHERE action='sell'")}
@@ -123,17 +207,30 @@ class LedgerReader:
                 d = obj(row['details'])
                 risk = d.get('risk_context') or {}
                 positions.append({'id': row['position_key'], 'ticker': row['ticker'], 'side': row['side'],
+                    'game_id': str(risk.get('pinnacle_event_id') or risk.get('event_id') or '') or None,
+                    'game_id_source': 'pinnacle' if risk.get('pinnacle_event_id') else 'event',
+                    'outcome': risk.get('pinnacle_role') or risk.get('outcome'),
+                    'exit_state': 'Unavailable (engine evidence required)',
                     'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], risk),
                     'quantity': money(row['size']), 'cost': money(Decimal(str(row['cost_cents'])) / 100),
                     'entry_price': money(Decimal(str(row['cost_cents'])) / Decimal(str(row['size']))),
                     'entry_fees': d.get('remaining_entry_fees'), 'entry_time': d.get('entry_time'),
                     'target': d.get('pinnacle_target_price'), 'sport': risk.get('sport', 'Unknown'),
-                    'mode': risk.get('operating_mode', 'unknown'), 'bid': None, 'unrealized_pnl': None,
+                    'mode': recorded_mode(risk.get('operating_mode')), 'bid': None, 'unrealized_pnl': None,
                     'quote_status': 'Unavailable', 'pending_exit': (row['ticker'], row['side']) in exiting})
             count, exposure = db.execute('SELECT count(*), coalesce(sum(cost_cents),0) FROM position_cost_lots WHERE size>0').fetchone()
             day = datetime.now(timezone.utc).date().isoformat()
             accounting = db.execute('SELECT * FROM daily_accounting WHERE accounting_day=?', (day,)).fetchone()
+            venue_exposure = []
+            for venue in ('kalshi', 'polymarket'):
+                cost = sum((Decimal(p['cost']) for p in positions if p['venue'] == venue), Decimal(0))
+                reserved = db.execute(f"SELECT coalesce(sum(exposure),0) FROM capital_reservations WHERE action='buy' AND {venue_sql('ticker')}=?", (venue,)).fetchone()[0]
+                venue_exposure.append({'venue': venue, 'open_cost': str(cost), 'reserved_principal': money(reserved), 'available_cash': None, 'cash_observed_at': None})
             return {'ledger_available': True, 'positions': positions, 'positions_total': count,
+                'bankroll_history': daily_bankroll(db),
+                'pnl_scopes': self._pnl_scopes(db),
+                'daily_accounting_count': accounting['trade_count'] if accounting else None,
+                'venue_exposure': venue_exposure,
                 'exposure': money(Decimal(str(exposure)) / 100),
                 'daily_pnl': money(accounting['net_realized_pnl']) if accounting else None,
                 'accounting_day': day, 'accounting_at': iso(accounting['updated_at']) if accounting else None,

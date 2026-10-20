@@ -50,6 +50,8 @@ class PipelineConfig:
     # Normalization settings
     devig_method: str = "power"
     devig_method_three_way: str = "power"
+    # Second method for three-way books; None skips the robustness check.
+    devig_check_method_three_way: Optional[str] = "multiplicative"
     min_overround: float = 0.98
     max_overround: float = 1.10
 
@@ -122,6 +124,7 @@ class MarketMappingPipeline:
         self.normalizer = PinnacleNormalizer(
             devig_method=self.config.devig_method,
             devig_method_three_way=self.config.devig_method_three_way,
+            devig_check_method_three_way=self.config.devig_check_method_three_way,
             sport_mappings=dict(PINNODDS_SPORTSMELD_SPORTS),
             min_overround=self.config.min_overround,
             max_overround=self.config.max_overround,
@@ -295,11 +298,13 @@ class MarketMappingPipeline:
             (extract_ticker_suffix(resolution.home_ticker) or resolution.home_ticker): {
                 "ticker": resolution.home_ticker,
                 "fair_prob": normalized["fair_home_prob"],
+                "check_fair_prob": normalized.get("check_fair_home_prob"),
                 "pinnacle_role": "home",
             },
             (extract_ticker_suffix(resolution.away_ticker) or resolution.away_ticker): {
                 "ticker": resolution.away_ticker,
                 "fair_prob": normalized["fair_away_prob"],
+                "check_fair_prob": normalized.get("check_fair_away_prob"),
                 "pinnacle_role": "away",
             },
         }
@@ -307,6 +312,7 @@ class MarketMappingPipeline:
             team_assignments[TIE_CODE] = {
                 "ticker": resolution.tie_ticker,
                 "fair_prob": normalized["fair_draw_prob"],
+                "check_fair_prob": normalized.get("check_fair_draw_prob"),
                 "pinnacle_role": "draw",
             }
 

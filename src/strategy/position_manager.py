@@ -69,7 +69,6 @@ class PositionManager:
         # Last bankroll read from the accounts (None before the first read).
         self._account_bankroll: Optional[float] = None
         self.portfolio_risk = portfolio_risk
-        self.last_portfolio_rejection_reason: Optional[str] = None
         self._daily_pnl_day = self._utc_day()
         
         # Track positions
@@ -437,7 +436,6 @@ class PositionManager:
                     return 0
 
                 portfolio_size = size
-                self.last_portfolio_rejection_reason = None
                 if self.portfolio_risk is not None:
                     decision = self.portfolio_risk.assess_entry(
                         positions=self.positions.values(),
@@ -449,7 +447,6 @@ class PositionManager:
                         },
                     )
                     portfolio_size = decision.approved_size
-                    self.last_portfolio_rejection_reason = decision.reason
                     if portfolio_size <= 0:
                         logger.warning(
                             "Portfolio risk rejected %s: %s",

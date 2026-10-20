@@ -45,6 +45,17 @@ latency_observations = Table(
     Column("signal_id", String(255), index=True, nullable=False),
     Column("details", JSON, nullable=False),
 )
+# Acknowledgement, cancellation and markout samples from the execution-quality
+# engine, so a stopped live run can still qualify a latency baseline.
+execution_samples = Table(
+    "execution_samples", metadata,
+    Column("sequence", Integer, primary_key=True, autoincrement=True),
+    Column("sample_id", String(255), unique=True, nullable=False),
+    Column("run_id", String(255), index=True, nullable=False),
+    Column("kind", String(32), nullable=False),
+    Column("details", JSON, nullable=False),
+    Column("observed_at", DateTime(timezone=True), nullable=False),
+)
 
 inbox = Table(
     "event_inbox", metadata,
@@ -443,6 +454,35 @@ class TransactionalLedger:
         async with self.engine.begin() as connection:
             await self._assert_fence(connection)
             await self._write_latency(connection, event, context)
+
+    async def realized_pnl_total(self) -> Decimal:
+        """Net realized P&L across every accounting day in this ledger."""
+        async with self.engine.connect() as connection:
+            total = (await connection.execute(
+                select(func.coalesce(func.sum(daily_accounting.c.net_realized_pnl), 0)))).scalar()
+        return Decimal(str(total or 0))
+
+    async def fill_counts_by_order(self) -> Dict[str, Decimal]:
+        """Contracts filled per exchange order ID, for orders known only from this ledger."""
+        async with self.engine.connect() as connection:
+            rows = (await connection.execute(
+                select(fills.c.exchange_order_id, func.sum(fills.c.size))
+                .where(fills.c.exchange_order_id.is_not(None))
+                .group_by(fills.c.exchange_order_id))).all()
+        return {str(order_id): Decimal(str(size)) for order_id, size in rows}
+
+    async def record_execution_samples(self, samples):
+        """One transaction; idempotent by ``sample_id``. Telemetry, never trading state."""
+        from sqlalchemy.dialects.sqlite import insert as upsert
+        if not samples:
+            return
+        now = _utcnow()
+        async with self.engine.begin() as connection:
+            await self._assert_fence(connection)
+            await connection.execute(upsert(execution_samples).values([
+                {'sample_id': sample['sample_id'], 'run_id': sample['run_id'], 'kind': sample['kind'],
+                 'details': json_safe(sample['details']), 'observed_at': now} for sample in samples
+            ]).on_conflict_do_nothing(index_elements=['sample_id']))
 
     async def latency_evidence(self, *, limit_signals=512, run_id=None):
         """Bound by signals, never truncate a selected signal's evidence."""

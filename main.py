@@ -1,6 +1,7 @@
 """Main entry point for Kalshi latency sports bot."""
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import math
@@ -16,6 +17,7 @@ from typing import Dict, Any, Optional
 from urllib.parse import urlparse
 
 from config import Config
+from src.dashboard.exposure import exit_evidence
 from src.kalshi.async_client import KalshiAsyncClient
 from src.polymarket_venue import build_lag_observer, build_polymarket_venue
 from src.venues import KalshiVenue
@@ -56,6 +58,14 @@ logger = get_logger(__name__, log_file=Config.LOG_FILE, level=Config.LOG_LEVEL)
 
 # Alerts kept while their game's SportsMeld match is pending (one per game and venue).
 MAX_PENDING_ALERTS = 5000
+
+
+# Telemetry only: entries and exits never read the cached latency report.
+LATENCY_REPORT_TTL_SECONDS = 5.0
+
+# Sport of the alert being evaluated, so every strategy evaluation captured
+# while evaluating it can be filtered by sport in the dashboard.
+_EVALUATION_SPORT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar('evaluation_sport', default=None)
 
 
 class LatencyBot:
@@ -302,6 +312,8 @@ class LatencyBot:
         mapping_config = PipelineConfig(
             devig_method=Config.DEVIG_METHOD,
             devig_method_three_way=Config.DEVIG_METHOD_THREE_WAY,
+            devig_check_method_three_way=(None if Config.DEVIG_CHECK_METHOD_THREE_WAY == "off"
+                                          else Config.DEVIG_CHECK_METHOD_THREE_WAY),
             min_overround=Config.MIN_PINNACLE_OVERROUND,
             max_overround=Config.MAX_PINNACLE_OVERROUND,
             sportsmeld_api_key=Config.SPORTSMELD_API_KEY,
@@ -433,18 +445,36 @@ class LatencyBot:
             market_index=self.market_index
         )
         
+        executor_client = (
+            self.polymarket.routing_client(self.kalshi_client) if self.polymarket else self.kalshi_client
+        )
+        # Shadow paper trading: the executor runs its live path against a
+        # paper exchange; the real clients are used for market data only.
+        self.paper_exchange = None
+        self.paper_bankroll = None
+        self._paper_bankroll_task = None
+        if Config.PAPER_TRADING:
+            from src.shadow.paper_exchange import PaperExchange, PaperTradingClient
+            self.paper_exchange = PaperExchange(
+                self.orderbook_manager, fee_calculator=self.fee_calculator,
+                latency_seconds=self._paper_latency_seconds, sports_delay=self._paper_sports_delay,
+                latency_jitter=Config.SHADOW_LATENCY_JITTER,
+                max_book_age_seconds=Config.ORDERBOOK_STALENESS_SECONDS,
+            )
+            executor_client = PaperTradingClient(
+                executor_client, self.paper_exchange,
+                polymarket_trading=self.polymarket.trading if self.polymarket else None,
+            )
         self.executor = TradeExecutor(
-            kalshi_client=(
-                self.polymarket.routing_client(self.kalshi_client) if self.polymarket else self.kalshi_client
-            ),
+            kalshi_client=executor_client,
             position_manager=self.position_manager,
             submissions_enabled=Config.SUBMISSIONS_ENABLED,
+            paper_trading=Config.PAPER_TRADING,
             use_batch=False,  # Set to True to enable batch order execution
             ledger=self.ledger,
             max_concurrent_orders=Config.EFFECTIVE_MAX_OPEN_ORDER_COUNT,
             entry_submission_concurrency=Config.ENTRY_SUBMISSION_CONCURRENCY,
             read_only=Config.INSTANCE_ROLE == "standby",
-            simulate_fills=False if Config.OPERATING_MODE in {"shadow", "replay"} else None,
             submission_guard=(
                 self.writer_lease.assert_held
                 if self.writer_lease and Config.SUBMISSIONS_ENABLED
@@ -528,6 +558,16 @@ class LatencyBot:
         )
         self.executor.latency_tracker = self.latency_tracker
         self.kalshi_client.latency_tracker = self.latency_tracker
+        # Live runs keep their latency-gate inputs in the ledger, so a
+        # baseline can be captured after the engine stops.
+        self.execution_sample_recorder = None
+        quality = getattr(self.executor, 'execution_quality', None)
+        if Config.OPERATING_MODE == 'live' and quality is not None:
+            from src.strategy.execution_samples import ExecutionSampleRecorder
+            self.execution_sample_recorder = ExecutionSampleRecorder(
+                self.ledger, run_id=self.strategy_run_id, mode=Config.OPERATING_MODE,
+                dashboard_revision=Config.DASHBOARD_REVISION, trading_venues=Config.TRADING_VENUES)
+            quality.sample_sink = self.execution_sample_recorder
         if self.polymarket:
             self.polymarket.trading.latency_tracker = self.latency_tracker
         if self.latency_tracker:
@@ -540,6 +580,22 @@ class LatencyBot:
                 # Polymarket book milestones and competing trades, from its market channel.
                 self.polymarket.stream.books.on_update(self.latency_tracker.on_polymarket_book_update)
                 self.polymarket.stream.books.on_trade(self.latency_tracker.on_polymarket_trade)
+
+        if self.paper_exchange is not None:
+            from src.shadow.paper_exchange import PaperBankroll
+            # Resting paper sells hear book changes and public trades on both venues.
+            self.kalshi_client.on_orderbook_update(self._paper_on_kalshi_book)
+            self.kalshi_client.stream_ws.trade_stream = True
+            self.kalshi_client.on_trade(self._paper_on_kalshi_trade)
+            if self.polymarket:
+                self.polymarket.stream.books.on_update(
+                    lambda asset_id: self.paper_exchange.on_book_update(polymarket_ticker(asset_id)))
+                self.polymarket.stream.books.on_trade(self._paper_on_polymarket_trade)
+            self.paper_bankroll = PaperBankroll(
+                self.ledger, self.position_manager, starting_balance=Config.EFFECTIVE_MAX_TOTAL_EXPOSURE,
+                venues=[venue for venue, enabled in (("kalshi", Config.KALSHI_TRADING_ENABLED),
+                                                     ("polymarket", Config.POLYMARKET_TRADING_ENABLED)) if enabled],
+            )
 
         self.kill_switch = KillSwitchManager(
             KillSwitchConfig(
@@ -614,18 +670,13 @@ class LatencyBot:
         else:
             self.opportunity_scorer = None
             logger.info("⚠️  Opportunity scorer disabled - executing all opportunities that pass basic filters")
-        
-        # Cache for Kalshi markets
-        self.kalshi_markets_cache = {}
+
         self.running = False
         
         # Cache cleanup task
         self.cache_cleanup_task = None
         self.event_loop_lag = EventLoopLag()
         self.event_loop_lag_task = None
-        
-        # Exit monitor task
-        self.exit_monitor_task = None
 
         # Kill switch task
         self.kill_switch_task = None
@@ -826,6 +877,14 @@ class LatencyBot:
         await self._evaluate_alert(odds_data)
 
     async def _evaluate_alert(self, odds_data: Dict[str, Any], *, only_venue: Optional[str] = None):
+        sport = PINNODDS_SPORTSMELD_SPORTS.get((odds_data or {}).get('sport_id'), 'Unknown')
+        token = _EVALUATION_SPORT.set(sport)
+        try:
+            await self._evaluate_alert_venues(odds_data, only_venue=only_venue)
+        finally:
+            _EVALUATION_SPORT.reset(token)
+
+    async def _evaluate_alert_venues(self, odds_data: Dict[str, Any], *, only_venue: Optional[str] = None):
         """Evaluate an alert on every venue, or only ``only_venue`` when re-evaluating.
 
         A re-evaluation (``_on_match_resolved``) covers just the venue whose
@@ -928,13 +987,14 @@ class LatencyBot:
             
             # Extract assignment details from new structure
             team_assignments = assignment.get('team_assignments', {})
-            team_codes = assignment.get('team_codes', [])
             
             # Find home and away teams
             home_ticker = None
             away_ticker = None
             home_fair_prob = None
             away_fair_prob = None
+            home_check_fair_prob = None
+            away_check_fair_prob = None
             home_team_code = None
             away_team_code = None
             
@@ -942,10 +1002,12 @@ class LatencyBot:
                 if team_data.get('pinnacle_role') == 'home':
                     home_ticker = team_data['ticker']
                     home_fair_prob = team_data['fair_prob']
+                    home_check_fair_prob = team_data.get('check_fair_prob')
                     home_team_code = team_code
                 elif team_data.get('pinnacle_role') == 'away':
                     away_ticker = team_data['ticker']
                     away_fair_prob = team_data['fair_prob']
+                    away_check_fair_prob = team_data.get('check_fair_prob')
                     away_team_code = team_code
             
             # Validate we have both sides
@@ -1087,6 +1149,7 @@ class LatencyBot:
             await self._evaluate_routed('home', routed, odds_data, dict(
                 ticker=home_ticker,
                 fair_prob=home_fair_prob,
+                check_fair_prob=home_check_fair_prob,
                 kalshi_yes_ask=yes_ask,
                 kalshi_no_ask=no_ask,
                 team_name=home_team,
@@ -1118,6 +1181,7 @@ class LatencyBot:
             await self._evaluate_routed('away', routed, odds_data, dict(
                 ticker=away_ticker,
                 fair_prob=away_fair_prob,
+                check_fair_prob=away_check_fair_prob,
                 kalshi_yes_ask=yes_ask,
                 kalshi_no_ask=no_ask,
                 team_name=away_team,
@@ -1169,11 +1233,13 @@ class LatencyBot:
 
         The joint resolver reports a game matched on both venues in the same
         pass back to back. Both answers then join one evaluation across both
-        venues. Each venue evaluates its own edge and risk limits and can enter.
+        venues, which routes each outcome to a single venue.
         """
         odds_data = self._pending_alerts.pop((venue, str(event_id)), None)
         if odds_data is None or not self.running:
             return
+        # This alert waited for the match, so its market was matched now.
+        odds_data = {**odds_data, '_market_matched_at': time.time()}
         batch = self._resolved_venues.get(str(event_id))
         if batch is not None:
             batch.add(venue)  # Its evaluation has not started yet: evaluate both.
@@ -1352,6 +1418,7 @@ class LatencyBot:
         kalshi_yes_bid: int | None = None,
         kalshi_no_bid: int | None = None,
         outcome_count: int | None = None,
+        check_fair_prob: float | None = None,
     ):
         """
         Evaluate trading opportunity for a single ticker.
@@ -1368,6 +1435,9 @@ class LatencyBot:
             kalshi_no_bid: Kalshi NO bid (cents); read from the book when omitted
             outcome_count: Number of outcomes in the event (2 or 3), used to
                 group YES contracts for portfolio-risk netting
+            check_fair_prob: The same outcome's fair probability under
+                DEVIG_CHECK_METHOD_THREE_WAY, for a three-way book the bot
+                devigged itself; None when there is nothing to check
         """
         if fair_prob is None:
             return  # A side-specific NVP alert does not price the other outcomes.
@@ -1413,6 +1483,16 @@ class LatencyBot:
             fair_prob, kalshi_yes_ask, kalshi_yes_bid, "yes", ticker=ticker,
         )
         yes_passes = yes_edge is not None and yes_edge >= Config.MIN_EDGE_THRESHOLD
+        reason = None if yes_passes else "edge_below_threshold"
+        # A three-way edge must survive a second devig method: one that only a
+        # particular method produces is an artefact of that choice, not value.
+        check_edge = None
+        if yes_passes and check_fair_prob is not None:
+            check_edge = self._fee_adjusted_exit_edge(
+                check_fair_prob, kalshi_yes_ask, kalshi_yes_bid, "yes", ticker=ticker,
+            )[2]
+            if check_edge is None or check_edge < Config.MIN_EDGE_THRESHOLD:
+                yes_passes, reason = False, "devig_sensitive_edge"
 
         calculation = {
             "ticker": ticker, "team_name": team_name,
@@ -1430,6 +1510,8 @@ class LatencyBot:
             ),
             "minimum_edge": Config.MIN_EDGE_THRESHOLD,
             "allowed_entry_side": "yes",
+            "devig_check_fair_probability_yes": check_fair_prob,
+            "devig_check_fee_adjusted_edge": check_edge,
             # Recorded with every evaluation so thresholds can be chosen from
             # shadow data.
             **self._pinnacle_signal_fields(odds_data),
@@ -1437,7 +1519,7 @@ class LatencyBot:
         await self._capture_strategy_evaluation(
             calculation,
             decision="candidate" if yes_passes else "rejected",
-            reason=None if yes_passes else "edge_below_threshold",
+            reason=reason,
         )
         
         entry = dict(
@@ -1697,6 +1779,12 @@ class LatencyBot:
         if tracker:
             try:
                 alert = (odds_data or {}).get('_latency_alert') or alert_context(odds_data or {})
+                matched_at = (odds_data or {}).get('_market_matched_at')
+                alert = {**alert, 'execution_value': execution_value,
+                         'routing': (odds_data or {}).get('_routing_evidence'),
+                         # Without a pending match, the mapping was cached before the alert.
+                         'market_matched': {'wall_time': matched_at,
+                                            'source': 'pending_alert' if matched_at else 'cached_mapping'}}
                 if betfair_odds is not None:
                     alert = {**alert, 'betfair_odds_verification': betfair_odds.as_dict()}
                 risk_context['latency_signal'] = tracker.begin(
@@ -1772,10 +1860,11 @@ class LatencyBot:
         recorder = self.event_recorder
         if recorder is None:
             return
+        # Mode and sport let the dashboard's filters include evaluations.
+        recorded = {"decision": decision, "reason": reason,
+                    "operating_mode": Config.OPERATING_MODE, "sport": _EVALUATION_SPORT.get(), **calculations}
         await recorder.capture(
-            "strategy_evaluation", source="strategy",
-            payload={"decision": decision, "reason": reason, **calculations},
-            normalized={"decision": decision, "reason": reason, **calculations},
+            "strategy_evaluation", source="strategy", payload=recorded, normalized=recorded,
         )
 
     async def _capture_rejection(self, reason: str, **details: Any) -> None:
@@ -1905,6 +1994,52 @@ class LatencyBot:
         if self.polymarket_observer:
             self.polymarket_observer.on_normalized(pinnacle_event, normalized)
 
+    def _paper_latency_seconds(self, ticker: str) -> float:
+        """Configured round trip to the venue for a paper order."""
+        milliseconds = (Config.SHADOW_POLYMARKET_LATENCY_MS if is_polymarket_ticker(ticker)
+                        else Config.SHADOW_KALSHI_LATENCY_MS)
+        return milliseconds / 1000
+
+    def _paper_sports_delay(self, ticker: str) -> Optional[float]:
+        """The Polymarket market's own matching delay, as live orders wait it."""
+        from src.polymarket_venue.delay import seconds_delay
+        metadata = self.market_index.get_market_metadata(ticker) or {}
+        return seconds_delay(metadata.get('seconds_delay'))
+
+    def _paper_on_kalshi_book(self, update: Dict[str, Any]) -> None:
+        ticker = (update.get('msg') or {}).get('market_ticker') if isinstance(update, dict) else None
+        if ticker:
+            self.paper_exchange.on_book_update(ticker)
+
+    def _paper_on_kalshi_trade(self, update: Dict[str, Any]) -> None:
+        """Kalshi public trade: a taker buying YES can reach a resting paper sell."""
+        if not isinstance(update, dict) or update.get('type') != 'trade':
+            return
+        msg = update.get('msg') if isinstance(update.get('msg'), dict) else update
+        if msg.get('is_block_trade') or not msg.get('market_ticker'):
+            return
+        try:
+            quantity = float(msg['count_fp'])
+            yes_price = float(msg['yes_price_dollars']) * 100
+        except (KeyError, TypeError, ValueError):
+            return
+        taker = msg.get('taker_outcome_side') or msg.get('taker_side')
+        self.paper_exchange.on_trade(msg['market_ticker'], taker == 'yes', yes_price, quantity,
+                                     trade_id=msg.get('trade_id'))
+
+    def _paper_on_polymarket_trade(self, message) -> None:
+        """Polymarket ``last_trade_price``: a taker BUY of the token buys its YES contract."""
+        if message.get('event_type') != 'last_trade_price' or not message.get('asset_id'):
+            return
+        try:
+            quantity = float(message['size'])
+            yes_price = float(message['price']) * 100
+        except (KeyError, TypeError, ValueError):
+            return
+        self.paper_exchange.on_trade(polymarket_ticker(str(message['asset_id'])),
+                                     str(message.get('side') or '').upper() == 'BUY', yes_price, quantity,
+                                     trade_id=message.get('transaction_hash'))
+
     def _on_polymarket_book_update(self, asset_id: str) -> None:
         ticker = polymarket_ticker(asset_id)
         if self.market_index.get_market_metadata(ticker):
@@ -1996,16 +2131,11 @@ class LatencyBot:
             await self._capture_rejection("polymarket_orderbook_missing_prices", event_id=event_id, ticker=ticker)
             return None
         return dict(
-            ticker=ticker, fair_prob=fair_prob, kalshi_yes_ask=yes_ask, kalshi_no_ask=no_ask,
+            ticker=ticker, fair_prob=fair_prob, check_fair_prob=normalized.get(f'check_fair_{role}_prob'),
+            kalshi_yes_ask=yes_ask, kalshi_no_ask=no_ask,
             team_name=outcome.name, odds_data=odds_data, team_code=outcome.name,
             kalshi_yes_bid=yes_bid, kalshi_no_bid=no_bid, outcome_count=len(match.outcomes),
         )
-
-    def _candidate_edge(self, candidate: Dict[str, Any]) -> Optional[float]:
-        return self._fee_adjusted_exit_edge(
-            candidate['fair_prob'], candidate['kalshi_yes_ask'], candidate['kalshi_yes_bid'],
-            'yes', ticker=candidate['ticker'],
-        )[2]
 
     async def _evaluate_routed(
         self, role: str, routed: set, odds_data: Dict[str, Any], kalshi: Dict[str, Any],
@@ -2070,7 +2200,10 @@ class LatencyBot:
             selections.popitem(last=False)
         await self._capture_strategy_evaluation(
             {'venues': evidence, 'selected_ticker': chosen['ticker'], 'role': role}, 'routed', 'expected_net_execution_value')
-        await self._evaluate_opportunity(**chosen)
+        await self._evaluate_opportunity(**{**chosen, 'odds_data': {
+            **(chosen.get('odds_data') or odds_data or {}),
+            '_routing_evidence': {'selected_ticker': chosen['ticker'], 'venues': evidence, 'selected_at': time.time()},
+        }})
 
     async def _evaluate_polymarket_only(self, odds_data: Dict[str, Any], routed: set) -> None:
         """Outcomes Kalshi could not evaluate (unmapped, closing, bad book) on Polymarket."""
@@ -2823,8 +2956,8 @@ class LatencyBot:
         instance = os.getenv('LATENCYSCALP_PROCESS_INSTANCE') or self.strategy_run_id
         if data['mode'] != Config.OPERATING_MODE or data['instance'] != instance:
             raise RuntimeError('Engine changed. Refresh the position before requesting an exit.')
-        if not Config.SUBMISSIONS_ENABLED:
-            raise RuntimeError('This engine cannot submit orders. Start demo or production trading mode.')
+        if not (Config.SUBMISSIONS_ENABLED or Config.PAPER_TRADING):
+            raise RuntimeError('This engine cannot submit orders. Start paper or live trading mode.')
         if data['side'] != 'yes':
             raise RuntimeError('This strategy manages YES positions only; use the exchange for this holding.')
         async with self._position_exit_lock:
@@ -2989,6 +3122,24 @@ class LatencyBot:
                 errors.extend(log.active())
         return sorted(errors, key=lambda entry: entry["at"], reverse=True)
 
+    def _latency_report(self) -> Optional[Dict[str, Any]]:
+        """The latency tracker's report, rebuilt at most every LATENCY_REPORT_TTL_SECONDS.
+
+        Building it reduces the whole signal window on the trading event loop
+        (about 60 ms at a full window), while the dashboard, supervisor and
+        metrics scrapes read /status several times a second.
+        """
+        tracker = self.latency_tracker
+        if tracker is None:
+            return None
+        now = time.monotonic()
+        cached = getattr(self, '_latency_report_cache', None)
+        if cached and cached[0] is tracker and now - cached[1] < LATENCY_REPORT_TTL_SECONDS:
+            return cached[2]
+        report = tracker.report()
+        self._latency_report_cache = (tracker, now, report)
+        return report
+
     async def _control_plane_status(self) -> Dict[str, Any]:
         """Return a safe, correlated operational snapshot and active alerts."""
         now = time.time()
@@ -2997,6 +3148,7 @@ class LatencyBot:
         risk = await self.executor.risk_snapshot()
         portfolio_risk = await self.position_manager.get_portfolio_risk_snapshot()
         execution_quality = self.executor.get_execution_quality_summary()
+        from src.dashboard.settings_evidence import loaded_values
         reconciliation = self.executor.last_reconciliation or {}
         from src.dashboard.readiness import book_evidence
         venue_book_evidence = book_evidence(self.orderbook_manager, Config.ORDERBOOK_STALENESS_SECONDS, now)
@@ -3128,8 +3280,7 @@ class LatencyBot:
             if not lease_valid:
                 reasons.append("writer_lease_unhealthy")
         ready = not reasons
-        latency_tracker = self.latency_tracker
-        latency_timing = latency_tracker.report() if latency_tracker else None
+        latency_timing = self._latency_report()
         ledger = getattr(self, 'ledger', None)
         admission_timing = (ledger.admission_timing_report()
                             if hasattr(ledger, 'admission_timing_report') else None)
@@ -3211,6 +3362,7 @@ class LatencyBot:
             "strategy_run_id": self.strategy_run_id,
             "process_instance": os.getenv('LATENCYSCALP_PROCESS_INSTANCE') or self.strategy_run_id,
             "position_controls": {f"{p['ticker']}:{p['side']}": {
+                **exit_evidence(self.exit_monitor, p, list(getattr(self.executor, 'trade_metadata', {}).values())),
                 'token': self._position_exit_token(p),
                 'exit_requested': f"{p['ticker']}:{p['side']}" in getattr(self.exit_monitor, 'operator_exit_positions', set()),
             } for p in positions},
@@ -3218,6 +3370,8 @@ class LatencyBot:
             "market_warmup": dict(self.market_warmup.stats) if getattr(self, "market_warmup", None) else None,
             "emergency_exit_requested": bool(getattr(self.exit_monitor, 'emergency_requested', False)),
             "operating_mode": Config.OPERATING_MODE,
+            # Which ledger this engine writes: shadow paper trading has its own.
+            "ledger": "shadow" if Config.PAPER_TRADING else "live",
             "position_marks": self._monitoring_marks(positions),
             "instance_role": Config.INSTANCE_ROLE,
             "writer_lease": {
@@ -3229,6 +3383,7 @@ class LatencyBot:
             "ready": ready,
             "not_ready_reasons": reasons,
             "dashboard_revision": getattr(Config, 'DASHBOARD_REVISION', ''),
+            "loaded_settings": loaded_values(Config),
             "trading_mode": self.executor.trading_mode(),
             "exchange_lifecycle": self.exchange_lifecycle.snapshot(),
             "positions": positions,
@@ -3244,6 +3399,7 @@ class LatencyBot:
             "diagnostic_logging": diagnostic_logging,
             "trading_venues": Config.TRADING_VENUES,
             "provider_errors": self._provider_errors(),
+            "polymarket_feed_connected": getattr(getattr(getattr(self, 'polymarket', None), 'stream', None), 'connected', None),
             "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "pinnodds_health": pinnodds_health_status, "pinnodds_volleyball_board": (self.pinnodds_sport_board.status() if self.pinnodds_sport_board else None), "books_synchronized": books_synchronized},
             "reconciliation": reconciliation,
             "book_evidence": venue_book_evidence,
@@ -3271,6 +3427,8 @@ class LatencyBot:
             await self.ledger.initialize()
             if self.latency_tracker:
                 await self.latency_tracker.start()
+            if getattr(self, 'execution_sample_recorder', None):
+                await self.execution_sample_recorder.start()
             if self.writer_lease:
                 lease_state = await self.writer_lease.start()
                 logger.info(
@@ -3300,6 +3458,14 @@ class LatencyBot:
 
             # Start executor background tasks after asyncio.run() has created
             # the active event loop.
+            if getattr(self, 'paper_exchange', None) is not None:
+                # Orders placed before a restart keep their recorded fills.
+                self.paper_exchange.restored_fill_counts = {
+                    order_id: float(size) for order_id, size in (await self.ledger.fill_counts_by_order()).items()
+                }
+                self.paper_bankroll.ledger = self.ledger
+                await self.paper_bankroll.refresh()
+                self._paper_bankroll_task = asyncio.create_task(self.paper_bankroll.run())
             await self.executor.start()
             await self.exchange_lifecycle.activate(self.executor.last_reconciliation)
 
@@ -3459,6 +3625,12 @@ class LatencyBot:
             await self.exit_monitor.stop()
         else:
             await self.executor.stop()
+        paper_task = getattr(self, '_paper_bankroll_task', None)
+        if paper_task is not None:
+            paper_task.cancel()
+            await asyncio.gather(paper_task, return_exceptions=True)
+        if getattr(self, 'paper_exchange', None) is not None:
+            await self.paper_exchange.close()
         
         # Shutdown market mapping pipeline (only if started)
         if self.mapping_pipeline._started:
@@ -3521,6 +3693,8 @@ class LatencyBot:
         try:
             if self.latency_tracker:
                 await self.latency_tracker.stop()
+            if getattr(self, 'execution_sample_recorder', None):
+                await self.execution_sample_recorder.stop()
             event_recorder = self.event_recorder
             if event_recorder:
                 # Bounded: a capture backlog must not keep the lease held.

@@ -27,7 +27,7 @@ def test_health_gates_replay_and_connected_stages():
     assert healthy_snapshot(_healthy(), DeploymentStage.SHADOW)
     assert healthy_snapshot(
         {"ready": True, "reconciliation": {"status": "recoverable_drift"}},
-        DeploymentStage.DEMO,
+        DeploymentStage.TINY_PRODUCTION,
     )
     for snapshot in (
         {"ready": False, "reconciliation": {"status": "completed"}},
@@ -54,7 +54,7 @@ def test_rollout_persists_promotion_and_requires_order(tmp_path: Path):
 
     with pytest.raises(ValueError, match="one stage"):
         manager.promote(
-            DeploymentStage.DEMO, IMAGE_B, migrate=lambda: None,
+            DeploymentStage.TINY_PRODUCTION, IMAGE_B, migrate=lambda: None,
             deploy=lambda *_: None, probe=_healthy, rollback=lambda *_: None,
         )
     with pytest.raises(ValueError, match="pinned"):

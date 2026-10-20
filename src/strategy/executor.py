@@ -102,7 +102,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         max_queue_size: int = 1000,
         max_concurrent_orders: Optional[int] = None,
         read_only: bool = False,
-        simulate_fills: Optional[bool] = None,
+        paper_trading: bool = False,
         submission_guard=None,
         event_recorder=None,
         execution_quality: Optional[ExecutionQualityEngine] = None,
@@ -126,12 +126,14 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self.kalshi_client = kalshi_client
         self.position_manager = position_manager
         self.submissions_enabled = submissions_enabled
-        # Paper mode retains its synthetic bankroll; live/demo require local
+        # Paper mode retains its synthetic bankroll; live requires local
         # collateral on the actual matching engine before admission.
         self.position_manager.enforce_shard_cash = submissions_enabled
         self.use_batch = use_batch
         self.read_only = read_only
-        self.simulate_fills = not submissions_enabled if simulate_fills is None else simulate_fills
+        # Shadow mode with a paper exchange as the client: orders take the
+        # live submission path and fill against simulated matching.
+        self.paper_trading = paper_trading and not submissions_enabled
         self.submission_guard = submission_guard
         self.event_recorder = event_recorder
         self.entry_validator = entry_validator
@@ -752,7 +754,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return None
 
         logger.info(
-            f"{'[SIMULATED] ' if not self.submissions_enabled else ''}Queueing trade: "
+            f"{'[PAPER] ' if self.paper_trading else '[SHADOW] ' if not self.submissions_enabled else ''}Queueing trade: "
             f"{action.upper()} {size} {ticker} {side.upper()} @ {price} "
             f"(edge: {edge:.2%}, client_order_id: {client_order_id})"
         )
@@ -1352,12 +1354,13 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         post_only = bool(order_request.get('post_only'))
         
         logger.info(
-            f"{'[SIMULATED] ' if not self.submissions_enabled else ''}Processing order: "
+            f"{'[PAPER] ' if self.paper_trading else '[SHADOW] ' if not self.submissions_enabled else ''}Processing order: "
             f"{action.upper()} {size} {ticker} {side.upper()} @ {price} "
             f"(client_order_id: {client_order_id})"
         )
         
-        if not self.submissions_enabled and not self.simulate_fills:
+        if not self.submissions_enabled and not self.paper_trading:
+            # Record-only shadow and replay: the order is recorded, never filled.
             tracker = self.latency_tracker
             if tracker:
                 event = tracker.stage(client_order_id, 'shadow_order')
@@ -1378,33 +1381,6 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             logger.info("Shadow/replay order recorded without submission: %s", client_order_id)
             return
 
-        if not self.submissions_enabled:
-            # Simulate a fill so dry-run exercises the same position path as live.
-            simulated_order_id = f"simulated_{client_order_id}"
-            self._link_order_id(client_order_id, simulated_order_id)
-            metadata = self.trade_metadata.get(client_order_id)
-            simulated_fill = {
-                'type': 'fill',
-                'msg': {
-                    'trade_id': f"simulated_fill_{client_order_id}",
-                    'order_id': simulated_order_id,
-                    'market_ticker': ticker,
-                    'outcome_side': self._expected_canonical_direction(side, action)[0],
-                    'book_side': self._expected_canonical_direction(side, action)[1],
-                    'count_fp': f"{size:.2f}",
-                    'is_taker': not post_only,
-                    'fee_cost': "0.00",
-                    f"{side}_price_dollars": f"{price / 100:.4f}",
-                    'ts_ms': int(time.time() * 1000)
-                }
-            }
-            await self._apply_fill_update(simulated_fill, metadata)
-            
-            # Remove from pending after "execution" (thread-safe)
-            async with self.pending_lock:
-                self.pending_client_order_ids.pop(client_order_id, None)
-            return
-        
         # If using batch mode, queue the order. Resting maker exits need their
         # own time-in-force and expiry, so they are always submitted directly.
         if (
@@ -1757,7 +1733,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self.block_new_entries("operator_kill")
         await self._discard_queued_entries()
         errors = []
-        if self.submissions_enabled and not self.read_only:
+        if (self.submissions_enabled or self.paper_trading) and not self.read_only:
             if getattr(self.kalshi_client, "order_group_id", None):
                 try:
                     await self.kalshi_client.trigger_order_group()

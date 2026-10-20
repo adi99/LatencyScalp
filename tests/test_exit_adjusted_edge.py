@@ -71,7 +71,9 @@ async def test_sizing_profit_and_execution_use_exit_adjusted_edge(monkeypatch):
     assert trade["edge"] == pytest.approx(.07)
     assert bot.position_manager.calculate_position_size.await_args.kwargs["edge"] == pytest.approx(.07)
     assert liquidity.call_args.kwargs["edge"] == pytest.approx(.07)
-    profit_edge = bot.fee_calculator.calculate_profit_after_fees.call_args.kwargs["edge"]
+    # The first profit check is the strategy's own; the execution-value
+    # estimate then prices its modelled exit bid separately.
+    profit_edge = bot.fee_calculator.calculate_profit_after_fees.call_args_list[0].kwargs["edge"]
     assert profit_edge == pytest.approx(.07)
 
 
@@ -107,6 +109,10 @@ async def test_handle_odds_update_passes_live_bids_to_evaluation():
     books = {("HOME", "yes"): (51, 52), ("HOME", "no"): (47, 49),
              ("AWAY", "yes"): (46, 48), ("AWAY", "no"): (50, 53)}
     bot.orderbook_manager.get_best_bid_ask = Mock(side_effect=lambda t, s: books[(t, s)])
+    bot.orderbook_manager.get_best_bid = Mock(side_effect=lambda t, s: books[(t, s)][0])
+    # Venue routing's execution-value gate is covered by its own tests; here
+    # every outcome passes it so the bids handed to evaluation can be checked.
+    bot._execution_value = Mock(return_value={"net_per_share": 1.0, "expected_net_dollars": 1.0})
 
     await bot.handle_odds_update({"id": "e", "home": "H", "away": "A"})
 

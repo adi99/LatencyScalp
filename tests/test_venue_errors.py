@@ -1,6 +1,7 @@
 """Kalshi and Polymarket errors are explained from the venues' error references and reach
 the dashboard: Kalshi's WebSocket codes, Kalshi REST statuses, and Polymarket's CLOB messages."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -70,7 +71,16 @@ async def test_kalshi_websocket_errors_are_recorded_and_cleared_by_a_subscriptio
     [entry] = websocket.errors.active()
     assert (entry["where"], entry["code"], entry["title"]) == (
         "websocket_command", "25", "Kalshi subscription overflowed")
-    await websocket._handle_message({"id": 4, "type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}})
+    # Only the acknowledgement of a subscription this client asked for clears
+    # it: an unsolicited "subscribed" message proves nothing about our state.
+    await websocket._handle_message({"id": 99, "type": "subscribed", "msg": {"channel": "orderbook_delta", "sid": 1}})
+    assert [e["code"] for e in websocket.errors.active()] == ["25"]
+    sent = []
+    websocket.websocket = SimpleNamespace(send=AsyncMock(side_effect=lambda message: sent.append(json.loads(message))))
+    await websocket.subscribe_orderbook(["GAME"])
+    [request] = sent
+    await websocket._handle_message({"id": request["id"], "type": "subscribed",
+                                     "msg": {"channel": "orderbook_delta", "sid": 1}})
     assert websocket.errors.active() == []
 
 
@@ -229,7 +239,7 @@ async def test_kalshi_test_explains_a_refused_key(monkeypatch):
     reply.json = AsyncMock(return_value={"error": {"code": "authentication_error", "message": "invalid signature"}})
     _session(monkeypatch, reply)
     monkeypatch.setattr("src.kalshi.auth.KalshiAuth", lambda *_: SimpleNamespace(get_headers=lambda *_: {}))
-    result = await probe("kalshi_demo", {"KALSHI_DEMO_API_KEY_ID": "id", "KALSHI_DEMO_PRIVATE_KEY": "pem"})
+    result = await probe("kalshi_production", {"KALSHI_PROD_API_KEY_ID": "id", "KALSHI_PROD_PRIVATE_KEY": "pem"})
     assert not result["ok"] and result["error"]["title"] == "Kalshi authentication failed"
     assert result["error"]["code"] == "authentication_error" and result["error"]["detail"] == "invalid signature"
 

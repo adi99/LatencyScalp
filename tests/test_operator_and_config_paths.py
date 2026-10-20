@@ -137,8 +137,15 @@ async def test_malformed_operator_exit_request_is_rejected(monkeypatch, change, 
 async def test_operator_exit_needs_an_engine_that_can_submit(monkeypatch):
     bot, request, _, _ = _commandable_bot(monkeypatch)
     monkeypatch.setattr(main.Config, "SUBMISSIONS_ENABLED", False)
+    monkeypatch.setattr(main.Config, "PAPER_TRADING", False)  # record-only shadow or replay
     with pytest.raises(RuntimeError, match="cannot submit orders"):
         await bot._operator_exit_position(request)
+    # Shadow paper trading exits through its paper exchange like live.
+    monkeypatch.setattr(main.Config, "PAPER_TRADING", True)
+    try:
+        await bot._operator_exit_position(request)
+    except RuntimeError as error:
+        assert "cannot submit orders" not in str(error)
 
 
 @pytest.mark.asyncio

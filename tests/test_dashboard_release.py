@@ -17,7 +17,7 @@ from src.dashboard.supervisor import Supervisor, create_supervisor_app
 from src.dashboard.server import create_app
 from src.dashboard import analytics
 from tests.test_dashboard import reader
-from tests.dashboard_session import login
+from tests.dashboard_session import login, admin_store, confirm
 
 
 def command(action='start', **changes):
@@ -184,7 +184,7 @@ def test_launch_has_fixed_argv_and_detaches_with_paused_entries(tmp_path, monkey
 @pytest.mark.asyncio
 async def test_performance_and_csv_preserve_unknown_accounting_and_partial_exits(reader):
     day=datetime.now(timezone.utc).date().isoformat()
-    f=analytics.filters({'start':day,'end':day,'mode':'demo'})
+    f=analytics.filters({'start':day,'end':day,'mode':'replay'})
     before=reader.path.read_bytes()
     result=analytics.report(reader,f)
     assert result['summary']['exit_fills']==2
@@ -192,7 +192,7 @@ async def test_performance_and_csv_preserve_unknown_accounting_and_partial_exits
     assert result['summary']['missing_accounting']==1
     assert result['summary']['net_pnl']=='0.16'
     assert result['summary']['win_rate']==1
-    assert result['by_sport'][0]['mode']=='demo'
+    assert result['by_sport'][0]['mode']=='replay'
     csv=analytics.export(reader,f)
     assert 'Partial exit' in csv and 'Executed exit' in csv
     assert 'hidden' not in csv and 'secret' not in csv
@@ -212,11 +212,11 @@ def test_csv_formula_injection_and_filter_validation():
 async def test_audit_and_analytics_endpoints_are_authenticated_and_secrets_are_not_recorded(tmp_path):
     journal=Journal(tmp_path/'operator.db')
     prefs=Preferences(tmp_path/'settings.json')
-    async with TestClient(TestServer(create_app(None,'login',journal=journal,preferences=prefs))) as client:
+    async with TestClient(TestServer(create_app(None, admin_store('login'),journal=journal,preferences=prefs))) as client:
         for path in ('/api/analytics','/api/activity','/api/exports/trades.csv','/api/operations'):
             assert (await client.get(path)).status==401
         await login(client, 'login')
-        assert (await client.post('/api/commands',json=command(mode='demo'),headers={'Origin':'https://evil.example'})).status==403
+        assert (await client.post('/api/commands',json=command(mode='shadow'),headers={'Origin':'https://evil.example'})).status==403
         await client.put('/api/connections/pinnodds',json={'revision':'stale','values':{'PINNODDS_API_KEY':'never-record-this'}})
         activity=await (await client.get('/api/activity')).text()
         assert 'never-record-this' not in activity and 'login' in activity
@@ -254,16 +254,16 @@ def test_runner_records_clean_exit_and_releases_lock(tmp_path,monkeypatch):
 async def test_analytics_uses_recorded_timing_and_verification_with_filters(reader):
     from tests.test_latency_breakdown import _context
     now = datetime.now(timezone.utc).isoformat()
-    context = _context(mode='demo', sport='basketball')['context']
+    context = _context(mode='replay', sport='basketball')['context']
     with sqlite3.connect(reader.path) as db:
         db.execute('INSERT INTO latency_signals VALUES(?,?,?,?)', ('s1','run',json.dumps(context),now))
         for index, verified in enumerate((True, False)):
-            normalized = {'operating_mode':'demo','sport':'basketball','mode':'enforce',
+            normalized = {'operating_mode':'replay','sport':'basketball','mode':'enforce',
                           'stage':'queued_entry','reason':'snapshot_confirmed' if verified else 'expired',
                           'verified':verified,'source_updated_at':None,'private':'never-export'}
             db.execute('INSERT INTO captured_events(capture_session_id,event_id,event_type,source,payload,normalized,config_version,code_commit_sha,wall_time,monotonic_ns) VALUES(?,?,?,?,?,?,?,?,?,?)',
                        ('capture',str(index),'pinnodds_rest_verification','pinnodds','{}',json.dumps(normalized),'version','sha',now,1))
-    report = analytics.report(reader,analytics.filters({'mode':'demo','sport':'basketball'}))
+    report = analytics.report(reader,analytics.filters({'mode':'replay','sport':'basketball'}))
     assert report['latency']['latency_ms']['receipt_to_decision']['p95'] == 15
     assert report['latency']['latency_ms']['decision_to_submit']['samples'] == 0
     assert sum(row['count'] for row in report['verification']) == 2
@@ -297,3 +297,124 @@ def test_latency_alert_records_canonical_sport_without_inference():
     from src.strategy.latency_tracker import alert_context
     assert alert_context({'sport_id':3})['sport']=='basketball'
     assert alert_context({})['sport']=='Unknown'
+
+
+def test_late_worker_results_never_overwrite_a_superseded_command(tmp_path):
+    journal = Journal(tmp_path/'operator.db')
+    item = journal.submit(command('resume'), 'session:test')
+    journal.submit(command('emergency_exit'), 'session:test')
+    assert journal.update(item['id'], 'completed', 'Late result', only_active=True) is False
+    assert journal.get(item['id'])['message'] == 'Superseded by emergency exit'
+    assert journal.update(item['id'], 'completed', 'Operator note') is True
+
+
+def superseded_during_status(service, current):
+    """Status that, while awaited, has an emergency exit supersede the command being dispatched."""
+    async def racing():
+        if not any(c['action'] == 'emergency_exit' for c in service.journal.commands()):
+            service.journal.submit(command('emergency_exit'), 'session:test')
+        return current
+    service.status = AsyncMock(side_effect=racing)
+
+
+@pytest.mark.asyncio
+async def test_start_superseded_while_checking_status_is_not_launched(tmp_path):
+    service = supervisor(tmp_path)
+    item = command()
+    service.journal.submit(item, 'session:test')
+    superseded_during_status(service, status())
+    await service.tick()
+    service.launcher.assert_not_called()
+    record = service.journal.get(item['id'])
+    assert record['state'] == 'needs_attention' and record['message'] == 'Superseded by emergency exit'
+
+
+@pytest.mark.asyncio
+async def test_resume_superseded_while_checking_status_is_not_sent(tmp_path):
+    service = supervisor(tmp_path)
+    item = command('resume')
+    service.journal.submit(item, 'session:test')
+    superseded_during_status(service, status(engine_online=True, instance='engine'))
+    await service.tick()
+    service.engine.assert_not_awaited()
+    assert service.journal.get(item['id'])['message'] == 'Superseded by emergency exit'
+
+
+async def fake_engine(online=True):
+    """An engine control plane that records emergency exits; never a real engine."""
+    from aiohttp import web
+    calls = []
+    async def engine_status(request):
+        return web.json_response({'operating_mode': 'live', 'trading_mode': 'active', 'process_instance': 'engine-1',
+                                  'dashboard_revision': 'rev', 'positions': [{}, {}], 'orders': [{}]})
+    async def emergency(request):
+        calls.append(request.headers.get('Authorization'))
+        return web.json_response({'state': 'requested', 'message': 'Emergency exits requested'})
+    app = web.Application()
+    app.router.add_get('/status', engine_status)
+    app.router.add_post('/emergency_exit', emergency)
+    server = TestServer(app)
+    await server.start_server()
+    return server, calls
+
+
+@pytest.mark.asyncio
+async def test_emergency_exit_reaches_the_engine_directly_without_the_supervisor(tmp_path):
+    engine, calls = await fake_engine()
+    journal = Journal(tmp_path/'operator.db')
+    try:
+        app = create_app(None, admin_store('login'), journal=journal, preferences=Preferences(tmp_path/'settings.json'),
+                         control_url=str(engine.make_url('')).rstrip('/'), control_token='private-token',
+                         supervisor_url='http://127.0.0.1:9')
+        async with TestClient(TestServer(app)) as client:
+            await login(client, 'login')
+            operations = await (await client.get('/api/operations')).json()
+            assert operations['supervisor_online'] is False and operations['engine_online'] is True
+            assert operations['mode'] == 'live' and operations['positions'] == 2 and operations['orders'] == 1
+            # Commands other than emergency exit still need the supervisor.
+            assert (await client.post('/api/commands', json=command('pause', mode='live'))).status == 503
+            assert calls == []
+            assert (await client.post('/api/commands', json=command('emergency_exit', mode='live'))).status == 428
+            await confirm(client, 'login')
+            response = await client.post('/api/commands', json=command('emergency_exit', mode='live'))
+            assert response.status == 202
+            assert (await response.json())['state'] == 'sent_to_engine'
+            assert calls == ['Bearer private-token']
+            actions = {(row['action'], row['outcome']) for row in journal.activity()['items']}
+            assert ('command.emergency_exit.direct', 'accepted') in actions
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_emergency_exit_reports_failure_when_engine_is_also_unreachable(tmp_path):
+    journal = Journal(tmp_path/'operator.db')
+    app = create_app(None, admin_store('login'), journal=journal, preferences=Preferences(tmp_path/'settings.json'),
+                     control_url='http://127.0.0.1:9', control_token='private-token',
+                     supervisor_url='http://127.0.0.1:9')
+    async with TestClient(TestServer(app)) as client:
+        await login(client, 'login')
+        assert (await (await client.get('/api/operations')).json())['engine_online'] is False
+        await confirm(client, 'login')
+        response = await client.post('/api/commands', json=command('emergency_exit', mode='live'))
+        assert response.status == 503 and 'not confirmed' in await response.text()
+
+
+@pytest.mark.asyncio
+async def test_skipped_entries_follow_mode_sport_and_venue_filters(reader):
+    now = datetime.now(timezone.utc).isoformat()
+    rows = [{'decision': 'rejected', 'reason': 'edge_below_threshold', 'ticker': 'PM-1',
+             'operating_mode': 'live', 'sport': 'basketball'},
+            # Rejected before any market was chosen: no ticker, so no venue.
+            {'decision': 'rejected', 'reason': 'no_executable_venue', 'operating_mode': 'live', 'sport': 'basketball'}]
+    with sqlite3.connect(reader.path) as db:
+        for index, normalized in enumerate(rows):
+            db.execute('INSERT INTO captured_events(capture_session_id,event_id,event_type,source,payload,normalized,config_version,code_commit_sha,wall_time,monotonic_ns) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                       ('capture', f'eval-{index}', 'strategy_evaluation', 'strategy', '{}', json.dumps(normalized), 'version', 'sha', now, 1))
+    def reasons(**query):
+        return {row['reason'] for row in analytics.report(reader, analytics.filters(query))['skips']
+                if row['stage'] == 'evaluation'}
+    assert reasons(mode='live', sport='basketball') == {'edge_below_threshold', 'no_executable_venue'}
+    assert reasons(mode='live', venue='polymarket') == {'edge_below_threshold'}
+    assert reasons(mode='live', venue='kalshi') == set()
+    assert reasons(mode='replay') == set()

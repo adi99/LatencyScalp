@@ -106,6 +106,10 @@ async def test_run_starts_and_shutdown_stops_the_observer(monkeypatch):
                  "_restore_exit_monitor_state"):
         setattr(bot, loop, AsyncMock())
     monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
+    # Standby stays alive until shutdown is requested (covered by
+    # test_a_standby_opens_no_drop_stream_and_spends_no_rest_budget); this
+    # test exercises startup and cleanup, not that wait.
+    bot._wait_for_shutdown = AsyncMock()
     await bot.run()
     await asyncio.sleep(0)
     bot.polymarket_observer.start.assert_awaited_once()

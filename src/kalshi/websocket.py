@@ -14,7 +14,6 @@ Key Features:
 
 Connection:
 - Production: wss://external-api-ws.kalshi.com/trade-api/ws/v2
-- Demo: wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2
 
 Channels:
 - Private (require authentication):
@@ -196,7 +195,6 @@ class KalshiWebSocket:
         Args:
             ws_url: WebSocket URL
                 Production: wss://external-api-ws.kalshi.com/trade-api/ws/v2
-                Demo: wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2
             key_id: Kalshi API key ID
             private_key_path: Path to an RSA or Ed25519 private key file for signing
         """
@@ -996,15 +994,6 @@ class KalshiOrderbookManager:
             logger.warning(f"Ignoring non-orderbook message type: {msg_type}")
         if self.last_update_applied:
             self.feed_alive_at = self.clock.monotonic()
-    
-    def get_orderbook(self, ticker: str) -> Optional[Dict[str, Any]]:
-        """
-        Get current orderbook for a ticker.
-        
-        Returns:
-            Orderbook dict with 'yes' and 'no' price levels
-        """
-        return self.orderbooks.get(ticker)
     
     def get_best_bid(self, ticker: str, side: str = 'yes') -> Optional[int]:
         """

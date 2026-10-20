@@ -587,6 +587,7 @@ class PositionExitMonitor:
                     continue
                 
                 # Check each position for exit conditions
+                self._dashboard_exit_checks = {k: v for k, v in getattr(self, '_dashboard_exit_checks', {}).items() if k in self.position_targets}
                 for position in positions:
                     ticker = position['ticker']
                     position_key = self._position_key(ticker, position['side'])
@@ -624,6 +625,7 @@ class PositionExitMonitor:
                     # and timeout checks of every other position.
                     try:
                         exit_condition = await self._check_exit_conditions(position)
+                        self._dashboard_exit_checks[position_key] = {'reason': exit_condition.reason, 'observed_at': time.time()}
 
                         if exit_condition.should_exit:
                             await self._execute_exit(position, exit_condition)
@@ -739,8 +741,7 @@ class PositionExitMonitor:
         Tried once per position; after it expires or is cancelled, later
         profit-taking exits sell at the bid. A price above the bid always
         nets more than selling into it, so the taker-based profit check that
-        admitted the exit still holds. Polymarket has its own switch, since it
-        has no demo exchange to measure maker fill rates on first.
+        admitted the exit still holds. Polymarket has its own switch.
         """
         price = self._maker_exit_price(target_info, bid, ask)
         if price is None:

@@ -43,7 +43,6 @@ class PortfolioRiskLimits:
 class PortfolioDecision:
     approved_size: int
     reason: Optional[str]
-    size_multiplier: float
 
 
 class PortfolioRiskEngine:
@@ -286,9 +285,9 @@ class PortfolioRiskEngine:
         requested = max(0, int(proposal.get("size") or 0))
         price = max(0.0, float(proposal.get("price") or 0.0))
         if requested <= 0 or price <= 0:
-            return PortfolioDecision(0, "invalid_order", 0.0)
+            return PortfolioDecision(0, "invalid_order")
         if timestamp < self._cooldown_until:
-            return PortfolioDecision(0, "consecutive_loss_cooldown", 0.0)
+            return PortfolioDecision(0, "consecutive_loss_cooldown")
 
         context = self._context(proposal)
         pending_orders = list(pending_orders)
@@ -338,13 +337,13 @@ class PortfolioRiskEngine:
             # fee of the requested size, which other caps may already reduce.
             fee_capped = math.floor(max(0.0, fee_room) / fee_per_contract + 1e-9)
             if fee_capped <= 0:
-                return PortfolioDecision(0, "fee_budget", multiplier)
+                return PortfolioDecision(0, "fee_budget")
             approved = min(approved, fee_capped)
         elif fee_room < 0:
-            return PortfolioDecision(0, "fee_budget", multiplier)
+            return PortfolioDecision(0, "fee_budget")
         if approved <= 0:
-            return PortfolioDecision(0, "portfolio_limit", multiplier)
-        return PortfolioDecision(min(requested, approved), None, multiplier)
+            return PortfolioDecision(0, "portfolio_limit")
+        return PortfolioDecision(min(requested, approved), None)
 
     def snapshot(
         self,

@@ -1,5 +1,7 @@
 import React, { useEffect, useState, useRef, useCallback } from "react";
-import { apiFetch, clearSessionKey, setSessionKey, streamProtocols } from "./session";
+import { modeLabel } from "./modes";
+import { apiFetch, clearSessionKey, setSessionKey, streamProtocols, trackActivity } from "./session";
+import { ChangePassword, PasswordConfirmation } from "./Account";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
@@ -12,6 +14,7 @@ import {
   History,
   LayoutDashboard,
   ListOrdered,
+  KeyRound,
   LockKeyhole,
   LogOut,
   Radio,
@@ -28,6 +31,13 @@ import { Operations } from "./Operations";
 import { Analytics } from "./Analytics";
 import { ProviderErrors } from "./ProviderErrors";
 import { Readiness } from "./Readiness";
+import { OperationalStatus } from "./OperationalStatus";
+import { Opportunities } from "./Opportunities";
+import { Exposure } from "./Exposure";
+import { PnlSummary, scopeLabel } from "./PnlSummary";
+import { Bankroll } from "./Bankroll";
+import { Incidents } from "./Incidents";
+import { Deployment } from "./Deployment";
 const cash = (v: unknown) =>
   v == null
     ? "—"
@@ -206,12 +216,14 @@ function Positions({
   now,
   exit,
   canExit = false,
+  evidenceFresh = false,
 }: {
   rows: Position[];
   select: (r: Position) => void;
   now: number;
   exit?: (r: Position) => void;
   canExit?: boolean;
+  evidenceFresh?: boolean;
 }) {
   return rows.length ? (
     <div className="table-wrap">
@@ -237,6 +249,7 @@ function Positions({
             <tr key={p.id}>
               <td>
                 <Market ticker={p.ticker} sport={p.sport} venue={p.venue} market={p.market} />
+                {p.outcome && <small>Recorded outcome: {p.outcome}</small>}
               </td>
               <td>
                 <Badge>{p.side.toUpperCase()}</Badge>
@@ -265,12 +278,10 @@ function Positions({
                         : "neutral"
                   }
                 >
-                  {p.pending_exit
-                    ? "Exiting"
-                    : p.quote_status === "Fresh"
-                      ? "Monitoring"
-                      : "No fresh quote"}
+                  {evidenceFresh ? p.exit_state || "Exit state unavailable" : "Exit state unavailable / stale"}
                 </Badge>
+                {(!evidenceFresh || p.quote_status !== "Fresh") && <small>No fresh quote</small>}
+                {!!p.uncertain_orders && <small>{p.uncertain_orders} uncertain order(s)</small>}
               </td>
               <td>
                 {exit && (
@@ -285,7 +296,7 @@ function Positions({
                     onClick={() => exit(p)}
                     title={
                       !canExit
-                        ? "A connected demo or production engine is required"
+                        ? "A connected production engine is required"
                         : !p.exit_token
                           ? "Update the engine to enable position exits"
                           : p.pending_exit
@@ -319,13 +330,16 @@ function Positions({
 export function App() {
   const [auth, setAuth] = useState(false),
     [checking, setChecking] = useState(true),
-    [token, setToken] = useState(""),
-    [error, setError] = useState("");
+    [username, setUsername] = useState(""),
+    [password, setPassword] = useState(""),
+    [error, setError] = useState(""),
+    [changingPassword, setChangingPassword] = useState(false);
   const [s, setSnapshot] = useState<Snapshot | null>(null),
     [tab, setTab] = useState("Overview"),
     [connection, setConnection] = useState("Connecting"),
     [now, setNow] = useState(Date.now());
   const [search, setSearch] = useState(""),
+    [overviewMode, setOverviewMode] = useState("all"),
     [mode, setMode] = useState("all"),
     [venue, setVenue] = useState("all"),
     [offset, setOffset] = useState(0),
@@ -515,6 +529,14 @@ export function App() {
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
   }, []);
+  useEffect(() => {
+    if (!auth) return;
+    // Reports real use so an unattended page signs out after the idle limit.
+    return trackActivity(() => {
+      setError("Signed out after 30 minutes without activity.");
+      setAuth(false);
+    });
+  }, [auth]);
   async function login(e: React.FormEvent) {
     e.preventDefault();
     setError("");
@@ -522,16 +544,18 @@ export function App() {
       const r = await apiFetch("/api/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token }),
+        body: JSON.stringify({ username, password }),
       });
       if (!r.ok)
         throw Error(
           r.status === 429
             ? "Too many attempts. Wait one minute."
-            : "Access token not recognized.",
+            : r.status === 503
+              ? "No admin account yet. In a terminal on this computer run: python -m src.dashboard.admin setup"
+              : "Wrong username or password.",
         );
       setSessionKey((await r.json()).key);
-      setToken("");
+      setPassword("");
       seq.current = 0;
       setAuth(true);
     } catch (e) {
@@ -556,18 +580,25 @@ export function App() {
             <br />
             Your trading engine runs independently.
           </p>
-          <label htmlFor="token">Dashboard access token</label>
+          <label htmlFor="username">Username</label>
           <input
-            id="token"
-            type="password"
-            autoComplete="off"
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
+            id="username"
+            autoComplete="username"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
             required
-            placeholder="Enter the token from your terminal"
+          />
+          <label htmlFor="password">Password</label>
+          <input
+            id="password"
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            required
           />
           <button className="primary" disabled={checking}>
-            {checking ? "Connecting…" : "Open dashboard"}
+            {checking ? "Connecting…" : "Sign in"}
             <ArrowUpRight size={17} />
           </button>
           {error && (
@@ -576,8 +607,8 @@ export function App() {
             </p>
           )}
           <small>
-            <LockKeyhole size={13} /> Local session · Credentials stay on this
-            computer
+            <LockKeyhole size={13} /> Admin only · Signs out after 30 minutes
+            idle
           </small>
         </form>
         <footer>
@@ -595,12 +626,7 @@ export function App() {
         .toLowerCase()
         .includes(search.toLowerCase()),
   );
-  const marked = fresh
-    ? s?.positions?.filter((p) => p.unrealized_pnl != null) || []
-    : [];
-  const unrealized = marked.length
-    ? marked.reduce((a, p) => a + Number(p.unrealized_pnl), 0)
-    : null;
+  const overviewPositions = (s?.positions || []).filter(p => overviewMode === "all" || p.mode === overviewMode);
   const nav = [
     ["Overview", LayoutDashboard],
     ["Active positions", Activity],
@@ -610,11 +636,17 @@ export function App() {
     ["Settings", ShieldCheck],
     ["Operations", Activity],
     ["Analytics", BarChart3],
+    ["Opportunities", Radio],
+    ["Incidents", ShieldCheck],
+    ["Deployment", ShieldCheck],
   ] as const;
   const titles: Record<string, string> = {
     Overview: "Your trading desk, at a glance.",
     Operations: "Service supervision and an auditable record of every command.",
     Analytics: "Recorded performance, timing and verification evidence.",
+    Opportunities: "Follow recorded signals from source alert to fills and exits.",
+    Incidents: "Observed problems, their current effect and recovery evidence.",
+    Deployment: "Private VPS access, reviewed releases and persistent deployment jobs.",
     Connections: "Secure credentials for your local engine.",
     Settings: "Sports, strategy and engine controls.",
     "Active positions": "Every open position. One clear view.",
@@ -663,6 +695,10 @@ export function App() {
               <p>Trading stays with your engine.</p>
             </div>
           </div>
+          <button onClick={() => setChangingPassword(true)}>
+            <KeyRound size={16} />
+            Change password
+          </button>
           <button
             onClick={async () => {
               if (!canLeaveSettings()) return;
@@ -699,6 +735,7 @@ export function App() {
             <span className="avatar">LS</span>
           </div>
         </header>
+        <OperationalStatus snapshot={s} connected={fresh} navigate={navigate} />
         <div className="content">
           {!fresh && (
             <div className="notice">
@@ -725,7 +762,7 @@ export function App() {
                 </Badge>
               )}
               <Badge tone={s?.mode === "live" ? "green" : "neutral"}>
-                {(s?.mode || "unknown").toUpperCase()} MODE
+                {modeLabel(s?.mode).toUpperCase()}
               </Badge>
               <button
                 className="icon-button"
@@ -736,7 +773,13 @@ export function App() {
               </button>
             </div>
           </div>
-          {tab === "Operations" ? (
+          {tab === "Deployment" ? (
+            <Deployment />
+          ) : tab === "Incidents" ? (
+            <Incidents />
+          ) : tab === "Opportunities" ? (
+            <Opportunities />
+          ) : tab === "Operations" ? (
             <Operations />
           ) : tab === "Analytics" ? (
             <Analytics />
@@ -744,30 +787,20 @@ export function App() {
             <Product key={tab} page={tab} onDirtyChange={onSettingsDirty} />
           ) : tab === "Overview" ? (
             <>
+              <PnlSummary snapshot={s} scope={overviewMode} onScope={setOverviewMode} fresh={fresh} />
+              <Bankroll snapshot={s} scope={overviewMode} />
               <div className="stats-grid">
-                <Stat
-                  label="Daily net P&L"
-                  icon={<BarChart3 size={18} />}
-                  value={<Money value={s?.daily_pnl} />}
-                  sub={`All ledger modes · ${s?.accounting_day || "UTC day"}`}
-                />
-                <Stat
-                  label="Unrealized P&L"
-                  icon={<Activity size={18} />}
-                  value={<Money value={unrealized} />}
-                  sub={`${marked.length} of ${s?.positions_total ?? 0} positions valued · estimated`}
-                />
                 <Stat
                   label="Capital deployed"
                   icon={<Wallet size={18} />}
-                  value={cash(s?.exposure)}
-                  sub="Remaining position cost · excludes fees"
+                  value={cash(s?.ledger_available ? overviewPositions.reduce((total, p) => total + Number(p.cost), 0) : null)}
+                  sub={`${scopeLabel(overviewMode)} · Remaining cost, excludes fees`}
                 />
                 <Stat
                   label="Active positions"
                   icon={<ListOrdered size={18} />}
-                  value={num(s?.positions_total)}
-                  sub={`${s?.orders?.total ?? 0} recorded orders in this ledger`}
+                  value={num(s?.ledger_available ? overviewPositions.length : null)}
+                  sub={scopeLabel(overviewMode)}
                 />
               </div>
               <div className="overview-middle">
@@ -775,11 +808,11 @@ export function App() {
                   <div className="panel-heading">
                     <div>
                       <h2>Recent exit results</h2>
-                      <p>Net P&L per executed exit · latest recorded fills</p>
+                      <p>{scopeLabel(overviewMode)} · Latest 25 executed exit fills</p>
                     </div>
                     <Badge>USD</Badge>
                   </div>
-                  <ExitChart trades={s?.trades?.items || []} />
+                  <ExitChart trades={s?.pnl_scopes?.[overviewMode]?.recent_exits || []} />
                   <div className="chart-foot">
                     <span>
                       <i className="legend-dot" />
@@ -841,7 +874,7 @@ export function App() {
                 <div className="panel-heading">
                   <div className="inline-title">
                     <h2>Active positions</h2>
-                    <Badge>{s?.positions_total ?? 0}</Badge>
+                    <Badge>{s?.ledger_available ? overviewPositions.length : "—"}</Badge>
                   </div>
                   <button
                     className="text-button"
@@ -852,7 +885,8 @@ export function App() {
                   </button>
                 </div>
                 <Positions
-                  rows={(s?.positions || []).slice(0, 5)}
+                  rows={overviewPositions.slice(0, 5)}
+                  evidenceFresh={fresh && !!s?.engine_online}
                   select={setSelected}
                   now={now}
                 />
@@ -863,7 +897,7 @@ export function App() {
                 </div>
               )}
               <ProviderErrors errors={s?.provider_errors} />
-              <Readiness rows={s?.readiness} />
+              <Readiness rows={s?.readiness} onNavigate={navigate} />
             </>
           ) : (
             <section className="panel list-panel">
@@ -888,12 +922,10 @@ export function App() {
                   value={mode}
                   onChange={(e) => setMode(e.target.value)}
                 >
-                  {["all", "live", "demo", "shadow", "replay", "unknown"].map(
+                  {["all", "live", "shadow", "replay", "unknown"].map(
                     (v) => (
                       <option value={v} key={v}>
-                        {v === "all"
-                          ? "All modes"
-                          : `${v[0].toUpperCase() + v.slice(1)} mode`}
+                        {v === "all" ? "All modes" : modeLabel(v)}
                       </option>
                     ),
                   )}
@@ -921,17 +953,18 @@ export function App() {
                       {exitMessage}
                     </div>
                   )}
-                  <Positions
-                    rows={positions}
+                  <Exposure snapshot={s} rows={positions} fresh={fresh} renderPositions={holdings => <Positions
+                    rows={holdings}
+                    evidenceFresh={fresh && !!s?.engine_online}
                     select={setSelected}
                     now={now}
                     exit={openExit}
                     canExit={
                       !!s?.engine_online &&
-                      ["demo", "live"].includes(s?.mode || "") &&
+                      s?.mode === "live" &&
                       connection === "Live"
                     }
-                  />
+                  />} />
                 </>
               ) : pageError ? (
                 <div className="empty" role="alert">
@@ -988,7 +1021,7 @@ export function App() {
                             <td>
                               <Market ticker={row.ticker} sport={row.sport} venue={row.venue} market={row.market} />
                               <small className="row-time">
-                                {date(row.time)} · {row.mode}
+                                {date(row.time)} · {modeLabel(row.mode)}
                                 {tab === "Trade history"
                                   ? ` · ${trade.status}`
                                   : ""}
@@ -1104,6 +1137,19 @@ export function App() {
           </footer>
         </div>
       </main>
+      <PasswordConfirmation />
+      {changingPassword && (
+        <ChangePassword
+          onClose={() => setChangingPassword(false)}
+          onChanged={() => {
+            setChangingPassword(false);
+            clearSessionKey();
+            setSnapshot(null);
+            setError("Password changed. Sign in with the new password.");
+            setAuth(false);
+          }}
+        />
+      )}
       {exitRequest && (
         <div className="modal-backdrop">
           <section
@@ -1119,9 +1165,7 @@ export function App() {
               {num(exitRequest.position.quantity)} contracts
             </p>
             <p>
-              {exitRequest.mode === "live"
-                ? "Production account — this submits real sell orders."
-                : "Kalshi demo account."}{" "}
+              Production account — this submits real sell orders.{" "}
               Request an exit at available bids. Partial fills remain monitored;
               the final price and completion time are not guaranteed.
             </p>

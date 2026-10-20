@@ -14,8 +14,6 @@ services:
       SECRET_PROVIDER: file
       KALSHI_PROD_API_KEY_ID_FILE: /run/secrets/kalshi_prod_api_key_id
       KALSHI_PROD_PRIVATE_KEY_FILE: /run/secrets/kalshi_prod_private_key
-      KALSHI_DEMO_API_KEY_ID_FILE: /run/secrets/kalshi_demo_api_key_id
-      KALSHI_DEMO_PRIVATE_KEY_FILE: /run/secrets/kalshi_demo_private_key
       PINNODDS_API_KEY_FILE: /run/secrets/pinnodds_api_key
       SPORTSMELD_API_KEY_FILE: /run/secrets/sportsmeld_api_key
       CONTROL_PLANE_TOKEN_FILE: /run/secrets/control_plane_token
@@ -25,8 +23,6 @@ services:
     secrets:
       - kalshi_prod_api_key_id
       - kalshi_prod_private_key
-      - kalshi_demo_api_key_id
-      - kalshi_demo_private_key
       - pinnodds_api_key
       - sportsmeld_api_key
       - control_plane_token
@@ -44,10 +40,6 @@ secrets:
     file: ${KALSHI_PROD_API_KEY_ID_FILE:?Set KALSHI_PROD_API_KEY_ID_FILE}
   kalshi_prod_private_key:
     file: ${KALSHI_PROD_PRIVATE_KEY_FILE:?Set KALSHI_PROD_PRIVATE_KEY_FILE}
-  kalshi_demo_api_key_id:
-    file: ${KALSHI_DEMO_API_KEY_ID_FILE:?Set KALSHI_DEMO_API_KEY_ID_FILE}
-  kalshi_demo_private_key:
-    file: ${KALSHI_DEMO_PRIVATE_KEY_FILE:?Set KALSHI_DEMO_PRIVATE_KEY_FILE}
   pinnodds_api_key:
     file: ${PINNODDS_API_KEY_FILE:?Set PINNODDS_API_KEY_FILE}
   sportsmeld_api_key:

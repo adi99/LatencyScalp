@@ -55,14 +55,25 @@ def test_settings_change_invalidates_previously_valid_baseline(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('action', ['start', 'resume'])
-async def test_live_commands_fail_closed_before_launch_or_engine_call(tmp_path, action):
+async def test_live_resume_requires_baseline_before_engine_call(tmp_path):
     service = supervisor(tmp_path)
-    item = command(action, mode='live')
+    item = command('resume', mode='live')
     service.journal.submit(item, 'test')
     with pytest.raises(RuntimeError, match='Live latency gate'):
         await service.dispatch(item)
     service.launcher.assert_not_called()
+    service.engine.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_live_start_without_baseline_launches_but_does_not_resume(tmp_path):
+    service = supervisor(tmp_path)
+    service.latency_gate.require = Mock(side_effect=RuntimeError('No baseline'))
+    item = command('start', mode='live')
+    service.journal.submit(item, 'test')
+    await service.dispatch(item)
+    service.launcher.assert_called_once()
+    service.latency_gate.require.assert_not_called()
     service.engine.assert_not_awaited()
 
 
@@ -82,6 +93,29 @@ async def test_qualified_live_start_passes_and_rechecks_on_resume(tmp_path):
     service.journal.submit(resume, 'test')
     with pytest.raises(RuntimeError, match='clock synchronization'):
         await service.dispatch(resume)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage,launched,allowed', [
+    ('tiny_production', 'running', True),   # collecting the first baseline
+    ('production', 'running', False),
+    ('tiny_production', 'other', False),    # an engine this supervisor did not launch
+    (None, None, False),
+])
+async def test_only_a_launched_tiny_engine_resumes_without_a_baseline(tmp_path, stage, launched, allowed):
+    service = supervisor(tmp_path)
+    service.child_stage, service.child_instance = stage, launched
+    process = {'lock_held': True, 'state': 'running', 'instance': 'running', 'exit_code': None}
+    service.status.return_value = status(engine_online=True, mode='live', instance='running', process=process)
+    item = command('resume', mode='live')
+    service.journal.submit(item, 'test')
+    if allowed:
+        await service.dispatch(item)
+        service.engine.assert_awaited_with('/resume', 'POST')
+    else:
+        with pytest.raises(RuntimeError, match='Live latency gate'):
+            await service.dispatch(item)
+        service.engine.assert_not_awaited()
 
 
 @pytest.mark.asyncio

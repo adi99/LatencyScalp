@@ -1707,7 +1707,13 @@ class PinnoddsSSEClient:
                     if exc.code == "plan_lacks_sse"
                     else "Check PINNODDS_API_KEY and the Pinnodds plan.",
                 )
-                break
+                self.running = False
+                # Propagate a safe explanation so the supervised engine records
+                # a failure instead of reporting a normal, successful shutdown.
+                hint = ("The Pinnodds plan does not include SSE streaming; use an SSE-enabled plan."
+                        if exc.code == "plan_lacks_sse"
+                        else "Check PINNODDS_API_KEY and the Pinnodds plan.")
+                raise RuntimeError(f"Pinnodds live feed refused (HTTP {exc.status}). {hint}") from None
             except Exception as exc:
                 logger.error("Pinnodds SSE connection lost: %s", exc)
                 self.connected = False

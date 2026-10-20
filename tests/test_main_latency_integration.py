@@ -110,7 +110,11 @@ async def test_decision_starts_a_latency_signal_from_the_receipt_book(monkeypatc
     alert = {"event_id": "event", "receipt_books": {"HOME:yes": receipt}}
     await _evaluate(bot, monkeypatch, odds_data={**PINNACLE, "_latency_alert": alert})
     kwargs = bot.latency_tracker.begin.call_args.kwargs
-    assert bot.latency_tracker.begin.call_args.args[0] is alert
+    recorded = bot.latency_tracker.begin.call_args.args[0]
+    assert recorded['event_id'] == alert['event_id']
+    assert recorded['receipt_books'] is alert['receipt_books']
+    assert recorded['execution_value']['calibration'] == 'configured_assumptions'
+    assert 'execution_value' not in alert  # Per-outcome evidence must not mutate the shared feed alert.
     assert kwargs["receipt_book"] is receipt and kwargs["price"] == 45
     context = bot.executor.execute_trade.await_args.kwargs["execution_context"]
     assert context["latency_signal"]["signal_id"] == "sig"
@@ -210,3 +214,20 @@ async def test_run_starts_and_shutdown_stops_the_tracker(monkeypatch):
     bot.latency_tracker.start.assert_awaited_once()
     bot.latency_tracker.stop.assert_awaited_once()
     assert bot.event_loop_lag_task.done()
+
+
+@pytest.mark.asyncio
+async def test_status_rebuilds_the_latency_report_at_most_once_per_ttl(monkeypatch):
+    bot = _bot()
+    bot.latency_tracker = _tracker()
+    monkeypatch.setattr(main.shutil, "disk_usage", lambda _: SimpleNamespace(free=10**12))
+    await bot._control_plane_status()
+    await bot._control_plane_status()
+    assert bot.latency_tracker.report.call_count == 1  # polling reuses the recent report
+    tracker, built, report = bot._latency_report_cache
+    bot._latency_report_cache = (tracker, built - main.LATENCY_REPORT_TTL_SECONDS, report)  # now expired
+    await bot._control_plane_status()
+    assert bot.latency_tracker.report.call_count == 2
+    bot.latency_tracker = _tracker()  # a replaced tracker is never served a stale report
+    await bot._control_plane_status()
+    assert bot.latency_tracker.report.call_count == 1

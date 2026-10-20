@@ -1,6 +1,6 @@
 # Configuration reference
 
-Important settings and their defaults. `.env.example` and `config.py` hold the complete list and validation rules.
+Important settings and their defaults. `config.py` holds the complete list and validation rules. `.env.example` lists only the credentials and the settings you are expected to choose; leave everything else unset to use its default.
 
 Kalshi REST calls use `KALSHI_REST_CONNECT_TIMEOUT_SECONDS=1`,
 `KALSHI_REST_REQUEST_TIMEOUT_SECONDS=2`, and
@@ -23,7 +23,11 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
-| `OPERATING_MODE` | `shadow` | `live`, `demo`, `shadow`, or `replay` |
+| `OPERATING_MODE` | `shadow` | `live`, `shadow`, or `replay` |
+| `SHADOW_PAPER_TRADING` | `true` | Shadow mode trades against a paper exchange: fills, held positions and exits on live books ([STRATEGY.md](STRATEGY.md#shadow-paper-trading)). `false` records orders without filling them |
+| `SHADOW_LEDGER_DATABASE_URL` | `sqlite+aiosqlite:///./data/ledger-shadow.db` | Shadow paper trading's own ledger. Must differ from `LEDGER_DATABASE_URL` |
+| `SHADOW_KALSHI_LATENCY_MS` | `20` | Simulated round trip for a Kalshi paper order. The default assumes a VPS in Ohio (AWS us-east-2, where Kalshi's engine reportedly runs) or Chicago; confirm it from live acknowledgement times on that VPS |
+| `SHADOW_POLYMARKET_LATENCY_MS` | `100` | Simulated round trip for a Polymarket paper order, before the market's own sports delay. The default assumes the same US VPS (about 90 ms to Polymarket's London servers); note Polymarket blocks opening positions from US addresses |
 | `INSTANCE_ROLE` | `writer` | `writer` owns the lease; `standby` is exchange-monitoring-only |
 | `SPORTS_TO_MONITOR` | `soccer,tennis,basketball,ice_hockey,american_football,baseball,rugby,volleyball` | All eight SportsMeld sports; comma-separated sports requested from Pinnodds. Only these eight are accepted: games are matched to venue markets through SportsMeld, so any other sport (MMA, boxing, esports, golf, handball, sport 10 "Other") or an unknown name is a configuration error |
 | `SPORTSMELD_API_KEY` | unset | SportsMeld token; required except in replay mode |
@@ -37,13 +41,14 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `PINNACLE_MIN_NVP_MOVE` | `0` | Minimum rise in the alerted outcome's no-vig probability since its previous alert; `0` records without filtering |
 | `PINNODDS_ENTRY_MAX_AGE_SECONDS` | `5` | Oldest Pinnacle price an entry may be priced from, checked at evaluation (`stale_pinnacle_reference`) and before sending (`stale_pinnacle_signal`); at most `PINNODDS_STALENESS_SECONDS`, which still governs exits and feed health. See [STRATEGY.md](STRATEGY.md#pinnacle-price-age) |
 | `DEVIG_METHOD` | `power` | Vig removal for two-way books: `power` (takes relatively more margin from longshots; solved exactly so probabilities sum to 1), `multiplicative`, `additive` or `shin` (identical to `additive` with two outcomes) |
+| `DEVIG_CHECK_METHOD_THREE_WAY` | `multiplicative` | Second devig method for three-way books. An entry must also clear `MIN_EDGE_THRESHOLD` with it, or it is rejected as `devig_sensitive_edge`; see [three-way devig robustness](STRATEGY.md#three-way-devig-robustness). `off` disables the check; the same method as `DEVIG_METHOD_THREE_WAY` also skips it |
 | `DEVIG_METHOD_THREE_WAY` | `power` | Vig removal for three-way home/draw/away books, same choices. `power` is the method Pinnodds uses for its `nvp`, which three-way alerts are priced from directly, so books from REST snapshots and from alerts get the same fair value. `shin` attributes the margin to insider money and takes more of it from longshots |
 | `MIN_PINNACLE_OVERROUND` | `0.98` | Lowest accepted sum of a book's raw implied probabilities; slightly below 1 allows rebuilt no-vig books |
 | `MAX_PINNACLE_OVERROUND` | `1.10` | Highest accepted sum; books above it are rejected as corrupt or incoherent before vig removal |
 | `MIN_EDGE_THRESHOLD` | `0.05` | Minimum edge per contract after round-trip fees for the sized order |
 | `POLYMARKET_OBSERVER_ENABLED` | `false` | Record Polymarket lag after each alert, read-only (see [POLYMARKET.md](POLYMARKET.md)) |
 | `POLYMARKET_OBSERVER_WINDOW_SECONDS` | `30` | How long each alert's Polymarket books are followed (max 300) |
-| `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both`. With both, each outcome trades on every venue whose own net edge clears `MIN_EDGE_THRESHOLD`. Polymarket needs shadow or live mode; Polymarket-only needs no Kalshi key; SportsMeld is always required |
+| `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both`. With both, each outcome trades on the one venue with the higher estimated net execution value, which must then clear `MIN_EDGE_THRESHOLD` and the other entry checks. Polymarket needs shadow or live mode; Polymarket-only needs no Kalshi key; SportsMeld is always required |
 | `POLYMARKET_PRIVATE_KEY` | unset | Wallet's own key for signing Polymarket orders. Live mode needs this or `POLYMARKET_SESSION_KEY` |
 | `POLYMARKET_SESSION_KEY` | unset | Session key (can trade, never withdraw); signs instead of the private key when both are set. Requires `POLYMARKET_WALLET_ADDRESS` |
 | `POLYMARKET_WALLET_ADDRESS` | unset | Wallet the bot trades for. Required with a session key (its Deposit Wallet). With the wallet private key: required for a legacy Proxy or Safe wallet (accounts created before May 4, 2026); empty means the key's own Deposit Wallet |
@@ -68,7 +73,7 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `PINNODDS_SSE_URL` | `https://pinnodds.com/odds-drop` | Live drop stream; streams drops of 5% or more (Pinnodds default). Append `?min_drop=N` (floor 1) to change the threshold |
 | `KELLY_FRACTION` | `0.25` | Fraction of full settlement Kelly used to size entries, in (0, 1]. The bankroll is read from the accounts (see `MAX_TOTAL_EXPOSURE`) |
 | `MAX_ENTRY_TO_BID_DEPTH_RATIO` | `1.0` | Largest entry relative to the contracts resting at the current bid |
-| `MAX_TOTAL_EXPOSURE` | `1000` | Not a limit you set for live trading. The bankroll and total-exposure cap are the trading accounts' equity (cash plus open positions, summed over Kalshi and Polymarket), read at startup and on every reconciliation (`RECONCILIATION_INTERVAL_SECONDS`). This value is used only until the first read and, in shadow or replay mode, as a paper bankroll when the accounts hold nothing |
+| `MAX_TOTAL_EXPOSURE` | `1000` | Not a limit you set for live trading. The bankroll and total-exposure cap are the trading accounts' equity (cash plus open positions, summed over Kalshi and Polymarket), read at startup and on every reconciliation (`RECONCILIATION_INTERVAL_SECONDS`). This value is used only until the first read and, in shadow mode, as the paper exchange's starting balance (paper equity adds the shadow ledger's realized P&L) |
 | `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
 | `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |
 | `KALSHI_SUBACCOUNT` | `0` | Optional dedicated subaccount (`1`–`63`). Used only together with `KALSHI_ORDER_GROUP_ID`; if either is missing, orders go to primary account 0 without a group |
@@ -130,7 +135,7 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 
 `MAX_CORRELATED_EXPOSURE` (above) is the sixth exposure cap. Exposure for a Polymarket entry is grouped under the game's Kalshi event when it has one, otherwise under the Pinnacle event, so the same game on both venues shares one limit.
 
-See `.env.example` and `config.py` for the complete list, validation rules, endpoint settings, rate limits, fee assumptions, and kill-switch thresholds.
+See `config.py` for the complete list, validation rules, endpoint settings, rate limits, fee assumptions, and kill-switch thresholds.
 
 ## Entry submission concurrency
 
@@ -166,7 +171,7 @@ The bot does not transfer funds automatically. Balance breakdown amounts are
 dollars; the aggregate balance is cents. Restricted keys without a breakdown
 use explicitly scoped balance reads for discovered shards. Entries cannot use
 another shard's cash, and missing funding evidence prevents admission.
-These funding checks apply to live/demo submissions; paper mode retains its
+These funding checks apply to live submissions; paper mode retains its
 synthetic bankroll behavior.
 
 `KALSHI_ORDER_GROUP_ID` remains a single configured group. Its server-reported

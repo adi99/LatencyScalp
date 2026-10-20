@@ -358,24 +358,3 @@ class VigRemover:
             [odds_team1, odds_draw, odds_team2], method or self.three_way_method
         )
         return fair_odds[0], fair_odds[1], fair_odds[2]
-    
-    def get_fair_probability(
-        self,
-        odds: float,
-        opposing_odds: float,
-        method: Optional[str] = None
-    ) -> float:
-        """
-        Get fair probability for one side of a two-way market.
-        
-        Args:
-            odds: Decimal odds for the side we want
-            opposing_odds: Decimal odds for the other side
-            method: Devig method (uses self.method if None)
-            
-        Returns:
-            Fair probability (0-1) without vig
-        """
-        fair_odds_a, _ = self.remove_vig_two_way(odds, opposing_odds, method)
-        fair_prob = self.decimal_to_probability(fair_odds_a)
-        return fair_prob

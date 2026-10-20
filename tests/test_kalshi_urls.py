@@ -30,7 +30,6 @@ if importlib.util.find_spec("kalshi_python_async") is None:
     sys.modules["kalshi_python_async.models"] = kalshi_models
 
 import config as config_module
-from src.kalshi.async_client import KalshiAsyncClient
 
 
 @pytest.fixture(autouse=True)
@@ -47,8 +46,6 @@ def isolate_project_dotenv(monkeypatch):
         "DEPLOYMENT_STAGE",
         "KALSHI_BASE_URL",
         "KALSHI_WS_URL",
-        "KALSHI_DEMO_PRIVATE_KEY",
-        "KALSHI_DEMO_API_KEY_ID",
         "KALSHI_PROD_PRIVATE_KEY",
         "KALSHI_PROD_API_KEY_ID",
         "KALSHI_PROD_READ_ONLY_PRIVATE_KEY",
@@ -81,12 +78,7 @@ def test_kalshi_default_rest_host_uses_external_api_v2(monkeypatch):
     module = importlib.reload(config_module)
 
     assert module.Config.KALSHI_BASE_URL == "https://external-api.kalshi.com/trade-api/v2"
-
-
-def test_demo_rest_host_derives_demo_websocket_host():
-    assert KalshiAsyncClient._derive_ws_url(
-        "https://external-api.demo.kalshi.co/trade-api/v2"
-    ) == "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
+    assert module.Config.KALSHI_WS_URL == "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
 
 
 def test_pinnodds_sse_url_defaults_when_unset(monkeypatch):

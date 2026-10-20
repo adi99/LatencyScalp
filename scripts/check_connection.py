@@ -95,7 +95,6 @@ async def main_async():
     print("\n" + "=" * 60)
     print("CONNECTION TEST SUMMARY")
     print("=" * 60)
-    return 0 if ledger_ok and kalshi_ok else 1
     print(f"Transactional ledger: {'Connected' if ledger_ok else 'Failed'}")
     print(f"Kalshi Async SDK: {'Connected' if kalshi_ok else 'Failed'}")
     print("Pinnodds: SSE stream; tested during bot startup")
@@ -107,6 +106,7 @@ async def main_async():
         print("\nConnection checks failed. Review the ledger URL and API keys.")
 
     print("=" * 60)
+    return 0 if ledger_ok and kalshi_ok else 1
 
 
 def main():

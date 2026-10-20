@@ -64,6 +64,7 @@ def test_polymarket_only_bot_uses_a_disabled_kalshi_client(monkeypatch):
     assert isinstance(bot.kalshi_client, DisabledKalshiClient)
     main.KalshiAsyncClient.assert_not_called()
     client = main.TradeExecutor.call_args.kwargs["kalshi_client"]
+    client = getattr(client, "_real", client)  # shadow paper trading wraps the routing client
     assert isinstance(client, VenueRoutingClient) and client.kalshi is bot.kalshi_client
     assert instances["MarketMappingPipeline"] is bot.mapping_pipeline
 
@@ -90,6 +91,10 @@ async def test_polymarket_only_run_skips_kalshi_market_loading(monkeypatch):
     monkeypatch.setattr(main.Config, "KALSHI_TRADING_ENABLED", False)
     monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "standby")
     bot = _bot()
+    # Standby stays alive until shutdown is requested (covered by
+    # test_a_standby_opens_no_drop_stream_and_spends_no_rest_budget); this
+    # test exercises startup and cleanup, not that wait.
+    bot._wait_for_shutdown = AsyncMock()
     bot.load_kalshi_markets = AsyncMock()
     for loop in ("_cache_cleanup_loop", "_stats_logging_loop", "_kill_switch_loop",
                  "_restore_exit_monitor_state"):

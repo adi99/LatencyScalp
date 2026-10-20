@@ -13,7 +13,7 @@ def evidence():
         'ready': True, 'reconciliation': {'status': 'completed'},
         'clock_sync': {'source': 'test-ntp', 'synchronized': True, 'observed_at': 1000, 'offset_ms': 2},
         'latency_timing': {
-            'run_id': 'baseline', 'mode': 'demo', 'signal_count': 30,
+            'run_id': 'baseline', 'mode': 'live', 'signal_count': 30,
             'submitted_orders': 30, 'confirmed_orders': 30, 'outcomes': {},
             'latency_ms': {'dispatch_to_decision': dist(100), 'queue_to_http': dist(20),
                            'alert_to_gap_closed': dist(2000), 'alert_to_first_fill': dist(400)},
@@ -82,7 +82,7 @@ def test_calibration_cannot_bless_an_unviable_baseline(change):
 def test_production_cannot_skip_latency_gate_before_deploy(tmp_path):
     manager = RolloutManager(tmp_path / 'state.json')
     from src.deployment.rollout import RolloutState
-    manager._write(RolloutState(stage='demo', image='old'))
+    manager._write(RolloutState(stage='shadow', image='old'))
     deploy = Mock()
     with pytest.raises(ValueError, match='calibrated'):
         manager.promote(DeploymentStage.TINY_PRODUCTION, 'image@sha256:' + 'a' * 64,
@@ -96,15 +96,14 @@ def test_budget_failure_triggers_existing_rollback(tmp_path, monkeypatch):
     budgets = LatencyBudgets.calibrate(sample, now=1000)
     manager = RolloutManager(tmp_path / 'state.json', required_healthy_checks=1)
     from src.deployment.rollout import RolloutState
-    manager._write(RolloutState(stage='demo', image='old'))
-    sample['latency_timing']['mode'] = 'live'
+    manager._write(RolloutState(stage='shadow', image='old'))
     sample['execution_quality']['cancellation_latency_ms']['p95'] = 10000
     rollback = Mock()
     with pytest.raises(RollbackTriggered, match='cancellation'):
         manager.promote(DeploymentStage.TINY_PRODUCTION, 'image@sha256:' + 'a' * 64,
                         migrate=Mock(), deploy=Mock(), probe=lambda: sample, rollback=rollback,
                         latency_policy=LatencyValidationPolicy(), latency_budgets=budgets)
-    rollback.assert_called_once_with('old', DeploymentStage.DEMO)
+    rollback.assert_called_once_with('old', DeploymentStage.SHADOW)
 
 
 def test_release_stops_on_failed_frontend_check(tmp_path, monkeypatch):

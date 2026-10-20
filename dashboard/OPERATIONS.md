@@ -26,10 +26,11 @@ Extract into a dedicated directory, then run:
 .\scripts\start-local.ps1
 ```
 
-The launcher reuses configured DASHBOARD_TOKEN and CONTROL_PLANE_TOKEN. When absent,
-it generates them in the OS credential store under `latencyscalp-local-admin`, prints
-the dashboard login token, and starts the supervisor in the background. It never
-prints the control token. Do not use PowerShell transcript recording for login tokens.
+On first run the launcher asks for the dashboard admin username and password and
+stores a scrypt hash in the OS credential store under `latencyscalp-local-admin`. It
+reuses a configured CONTROL_PLANE_TOKEN or generates one there, never prints it, and
+starts the supervisor in the background. Reset a forgotten password with
+`python -m src.dashboard.admin reset`.
 The dashboard is at http://127.0.0.1:8080. The supervisor is loopback-only on port 9091;
 the engine control plane uses 9090. Ports can be changed with SUPERVISOR_PORT and
 CONTROL_PLANE_PORT; the dashboard supports --port. Single-user localhost access is
@@ -53,9 +54,7 @@ failed trading process. Engine crashes require inspection and an explicit start.
 
 1. Configure Connections and Settings. Other advanced engine settings remain in
    `.env` (copy `.env.example` if needed). Credentials never go into the release ZIP.
-2. Open Operations and select shadow, demo or live. Shadow is selected initially. Demo is
-   offered only when Kalshi alone is chosen under Settings → Trading venues, because
-   Polymarket has no demo exchange. A live start opens a confirmation dialog that names
+2. Open Operations and select paper trading (the engine's `shadow` mode) or live. Paper trading is selected initially. A live start opens a confirmation dialog that names
    every real-money account; only **Start production** sends the request (the supervisor still rejects a
    live start without its `START LIVE` confirmation field, which the dialog supplies).
    All starts use a writer instance with entries paused.
@@ -71,6 +70,9 @@ failed trading process. Engine crashes require inspection and an explicit start.
 6. Emergency exit & shutdown prioritizes exits at available same-contract bids.
    Position size is still bounded by available depth. It cannot guarantee a fill,
    price, deadline or successful liquidation. It can escalate a running safe shutdown.
+   If the supervisor is unreachable but the engine is not, the dashboard sends the
+   emergency exit to the engine's control plane directly. That request is audited
+   but has no entry in command history; every other command still needs the supervisor.
 
 The engine control endpoints only acknowledge the request. A shutdown command is
 completed only after the matching managed process records a clean exit and releases
@@ -96,16 +98,17 @@ operation in progress; the superseded command is marked as needing attention.
 
 ## Production setup and individual exits
 
-Live Start and Resume require the supervisor's latency gate to pass. Operations
+Live Start does not require a latency baseline and always starts paused. Without a valid baseline, a dashboard live start runs at the `tiny_production` stage (`PRODUCTION_ALLOCATION_FRACTION`, 1% by default), whose Resume needs no baseline, so it can collect one.
+Full-production Resume still requires the supervisor's latency gate to pass. Operations
 shows the reasons when blocked and provides **Capture measured baseline** for a
-qualifying demo or existing live run. The server reads measured engine telemetry,
+qualifying live run. The server reads measured engine telemetry,
 checks complete execution samples and positive markouts, and saves calibrated
 budgets in `data/latency-baseline.json`. A baseline lasts 24 hours and must match
 the current settings and venues. Supply continuously refreshed host time-sync
 evidence in `data/clock-sync.json`; see [latency setup](../docs/LATENCY.md#dashboard-baseline-workflow).
-Shadow/demo starts and risk-reducing controls remain available without a baseline.
+Shadow starts, tiny-stage live Resume and risk-reducing controls remain available without a baseline.
 
-Kalshi production and demo each offer Upload, Paste, and Existing file path options.
+The Kalshi connection offers Upload, Paste, and Existing file path options.
 Upload and Paste accept unencrypted RSA (2048+ bits) or Ed25519 PEM keys, up to 16 KB. Save connection
 creates a uniquely named `.pem` under `data/private-keys` and stores its reference with
 the API key ID in the OS credential store. Windows permissions restrict the managed

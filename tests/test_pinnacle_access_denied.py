@@ -71,7 +71,8 @@ async def test_connect_classifies_refused_access(monkeypatch, status, body, code
 ])
 async def test_run_stops_on_refused_access_after_retrying_other_errors(monkeypatch, caplog, code, hint):
     client = _client(monkeypatch, [_Response(500, "busy"), _Response(403, _sse_error(code))])
-    await asyncio.wait_for(client.run(["soccer"]), timeout=5)
+    with pytest.raises(RuntimeError, match="Pinnodds live feed refused"):
+        await asyncio.wait_for(client.run(["soccer"]), timeout=5)
     assert client.disabled_reason == code
     assert client.get_stats()["disabled_reason"] == client.disabled_reason
     assert not client.connected
@@ -89,7 +90,8 @@ async def test_reconnects_back_off_exponentially_to_the_cap(monkeypatch):
         delays.append(seconds)
 
     monkeypatch.setattr(sse.asyncio, "sleep", sleep)
-    await asyncio.wait_for(client.run(["soccer"]), timeout=5)
+    with pytest.raises(RuntimeError, match="Pinnodds live feed refused"):
+        await asyncio.wait_for(client.run(["soccer"]), timeout=5)
     assert len(delays) == 7
     assert all(cap / 2 <= delay <= cap for delay, cap in zip(delays, [1, 2, 4, 8, 16, 30, 30]))
 
@@ -113,7 +115,8 @@ async def test_a_connection_that_stayed_up_resets_the_backoff(monkeypatch):
     monkeypatch.setattr(sse.asyncio, "sleep", sleep)
     monkeypatch.setattr(sse.time, "monotonic", lambda: clock[0])
     client.listen = listen
-    await asyncio.wait_for(client.run(["soccer"]), timeout=5)
+    with pytest.raises(RuntimeError, match="Pinnodds live feed refused"):
+        await asyncio.wait_for(client.run(["soccer"]), timeout=5)
     assert len(delays) == 4
     assert all(cap / 2 <= delay <= cap for delay, cap in zip(delays, [1, 2, 1, 2]))
 
@@ -150,7 +153,8 @@ async def test_a_silent_stream_raises_and_is_reconnected(monkeypatch, caplog):
     silent.content = _SilentContent()
     client = _client(monkeypatch, [silent, _Response(403, _sse_error("invalid_key"))])
     client.stream_idle_seconds = 60
-    await asyncio.wait_for(client.run(["soccer"]), timeout=5)
+    with pytest.raises(RuntimeError, match="Pinnodds live feed refused"):
+        await asyncio.wait_for(client.run(["soccer"]), timeout=5)
     assert client.idle_timeout_count == 1
     assert client.get_stats()["idle_timeout_count"] == 1
     assert "sent no bytes for 60s" in caplog.text

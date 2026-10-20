@@ -63,14 +63,41 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("live confirmation", () => {
-  it("blocks live starts without evidence while leaving shadow available", async () => {
+  it("allows production startup without a baseline", async () => {
     latencyGate = { ready: false, reasons: ['No measured baseline saved'] };
     render(<Operations />);
     await flush();
     expect((screen.getByRole('button', { name: 'Start engine paused' }) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.change(screen.getByLabelText('Mode for next start'), { target: { value: 'live' } });
-    expect((screen.getByRole('button', { name: 'Start engine paused' }) as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText('No measured baseline saved')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Start engine paused' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(requests).toHaveLength(0);
+  });
+  it("allows both-venue production confirmation without baseline evidence", async () => {
+    settings.values.TRADING_VENUES = 'both';
+    latencyGate = {ready: false, reasons: ['No measured baseline saved']};
+    render(<Operations />);
+    await flush();
+    fireEvent.change(screen.getByLabelText('Mode for next start'), {target: {value: 'live'}});
+    expect((screen.getByRole('button', {name: 'Start engine paused'}) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole('button', {name: 'Start engine paused'}));
+    await flush();
+    expect(screen.getByRole('alertdialog').textContent).toContain('your Polymarket wallet');
+    expect(screen.getByText(/No reachable engine: Pause, Resume/)).toBeTruthy();
+    expect(requests).toHaveLength(0);
+  });
+  it("does not disable pause or exits when Production is selected for the next start", async () => {
+    latencyGate = {ready: false, reasons: ['No measured baseline saved']};
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url === '/api/operations'
+      ? json({supervisor_online: true, engine_online: true, commands: [], reasons: [], mode: 'shadow', trading_mode: 'active', latency_gate: latencyGate})
+      : original(url, init));
+    render(<Operations />);
+    await flush();
+    fireEvent.change(screen.getByLabelText('Mode for next start'), {target: {value: 'live'}});
+    for (const name of ['Pause entries', 'Safe shutdown', 'Emergency exit & shutdown']) {
+      expect((screen.getByRole('button', {name, exact: true}) as HTMLButtonElement).disabled).toBe(false);
+    }
+    expect(screen.getByText(/does not switch the running engine/)).toBeTruthy();
     expect(requests).toHaveLength(0);
   });
   async function open() {
@@ -163,5 +190,34 @@ describe("unsaved settings navigation", () => {
     expect(confirm).not.toHaveBeenCalled();
     expect(screen.queryByLabelText(/Minimum edge/)).toBeNull();
     expect(settings.values.MIN_EDGE_THRESHOLD).toBe(.09);
+  });
+});
+
+describe("settings engine controls", () => {
+  it("retries an uncertain pause with the same command ID", async () => {
+    const { Product } = await import("../src/Product");
+    settings = { ...settings, engine_online: true, applied_revision: "revision-a", trading_mode: "active" };
+    const original = vi.mocked(fetch).getMockImplementation()!;
+    const controls: any[] = [];
+    let fail = true;
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/control/pause") {
+        controls.push(JSON.parse(String(init?.body)));
+        if (fail) return Promise.resolve(new Response("Supervisor unavailable", { status: 503 }));
+        return json({ id: controls[0].id, state: "completed", message: "Engine confirmed paused" });
+      }
+      return original(url, init);
+    }));
+    render(<Product page="Settings" onDirtyChange={vi.fn()} />);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Pause new entries" }));
+    await flush();
+    expect((screen.getByRole("button", { name: "Pause new entries" }) as HTMLButtonElement).disabled).toBe(true);
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: /^Retry pause/ }));
+    await flush();
+    expect(controls).toHaveLength(2);
+    expect(controls[1].id).toBe(controls[0].id);
+    expect(screen.queryByRole("button", { name: /^Retry pause/ })).toBeNull();
   });
 });

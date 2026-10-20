@@ -1,0 +1,28 @@
+"""Read-only projection of explicit exit-monitor and order state."""
+import time
+
+
+def exit_evidence(monitor, position, orders):
+    key = f"{position['ticker']}:{position['side']}"
+    matching = [o for o in orders if o.get('ticker') == position['ticker'] and o.get('side') == position['side']]
+    uncertain = sum(1 for o in matching if o.get('submission_uncertain'))
+    pending = getattr(monitor, 'pending_exit_orders', {}).get(key)
+    order_id = pending[0] if isinstance(pending, tuple) else pending
+    maker = getattr(monitor, 'maker_exit_orders', {}).get(key)
+    order = next((o for o in matching if o.get('client_order_id') == order_id), {})
+    check = getattr(monitor, '_dashboard_exit_checks', {}).get(key, {})
+    if order_id and order_id in getattr(monitor, 'maker_cancel_requested', set()):
+        state = 'Cancel pending'
+    elif order_id and float(order.get('filled_size', order.get('filled_quantity')) or 0) > 0:
+        state = 'Partial exit'
+    elif maker and order_id == maker:
+        state = 'Maker sell resting' if order.get('status') in ('resting', 'open') else 'Maker sell pending'
+    elif pending:
+        state = 'Exit order pending'
+    elif time.time() - check.get('observed_at', 0) <= 5 and check.get('reason') in ('exit_liquidity_unavailable', 'exit_liquidity_empty'):
+        state = 'Waiting for liquidity'
+    elif key in getattr(monitor, 'position_targets', {}):
+        state = 'Monitoring'
+    else:
+        state = 'Unavailable (not registered with exit monitor)'
+    return {'exit_state': state, 'uncertain_orders': uncertain}

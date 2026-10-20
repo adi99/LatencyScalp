@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { modeLabel } from "./modes";
 import { apiFetch } from "./session";
 type Totals = {
   exit_fills: number;
@@ -347,9 +348,9 @@ export function Analytics() {
           <label>
             Operating mode
             <select value={mode} onChange={(e) => setMode(e.target.value)}>
-              {["all", "shadow", "demo", "live", "replay", "unknown"].map(
+              {["all", "shadow", "live", "replay", "unknown"].map(
                 (m) => (
-                  <option key={m}>{m}</option>
+                  <option key={m} value={m}>{m === "all" ? "All modes" : modeLabel(m)}</option>
                 ),
               )}
             </select>
@@ -610,7 +611,7 @@ export function Analytics() {
                   {report.by_sport.map((r) => (
                     <tr key={r.sport + r.mode}>
                       <td>{human(r.sport)}</td>
-                      <td>{r.mode}</td>
+                      <td>{modeLabel(r.mode)}</td>
                       <td>{r.exit_fills}</td>
                       <td>{r.accounted_fills}</td>
                       <td>{money(r.net_pnl)}</td>
@@ -742,7 +743,7 @@ export function Analytics() {
                           {human(r.provider)}
                           <small>{human(r.stage)}</small>
                         </td>
-                        <td>{r.mode}</td>
+                        <td>{modeLabel(r.mode)}</td>
                         <td>{r.verification_mode}</td>
                         <td>
                           {r.verified ? "Confirmed" : "Not confirmed"} ·{" "}

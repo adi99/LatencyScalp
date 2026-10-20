@@ -7,7 +7,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from src.dashboard.preferences import Preferences, validate, load_startup_preferences
 from src.dashboard.server import create_app
-from tests.dashboard_session import login
+from tests.dashboard_session import login, admin_store, confirm
 from tests.factories import make_bot
 
 
@@ -96,7 +96,7 @@ async def test_operator_api_auth_revision_and_engine_failures(tmp_path):
     from src.dashboard.supervisor import Supervisor, create_supervisor_app
     store = Preferences(tmp_path/'settings.json', vault=Vault())
     calls = []
-    state = {'dashboard_revision': '', 'trading_mode': 'active', 'operating_mode': 'demo', 'not_ready_reasons': []}
+    state = {'dashboard_revision': '', 'trading_mode': 'active', 'operating_mode': 'shadow', 'not_ready_reasons': []}
     async def status(request): return web.json_response(state)
     async def action(request):
         assert request.headers['Authorization'] == 'Bearer control-secret'
@@ -113,7 +113,7 @@ async def test_operator_api_auth_revision_and_engine_failures(tmp_path):
         journal = Journal(tmp_path/'operator.db')
         supervisor = Supervisor(journal, 'control-secret', engine_url, root=tmp_path, preferences=store)
         async with TestServer(create_supervisor_app(supervisor)) as supervisor_server:
-            app = create_app(None, 'login', preferences=store, control_url=engine_url, control_token='control-secret',
+            app = create_app(None, admin_store('login'), preferences=store, control_url=engine_url, control_token='control-secret',
                              journal=journal, supervisor_url=str(supervisor_server.make_url('')).rstrip('/'))
             async with TestClient(TestServer(app)) as client:
                 assert (await client.put('/api/settings', json={})).status == 401
@@ -173,8 +173,9 @@ async def test_connection_save_is_masked_and_tests_are_rate_limited(tmp_path, mo
     store = Preferences(tmp_path/'settings.json', vault=Vault())
     mock_probe = AsyncMock(return_value={'ok': True, 'message': 'Authenticated request succeeded.'})
     monkeypatch.setattr('src.dashboard.product.probe', mock_probe)
-    async with TestClient(TestServer(create_app(None, 'login', preferences=store))) as client:
+    async with TestClient(TestServer(create_app(None, admin_store('login'), preferences=store))) as client:
         await login(client, 'login')
+        await confirm(client, 'login')
         response = await client.put('/api/connections/pinnodds', json={'revision': '', 'values': {'PINNODDS_API_KEY': 'private-key-value'}})
         assert response.status == 200
         response = await client.get('/api/settings')
@@ -240,12 +241,56 @@ async def test_remove_connection_api_is_audited(tmp_path):
     store = Preferences(tmp_path/'settings.json', vault=Vault())
     saved = store.save_credential('pinnodds', {'PINNODDS_API_KEY': 'never-record-this'}, '')
     journal = Journal(tmp_path/'operator.db')
-    async with TestClient(TestServer(create_app(None, 'login', preferences=store, journal=journal))) as client:
+    async with TestClient(TestServer(create_app(None, admin_store('login'), preferences=store, journal=journal))) as client:
         assert (await client.delete('/api/connections/pinnodds', json={'revision': saved['revision']})).status == 401
         await login(client, 'login')
+        assert (await client.delete('/api/connections/pinnodds', json={'revision': 'stale'})).status == 428
+        await confirm(client, 'login')
         assert (await client.delete('/api/connections/pinnodds', json={'revision': 'stale'})).status == 400
+        await confirm(client, 'login')
         response = await client.delete('/api/connections/pinnodds', json={'revision': saved['revision']})
         assert response.status == 200 and (await response.json())['removed'] is True
     assert not store.vault.values
     actions = [row['action'] for row in journal.activity()['items']]
     assert 'connection.pinnodds.remove' in actions
+
+
+async def fake_supervisor(readable_after_submit=True):
+    """A supervisor that records commands; its status turns unreadable once asked to."""
+    commands, state = [], {'readable': True}
+    async def status(request):
+        if not state['readable']:
+            return web.Response(text='not json')
+        return web.json_response({'engine_online': True, 'mode': 'shadow', 'revision': '', 'commands': commands})
+    async def submit(request):
+        item = await request.json()
+        existing = next((c for c in commands if c['id'] == item['id']), None)
+        if existing is None:
+            existing = {**item, 'state': 'requested', 'message': 'Queued'}
+            commands.append(existing)
+        state['readable'] = readable_after_submit
+        return web.json_response(existing, status=202)
+    app = web.Application()
+    app.router.add_get('/status', status)
+    app.router.add_post('/commands', submit)
+    return app, commands
+
+
+@pytest.mark.asyncio
+async def test_settings_control_reuses_a_supplied_command_id_and_reports_unread_results(tmp_path):
+    from uuid import uuid4
+    store = Preferences(tmp_path/'settings.json', vault=Vault())
+    supervisor, commands = await fake_supervisor(readable_after_submit=False)
+    async with TestServer(supervisor) as server:
+        app = create_app(None, admin_store('login'), preferences=store, control_token='control-secret',
+                         supervisor_url=str(server.make_url('')).rstrip('/'))
+        async with TestClient(TestServer(app)) as client:
+            await login(client, 'login')
+            assert (await client.post('/api/control/pause', json={'id': 'not-a-uuid'})).status == 400
+            command_id = str(uuid4())
+            response = await client.post('/api/control/pause', json={'id': command_id})
+            # Recorded, but its outcome could not be read: not a failure.
+            assert response.status == 202
+            assert await response.json() == {'id': command_id, 'state': 'unconfirmed', 'message':
+                'The command was recorded, but its result could not be read. Follow it in Operations.'}
+            assert [c['id'] for c in commands] == [command_id]

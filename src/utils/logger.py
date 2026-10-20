@@ -153,6 +153,17 @@ class DiagnosticDispatcher:
             return {**self._counts, 'queued': self.queue.qsize(),
                     'capacity': self.queue.maxsize, 'listener_alive': self._thread.is_alive()}
 
+    def drain(self, timeout=2.0):
+        """Wait until every queued record has been written; False on timeout."""
+        deadline = time.monotonic() + timeout
+        with self.queue.all_tasks_done:
+            while self.queue.unfinished_tasks:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self.queue.all_tasks_done.wait(remaining)
+        return True
+
     def close(self, timeout=2.0):
         with self._lock:
             self._stop.set()
@@ -192,6 +203,11 @@ def _get_dispatcher():
 
 def logging_stats():
     return _dispatcher.stats() if _dispatcher is not None else {}
+
+
+def drain_logging(timeout=2.0):
+    """Bounded wait for queued diagnostics to be written; True when none remain."""
+    return _dispatcher.drain(timeout) if _dispatcher is not None else True
 
 
 def shutdown_logging(timeout=2.0):

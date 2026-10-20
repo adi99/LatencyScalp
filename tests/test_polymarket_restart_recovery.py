@@ -216,6 +216,9 @@ async def test_polymarket_entries_record_their_pinnacle_role(monkeypatch):
     bot._share_game_risk_key = AsyncMock()
     bot.position_manager.calculate_position_size.return_value = 10
     bot._edge_at_size = Mock(return_value=.2)
+    # The execution-value gate (and its Polymarket delay requirement) has its
+    # own tests; this one is about what an admitted entry records.
+    bot._execution_value = Mock(return_value={"net_per_share": 1.0, "expected_net_dollars": 1.0})
     await bot._evaluate_side_entry(
         ticker=PM, side="yes", label="YES", fair_prob=.7, ask=ASK, edge=.2, edge_raw=.2,
         exit_price=60, market={"ticker": PM, "volume_24h": 1}, orderbook={},

@@ -30,7 +30,9 @@ async def test_volleyball_sse_subscription_separates_mixed_sport_drops(sport_id,
     # Untimestamped events are rejected as stale; give the snapshot a source time.
     client._adapt_to_pipeline_messages({**drop, "event_id": 1, "alerted": time.time(),
         "periods": {"num_0": {"money_line": {"home": 2.0, "away": 2.0}}}})
-    message = client._drop_to_pipeline_message(drop)
+    # Drops arrive through the adapter, which stamps their source time first.
+    messages = client._adapt_to_pipeline_messages({**drop, "alerted": time.time()})
+    message = messages[0] if messages else None
     assert (message is not None) is accepted
     if accepted:
         assert message["sport_id"] == 14

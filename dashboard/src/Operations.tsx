@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
+import { modeLabel } from "./modes";
 import { apiFetch } from "./session";
+import { RestartChecklist, type RestartEvidence } from "./SettingsReview";
 
 type Command = {
   id: string;
@@ -12,6 +14,8 @@ type Command = {
 };
 type Status = {
   latency_gate?: { ready: boolean; reasons: string[]; captured_at?: number; baseline_run_id?: string };
+  // Stage of the engine the supervisor launched; null when it cannot tell.
+  deployment_stage?: string | null;
   supervisor_online: boolean;
   alert_delivery?: {configured: boolean; pending: number; error: string | null};
   engine_online: boolean;
@@ -53,14 +57,13 @@ const VENUE_NAMES: Record<string, string> = {
 const stamp = (value: string) => new Date(value).toLocaleString();
 
 export function Operations() {
+  const [restart, setRestart] = useState<RestartEvidence>();
   const [status, setStatus] = useState<Status | null>(null),
     [audit, setAudit] = useState<Audit[]>([]);
   const [offset, setOffset] = useState(0),
     [total, setTotal] = useState(0),
     [mode, setMode] = useState("shadow"),
     [venues, setVenues] = useState("kalshi");
-  // Polymarket has no demo exchange, so demo starts need Kalshi alone.
-  const demoAllowed = venues === "kalshi";
   const [confirmLive, setConfirmLive] = useState<LiveConfirmation | null>(null),
     [liveWarning, setLiveWarning] = useState(""),
     [message, setMessage] = useState("");
@@ -88,9 +91,10 @@ export function Operations() {
     const history = await auditResponse.json();
     const settings = await apiFetch("/api/settings");
     if (settings.ok) {
-      const saved = String((await settings.json()).values?.TRADING_VENUES || "kalshi");
+      const settingsData = await settings.json();
+      setRestart(settingsData.engine_online ? settingsData.restart : undefined);
+      const saved = String(settingsData.values?.TRADING_VENUES || "kalshi");
       setVenues(saved);
-      if (saved !== "kalshi") setMode((m) => (m === "demo" ? "shadow" : m));
     }
     setStatus(state);
     setAudit(history.items);
@@ -125,7 +129,9 @@ export function Operations() {
       if (!response.ok) throw Error(await response.text());
       const command = await response.json();
       setMessage(
-        `Command ${command.id}: ${human(command.state)}. Follow its status below.`,
+        command.state === "sent_to_engine"
+          ? command.message
+          : `Command ${command.id}: ${human(command.state)}. Follow its status below.`,
       );
       setRetry(null);
       await load();
@@ -156,23 +162,11 @@ export function Operations() {
       setBusy(false);
     }
   }
-  async function captureBaseline() {
-    setBusy(true);
-    try {
-      const response = await apiFetch('/api/latency-baseline', { method: 'POST' });
-      if (!response.ok) throw Error(await response.text());
-      const result = await response.json();
-      setMessage(result.ready ? 'Measured latency baseline saved.' : result.reasons.join('; '));
-      await load();
-    } catch (error) {
-      setMessage((error as Error).message);
-    } finally { setBusy(false); }
-  }
   async function issue(action: string, confirmed?: LiveConfirmation) {
     if (
       action === "emergency_exit" &&
       !window.confirm(
-        "Request immediate exits at available bids and shut down? Fills are not guaranteed; unresolved exposure will remain monitored.",
+        `EMERGENCY EXIT & SHUTDOWN\nMode: ${modeLabel(status?.mode)}. Affected engine positions: ${status?.positions ?? "Unknown"}. Open orders: ${status?.orders ?? "Unknown"}.\nThese are the last reported counts; exposure may have changed. Request immediate exits at available bids and shut down? Fills are not guaranteed; unresolved exposure will remain monitored.`,
       )
     )
       return;
@@ -224,8 +218,24 @@ export function Operations() {
   const active = status?.commands.some((c) =>
     ["requested", "running"].includes(c.state),
   );
+  const startBlockers = [
+    ...(busy ? ["A request is in progress."] : []),
+    ...(retry ? ["Resolve the interrupted request using Retry or Inspect before another action."] : []),
+    ...(!status?.supervisor_online ? ["The supervisor is unavailable. Restore the local supervisor before starting an engine."] : []),
+    ...(status?.engine_online ? ["An engine is already running. The mode selector applies to the next start; it does not switch the running engine."] : []),
+    ...(active ? ["A supervised command is still queued or running. Check Command history."] : []),
+  ];
+  const engineControlsReason = busy ? "A request is in progress."
+    : retry ? "Resolve the interrupted request first."
+    : !status?.engine_online ? "No reachable engine: Pause, Resume and Safe shutdown require a running engine."
+    : !status.supervisor_online ? "Supervisor unavailable; supervised controls cannot be delivered. Emergency exit remains available directly."
+    : active ? "A command is queued or running; wait for its outcome." : "";
+  // A tiny-stage live engine collects the baseline, so only full production needs it.
+  const gateBlocksResume = status?.mode === "live" && !status.latency_gate?.ready
+    && status.deployment_stage !== "tiny_production";
   return (
     <div className="product">
+      <RestartChecklist evidence={restart} />
       <section className="product-card">
         <div className="product-card-heading">
           <h2>Trading service</h2>
@@ -282,18 +292,8 @@ export function Operations() {
             running.
           </div>
         )}
+        <p>Critical webhook: {status?.alert_delivery?.configured ? 'Configured' : 'Not configured'} · Pending: {status?.alert_delivery?.pending ?? 'unknown'} {status?.alert_delivery?.error}</p>
         <div className="product-grid">
-          <section className="notice" aria-label="Live latency readiness">
-            <p>Critical webhook: {status?.alert_delivery?.configured ? 'Configured' : 'Not configured'} · Pending: {status?.alert_delivery?.pending ?? 'unknown'} {status?.alert_delivery?.error}</p>
-            <strong>Live latency gate: {status?.latency_gate?.ready ? 'Ready' : 'Blocked'}</strong>
-            <p>{status?.latency_gate?.reasons.join('; ') || (!status?.latency_gate ? 'Supervisor has not provided latency readiness.' : `Baseline run: ${status.latency_gate.baseline_run_id}`)}</p>
-            <p>Capture a measured demo or existing live run with at least 20 fills,
-              cancellation samples and positive markouts. Shadow cannot qualify.
-              Keep host clock evidence fresh in data/clock-sync.json. Baselines
-              expire after 24 hours and must match the saved settings and venues.</p>
-            <button disabled={busy || !status?.engine_online || !['demo', 'live'].includes(status.mode)}
-              onClick={captureBaseline}>Capture measured baseline</button>
-          </section>
           <label>
             Mode for next start
             <select
@@ -301,15 +301,11 @@ export function Operations() {
               disabled={busy}
               onChange={(e) => setMode(e.target.value)}
             >
-              {["shadow", "demo", "live"].map((m) => (
-                <option key={m} value={m} disabled={m === "demo" && !demoAllowed}>
+              {["shadow", "live"].map((m) => (
+                <option key={m} value={m}>
                   {m === "live"
                     ? "Production (real money)"
-                    : m === "demo"
-                      ? demoAllowed
-                        ? "Kalshi demo exchange"
-                        : "Kalshi demo exchange (Kalshi only)"
-                      : "Shadow (no orders)"}
+                    : "Paper trading (simulated fills, no real orders)"}
                 </option>
               ))}
             </select>
@@ -317,20 +313,20 @@ export function Operations() {
         </div>
         <p className="product-help">
           Venues come from Settings &rarr; Trading venues.
-          {!demoAllowed &&
-            " Demo needs the Kalshi-only venue choice: Polymarket has no demo exchange."}
+          {mode === "live" && status?.latency_gate && !status.latency_gate.ready &&
+            " No valid latency baseline: live starts at the tiny stage (PRODUCTION_ALLOCATION_FRACTION, 1% by default) so it can collect one. Capture it below, then restart for full production."}
         </p>
+        {!!startBlockers.length && <section className="notice warning" aria-label="Why Start is disabled">
+          <strong>Start engine paused is unavailable</strong>
+          <ul>{startBlockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>
+        </section>}
+        {engineControlsReason && <p role="status">{engineControlsReason}</p>}
+        {!status?.engine_online && <p className="product-help">Emergency exit is unavailable because no engine is reachable. This does not confirm that venue exposure is zero.</p>}
         <div className="product-actions">
           <button
             className="primary"
-            disabled={
-              busy ||
-              !!retry ||
-              !status?.supervisor_online ||
-              !!status?.engine_online ||
-              !!active
-              || (mode === 'live' && !status?.latency_gate?.ready)
-            }
+            disabled={startBlockers.length > 0}
+            title={startBlockers.join(' ')}
             onClick={() =>
               mode === "live" ? prepareLiveStart() : issue("start")
             }
@@ -338,19 +334,22 @@ export function Operations() {
             Start engine paused
           </button>
           <button
-            disabled={busy || !!retry || !status?.engine_online || !!active}
+            disabled={busy || !!retry || !status?.supervisor_online || !status?.engine_online || !!active}
+            title={engineControlsReason}
             onClick={() => issue("pause")}
           >
             Pause entries
           </button>
           <button
-            disabled={busy || !!retry || !status?.engine_online || !!active || (status.mode === 'live' && !status.latency_gate?.ready)}
+            disabled={busy || !!retry || !status?.supervisor_online || !status?.engine_online || !!active || gateBlocksResume}
+            title={engineControlsReason || (gateBlocksResume ? 'Full-production Resume requires a passing measured latency baseline.' : '')}
             onClick={() => issue("resume")}
           >
             Resume entries
           </button>
           <button
-            disabled={busy || !!retry || !status?.engine_online || !!active}
+            disabled={busy || !!retry || !status?.supervisor_online || !status?.engine_online || !!active}
+            title={engineControlsReason}
             onClick={() => issue("shutdown")}
           >
             Safe shutdown
@@ -413,6 +412,7 @@ export function Operations() {
               <ul>
                 <li>It starts with new entries paused.</li>
                 <li>Trading begins only when you press Resume entries.</li>
+                <li>Starting does not require a latency baseline; Production Resume still does.</li>
                 <li>Saved settings and credentials apply to this start.</li>
               </ul>
             </div>
@@ -460,7 +460,7 @@ export function Operations() {
                   <td>{stamp(c.created_at)}</td>
                   <td>
                     {human(c.action)}
-                    <small>{c.mode}</small>
+                    <small>{modeLabel(c.mode)}</small>
                   </td>
                   <td>
                     <span className="badge">{human(c.state)}</span>

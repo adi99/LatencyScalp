@@ -48,3 +48,18 @@ def test_correlation_formatter_redacts_context_and_message():
     rendered = formatter.format(record)
     assert "context-token" not in rendered
     assert "[REDACTED]" in rendered
+
+
+def test_drain_waits_for_queued_records_to_be_written():
+    from src.utils.logger import DiagnosticDispatcher
+    written = []
+    handler = logging.Handler()
+    handler.handle = lambda record: written.append(record.getMessage())
+    dispatcher = DiagnosticDispatcher()
+    try:
+        for i in range(50):
+            dispatcher.submit(logging.LogRecord("t", logging.WARNING, __file__, i, f"m{i}", (), None), [handler])
+        assert dispatcher.drain(timeout=5)
+        assert len(written) == 50
+    finally:
+        dispatcher.close()

@@ -1,0 +1,39 @@
+name: latencyscalp-vps
+services:
+  app:
+    image: ${BOT_IMAGE:?Use an immutable repository@sha256:digest}
+    command: [python, -m, src.dashboard.container]
+    init: true
+    restart: unless-stopped
+    # The three existing services deliberately bind only to loopback. Linux only.
+    network_mode: host
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:size=128m,noexec,nosuid]
+    stop_grace_period: 10m
+    environment:
+      SECRET_PROVIDER: file
+      DASHBOARD_CREDENTIAL_BACKEND: file
+      DASHBOARD_CREDENTIAL_DIR: /run/credentials
+      CONTROL_PLANE_ENABLED: "true"
+      CONTROL_PLANE_HOST: 127.0.0.1
+      OPERATING_MODE: shadow
+      DEPLOYMENT_STAGE: shadow
+      DASHBOARD_START_PAUSED: "true"
+      LEDGER_DATABASE_URL: sqlite+aiosqlite:////app/data/ledger.db
+      SHADOW_LEDGER_DATABASE_URL: sqlite+aiosqlite:////app/data/ledger-shadow.db
+    volumes:
+      - /var/lib/latencyscalp:/app/data
+      - /var/log/latencyscalp:/app/logs
+      - /etc/latencyscalp/secrets:/run/credentials
+    healthcheck:
+      test: [CMD, python, -m, src.dashboard.container, --health]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}

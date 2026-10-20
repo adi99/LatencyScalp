@@ -110,9 +110,20 @@ class ExecutionQualityEngine:
             horizon: deque(maxlen=maxlen) for horizon in self.MARKOUT_HORIZONS_MS
         }
         self._markout_tasks: set[asyncio.Task] = set()
+        # Receives (kind, sample_id, details) for every latency-gate input, so
+        # the evidence outlives the process. It must not block or raise.
+        self.sample_sink: Optional[Callable[[str, str, Dict[str, Any]], Any]] = None
         self.suspended = False
         self.suspension_reason: Optional[str] = None
         self.suspended_at: Optional[float] = None
+
+    def _publish_sample(self, kind: str, sample_id: str, details: Dict[str, Any]) -> None:
+        if self.sample_sink is None:
+            return
+        try:
+            self.sample_sink(kind, sample_id, details)
+        except Exception:
+            logger.exception("Could not record %s execution sample %s", kind, sample_id)
 
     def _prune_orders(self) -> None:
         limit = max(self.config.window_size * 2, 100)
@@ -202,6 +213,8 @@ class ExecutionQualityEngine:
         order["ack_latency_ms"] = float(measured)
         self.order_ids[str(order_id)] = client_order_id
         self.ack_latencies_ms.append(float(measured))
+        self._publish_sample("ack", f"ack:{client_order_id}",
+                             {"ticker": order["ticker"], "latency_ms": float(measured)})
         self._evaluate_suspension()
 
     def record_queue_position(
@@ -239,6 +252,8 @@ class ExecutionQualityEngine:
         if measured is not None:
             order["cancel_latency_ms"] = float(measured)
             self.cancel_latencies_ms.append(float(measured))
+            self._publish_sample("cancel", f"cancel:{client_order_id}",
+                                 {"ticker": order["ticker"], "latency_ms": float(measured)})
             self._evaluate_suspension()
         self.record_terminal(order_id, filled=bool(order.get("filled_quantity")))
 
@@ -277,7 +292,6 @@ class ExecutionQualityEngine:
         predicted_fee_dollars: float,
         actual_fee_dollars: Optional[float],
         filled_at: Optional[float] = None,
-        simulated: bool = False,
     ) -> Optional[Dict[str, Any]]:
         order = self.orders.get(client_order_id)
         if order is None:
@@ -313,7 +327,6 @@ class ExecutionQualityEngine:
                 if actual_fee_dollars is not None else None
             ),
             "filled_at": now,
-            "simulated": simulated,
         }
         self.fills.append(fill)
         self.fill_latencies_ms.append(latency_ms)
@@ -352,12 +365,16 @@ class ExecutionQualityEngine:
                 "sport": fill["sport"],
                 "mark_price_cents": float(mark),
                 "markout_cents": value,
-                "action": fill['action'], "simulated": fill.get('simulated', False),
+                "action": fill['action'],
                 "quantity": fill['quantity'],
                 "after_entry_fee_cents": (
                     value - fill['actual_fee_dollars'] * 100 / fill['quantity']
                     if fill['action'] == 'buy' and fill['actual_fee_dollars'] is not None and fill['quantity'] > 0
                     else None),
+                "adverse": value < -self.config.adverse_markout_threshold_cents,
+            })
+            self._publish_sample("markout", f"markout:{fill['fill_id']}:{horizon_ms}", {
+                "ticker": fill["ticker"], "horizon_ms": horizon_ms, "markout_cents": value,
                 "adverse": value < -self.config.adverse_markout_threshold_cents,
             })
             if horizon_ms == self.config.adverse_markout_horizon_ms:
@@ -505,7 +522,7 @@ class ExecutionQualityEngine:
         for venue in ('polymarket', 'kalshi'):
             filled_entry_markouts[venue] = {}
             for horizon, rows in self.markouts.items():
-                cohort = [row for row in rows if row.get('action') == 'buy' and not row.get('simulated')
+                cohort = [row for row in rows if row.get('action') == 'buy'
                           and ('polymarket' if is_polymarket_ticker(row['ticker']) else 'kalshi') == venue]
                 net = [row for row in cohort if row.get('after_entry_fee_cents') is not None]
                 quantity = sum(row['quantity'] for row in net)

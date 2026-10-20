@@ -26,7 +26,7 @@ SPORTSMELD_CUSTOM_FIELDS = {
 FIELDS = {
     'KALSHI_SUBACCOUNT': ('Kalshi subaccount (0 = primary; 1–63 requires group ID)', 0, 0, 63, True),
     'MIN_EDGE_THRESHOLD': ('Minimum net edge (%)', .05, 0, 1, False),
-    'MAX_TOTAL_EXPOSURE': ('Paper bankroll for shadow mode ($)', 1000, 1, 1000000, True),
+    'MAX_TOTAL_EXPOSURE': ('Paper trading starting balance ($)', 1000, 1, 1000000, True),
     'MAX_DAILY_LOSS': ('Daily loss limit ($)', 500, .01, 1000000, False),
     'MAX_EVENT_EXPOSURE': ('Event exposure limit ($)', 300, .01, 1000000, False),
     'MAX_SPORT_EXPOSURE': ('Sport exposure limit ($)', 800, .01, 1000000, False),
@@ -39,8 +39,6 @@ FIELDS = {
 }
 # Stored as fractions, shown and entered as percentages in the UI.
 PERCENT_FIELDS = {'MIN_EDGE_THRESHOLD'}
-# Demo always trades the primary account without an order group; older
-# settings files may still carry these and are read without them.
 VENUES = ['kalshi', 'polymarket', 'both']
 # Connections each venue choice needs to trade live (Pinnodds always). Each
 # entry is a group: any one connection in a group satisfies it.
@@ -54,7 +52,6 @@ CONNECTIONS = {
     'sportsmeld': ['SPORTSMELD_API_KEY', 'SPORTSMELD_PLAN'],
     'betfair': ['BETFAIR_ODDS_API_KEY'],
     'kalshi_production': ['KALSHI_PROD_API_KEY_ID', 'KALSHI_PROD_PRIVATE_KEY'],
-    'kalshi_demo': ['KALSHI_DEMO_API_KEY_ID', 'KALSHI_DEMO_PRIVATE_KEY'],
     'polymarket': ['POLYMARKET_PRIVATE_KEY'],
     'polymarket_session': ['POLYMARKET_SESSION_KEY', 'POLYMARKET_WALLET_ADDRESS'],
 }
@@ -72,11 +69,9 @@ POLYMARKET_API_FIELDS = ('POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET', 'POLYMAR
 # never in the credential store. A session key needs it; a wallet private key
 # needs it for a legacy Proxy or Safe wallet and otherwise uses its own Deposit Wallet.
 SETTING_CONNECTION_FIELDS = {'POLYMARKET_WALLET_ADDRESS', 'SPORTSMELD_PLAN', *SPORTSMELD_CUSTOM_FIELDS}
-# Either Polymarket key signs orders; a session key cannot withdraw funds.
-POLYMARKET_KEYS = ['polymarket', 'polymarket_session']
 WALLET_KEY_FIELDS = {'POLYMARKET_PRIVATE_KEY', 'POLYMARKET_SESSION_KEY'}
 # Kalshi keys are RSA key files; the Polymarket key is a wallet's hex key.
-KEY_FILE_FIELDS = {'KALSHI_PROD_PRIVATE_KEY', 'KALSHI_DEMO_PRIVATE_KEY'}
+KEY_FILE_FIELDS = {'KALSHI_PROD_PRIVATE_KEY'}
 CHOICES = {
     'SECRET_PROVIDER': ('Credential provider (production requires file or keyring)', 'environment', ['environment', 'file', 'keyring']),
     'BETFAIR_ODDS_VERIFICATION_MODE': ('Betfair verification', 'observe', ['off', 'observe', 'enforce']),
@@ -176,7 +171,21 @@ class Preferences:
         return valid, sorted(invalid)
 
     def write(self, data):
+        from datetime import datetime, timezone
+        from .settings_evidence import safe_values
+        previous = self._load()
         data = {**data, 'revision': uuid.uuid4().hex}
+        before, after = safe_values(previous['values']), safe_values(data['values'])
+        changes = [{'key': key, 'before': before.get(key), 'after': after.get(key),
+                    'reset': key not in data['values']}
+                   for key in sorted(set(before) | set(after)) if before.get(key) != after.get(key)]
+        data['history'] = [*previous.get('history', [])[-99:], {
+            'time': datetime.now(timezone.utc).isoformat(), 'revision': data['revision'],
+            'previous_revision': previous['revision'], 'changes': changes,
+            'sensitive_settings_changed': any(previous['values'].get(k) != data['values'].get(k)
+                for k in set(previous['values']) | set(data['values']) if k not in before and k not in after),
+            'credentials_changed': previous.get('credentials') != data.get('credentials'),
+        }]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix('.' + uuid.uuid4().hex + '.tmp')
         try:
@@ -192,6 +201,12 @@ class Preferences:
     def keyring(self):
         if self.vault is not None:
             return self.vault
+        backend_name = os.getenv('DASHBOARD_CREDENTIAL_BACKEND', 'keyring')
+        if backend_name == 'file':
+            from .credential_store import FileCredentialStore
+            return FileCredentialStore(os.environ['DASHBOARD_CREDENTIAL_DIR'])
+        if backend_name != 'keyring':
+            raise RuntimeError('Unknown dashboard credential backend')
         import keyring
         backend = keyring.get_keyring()
         # Fail closed on plaintext, chained, and unknown third-party backends.
@@ -228,7 +243,7 @@ class Preferences:
             return None
         raw = self.keyring().get_password(SERVICE, ref)
         if not raw:
-            raise RuntimeError('Saved credential is unavailable in the operating-system store')
+            raise RuntimeError('Saved credential is unavailable in the configured credential store')
         return json.loads(raw)
 
     def save_credential(self, name, values, revision, private_key_pem=None):
@@ -326,6 +341,7 @@ class Preferences:
             pass
 
     def public(self):
+        from .settings_evidence import DESCRIPTIONS
         # Lenient, unlike read(): the page must load so a bad value can be fixed.
         data = self._load()
         saved, invalid = self.split(data['values'])
@@ -350,12 +366,12 @@ class Preferences:
             environment_errors.append('SPORTSMELD_PLAN')
         for field in SPORTSMELD_CUSTOM_FIELDS:
             defaults[field] = os.getenv(field, '')
-        return {**data, 'values': {**defaults, **saved},
+        return {**data, 'credential_backend': os.getenv('DASHBOARD_CREDENTIAL_BACKEND', 'keyring'), 'values': {**defaults, **saved},
                 'environment_values': defaults, 'overrides': sorted(data['values']),
                 'invalid_overrides': invalid, 'environment_errors': sorted(environment_errors),
                 'credentials': {k: bool(data['credentials'].get(k)) for k in CONNECTIONS},
                 'fields': {k: {'label': v[0], 'min': v[2], 'max': v[3], 'integer': v[4],
-                               'percent': k in PERCENT_FIELDS} for k, v in FIELDS.items()},
+                               'percent': k in PERCENT_FIELDS, 'description': DESCRIPTIONS.get(k, '')} for k, v in FIELDS.items()},
                 'choices': {k: {'label': v[0], 'options': v[2]} for k, v in CHOICES.items()},
                 'sports': SPORTS, 'connections': CONNECTIONS, 'venue_connections': VENUE_CONNECTIONS,
                 'optional_connection_fields': OPTIONAL_CONNECTION_FIELDS,
@@ -370,7 +386,9 @@ def load_startup_preferences():
         data = store.read()
         try:
             credentials = {}
-            for name in data['credentials']:
+            # Only connections this version defines; a stored one it no
+            # longer uses is never loaded.
+            for name in data['credentials'].keys() & CONNECTIONS.keys():
                 credentials.update(store.credential(name, data=data) or {})
             break
         except RuntimeError:
@@ -380,12 +398,4 @@ def load_startup_preferences():
                 raise
     for name, value in data['values'].items():
         os.environ[name] = ','.join(value) if isinstance(value, list) else str(value)
-    if os.getenv('OPERATING_MODE') == 'demo' and (
-        'KALSHI_SUBACCOUNT' in data['values']
-        or 'KALSHI_ORDER_GROUP_ID' in data['values']
-        or any(name.startswith('kalshi_') for name in data['credentials'])
-    ):
-        # Production routing never applies to the demo account.
-        os.environ['KALSHI_SUBACCOUNT'] = '0'
-        os.environ['KALSHI_ORDER_GROUP_ID'] = ''
     return data['revision'], credentials

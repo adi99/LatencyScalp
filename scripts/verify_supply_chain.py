@@ -22,13 +22,13 @@ def verify() -> None:
     if not any("--hash=sha256:" in line for line in lock_lines):
         raise SystemExit("requirements.lock must contain SHA-256 hashes")
 
-    docker_from = next(
-        line.split(maxsplit=1)[1]
+    docker_bases = [
+        line.split()[1]
         for line in (ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
         if line.startswith("FROM ")
-    )
-    if not DIGEST.fullmatch(docker_from):
-        raise SystemExit("Dockerfile base image must be pinned by digest")
+    ]
+    if not docker_bases or any(not DIGEST.fullmatch(base) for base in docker_bases):
+        raise SystemExit("Every Dockerfile base image must be pinned by digest")
 
 
 if __name__ == "__main__":

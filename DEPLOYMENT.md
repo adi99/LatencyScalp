@@ -10,7 +10,7 @@ ordinary logs. The bot supports two production-safe sources:
 - `SECRET_PROVIDER=keyring` reads entries from the operating-system credential store
   under service `latencyscalp`. The entry name is the same as the environment name.
 
-`environment` remains available for local replay, shadow, and demo development, but
+`environment` remains available for local replay and shadow development, but
 configuration validation rejects it in live mode. Mounted secret files must be mode
 `0600` or stricter on POSIX systems. The formatter redacts registered values, bearer
 tokens, connection-string passwords, key-like fields, private-key blocks, and private
@@ -18,7 +18,7 @@ key paths.
 
 ## Credential separation and rotation
 
-Use different Kalshi credentials for `KALSHI_DEMO_*` and `KALSHI_PROD_*`. Monitoring
+Writers use `KALSHI_PROD_*`. Monitoring
 standbys select `KALSHI_PROD_READ_ONLY_*` and must set `KALSHI_KEY_ACCESS=read_only`;
 writers set `KALSHI_KEY_ACCESS=trading`. Apply the narrowest account/subaccount
 permissions the exchange supports.
@@ -37,7 +37,7 @@ Rotate an API key as follows:
 2. Store it as a new secret-manager version or new mount, preserving the old version.
 3. Run replay and shadow gates with the candidate, then authenticate and reconcile a
    standby using the new key.
-4. Promote through demo and tiny production. Drain/pause the existing writer before
+4. Promote through tiny production. Drain/pause the existing writer before
    switching the production mount atomically and restarting it.
 5. Confirm authentication, feed health, and a zero-discrepancy reconciliation before
    revoking the old key. Roll the mount back to the previous version on any failure.
@@ -64,11 +64,10 @@ Build and publish an image, then promote the exact registry digest—not a tag:
 ```sh
 python scripts/deploy.py replay registry.example/latencyscalp@sha256:<64-hex-digest>
 python scripts/deploy.py shadow registry.example/latencyscalp@sha256:<64-hex-digest>
-python scripts/deploy.py demo registry.example/latencyscalp@sha256:<64-hex-digest>
 python scripts/deploy.py tiny_production registry.example/latencyscalp@sha256:<64-hex-digest>
 ```
 
-Promotion is strictly `replay -> shadow -> demo -> tiny_production -> production`.
+Promotion is strictly `replay -> shadow -> tiny_production -> production`.
 Each step runs migrations and requires consecutive healthy status responses. Replay
 requires `smoke_ok`; later stages require readiness and a completed/recoverable,
 zero-discrepancy reconciliation. Failure automatically redeploys the last-known-good

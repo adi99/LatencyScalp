@@ -2,8 +2,13 @@ import React, { useEffect, useState } from "react";
 import { apiFetch } from "./session";
 import { ProviderErrorCard } from "./ProviderErrors";
 import type { ProviderError } from "./types";
+import { SettingsReview, RestartChecklist, settingValue, type ConfigHistory, type RestartEvidence } from "./SettingsReview";
 
 type Settings = {
+  credential_backend?: "file" | "keyring";
+  loaded_values?: Record<string, unknown>;
+  restart?: RestartEvidence;
+  history?: ConfigHistory[];
   revision: string;
   applied_revision: string | null;
   values: Record<string, number | string | string[]>;
@@ -13,7 +18,7 @@ type Settings = {
   environment_errors: string[];
   fields: Record<
     string,
-    { label: string; min: number; max: number; integer: boolean; percent?: boolean }
+    { label: string; min: number; max: number; integer: boolean; percent?: boolean; description?: string }
   >;
   choices: Record<string, { label: string; options: string[] }>;
   sports: string[];
@@ -52,15 +57,15 @@ const isPolymarket = (key: string) => key.startsWith("POLYMARKET_");
 export const VENUES: Record<string, { name: string; text: string }> = {
   kalshi: {
     name: "Kalshi",
-    text: "Trade Kalshi markets only. Shadow, demo and live modes.",
+    text: "Trade Kalshi markets only. Paper trading and live modes.",
   },
   polymarket: {
     name: "Polymarket",
-    text: "Trade Polymarket only. No Kalshi key is needed; SportsMeld matches the games. Shadow and live modes; Polymarket has no demo exchange.",
+    text: "Trade Polymarket only. No Kalshi key is needed; SportsMeld matches the games. Paper trading and live modes.",
   },
   both: {
     name: "Kalshi + Polymarket",
-    text: "Each outcome trades on every venue whose own edge after fees clears the minimum. Shadow and live modes.",
+    text: "Each outcome trades on the one venue with the higher estimated net value after fees, if it clears the minimum edge. Paper trading and live modes.",
   },
 };
 export const venueName = (value?: string | null) =>
@@ -70,7 +75,6 @@ const CONNECTION_NAMES: Record<string, string> = {
   sportsmeld: "SportsMeld",
   betfair: "Betfair",
   kalshi_production: "Kalshi production",
-  kalshi_demo: "Kalshi demo",
   polymarket: "Polymarket private key",
   polymarket_session: "Polymarket session key",
 };
@@ -93,13 +97,9 @@ const groupName = (group: string[]) =>
   group.length > 1 && group.every((c) => c.startsWith("polymarket"))
     ? "Polymarket key"
     : group.map((c) => CONNECTION_NAMES[c] || c).join(" or ");
-// Practice-exchange connections, shown in their own section below the live ones.
-const DEMO_CONNECTIONS = ["kalshi_demo"];
-// Connections a venue choice uses; Kalshi demo only matters for demo starts.
-const neededFor = (settings: Settings, venue: string) => [
-  ...(settings.venue_connections[venue] || []).flat(),
-  ...(venue === "polymarket" ? [] : ["kalshi_demo"]),
-];
+// Connections a venue choice uses.
+const neededFor = (settings: Settings, venue: string) =>
+  (settings.venue_connections[venue] || []).flat();
 async function api(path: string, method = "GET", body?: unknown) {
   const response = await apiFetch(path, {
     method,
@@ -124,7 +124,6 @@ function Connection({
   revision,
   reload,
   needed,
-  usedLabel = "Used by your venue choice",
   optional = [],
   settingFields = [],
   settingValues = {},
@@ -136,7 +135,6 @@ function Connection({
   revision: string;
   reload: () => Promise<void>;
   needed: boolean;
-  usedLabel?: string;
   optional?: string[];
   settingFields?: string[];
   settingValues?: Record<string, string>;
@@ -208,7 +206,7 @@ function Connection({
         <h2>{CONNECTION_NAMES[name] || title(name)}</h2>
         <span className="venue-needs">
           <span className={`badge ${needed ? "green" : ""}`}>
-            {needed ? usedLabel : "Not used by your venue choice"}
+            {needed ? "Used by your venue choice" : "Not used by your venue choice"}
           </span>
           <span className="badge">
             {saved || savedHere ? "Saved in OS store" : "No dashboard override"}
@@ -335,11 +333,9 @@ function Connection({
             <p className="product-help">
               Use an unencrypted RSA (2048 bits or larger) or Ed25519 key. Uploaded or
               pasted keys are saved locally as protected .pem files and linked
-              to this {name === "kalshi_production" ? "production" : "demo"}{" "}
-              connection.{" "}
-              {name === "kalshi_production"
-                ? "By default the bot uses the primary account without an order group. To use a dedicated account, provide both its number and group ID in Settings."
-                : "Demo always uses the primary account without an order group."}
+              to this connection. By default the bot uses the primary account
+              without an order group. To use a dedicated account, provide both
+              its number and group ID in Settings.
             </p>
           </div>
         ) : (
@@ -475,6 +471,8 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
     return () => onDirtyChange?.(false);
   }, [dirty, onDirtyChange]);
   const [controlMessage, setControlMessage] = useState("");
+  // A failed request may still have been recorded: a retry reuses its ID.
+  const [retry, setRetry] = useState<{ name: string; id: string } | null>(null);
   async function load() {
     const result = await api("/api/settings");
     setSettings(result);
@@ -498,6 +496,8 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
                   trading_mode: result.trading_mode,
                   operating_mode: result.operating_mode,
                   reasons: result.reasons,
+                  loaded_values: result.loaded_values,
+                  restart: result.restart,
                 }
               : result,
           ),
@@ -545,7 +545,7 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
       Use .env value
     </button>
   );
-  const source = (key: string) =>
+  const overrideSource = (key: string) =>
     settings.invalid_overrides.includes(key) &&
     !reset.includes(key) &&
     JSON.stringify(values[key]) === JSON.stringify(settings.values[key]) ? (
@@ -562,8 +562,14 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
         {reset.includes(key) ? "Will use .env value" : "From .env"}
       </span>
     );
-  async function action(name: string) {
+  const source = (key: string) => <>
+    <span className="setting-source">{settings.fields[key]?.description}</span>
+    <span className="setting-source">Saved: {settingValue(key, settings.values[key], settings.fields)} · Loaded: {settings.engine_online ? settingValue(key, settings.loaded_values?.[key], settings.fields) : 'Unavailable (engine offline)'}</span>
+    {overrideSource(key)}
+  </>;
+  async function action(name: string, id: string = crypto.randomUUID()) {
     setBusy(true);
+    setRetry({ name, id });
     setControlMessage(
       name === "pause"
         ? "Pausing new entries…"
@@ -571,7 +577,8 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
     );
     try {
       // Sent through the supervisor's command queue, like Operations.
-      const result = await api(`/api/control/${name}`, "POST");
+      const result = await api(`/api/control/${name}`, "POST", { id });
+      setRetry(null);
       const current = await api("/api/settings");
       setSettings((previous) =>
         previous
@@ -591,7 +598,10 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
           : result.message,
       );
     } catch (e) {
-      setControlMessage((e as Error).message);
+      setControlMessage(
+        (e as Error).message +
+          " Retry uses the same command ID; check Operations before another action.",
+      );
     } finally {
       setBusy(false);
     }
@@ -612,14 +622,14 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
         </p>
         <div className="product-actions">
           <button
-            disabled={busy || !settings.engine_online}
+            disabled={busy || !!retry || !settings.engine_online}
             onClick={() => action("pause")}
           >
             Pause new entries
           </button>
           <button
             className="primary"
-            disabled={busy || !settings.engine_online || pending}
+            disabled={busy || !!retry || !settings.engine_online || pending}
             onClick={() => action("resume")}
           >
             Resume entries
@@ -628,6 +638,14 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
         {controlMessage && (
           <div className="notice" role="status" aria-live="polite">
             {controlMessage}
+          </div>
+        )}
+        {retry && !busy && (
+          <div className="product-actions">
+            <button onClick={() => action(retry.name, retry.id)}>
+              Retry {retry.name} ({retry.id.slice(0, 8)})
+            </button>
+            <button onClick={() => setRetry(null)}>Dismiss</button>
           </div>
         )}
         {!settings.engine_online && (
@@ -665,7 +683,9 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
       {page === "Connections" ? (
         <>
           <p className="product-help">
-            Credentials are stored in your operating system’s credential store.
+            {settings.credential_backend === "file"
+              ? "Credentials are stored in protected files on this server. "
+              : "Credentials are stored in your operating system’s credential store. "}
             Existing environment/file credentials remain in use until replaced
             here. Kalshi accepts a file upload, pasted PEM key, or existing file
             path. Imported keys are saved locally and linked automatically.
@@ -687,7 +707,6 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
           </div>
           <div className="product-grid">
             {Object.entries(settings.connections)
-              .filter(([name]) => !DEMO_CONNECTIONS.includes(name))
               .map(([name, fields]) => ({
                 name,
                 fields,
@@ -715,29 +734,6 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
                 />
               ))}
           </div>
-          <section className="connection-section">
-            <h2>Demo</h2>
-            <p className="product-help">
-              Practice credentials for Kalshi's demo exchange, used only when
-              Operations starts the engine in demo mode. Demo orders use play
-              money and never touch your production account. Demo needs the
-              Kalshi venue choice: Polymarket has no demo exchange.
-            </p>
-            <div className="product-grid">
-              {DEMO_CONNECTIONS.filter((name) => settings.connections[name]).map((name) => (
-                <Connection
-                  key={name}
-                  name={name}
-                  fields={settings.connections[name]}
-                  saved={settings.credentials[name]}
-                  revision={settings.revision}
-                  reload={load}
-                  needed={neededFor(settings, String(settings.values.TRADING_VENUES)).includes(name)}
-                  usedLabel="Used for demo starts"
-                />
-              ))}
-            </div>
-          </section>
         </>
       ) : (
         <form
@@ -898,11 +894,11 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
             <h2>Production account and verification</h2>
             <p>
               For production, save the Kalshi production connection, Pinnodds
-              and SportsMeld credentials in Connections. Select keyring for
-              UI-stored credentials (or file for mounted secrets). Provide both a
+              and SportsMeld credentials in Connections. Select file on a VPS,
+              or keyring for the desktop credential store. Provide both a
               subaccount number (1–63) and order group ID to use dedicated routing.
               If either is missing, the bot uses primary account 0 without an order group.
-              Demo always uses the primary account without an order group. Primary-account reconciliation
+              Primary-account reconciliation
               and emergency cancellation cover that account's positions and resting orders.
               Then start Production in Operations. Starts remain paused
               until Resume passes readiness checks.
@@ -954,7 +950,7 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
             <p>
               {values.TRADING_VENUES === "kalshi"
                 ? "Polymarket is not selected as a trading venue. These settings apply once you choose Polymarket or Kalshi + Polymarket above; the lag observer can still run on its own."
-                : "Shadow mode records Polymarket decisions without a key; live mode needs the Polymarket connection. Polymarket has no demo exchange."}{" "}
+                : "Paper trading needs no Polymarket key: it simulates fills on live books. Live mode needs the Polymarket connection."}{" "}
               The lag observer only measures and never trades.
             </p>
             <div className="product-grid">
@@ -1010,6 +1006,9 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
               are set in Connections.
             </p>
           </section>
+          <p>Saved revision: {settings.revision || 'Initial environment'} · Loaded revision: {settings.engine_online ? settings.applied_revision || 'Unavailable' : 'Engine offline'}</p>
+          <RestartChecklist evidence={settings.engine_online ? settings.restart : undefined} />
+          <SettingsReview saved={settings.values} draft={values} reset={reset} fields={settings.fields} choices={settings.choices} history={settings.history} />
           <div className="product-actions">
             <button className="primary" disabled={busy || !dirty}>
               Save for next restart

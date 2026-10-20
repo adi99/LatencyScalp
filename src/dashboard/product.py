@@ -135,9 +135,8 @@ async def probe(name, values):
             return await polymarket_probe(values, client)
         if name.startswith('kalshi_'):
             from src.kalshi.auth import KalshiAuth
-            prefix = 'KALSHI_DEMO' if name == 'kalshi_demo' else 'KALSHI_PROD'
-            auth = await asyncio.to_thread(KalshiAuth, values[prefix + '_API_KEY_ID'], values[prefix + '_PRIVATE_KEY'])
-            origin = 'https://external-api.demo.kalshi.co' if name == 'kalshi_demo' else 'https://external-api.kalshi.com'
+            auth = await asyncio.to_thread(KalshiAuth, values['KALSHI_PROD_API_KEY_ID'], values['KALSHI_PROD_PRIVATE_KEY'])
+            origin = 'https://external-api.kalshi.com'
             path = '/trade-api/v2/portfolio/balance'
             response = await client.get(origin + path, headers=auth.get_headers('GET', path), allow_redirects=False)
         elif name == 'pinnodds':
@@ -249,14 +248,17 @@ def register_product(app, *, control_url, control_token, preferences=None):
         return data
 
     async def read(request):
+        from .settings_evidence import safe_values, restart_evidence
         try:
             data = await asyncio.to_thread(store.public)
             status = await engine()
             data.update(engine_online=True, applied_revision=status.get('dashboard_revision'),
+                        loaded_values=safe_values(status.get('loaded_settings') or {}), restart=restart_evidence(status),
                         trading_mode=status.get('trading_mode'), operating_mode=status.get('operating_mode', 'unknown'), reasons=status.get('not_ready_reasons', []),
                         running_venues=status.get('trading_venues'))
         except web.HTTPException as exc:
             data.update(engine_online=False, applied_revision=None, trading_mode='offline', reasons=[exc.text],
+                        loaded_values={}, restart=restart_evidence(None),
                         running_venues=None)
         return web.json_response(data)
 
@@ -283,18 +285,16 @@ def register_product(app, *, control_url, control_token, preferences=None):
                 raise web.HTTPBadRequest(text=str(exc)) from None
             except Exception:
                 raise web.HTTPServiceUnavailable(text='Credential store unavailable; credentials were not activated') from None
-            if name == 'kalshi_demo':
-                message = 'Saved securely. Demo uses the primary account (0) without an order group. Applies after engine restart.'
-            elif name.startswith('kalshi_'):
-                from .kalshi_setup import discover_account, account_fields
+            if name.startswith('kalshi_'):
+                from .kalshi_setup import discover_account, ACCOUNT_FIELDS
                 from src.utils.account_routing import account_routing
                 try:
-                    sub_field, group_field = account_fields(name)
+                    sub_field, group_field = ACCOUNT_FIELDS
                     sub, group = account_routing(int(preferred.get(sub_field) or 0), preferred.get(group_field))
                     settings = {sub_field: sub, group_field: group or ''}
                     if group:
                         credentials = await asyncio.to_thread(store.credential, name)
-                        discovered = await discover_account(name, credentials, settings)
+                        discovered = await discover_account(credentials, settings)
                         if discovered != settings:
                             raise ValueError('The configured subaccount and order group were not confirmed by Kalshi.')
                     await asyncio.to_thread(store.save, settings, saved['revision'])

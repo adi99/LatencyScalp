@@ -107,7 +107,7 @@ class KalshiAsyncClient(ShardRouting):
         self.rest_request_timeout_seconds = rest_request_timeout_seconds
         self.rest_operation_timeout_seconds = rest_operation_timeout_seconds
         self.order_submission_deadline = None
-        self.ws_url = ws_url or self._derive_ws_url(base_url)
+        self.ws_url = ws_url or "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
         self.key_id = key_id
         from src.utils.account_routing import account_routing
         self.subaccount, self.order_group_id = account_routing(subaccount, order_group_id)
@@ -236,13 +236,6 @@ class KalshiAsyncClient(ShardRouting):
             f"Initialized Kalshi async client with token limiting: "
             f"read={read_rate_limit} tokens/s, write={write_rate_limit} tokens/s"
         )
-
-    @staticmethod
-    def _derive_ws_url(base_url: str) -> str:
-        """Derive the Trade API WebSocket URL from the configured REST host."""
-        if "demo" in (base_url or "").lower():
-            return "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
-        return "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
 
     async def refresh_rate_limits_from_kalshi(self):
         """Fetch current Kalshi token budgets and endpoint costs from the SDK."""

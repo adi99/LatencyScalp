@@ -25,7 +25,7 @@ def clock(ms):
 
 
 def context():
-    return dict(signal_id='signal', clock_session_id='process', run_id='run', mode='demo',
+    return dict(signal_id='signal', clock_session_id='process', run_id='run', mode='live',
                 received=clock(0), decision_completed=clock(3),
                 book_timeline_start='sse_receipt', fair_probability=.65,
                 intended_quantity=10, approved_entry_price_cents=52)
@@ -148,6 +148,8 @@ async def test_prepare_intent_is_durable_before_validation_and_preserves_price_o
     ctx = begin(t)
     t.bind_order(ctx, 'order', quantity=10, price=52)
     client = make_kalshi_client()
+    # Orders are routed by the market's shard; give it one without a REST read.
+    client.remember_market_shard({'ticker': 'TEST', 'exchange_index': 0})
     client.latency_tracker = t
     client._blocked_order_result = Mock(return_value=None)
     client._update_activity = Mock()
@@ -197,18 +199,18 @@ async def test_executor_rejects_higher_than_original_price_before_reserving():
         await executor.ledger.close()
 
 
-def test_latency_policy_shadow_and_demo_require_distinct_evidence():
+def test_latency_policy_shadow_and_live_require_distinct_evidence():
     policy = LatencyValidationPolicy(min_signals=1, min_fill_samples=1, max_alert_to_fill_p95_ms=15)
-    demo = report([fill()])
-    demo['mode'] = 'demo'
-    assert policy.accepts(demo, DeploymentStage.DEMO)
+    live = report([fill()])
+    live['mode'] = 'live'
+    assert policy.accepts(live, DeploymentStage.TINY_PRODUCTION)
     for key, value in [('incomplete_signals', 1), ('dropped_events', 1), ('mode', 'shadow')]:
-        bad = {**demo, key: value}
-        assert not policy.accepts(bad, DeploymentStage.DEMO)
+        bad = {**live, key: value}
+        assert not policy.accepts(bad, DeploymentStage.TINY_PRODUCTION)
     shadow = report([event('shadow_order')])
     shadow['mode'] = 'shadow'
     assert policy.accepts(shadow, DeploymentStage.SHADOW)
-    assert not policy.accepts(shadow, DeploymentStage.DEMO)
+    assert not policy.accepts(shadow, DeploymentStage.TINY_PRODUCTION)
 
 
 def test_rollout_rolls_back_when_latency_evidence_missing(tmp_path):
@@ -231,7 +233,7 @@ async def test_alert_book_fill_terminal_and_restart_report_end_to_end(tmp_path, 
     from tests.test_terminal_order_reconciliation import _executor as filled_executor, _fill
     ledger = TransactionalLedger(f'sqlite+aiosqlite:///{(tmp_path / "evidence.db").as_posix()}')
     await ledger.initialize()
-    t = tracker(ledger=ledger, mode='demo', run_id='demo-run')
+    t = tracker(ledger=ledger, mode='live', run_id='live-run')
     t.on_orderbook_update(snapshot())
     received = timestamp()
     alert = alert_context({'id': 'event', 'received_at': received['wall_time'],
@@ -253,7 +255,7 @@ async def test_alert_book_fill_terminal_and_restart_report_end_to_end(tmp_path, 
     await executor.handle_fill_update(update)
     # No background publisher has run: the committed fill still carries the
     # complete book evidence, and partial IOC finalization is durable.
-    signals, events = await ledger.latency_evidence(run_id='demo-run')
+    signals, events = await ledger.latency_evidence(run_id='live-run')
     result = build_latency_report(signals, events)
     expected = 'filled_after_gap' if gap_first else 'filled_before_gap'
     assert result['orders'][0]['outcome'] == expected
@@ -264,7 +266,7 @@ async def test_alert_book_fill_terminal_and_restart_report_end_to_end(tmp_path, 
     await ledger.close()
     reopened = TransactionalLedger(ledger.database_url)
     try:
-        signals, events = await reopened.latency_evidence(run_id='demo-run')
+        signals, events = await reopened.latency_evidence(run_id='live-run')
         final = build_latency_report(signals, events)
         assert final['orders'][0]['outcome'] == expected
         assert final['latency_ms']['alert_to_first_fill']['samples'] == 1
@@ -282,6 +284,8 @@ async def test_prepare_persistence_failure_prevents_unrecorded_sdk_submission():
     ctx = begin(t)
     t.bind_order(ctx, 'order', quantity=10, price=52)
     client = make_kalshi_client()
+    # Orders are routed by the market's shard; give it one without a REST read.
+    client.remember_market_shard({'ticker': 'TEST', 'exchange_index': 0})
     client.latency_tracker = t
     client._blocked_order_result = Mock(return_value=None)
     client._update_activity = Mock()

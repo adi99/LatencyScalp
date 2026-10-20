@@ -73,7 +73,6 @@ def test_volatility_and_drawdown_reduce_position_size():
         positions=[], pending_orders=[], proposal=proposal(volatility=0.40), now=100
     )
     assert volatile.approved_size == 50
-    assert volatile.size_multiplier == 0.5
 
     engine.record_realized_pnl(100, now=101)
     engine.record_realized_pnl(-50, now=102)

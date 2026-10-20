@@ -29,7 +29,12 @@ def _run_compose(compose_file: Path, environment: dict, *arguments: str) -> None
 
 
 def _probe(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=5) as response:
+    from src.utils.secrets import SecretResolver
+    token = os.getenv('CONTROL_PLANE_TOKEN') or SecretResolver('file').value('CONTROL_PLANE_TOKEN')
+    if not token:
+        raise RuntimeError('Configure CONTROL_PLANE_TOKEN or CONTROL_PLANE_TOKEN_FILE for deployment probes')
+    request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
+    with urllib.request.urlopen(request, timeout=5) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -68,7 +73,7 @@ def main() -> None:
         values["BOT_IMAGE"] = image
         values["DEPLOYMENT_STAGE"] = stage.value
         values["OPERATING_MODE"] = {
-            "replay": "replay", "shadow": "shadow", "demo": "demo",
+            "replay": "replay", "shadow": "shadow",
             "tiny_production": "live", "production": "live",
         }[stage.value]
         return values

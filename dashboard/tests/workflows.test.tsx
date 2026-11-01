@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { App } from "../src/main";
 import { Operations } from "../src/Operations";
+import { clearSessionKey, setSessionKey } from "../src/session";
 
 class Socket {
   static latest: Socket;
@@ -61,6 +62,61 @@ beforeEach(() => {
   }));
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it('shows the remaining urgent exit, duration, blocking reason and unsellable dust', async () => {
+  render(<App />);
+  await flush();
+  act(() => Socket.latest.onopen?.());
+  const position = {
+    id: 'PM-test:yes', ticker: 'PM-test', side: 'yes', venue: 'polymarket',
+    market: 'Test match', sport: 'tennis', mode: 'shadow', quantity: '3', cost: '1.50',
+    entry_price: '50', entry_time: null, entry_fees: '0', target: 60, bid: null,
+    unrealized_pnl: null, quote_status: 'Unavailable', pending_exit: false,
+    exit_state: 'Below venue minimum — held to resolution',
+    urgent_exit_status: {reason: 'stop_loss', remaining: 3, duration_seconds: 21,
+      blocked_seconds: 10, blocked_reason: 'No executable bids', held_to_resolution: true},
+  };
+  act(() => Socket.latest.onmessage?.({data: JSON.stringify({
+    ...snapshot(2), engine_online: true, engine_observed_at: Date.now() / 1000,
+    positions: [position], positions_total: 1,
+  })}));
+  expect(screen.getByText(/Exit required: 3 remaining/).textContent).toContain('21s outstanding');
+  expect(screen.getByText(/Exit required: 3 remaining/).textContent).toContain('Blocked 10s: No executable bids');
+  expect(screen.getByText(/Exit required: 3 remaining/).textContent).toContain('Below venue minimum; held to resolution');
+});
+
+describe("ending a session", () => {
+  it.each(["http", "network"])("keeps authentication after a %s failure and permits retry", async (failure) => {
+    setSessionKey("logout-test-key");
+    const original = globalThis.fetch;
+    let succeed = false;
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url === "/api/session" && init?.method === "DELETE") {
+        if (succeed) return json({ authenticated: false });
+        return failure === "http"
+          ? Promise.resolve(new Response("Unavailable", { status: 500 }))
+          : Promise.reject(new Error("offline"));
+      }
+      return original(url, init);
+    });
+    try {
+      render(<App />);
+      await flush();
+      fireEvent.click(screen.getByRole("button", { name: "End session" }));
+      await flush();
+      expect(screen.getByRole("alert").textContent).toContain("Logout was not confirmed");
+      expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+      expect(localStorage.getItem("latencyscalp.sessionKey")).toBe("logout-test-key");
+      succeed = true;
+      fireEvent.click(screen.getByRole("button", { name: "End session" }));
+      await flush();
+      expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+      expect(localStorage.getItem("latencyscalp.sessionKey")).toBeNull();
+    } finally {
+      clearSessionKey();
+    }
+  });
+});
 
 describe("live confirmation", () => {
   it("allows production startup without a baseline", async () => {

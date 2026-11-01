@@ -210,6 +210,10 @@ async def test_ordinary_profit_taking_keeps_filters_and_full_position_size(side,
     book.bid, book.ask = 65, 67
     if profit_reason == "break_even":
         monitor.position_targets[f"TEST:{side}"]["target_price"] = 80
+    # Convergence now requires a fresh fair value, not only a cached target.
+    monitor.set_fair_value_provider(AsyncMock(return_value=.80 if profit_reason == 'break_even' else .65))
+    # Isolate discretionary profit filters from the independent risk-reducing exit.
+    monitor.config.EDGE_GONE_EXIT_CENTS = -100
     if failure == "depth":
         book.depth = 2
     elif failure == "wide_spread":
@@ -320,7 +324,7 @@ async def test_monitor_never_expires_pending_exit_by_age(monkeypatch, side, pend
     await monitor._monitoring_loop()
     assert monitor.pending_exit_orders[key] == pending
     assert key in monitor.position_targets
-    monitor._check_exit_conditions.assert_not_awaited()
+    monitor._check_exit_conditions.assert_awaited_once_with(position, urgent_only=True)
     monitor.executor.execute_trade.assert_not_awaited()
 
 

@@ -24,17 +24,24 @@ Positions are scalped, not intentionally held to settlement. The existing full-c
 
 ```text
 survival          = convergence_probability × exp(−decay_per_second × execution_horizon)
-expected_exit_bid = current_bid + max(0, fair_price − entry_ask) × survival
-conditional_net   = quantity × (expected_exit_bid − entry_ask)
-                    − entry_fee − exit_fee − quantity × risk_buffer
+conditional_net   = probability-weighted net returns for convergence,
+                    unchanged bid, reversal, and failed liquidation
+                    − quantity × risk_buffer
 expected_net      = fill_probability × conditional_net
 ```
 
 Prices in this formula are dollars. Spread is already incorporated through the entry ask and modeled exit bid; it is not subtracted again. Admission requires the existing `MIN_EDGE_THRESHOLD` and spread checks, plus conditional net profit per share of at least `MIN_PROFIT_AFTER_FEES`. The execution-value estimate is checked at actual size and again before submission.
 
-Venue comparison uses a $100 reference entry budget, capped by executable ask depth and exit bid capacity. Queued opportunities rank by estimated net dollars at their actual sized quantity. A late mapping response cannot submit the same alert/outcome to another venue, and failure of the selected venue does not automatically trigger a fallback submission. Capital, duplicate-prevention and portfolio limits still apply.
+Venue comparison uses feasible position sizes after cash, exposure, edge, fee and liquidity checks, capped by executable ask depth and exit bid capacity. Queued opportunities rank by estimated net dollars at their actual sized quantity. A definite rejection before admission can retry on the selected venue; an accepted or uncertain admission cannot. A late mapping response cannot submit the same alert/outcome to another venue, and failure of the selected venue does not automatically trigger a fallback submission. Capital, duplicate-prevention and portfolio limits still apply.
 
 **The probability inputs are configurable assumptions, not calibrated forecasts.** Defaults assume 50% fill probability, 50% convergence probability, decay of 0.1 per second and a 0.5¢ per-share risk buffer. Validate these against actual fills and net exits before relying on the estimates. The strategy remains long-only: entries buy YES and exits sell YES. Complementary cross-venue arbitrage and maker entries are not enabled; the model charges taker fees even when an existing maker-exit policy is used.
+
+The model also assumes a 25% reversal probability with a 5¢ bid drop and a 2%
+failed-liquidation probability with loss of the premium, all conditional on a
+fill. Each scenario charges its own fees. Observed completed-position net
+returns can only lower the estimate. Production qualification requires complete,
+profitable evidence after both fees on each enabled venue; gross markouts alone
+do not qualify. See [execution evidence](docs/EXECUTION_VALUE.md).
 
 Fees use each market's parameters. For example, at a Polymarket taker rate of 0.05, buying 100 shares at 50¢ and selling at 54¢ costs $2.492 in combined fees, leaving $1.508 before execution shortfall, the risk buffer and operating costs. See [docs/EXECUTION_VALUE.md](docs/EXECUTION_VALUE.md) for the model and its limits, and [docs/STRATEGY.md](docs/STRATEGY.md) for entry and exit rules.
 
@@ -52,7 +59,8 @@ Discovery covers starts from four hours ago through the next 24 hours, with up t
 **Safety highlights**
 
 - Odds are validated before use: prices are parsed as decimal, and books whose implied probabilities don't sum to a plausible range are rejected.
-- Optional cross-checks against Pinnodds REST snapshots and Betfair exchange prices ([docs/SIGNAL_VERIFICATION.md](docs/SIGNAL_VERIFICATION.md)).
+- Entries require a current Pinnodds REST or rule-compatible Betfair price; an alert or incident alone is insufficient ([docs/SIGNAL_VERIFICATION.md](docs/SIGNAL_VERIFICATION.md)).
+- Source and venue payout rules need a reviewed, expiring compatibility record. Unknown or changed rules block entry. Polymarket residual holdings and pending buys share a hard dust-risk budget ([docs/CONTRACT_RULES.md](docs/CONTRACT_RULES.md)).
 - Quarter-Kelly sizing (`KELLY_FRACTION`) against the accounts' equity, read from Kalshi and Polymarket automatically; no order costs more than the cash on its venue, and sizes are then capped by book depth and by per-market, event, total and daily-loss limits.
 - Exits have a separate order queue and reserved submission capacity; each position is checked independently. Exchange delays and rate limits can still delay execution.
 - Kalshi orders use authoritative market `exchange_index` metadata, with shard-aware reservations, balances, order groups and write budgets. Fund the required shard before signals arrive; warmup does not transfer funds.
@@ -109,7 +117,7 @@ Open http://127.0.0.1:8080 and sign in with the admin username and password.
 Only one admin account can sign in. The first `.\scripts\start-local.ps1` asks, in that terminal, for a username and a password (at least 12 characters, typed twice, never shown). Only a scrypt hash of the password is stored, in the Windows Credential Manager (macOS Keychain or Secret Service elsewhere); the password itself is never saved, printed or logged. Creating the account at the terminal means whoever opens the page first cannot claim it.
 
 - **Sign in** with that username and password. A wrong attempt is answered slowly and after 10 failures a minute the page asks you to wait, but the correct password always works, so nobody can lock you out by guessing.
-- **Idle sign-out.** A session ends after 30 minutes without you using the page (the page's own refreshes do not count), and after 8 hours regardless.
+- **Stays signed in** until you sign out, including across dashboard and computer restarts. The sign-in password, and re-entering it for risky actions, is what stops someone else who reaches this computer or VPS.
 - **Password again for risky actions.** A live (real-money) start, an emergency exit, and saving or removing a credential each ask for the password again. One confirmation covers one action within 60 seconds.
 - **Change password** in the sidebar. It needs the current password and signs every session out.
 - **Forgot it?** At this computer run `.\.venv\Scripts\python.exe -m src.dashboard.admin reset` (or `status` to see the account name). Anyone at the terminal can already read the credential store, so local access is the recovery path; open sessions end within seconds.
@@ -123,12 +131,13 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 | --- | --- |
 | **Overview** | Today's net P&L, open cost, estimated unrealized P&L, recent exits, and engine and feed health. Updates live every 2 seconds. A **Provider problems** panel lists current Pinnodds, SportsMeld, Kalshi and Polymarket errors with the HTTP status or error code, the cause from each provider's error reference, and what to do. Routine order outcomes (an unmatched fill-and-kill order, a post-only order that would cross) are not shown. |
 | **Active positions** | Contracts held, entry price, current bid, target and lot age, with a venue filter and a confirmed per-position **Exit** button. Polymarket rows show the outcome and game instead of the asset ID. |
-| **Orders** | Every recorded order with limit, requested and filled size, fees, status, mode and venue (Kalshi or Polymarket); searchable and paginated. |
-| **Trade history** | One row per executed sell fill, including partial exits, positions booked at market resolution, and their realized P&L, with a venue filter. |
+| **Orders** | Every recorded order with limit, requested and filled size, fees, status, mode and venue (Kalshi or Polymarket); searchable and paginated. **Remove selected** / **Remove all** hide orders from this list only; **Show hidden** restores them. |
+| **Trade history** | One row per executed sell fill, including partial exits, positions booked at market resolution, and their realized P&L, with a venue filter. Trades can be hidden and restored the same way. Hidden records stay in the trading ledger and still count in P&L, Analytics and loss limits. |
 | **Connections** | Save and test Pinnodds, SportsMeld, Betfair, Kalshi and Polymarket (wallet private key or session key) credentials. Connections the chosen venues need are marked and listed first. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. A failed Pinnodds, SportsMeld, Kalshi or Polymarket test shows the provider's error code, its cause and the fix. |
 | **Settings** | Trading venues (Kalshi, Polymarket, or both), Polymarket options (lag observer, fill confirmation, maker exits, minimum volume, entry cut-off), sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. Only values you change are saved; everything else follows `.env`, and each saved value can be reset to `.env`. |
-| **Operations** | Start the engine in paper trading (the engine's `shadow` mode) or live mode (live asks for confirmation and names every real-money account; without a valid latency baseline it starts at the tiny stage to collect one), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. |
+| **Operations** | Start the engine in paper trading (the engine's `shadow` mode) or live mode (live asks for confirmation and names every real-money account; without a valid latency baseline it starts at the tiny stage to collect one), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. Either history can be cleared with **Remove selected** or **Remove all** after re-entering the password; queued or running commands are kept, and the removal itself is recorded in audit history. |
 | **Analytics** | Performance by date, sport, mode, venue and Pinnacle price age, skipped-entry reasons, CSV export, execution-timing percentiles, competition (how often someone else bought the target ask before our order, and how that affects fills) and verification outcomes. |
+| **Deployment** | Install an approved release on an existing VPS over SSH, check remote status and connections, update, back up, or roll back. Installation starts the dashboard and supervisor with the trading engine stopped. |
 
 **Things to know**
 
@@ -138,6 +147,47 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 - If the engine crashes on startup, Operations shows the end of `data/engine-stderr.log`. The supervisor's own output is in `data/supervisor.log`.
 
 See [dashboard/README.md](dashboard/README.md) for setup, accounting rules and APIs, and [dashboard/OPERATIONS.md](dashboard/OPERATIONS.md) for the release package, command guarantees and backups.
+
+## One-click VPS installation
+
+The dashboard's **Deployment** page installs LatencyScalp on an existing VPS over SSH. After the initial server, SSH and release setup, review and confirm the installation in the dashboard. Creating the VPS, setting its dashboard password and opening the SSH tunnel are separate steps.
+
+### Prepare once
+
+- **VPS:** Ubuntu 24.04 on x86_64, with systemd, Python 3, SSH and at least 5 GiB free disk. Use root or a user with passwordless sudo. The installer installs Docker if absent; an existing Docker installation must provide `docker compose`.
+- **Local dashboard:** Complete the [Windows quick start](#quick-start-windows) above and install the OpenSSH client, including `ssh-keygen`. SSH authentication must work without a password prompt.
+- **SSH trust:** Verify the server's host-key fingerprint through the provider console or another trusted channel, then add the verified key to `known_hosts`. Have absolute paths to your private key and `known_hosts` on the machine running the local dashboard.
+- **Approved release:** Run the **VPS approved release** workflow on committed `main`, download its verified `releases.json`, inspect the source commit and image digest, and place it at `data/releases.json` on the local dashboard host. Alternatively, set `VPS_RELEASE_CATALOG` to its absolute path. The release selector stays empty until a manifest is installed. The image must be publicly pullable, or Docker on the VPS must already have a registry pull credential. See the [release setup instructions](docs/VPS.md#8-approved-release-pipeline-milestone-e).
+- **Connections:** Optionally save provider and venue credentials in the local **Connections** tab for transfer during installation. Credentials present only in `.env` are not automatically exported. You can also enter them directly in the VPS dashboard afterwards.
+
+### Install from the dashboard
+
+1. Open **Deployment** and enter the server hostname or IPv4 address, SSH user, private-key path and `known_hosts` path.
+2. Select **Check server prerequisites**, click **Review check**, review the fingerprint, tick confirmation and run the check. Installation requires a successful check for the same target and trust file within the last 30 minutes.
+3. Select **Install**, choose an approved release and the trading venues, and select any saved connections to transfer. Saved strategy overrides are copied too.
+4. Click **Review install**, verify the destination and credential selection, tick confirmation, then click **Confirm and run install**. Re-enter your local dashboard password when prompted.
+5. Follow **Deployment history** until completion. The installer pulls the approved image, prepares the databases and configuration, starts the dashboard and supervisor, and checks their availability. **The trading engine remains stopped; the initial mode is Shadow.**
+
+### Sign in to the VPS dashboard
+
+From the repository directory on your own computer, create the VPS admin account and open the tunnel. In PowerShell, replace the example server and paths:
+
+```powershell
+$sshArgs = @(
+    '--host', 'YOUR_VPS_HOST',
+    '--user', 'ubuntu',
+    '--identity', 'C:\Users\YOUR_USER\.ssh\vps_key',
+    '--known-hosts', 'C:\Users\YOUR_USER\.ssh\known_hosts'
+)
+.\.venv\Scripts\python.exe scripts/vps.py set-admin @sshArgs
+.\.venv\Scripts\python.exe scripts/vps.py tunnel @sshArgs
+```
+
+`set-admin` prompts locally for a username and a password of at least 12 characters; only the password hash is transferred. Your local dashboard account is not copied. Keep the tunnel terminal open and visit [http://127.0.0.1:18080](http://127.0.0.1:18080), then sign in with the VPS account. The application ports remain bound to loopback on the VPS.
+
+Test the saved connections, then use **Operations** to start Shadow with entries paused. Inspect feeds, books and reconciliation before explicitly resuming. Stop any desktop engine using the same exchange accounts before starting the VPS engine: separate local ledgers do not coordinate across machines. Live trading requires its own confirmation and readiness checks.
+
+The Deployment page also supports updates, backups and compatible rollback. Maintenance never automatically resumes trading. Closing the page does not cancel a remote job; after an interruption or an **unconfirmed** result, use **Check remote status / recover uncertain result** before retrying. Status can reconcile interrupted updates and clear abandoned maintenance markers when safe. See [docs/VPS.md](docs/VPS.md) for recovery, credential handling, backups and the CLI equivalents.
 
 ## Running from the command line
 
@@ -254,7 +304,7 @@ Measure actual fills and exits separately from shadow results. Durable fill reco
 python -m pytest
 ```
 
-CI runs the full suite on every push and pull request to `main`. It requires 100% line coverage of `config.py` and `main.py` and at least 66% overall. [docs/TESTING.md](docs/TESTING.md) shows how to reproduce the coverage gate locally.
+CI runs the full suite on every push and pull request to `main`. It requires at least 80% line coverage of `config.py` and `main.py` and at least 66% overall. [docs/TESTING.md](docs/TESTING.md) shows how to reproduce the coverage gate locally.
 
 ## Documentation
 

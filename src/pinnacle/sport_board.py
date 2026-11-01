@@ -31,11 +31,11 @@ not list, at most once per ``min_refresh_gap_seconds``.
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 from typing import Any, Callable, Dict, Optional
 
 import aiohttp
+from .moneyline import SnapshotValidationError, full_match_moneyline
 
 from src.utils.logger import get_logger
 
@@ -108,25 +108,12 @@ class PinnoddsSportBoard:
         return count
 
     @staticmethod
-    def _event_outcome_count(event: Dict[str, Any]) -> Optional[int]:
-        periods = event.get("periods")
-        period = periods.get("num_0") if isinstance(periods, dict) else None
-        money_line = period.get("money_line") if isinstance(period, dict) else None
-        if not isinstance(money_line, dict):
+    def _event_outcome_count(event: Dict[str, Any], *, sport_id=None) -> Optional[int]:
+        try:
+            count, _ = full_match_moneyline(event, sport_id=sport_id if sport_id is not None else event.get('sport_id'))
+            return count
+        except SnapshotValidationError:
             return None
-
-        def priced(side: str) -> bool:
-            value = money_line.get(side)
-            try:
-                return not isinstance(value, bool) and math.isfinite(float(value)) and float(value) > 1
-            except (TypeError, ValueError, OverflowError):
-                return False
-
-        if not (priced("home") and priced("away")):
-            return None
-        if "draw" in money_line and not priced("draw"):
-            return None
-        return 3 if priced("draw") else 2
 
     @property
     def _error_key(self) -> str:
@@ -188,9 +175,9 @@ class PinnoddsSportBoard:
             event_id = event.get("event_id", event.get("id"))
             if event_id is not None and not isinstance(event_id, bool):
                 self._seen_at[str(event_id)] = now
-                count = self._event_outcome_count(event)
+                count = self._event_outcome_count(event, sport_id=self.sport_id)
                 key = str(event_id)
-                if count == 3:
+                if count == 3 or event.get('outcome_count') == 3 or self.sport_id == 1:
                     self._three_way_events.add(key)
                 if count is None:
                     self._outcome_counts.pop(key, None)

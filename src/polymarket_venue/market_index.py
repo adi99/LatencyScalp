@@ -70,6 +70,7 @@ class PolymarketMarketIndex:
             "seconds_delay": outcome.seconds_delay,
             "tick_size": outcome.tick_size,
             "min_order_size": outcome.min_size,
+            'settlement_rules': outcome.settlement_rules,
             "neg_risk": game.neg_risk,
             "volume_24h_usd": outcome.volume_24h_usd,
             "volume_24h": self.kalshi_min_daily_volume if liquid else 0,

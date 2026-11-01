@@ -34,6 +34,8 @@ def recorded_snapshot(reader, *, window_size=500):
         run_id = latest[0]
         samples = [(row['kind'], obj(row['details'])) for row in db.execute(
             'SELECT kind, details FROM execution_samples WHERE run_id=? ORDER BY sequence', (run_id,))]
+        open_positions = db.execute('SELECT COUNT(*) FROM position_cost_lots').fetchone()[0]
+        pending_orders = db.execute('SELECT COUNT(*) FROM capital_reservations').fetchone()[0]
         signals = [{'signal_id': row['signal_id'], 'context': obj(row['context'])} for row in db.execute(
             'SELECT signal_id, context FROM latency_signals WHERE run_id=? ORDER BY created_at DESC LIMIT ?',
             (run_id, RECORDED_SIGNAL_LIMIT))]
@@ -61,10 +63,16 @@ def recorded_snapshot(reader, *, window_size=500):
         markouts[str(horizon)] = {**_distribution(d['markout_cents'] for d in rows),
                                   'adverse_selection_rate': sum(bool(d.get('adverse')) for d in rows) / len(rows) if rows else 0.0}
     quality = {'ack_latency_ms': _distribution(values('ack', 'latency_ms')),
+               'net_execution_open_positions': open_positions,
+               'net_execution_pending_orders': pending_orders,
                'cancellation_latency_ms': _distribution(values('cancel', 'latency_ms')),
                'markouts_cents': markouts}
+    from src.strategy.net_execution import summarize_exits
+    quality['net_execution_by_venue'] = summarize_exits(
+        [d for k, d in samples if k == 'realized_exit'][-window_size:])
     observed = [d.get('observed_at') for _, d in samples if number(d.get('observed_at'))]
     return {'latency_timing': report, 'execution_quality': quality, 'dashboard_revision': revision,
+            'trading_venues': next(iter(runs))[2],
             'evidence_at': max(observed) if observed else None, 'recorded_run_id': run_id}
 
 
@@ -98,6 +106,8 @@ class DashboardLatencyGate:
         if not LatencyValidationPolicy(min_signals=20, min_fill_samples=20).accepts(report, DeploymentStage.PRODUCTION):
             raise ValueError('Baseline needs at least 20 signals/fills with complete, reconciled execution evidence')
         venues = self.preferences.public()['values']['TRADING_VENUES']
+        if snapshot.get('trading_venues') != venues:
+            raise ValueError('Baseline trading venues do not match saved trading venues')
         expected = {'kalshi', 'polymarket'} if venues == 'both' else {venues}
         if set(report.get('venues') or {}) != expected:
             raise ValueError('Baseline venue coverage does not match saved trading venues')
@@ -112,7 +122,7 @@ class DashboardLatencyGate:
         identity = self.identity()
         self.validate_sample(snapshot)
         # Retain only timing/quality evidence, never positions, orders or credentials.
-        sample = {key: snapshot.get(key) for key in ('latency_timing', 'execution_quality')}
+        sample = {key: snapshot.get(key) for key in ('latency_timing', 'execution_quality', 'trading_venues')}
         sample['clock_sync'] = self.read_clock()
         budgets = LatencyBudgets.calibrate(sample, now=self.clock())
         if identity != self.identity():

@@ -169,6 +169,46 @@ def register_release(app, reader, journal, *, supervisor_url, token, preferences
             raise web.HTTPBadRequest(text='Invalid pagination') from None
         return web.json_response(result)
 
+    async def remove_history(request):
+        # {"ids": [...]} removes the selected rows; {"all": true} removes every row.
+        kind = request.match_info['kind']
+        try:
+            data = await request.json()
+            if not isinstance(data, dict) or set(data) not in ({'ids'}, {'all'}) or data.get('all') not in (None, True):
+                raise ValueError('Send "ids" or "all": true')
+            ids = None if data.get('all') else data['ids']
+            if kind in ('commands', 'incident-effects'):
+                # Queued or running commands and ongoing effects are kept.
+                remove = journal.remove_commands if kind == 'commands' else journal.remove_incident_state
+                removed, kept = await asyncio.to_thread(remove, ids)
+                return web.json_response({'removed': removed, 'kept': kept})
+            remove = {'audit': journal.remove_audit, 'incidents': journal.remove_incident_events}[kind]
+            removed = await asyncio.to_thread(remove, ids)
+            return web.json_response({'removed': removed, 'kept': 0})
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc) or 'Invalid selection') from None
+
+    async def records(request):
+        # Hiding only changes what Orders and Trade history list; the trading
+        # ledger, positions, P&L and reconciliation are untouched.
+        kind, verb = request.match_info['kind'], request.match_info['verb']
+        try:
+            data = await request.json()
+            if not isinstance(data, dict) or set(data) not in ({'ids'}, {'all'}) or data.get('all') not in (None, True):
+                raise ValueError('Send "ids" or "all": true')
+            if verb == 'restore':
+                count = await asyncio.to_thread(journal.restore_records, kind, None if data.get('all') else data['ids'])
+                return web.json_response({'restored': count})
+            ids = data['ids'] if 'ids' in data else await asyncio.to_thread(reader.record_ids, kind)
+            count = 0
+            for start in range(0, len(ids), 500):
+                count += await asyncio.to_thread(journal.hide_records, kind, ids[start:start + 500])
+            return web.json_response({'hidden': count})
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc) or 'Invalid selection') from None
+        except Exception:
+            raise web.HTTPServiceUnavailable(text='Ledger unavailable; nothing was hidden') from None
+
     async def report(request):
         try:
             f = analytics.filters(request.query)
@@ -187,6 +227,8 @@ def register_release(app, reader, journal, *, supervisor_url, token, preferences
     app.router.add_post('/api/commands', command)
     app.router.add_post('/api/control/{action:pause|resume}', control)
     app.router.add_get('/api/activity', activity)
+    app.router.add_post('/api/history/{kind:commands|audit|incidents|incident-effects}/remove', remove_history)
+    app.router.add_post('/api/records/{kind:orders|trades}/{verb:hide|restore}', records)
     app.router.add_get('/api/analytics', report)
     async def opportunities(request):
         from . import opportunities as evidence

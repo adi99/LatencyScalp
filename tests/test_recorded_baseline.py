@@ -33,6 +33,8 @@ async def recorded_run(tmp_path, *, revision='rev', fills=25):
         engine.record_ack(f'c{i}', f'o{i}', latency_ms=10.0 + i)
         engine.record_cancel_requested(f'o{i}')
         engine.record_cancel_ack(f'o{i}', latency_ms=30.0 + i)
+        engine.record_realized_exit(dict(fill_id=f'exit{i}', position_id=f'c{i}', venue='kalshi',
+            entry_quantity=1, quantity=1, net_pnl_dollars=.02, fees_known=True, position_closed=True))
         fill = {'fill_id': f'f{i}', 'ticker': 'KX-1', 'sport': 'KX', 'side': 'yes', 'action': 'buy',
                 'realized_price_cents': 52.0 - i % 3, 'quantity': 1.0, 'actual_fee_dollars': .01}
         markouts += [engine._capture_markout(fill, 100), engine._capture_markout(fill, 1000)]
@@ -52,6 +54,7 @@ async def test_recorded_evidence_matches_what_the_running_engine_reported(tmp_pa
         quality = recorded['execution_quality']
         assert quality['ack_latency_ms'] == live['ack_latency_ms']
         assert quality['cancellation_latency_ms'] == live['cancellation_latency_ms']
+        assert quality['net_execution_by_venue'] == live['net_execution_by_venue']
         for horizon in ('100', '1000'):
             assert quality['markouts_cents'][horizon] == live['markouts_cents'][horizon]
         signals, events = await ledger.latency_evidence(run_id='run-1')

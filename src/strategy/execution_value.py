@@ -12,29 +12,60 @@ def verification_cohort(context):
 
 
 def estimate(*, ask, bid, fair, size, horizon, fill_probability,
-             convergence_probability, decay_per_second, buffer_cents, fee_calculator, ticker):
+             convergence_probability, decay_per_second, buffer_cents, fee_calculator, ticker,
+             reversal_probability=.25, reversal_loss_cents=5.0, failed_exit_probability=.02,
+             observed_net_per_share=None):
     values = (ask, bid, fair, size, horizon, fill_probability,
-              convergence_probability, decay_per_second, buffer_cents)
+              convergence_probability, decay_per_second, buffer_cents,
+              reversal_probability, reversal_loss_cents, failed_exit_probability)
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
         return None
     if not (0 < bid < ask < 100 and 0 < fair < 1 and size > 0 and horizon >= 0
             and 0 < fill_probability <= 1 and 0 <= convergence_probability <= 1
-            and decay_per_second >= 0 and buffer_cents >= 0):
+            and decay_per_second >= 0 and buffer_cents >= 0
+            and 0 <= reversal_probability <= 1 and reversal_loss_cents >= 0
+            and 0 <= failed_exit_probability <= 1
+            and reversal_probability + failed_exit_probability <= 1):
+        return None
+    if observed_net_per_share is not None and (
+            isinstance(observed_net_per_share, bool) or not isinstance(observed_net_per_share, (int, float))
+            or not math.isfinite(observed_net_per_share)):
         return None
     survival = convergence_probability * math.exp(-decay_per_second * horizon)
-    # Model the future executable bid conditional on our entry filling.
-    # Its starting point is today's bid, so spread is already paid once.
-    exit_price = min(99.99, max(.01, bid + max(0, fair * 100 - ask) * survival))
-    gross = (exit_price - ask) / 100
-    after_fees = fee_calculator.calculate_profit_after_fees(
-        edge=gross, price=ask, size=size, side="yes", exit_price=exit_price, ticker=ticker)
-    net = after_fees - size * buffer_cents / 100
+    # All branches are CONDITIONAL ON FILLING, rather than on seeing an alert.
+    # Failure assumes no liquidation proceeds (the whole premium is at risk).
+    # Charge rounded fees in each branch, not a fee at the mean exit price.
+    ordinary = 1 - reversal_probability - failed_exit_probability
+    branches = (
+        ('convergence', ordinary * survival, min(99.99, bid + max(0, fair * 100 - ask))),
+        ('unchanged', ordinary * (1 - survival), bid),
+        ('reversal', reversal_probability, max(.01, bid - reversal_loss_cents)),
+        ('failed_exit', failed_exit_probability, 0.0),
+    )
+    scenarios, net, fees, exit_price = [], 0.0, 0.0, 0.0
+    for name, probability, price in branches:
+        gross = (price - ask) / 100 * size
+        # No exit order/fee in the failed-liquidation branch, but the entry
+        # fee was paid. The calculator's zero-price exit has zero taker fee.
+        after_fees = fee_calculator.calculate_profit_after_fees(
+            edge=(price - ask) / 100, price=ask, size=size, side='yes', exit_price=price, ticker=ticker)
+        scenarios.append(dict(outcome=name, probability_given_fill=probability,
+                              exit_bid_cents=price, net_dollars=after_fees))
+        net += probability * after_fees
+        fees += probability * (gross - after_fees)
+        exit_price += probability * price
+    net -= size * buffer_cents / 100
+    # Observed, fully closed fills can tighten a prior, never make it more
+    # optimistic. Callers supply a conservative bound after both actual fees.
+    if observed_net_per_share is not None:
+        net = min(net, size * observed_net_per_share)
     if not math.isfinite(net):
         return None
-    return dict(model="conditional_bid_v1", calibration="configured_assumptions",
+    return dict(model="conditional_scenarios_v2", calibration="observed_cap" if observed_net_per_share is not None else "configured_assumptions",
                 size=size, horizon_seconds=horizon, fill_probability=fill_probability,
                 convergence_probability=survival, expected_exit_bid_cents=exit_price,
-                round_trip_fees_dollars=gross * size - after_fees,
+                scenarios=scenarios, observed_net_per_share=observed_net_per_share,
+                round_trip_fees_dollars=fees,
                 risk_buffer_dollars=size * buffer_cents / 100,
                 conditional_net_dollars=net, net_per_share=net / size,
                 expected_net_dollars=fill_probability * net)

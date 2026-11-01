@@ -212,6 +212,7 @@ class Deployments:
         return {'review_token': token, **reviewed,
                 'effect': ('Installation starts services in Shadow with the engine stopped.' if action == 'install' else
                            'Maintenance does not automatically restart the trading engine.' if action in MUTATIONS else
+                           'Checks remote status and reconciles abandoned maintenance when safe; no engine start requested.' if action == 'status' else
                            'Read-only remote check; no engine start requested.'),
                 'exposure': 'Remote exposure is not measured here. Without controlled shutdown, an active or uncertain engine blocks maintenance.',
                 'access': shlex.join(['ssh', '-N', '-o', 'StrictHostKeyChecking=yes', '-o',

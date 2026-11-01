@@ -58,7 +58,7 @@ async def test_submission_uses_rest_probability_and_rechecks_signal(monkeypatch,
     bot._validate_entry_orderbook = Mock(return_value=True)
     bot.orderbook_manager.get_best_bid = Mock(return_value=40)
     signal = bot.pinnodds_feed.get_latest_pipeline_event.return_value
-    snapshot = {**signal, 'source_updated_at': None, 'observation_received_at': 1000,
+    snapshot = {**signal, 'source': 'pinnodds_rest_verification', 'source_updated_at': None, 'observation_received_at': 1000,
                 'observation_monotonic': main.time.monotonic(), 'board_age_seconds': 0,
                 'request_duration_seconds': .01}
     bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value=snapshot)
@@ -73,7 +73,7 @@ async def test_submission_uses_rest_probability_and_rechecks_signal(monkeypatch,
         expected = 'pinnacle_signal_changed'
     if kind == 'expired':
         snapshot['observation_monotonic'] -= 10
-        expected = 'pinnodds_rest_expired'
+        expected = 'pinnodds_rest_unavailable'  # Expired observations never enter the shared verification cache.
     if kind == 'mapping':
         bot.mapping_pipeline.get_fresh_fair_prob_for_ticker.side_effect = [.7, None]
         expected = 'rest_mapping_invalidated'

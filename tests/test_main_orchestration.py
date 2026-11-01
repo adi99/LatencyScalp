@@ -117,6 +117,8 @@ def _bot():
     )
     bot.liquidity_filter = Mock()
     bot.position_manager = SimpleNamespace(
+        urgent_entry_block_reason=AsyncMock(return_value=None), max_urgent_exit_exposure=100.0,
+        set_market_minimum=Mock(), polymarket_dust_within_limit=AsyncMock(return_value=True),
         calculate_position_size=AsyncMock(return_value=2),
         get_all_positions=AsyncMock(return_value=[]),
         get_pending_orders=AsyncMock(return_value=[]),
@@ -147,6 +149,7 @@ def _bot():
         _log_background_task_result=lambda _: None,
     )
     bot.exit_monitor = SimpleNamespace(
+        urgent_exit_status=Mock(return_value=None),
         position_targets={}, pending_exit_orders={}, running=True,
         register_reconciled_state=Mock(return_value={"positions": 0, "pending_exits": 0}),
         register_reconciled_position=Mock(), _position_key=lambda t, s: f"{t}:{s}",
@@ -179,10 +182,20 @@ def _bot():
                                  fill_counts_by_order=AsyncMock(return_value={}),
                                  realized_pnl_total=AsyncMock(return_value=0))
     bot.pinnodds_feed.verify_rest_event = AsyncMock(side_effect=lambda event, **_: {
-        **event, "source_updated_at": None, "observation_received_at": main.time.time(),
+        **event, 'source': 'pinnodds_rest_verification', "source_updated_at": None, "observation_received_at": main.time.time(),
         "observation_monotonic": main.time.monotonic(), "board_age_seconds": 0,
         "request_duration_seconds": .01,
     })
+    # Handler tests isolate downstream admission; routing eligibility has its
+    # own tests using the real preview method.
+    async def routing_preview(candidate, odds):
+        value = bot._execution_value(
+            candidate['ticker'], candidate['fair_prob'], candidate['kalshi_yes_ask'],
+            bot.orderbook_manager.get_best_bid(candidate['ticker'], 'yes'), 2, odds)
+        if value and value['net_per_share'] >= main.Config.MIN_PROFIT_AFTER_FEES:
+            return {'ticker': candidate['ticker'], 'execution_value': value}
+        return None
+    bot._routing_candidate_value = AsyncMock(side_effect=routing_preview)
     return bot
 
 

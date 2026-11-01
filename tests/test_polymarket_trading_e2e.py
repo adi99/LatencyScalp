@@ -139,6 +139,16 @@ async def buy(stack, size=10, price=48):
 
 
 @pytest.mark.asyncio
+async def test_dust_cap_uses_venue_minimum_and_blocks_before_submission(stack):
+    stack.manager.max_polymarket_dust_exposure = 1
+    result = await stack.executor.execute_trade(ticker=TICKER, side='yes', action='buy', price=48,
+        size=10, edge=.2, sizing_edge=.2, execution_context={'min_order_size': .01})
+    assert result is None
+    assert not stack.gateway.posted
+    assert await stack.manager.get_pending_orders() == []
+
+
+@pytest.mark.asyncio
 async def test_fill_is_booked_only_after_on_chain_confirmation_then_reconciles(stack):
     stack.gateway.responses.append(accepted("o1"))
     client_order_id = await buy(stack)
@@ -151,9 +161,13 @@ async def test_fill_is_booked_only_after_on_chain_confirmation_then_reconciles(s
     assert 180 < expiration - stack.trading.clock() <= 300
 
     for status in ("MATCHED", "MINED"):
-        stack.trading.handle_user_event({"type": "trade", "payload": trade("t1", "o1", status=status)})
+        stack.trading.handle_user_event({"type": "trade", "payload": trade(
+            "t1", "o1", status=status, matched_at=NOW - timedelta(seconds=70))})
         await asyncio.sleep(0.05)
         assert await stack.manager.get_position(TICKER, "yes") is None
+        exposure = stack.trading.pending_matched_exposure()
+        assert exposure[0]['quantity'] == 10
+        assert exposure[0]['notional_dollars'] == pytest.approx(4.8)
         # Unsettled trades hold the reconciliation watermark back.
         as_of = (await stack.trading.get_user_data_timestamp())["as_of_time"]
         assert datetime.fromisoformat(as_of) < datetime.now(timezone.utc)
@@ -162,6 +176,8 @@ async def test_fill_is_booked_only_after_on_chain_confirmation_then_reconciles(s
     await until(lambda: stack.executor.processed_fill_ids)
     position = await stack.manager.get_position(TICKER, "yes")
     assert position["size"] == 10 and position["entry_price"] == 48
+    assert stack.trading.pending_matched_exposure() == []
+    assert position['entry_time'].timestamp() == pytest.approx((NOW - timedelta(seconds=70)).timestamp(), abs=.001)
     await until(lambda: client_order_id not in stack.executor.pending_client_order_ids)
     assert await stack.manager.get_pending_orders() == []
 

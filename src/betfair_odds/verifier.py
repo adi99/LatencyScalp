@@ -401,13 +401,13 @@ class BetfairOddsVerifier:
         self, pinnacle: Dict[str, Any], *, role: Optional[str], pinnacle_prob: float,
         ask_cents: int, bid_cents: Optional[int],
         size: Optional[int] = None, ticker: Optional[str] = None,
-        fee_calculator=None,
+        fee_calculator=None, price_only=False,
     ) -> VerificationResult:
         started = time.perf_counter()
         try:
             result = self._verify(pinnacle, role=role, pinnacle_prob=pinnacle_prob,
                                   ask_cents=ask_cents, bid_cents=bid_cents,
-                                  size=size, ticker=ticker, fee_calculator=fee_calculator)
+                                  size=size, ticker=ticker, fee_calculator=fee_calculator, price_only=price_only)
         finally:
             self._verification_timing.add((time.perf_counter() - started) * 1000)
         self.outcomes[result.reason] = self.outcomes.get(result.reason, 0) + 1
@@ -470,7 +470,7 @@ class BetfairOddsVerifier:
                                   alert_suspension_gap_seconds=gap)
 
     def _verify(self, pinnacle, *, role, pinnacle_prob, ask_cents, bid_cents,
-                size, ticker, fee_calculator):
+                size, ticker, fee_calculator, price_only=False):
         base = {"pinnacle_prob": pinnacle_prob, "commission_rate": self.commission_rate}
         if role not in {"home", "away", "draw"}:
             return VerificationResult(False, "unknown_outcome", **base)
@@ -526,6 +526,10 @@ class BetfairOddsVerifier:
         if betfair_odds_prob is None:
             return VerificationResult(False, reason, **base)
         base.update(betfair_odds_prob=betfair_odds_prob, divergence=betfair_odds_prob - pinnacle_prob)
+        if price_only:
+            # A current quote can support an exit without a buying edge.
+            # Suspended markets never reach this price-evidence branch.
+            return VerificationResult(True, 'verified', **base, verification_kind='price')
         if bid_cents is None or not 0 < bid_cents < ask_cents < 100:
             return VerificationResult(False, "no_kalshi_quote", **base)
         # The same exit-adjusted edge the strategy uses, at betfair-odds' price.

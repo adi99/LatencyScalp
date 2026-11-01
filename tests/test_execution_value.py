@@ -12,7 +12,8 @@ def value(**changes):
                 - fee.order_fee(k['exit_price']/100, k['size']))
     args = dict(ask=50, bid=49, fair=.55, size=100, horizon=0, fill_probability=1,
                 convergence_probability=1, decay_per_second=.1, buffer_cents=0,
-                fee_calculator=SimpleNamespace(calculate_profit_after_fees=net), ticker='PM-test')
+                fee_calculator=SimpleNamespace(calculate_profit_after_fees=net), ticker='PM-test',
+                reversal_probability=0, failed_exit_probability=0)
     return estimate(**{**args, **changes})
 
 
@@ -29,6 +30,22 @@ def test_delay_fill_and_adverse_selection_reduce_expected_value():
     assert value(horizon=5)['expected_net_dollars'] < base['expected_net_dollars']
     assert value(convergence_probability=.2)['net_per_share'] < 0
     assert value(buffer_cents=2)['net_per_share'] < 0
+
+
+def test_reversals_and_failed_exits_can_reverse_an_apparently_profitable_fill():
+    assert value()['conditional_net_dollars'] > 0
+    result = value(reversal_probability=.25, failed_exit_probability=.02)
+    assert result['conditional_net_dollars'] < 0
+    assert sum(s['probability_given_fill'] for s in result['scenarios']) == pytest.approx(1)
+    assert value(failed_exit_probability=1)['conditional_net_dollars'] == pytest.approx(-51.25)
+    assert value(reversal_probability=1)['expected_exit_bid_cents'] == 44
+
+
+def test_observed_losing_fills_cap_the_prior_and_bad_observations_fail_closed():
+    assert value(observed_net_per_share=-.03)['conditional_net_dollars'] == -3
+    assert value(observed_net_per_share=1)['conditional_net_dollars'] == value()['conditional_net_dollars']
+    assert value(observed_net_per_share=float('nan')) is None
+    assert value(reversal_probability=.9, failed_exit_probability=.2) is None
 
 
 @pytest.mark.parametrize('changes', [dict(horizon=None), dict(horizon=float('nan')),

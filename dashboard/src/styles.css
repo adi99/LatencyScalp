@@ -1647,3 +1647,39 @@ dd {
 .deployment-check { display: flex; align-items: center; gap: 8px; margin: 12px 0; }
 .deployment-digest, .deployment-job pre { overflow-wrap: anywhere; white-space: pre-wrap; }
 .deployment-job { border-top: 1px solid var(--border, #ddd); padding: 16px 0; }
+
+/* Operations history: row selection for removal */
+.select-cell {
+  width: 28px;
+  text-align: center;
+}
+.select-cell input {
+  margin: 0;
+}
+/* Incidents: row selection for removal */
+.incident-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.incident-select input {
+  margin: 0;
+  flex-shrink: 0;
+}
+/* Orders and Trade history: hide records from the list */
+.record-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 0 16px 12px;
+}
+.record-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.hidden-record td {
+  opacity: 0.55;
+}

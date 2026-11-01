@@ -85,6 +85,10 @@ Once stopped, the controller backs up data and credentials, runs offline migrati
 
 Failed updates attempt to restart the previous image only after it validates the CURRENT ledger schema. Explicit rollback likewise checks compatibility and never restores an old ledger. If compatibility fails, services remain stopped and status reports needs_attention; inspect the protected data and backup before further action. Never delete a ledger to bypass migration errors.
 
+Updates record a durable intent before stopping services. After an interruption, `status` acquires the deployment lock when available, verifies the actual running image and its schema, and reconciles the recorded release. It clears an abandoned maintenance marker only after confirming the engine is stopped. An active deployment keeps its marker. If services are stopped or recovery cannot be verified, status reports `needs_attention` and keeps the marker; retrying maintenance can restore the previous image only after its schema check passes. Status never starts services or the trading engine.
+
+The remote upload and launch share one SSH command. Extraction or sudo failures clean up the uploaded bundle; a launched systemd service owns cleanup through completion, including controller failures. Cleanup after a launch error preserves the bundle when the unit is active, queued, or its state cannot be determined.
+
 Application logs: `sudo docker compose -f /opt/latencyscalp/compose.yml logs` with BOT_IMAGE set to the installed digest. Container logs rotate at 10 MiB, three files. The controller stores its last result in `/opt/latencyscalp/job.json`. Command failures intentionally suppress raw subprocess output because it may contain credentials; inspect service logs locally. Treat them as sensitive.
 
 After a VPS reboot only the dashboard and supervisor return. Engine restart and entry permission remain explicit. Container termination requests safe engine shutdown, but Docker's ten-minute stop grace is ultimately finite: use the controller's drain checks for planned maintenance. Unresolvable exposure must be handled before rebooting or force-stopping the VPS.

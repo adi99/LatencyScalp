@@ -561,6 +561,8 @@ class KalshiMarketIndex:
                     "series_ticker": series_ticker,
                     "game_date_et": game_date_et,
                     "outcome_name": str(market.get("yes_sub_title") or "").strip(),
+                    'settlement_rules': {key: str(market.get(key) or '') for key in
+                                         ('rules_primary', 'rules_secondary', 'title', 'yes_sub_title')},
                     # Contracts traded in the last 24 hours (Kalshi's volume_24h_fp)
                     "volume_24h": parse_contract_count(market.get("volume_24h_fp")),
                     "start_time_utc": start_time_utc,
@@ -1033,4 +1035,4 @@ class KalshiMarketIndex:
             "refresh_in_progress": self.refresh_in_progress,
             "metrics": self.metrics.copy()  # Shallow copy for thread safety
         }
-    
+

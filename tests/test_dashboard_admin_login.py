@@ -2,8 +2,11 @@
 password change and reset, and the setup commands for desktop and VPS."""
 import json
 import os
+import asyncio
+from types import SimpleNamespace
 
 import pytest
+from aiohttp import WSMsgType
 from aiohttp.test_utils import TestClient, TestServer
 
 import src.dashboard.server as server
@@ -70,7 +73,7 @@ async def test_sign_in_needs_both_username_and_password(reader):
         response = await login(client, PASSWORD)
         assert response.status == 200
         body = await response.json()
-        assert body['username'] == 'admin' and body['idle_timeout_seconds'] == 30 * 60
+        assert body['username'] == 'admin' and 'idle_timeout_seconds' not in body
         assert (await client.get('/api/snapshot')).status == 200
 
 
@@ -83,32 +86,61 @@ async def test_without_an_account_sign_in_explains_setup(reader):
         assert 'python -m src.dashboard.admin setup' in await response.text()
 
 
-# --- Idle sign-out -------------------------------------------------------------
+# --- Staying signed in ---------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_background_refreshes_do_not_keep_an_idle_session_alive(reader, monkeypatch):
+async def test_a_session_never_times_out(reader, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(server.time, 'monotonic', lambda: clock[0])
     async with TestClient(TestServer(_app(reader, admin_store(PASSWORD)))) as client:
-        await login(client, PASSWORD)
-        clock[0] += 20 * 60
-        assert (await client.get('/api/snapshot')).status == 200  # A refresh, not activity
-        clock[0] += 11 * 60
+        response = await login(client, PASSWORD)
+        assert response.cookies['monitor_session']['max-age'] == str(400 * 24 * 3600)
+        clock[0] += 30 * 24 * 3600  # A month untouched
+        assert (await client.get('/api/snapshot')).status == 200
+        assert (await client.post('/api/session/activity')).status == 404  # No idle tracking
+        await client.delete('/api/session')
         assert (await client.get('/api/snapshot')).status == 401
 
 
 @pytest.mark.asyncio
-async def test_reported_activity_keeps_the_session(reader, monkeypatch):
+async def test_a_session_survives_a_dashboard_restart(reader, tmp_path):
+    from src.dashboard.server import SESSION_KEY_HEADER
+    from src.dashboard.sessions import SessionStore
+    path, store = tmp_path / 'sessions.json', admin_store(PASSWORD)
+    async with TestClient(TestServer(_app(reader, store, sessions=SessionStore(path)))) as client:
+        response = await login(client, PASSWORD)
+        cookie, key = response.cookies['monitor_session'].value, (await response.json())['key']
+    # Only digests are stored: the file alone cannot sign anyone in.
+    assert cookie not in path.read_text() and key not in path.read_text()
+    headers = {'Cookie': f'monitor_session={cookie}', SESSION_KEY_HEADER: key}
+    async with TestClient(TestServer(_app(reader, store, sessions=SessionStore(path)))) as restarted:
+        assert (await restarted.get('/api/snapshot', headers=headers)).status == 200
+        await restarted.delete('/api/session', headers=headers)
+    async with TestClient(TestServer(_app(reader, store, sessions=SessionStore(path)))) as again:
+        assert (await again.get('/api/snapshot', headers=headers)).status == 401
+
+
+@pytest.mark.asyncio
+async def test_a_passing_credential_store_error_keeps_the_admin_signed_in(reader, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(server.time, 'monotonic', lambda: clock[0])
-    async with TestClient(TestServer(_app(reader, admin_store(PASSWORD)))) as client:
+    store = admin_store(PASSWORD)
+    async with TestClient(TestServer(_app(reader, store))) as client:
         await login(client, PASSWORD)
-        for _ in range(3):
-            clock[0] += 25 * 60
-            assert (await client.post('/api/session/activity')).status == 200
+        monkeypatch.setattr(store, 'load', lambda: (_ for _ in ()).throw(RuntimeError('keychain busy')))
+        clock[0] += 6  # The account is re-read every few seconds
         assert (await client.get('/api/snapshot')).status == 200
-        clock[0] += 8 * 3600  # The absolute lifetime still applies
-        assert (await client.post('/api/session/activity')).status == 401
+
+
+def test_a_damaged_sessions_file_only_requires_signing_in_again(tmp_path):
+    from src.dashboard.sessions import SessionStore
+    path = tmp_path / 'sessions.json'
+    path.write_text('not json')
+    store = SessionStore(path)
+    assert len(store) == 0
+    cookie, key = store.create('fingerprint')
+    assert SessionStore(path).valid(cookie, 'fingerprint') and SessionStore(path).key_matches(cookie, key)
+    assert not SessionStore(path).valid(cookie, 'other-password')
 
 
 # --- Re-confirmation -----------------------------------------------------------
@@ -187,6 +219,35 @@ async def test_a_reset_from_the_terminal_ends_sessions_without_a_restart(reader,
         store.save(Account.create('admin', 'reset from the terminal'))
         clock[0] += 6  # The account is re-read every few seconds
         assert (await client.get('/api/snapshot')).status == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['reset', 'delete'])
+async def test_terminal_account_change_closes_stream_without_an_http_request(reader, monkeypatch, change):
+    clock = [1000.0]
+    # Replace only this module's clock, not asyncio's scheduling clock.
+    monkeypatch.setattr(server, 'time', SimpleNamespace(
+        monotonic=lambda: clock[0], time=server.time.time))
+    store = admin_store(PASSWORD)
+    app = create_app(reader, store, control_url='http://127.0.0.1:1',
+                     supervisor_url='http://127.0.0.1:1', interval=.05)
+    async with TestClient(TestServer(app)) as client:
+        await login(client, PASSWORD)
+        async with client.ws_connect('/api/stream') as ws:
+            assert (await ws.receive(timeout=5)).type == WSMsgType.TEXT
+            if change == 'reset':
+                store.save(Account.create('admin', 'reset from the terminal'))
+            else:
+                store.vault.values.clear()
+            clock[0] += 6
+            # No HTTP request is made after the account change.
+            async with asyncio.timeout(5):
+                while True:
+                    message = await ws.receive()
+                    if message.type != WSMsgType.TEXT:
+                        break
+            assert message.type == WSMsgType.CLOSE
+            assert message.data == 1008
 
 
 # --- Commands --------------------------------------------------------------------

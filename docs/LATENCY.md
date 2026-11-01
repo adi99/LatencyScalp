@@ -246,7 +246,13 @@ provider's clock is synchronized; negative cross-clock signal samples fail too.
 ```
 
 Calibration requires at least 20 samples for each measured stage and a positive
-mean 1-second markout. It sets each P95 budget to 1.25 times its baseline value:
+mean 1-second markout. In addition, each enabled venue needs at least 20 fully
+closed positions with known entry and exit fees, positive net P&L per share and
+a positive conservative lower bound on per-position net returns. Partial exits
+are grouped; missing fees and incomplete histories block qualification. These
+checks use actual exits, separately from gross markouts and speed measurements.
+Old baselines without net-exit evidence need to be recaptured.
+It sets each P95 budget to 1.25 times its baseline value:
 dispatch-to-decision signal age, queue-to-HTTP delay, order acknowledgement and
 cancellation acknowledgement. The sum of the entry budgets, and independently
 the cancellation budget, must fit within half the median observed

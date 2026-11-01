@@ -80,6 +80,7 @@ class PolymarketOutcome:
     # Position of this outcome in its market's outcome pair: the index of its
     # payout in a resolution (https://docs.polymarket.com/concepts/resolution).
     outcome_index: int = 0
+    settlement_rules: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +164,8 @@ def _outcome(market: Mapping[str, Any], name: str, asset_id: str, *, is_draw: bo
         min_size=_float(market.get("orderMinSize")),
         fee=polymarket_fee_model(market), is_draw=is_draw,
         volume_24h_usd=_float(market.get("volume24hr")) or 0.0, outcome_index=outcome_index,
+        settlement_rules={key: str(market.get(key) or '') for key in
+                          ('description', 'resolutionSource', 'question', 'groupItemTitle', 'outcomes', 'conditionId', 'slug')},
     )
 
 

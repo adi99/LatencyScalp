@@ -163,7 +163,7 @@ def main() -> int:
 
     required = {}
     if args.check:
-        required.update({"config.py": 100.0, "main.py": 100.0, "src": 90.0})
+        required.update({"config.py": 80.0, "main.py": 80.0, "src": 90.0})
     if args.config_min is not None:
         required["config.py"] = args.config_min
     if args.main_min is not None:

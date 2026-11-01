@@ -108,6 +108,7 @@ class PositionExitMonitor:
         self.maker_cancel_failures: Dict[str, Tuple[int, float]] = {}
         # Maker exits whose cancel was requested (logged once each).
         self.maker_cancel_requested: set = set()
+        self._maker_cancel_tasks: Dict[str, asyncio.Task] = {}
         self.operator_exit_positions = set()
         self.emergency_requested = False
         # (position_key, client_order_id) pairs already warned about.
@@ -147,6 +148,7 @@ class PositionExitMonitor:
         the latest Pinnacle price the bot has seen.
         """
         provider = self.fair_value_provider
+        target_info['fair_value_status'] = 'unverified'
         if provider is None:
             return None
         try:
@@ -161,6 +163,7 @@ class PositionExitMonitor:
             return None
         fair_cents = fair_prob * 100
         target_info['target_price'] = fair_cents
+        target_info['fair_value_status'] = 'verified_price'
         return fair_cents
 
     @staticmethod
@@ -360,6 +363,8 @@ class PositionExitMonitor:
             self.position_targets[position_key]['stop_reference'] = float(stop_reference)
         if position.get('maker_exit_attempted') is True:
             self.position_targets[position_key]['maker_exit_attempted'] = True
+        if position.get('urgent_exit'):
+            self.position_targets[position_key]['urgent_exit'] = dict(position['urgent_exit'])
 
         logger.info(
             f"Registered reconciled position for exit monitoring: {ticker} {side} "
@@ -557,6 +562,11 @@ class PositionExitMonitor:
                 await self.monitor_task
             except asyncio.CancelledError:
                 pass
+        tasks = list(self._maker_cancel_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._maker_cancel_tasks.clear()
         
         logger.info(
             f"Exit monitor stopped. Total exits: {self.exits_executed} "
@@ -619,6 +629,16 @@ class PositionExitMonitor:
                                 )
                         elif logger.isEnabledFor(logging.DEBUG):
                             logger.debug(f"Position {ticker} has pending exit order")
+                        if not self._is_maker_exit(position_key, pending):
+                            # Pending/uncertain orders must not hide a newly
+                            # breached stop. Latch it without sending a second sell.
+                            try:
+                                await self._check_exit_conditions(position, urgent_only=True)
+                                if position.get('urgent_exit'):
+                                    self._record_urgent_check(position, ExitCondition(False, None,
+                                        'exit_order_pending', 'Waiting for the pending exit to reconcile'))
+                            except Exception:
+                                logger.exception('Urgent-exit check failed while order pending for %s', position_key)
                         continue
                     
                     # A failure on one position must not stop the stop-loss
@@ -674,7 +694,7 @@ class PositionExitMonitor:
         """
         client_order_id, created_at = pending if isinstance(pending, tuple) else (pending, None)
         condition = await self._check_exit_conditions(position)
-        urgent = condition.should_exit and condition.reason in URGENT_EXIT_REASONS
+        urgent = bool(position.get('urgent_exit')) or (condition.should_exit and condition.reason in URGENT_EXIT_REASONS)
         overdue = created_at is not None and time.time() - created_at > (
             getattr(self.config, "MAKER_EXIT_TIMEOUT_SECONDS", 5) + MAKER_EXIT_CANCEL_GRACE_SECONDS
         )
@@ -684,18 +704,47 @@ class PositionExitMonitor:
         cancel = getattr(self.executor, "cancel_resting_order", None)
         if cancel is None:
             return
+        if client_order_id in self._maker_cancel_tasks:
+            return
+        if (client_order_id in self.maker_cancel_requested
+                or time.time() < self.maker_cancel_failures.get(client_order_id, (0, 0))[1]):
+            return
+        reason = condition.reason if urgent else bid_fell or "past expiry"
+        self._maker_cancel_tasks[client_order_id] = asyncio.create_task(
+            self._cancel_maker_exit(client_order_id, position_key, reason, cancel))
+        # Start the request promptly, without awaiting its network completion.
+        await asyncio.sleep(0)
+
+    async def _cancel_maker_exit(self, client_order_id, position_key, reason, cancel):
+        """One cancellation per order; network waits never block other stops."""
+        try:
+            await self._request_maker_cancel(client_order_id, position_key, reason, cancel)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Maker cancellation failed for %s", client_order_id)
+        finally:
+            self._maker_cancel_tasks.pop(client_order_id, None)
+            self._orderbook_changed.set()
+
+    async def _request_maker_cancel(self, client_order_id, position_key, reason, cancel):
         failures = self.maker_cancel_failures
         requested = self.maker_cancel_requested
         failed, retry_at = failures.get(client_order_id, (0, 0.0))
         if time.time() < retry_at:
             return
-        if await cancel(client_order_id):
+        try:
+            accepted = await cancel(client_order_id)
+        except Exception:
+            logger.exception("Cancel request failed for %s", client_order_id)
+            accepted = False
+        if accepted:
             failures.pop(client_order_id, None)
             if client_order_id not in requested:
                 requested.add(client_order_id)
                 logger.info(
                     "Cancelling maker exit %s for %s: %s", client_order_id, position_key,
-                    condition.reason if urgent else bid_fell or "past expiry",
+                    reason,
                 )
             return
         failed += 1
@@ -708,7 +757,7 @@ class PositionExitMonitor:
                 "Maker exit %s for %s could not be cancelled after %d attempts (%s); "
                 "retrying every %.0fs until it ends or reconciliation resolves it",
                 client_order_id, position_key, failed,
-                condition.reason if urgent else bid_fell or "past expiry",
+                reason,
                 MAKER_EXIT_CANCEL_RETRY_MAX_SECONDS,
             )
         else:
@@ -811,7 +860,35 @@ class PositionExitMonitor:
             )
         return ExitCondition(True, bid, reason, details)
 
-    async def _check_exit_conditions(self, position: Dict[str, Any]) -> ExitCondition:
+    async def _require_exit(self, position, reason, size):
+        """Latch intent before looking for liquidity; a recovered bid cannot undo it."""
+        from .urgent_exit import requirement
+        # Use the production executor's serialized durable write. Simple test
+        # doubles can still exercise the monitor without a ledger.
+        persist = getattr(type(self.executor), 'persist_exit_requirement', None)
+        if persist is not None:
+            state = await persist(self.executor, position['ticker'], position['side'], reason, size,
+                                  timeout_seconds=self.config.MAX_HOLD_TIME_SECONDS)
+        else:
+            state = requirement(position.get('urgent_exit'), reason, size, position['size'])
+            self._persist_exit_state(position['ticker'], position['side'], urgent_exit=state)
+        position['urgent_exit'] = state
+        target = self.position_targets.get(self._position_key(position['ticker'], position['side']))
+        if target is not None:
+            target['urgent_exit'] = state
+        return state
+
+    def _record_urgent_check(self, position, condition):
+        key = self._position_key(position['ticker'], position['side'])
+        target = self.position_targets.get(key)
+        if target is None:
+            return condition
+        if not condition.should_exit:
+            target.setdefault('blocked_since', time.time())
+            target['blocked_reason'] = condition.details or condition.reason
+        return condition
+
+    async def _check_exit_conditions(self, position: Dict[str, Any], *, urgent_only: bool = False) -> ExitCondition:
         """
         Check if position should be exited.
         
@@ -845,7 +922,7 @@ class PositionExitMonitor:
 
         individual_exit = self._position_key(ticker, side) in self.operator_exit_positions
         emergency = bool(self.emergency_requested) or individual_exit
-        live_fair = None if emergency else await self._refresh_target(ticker, side, target_info)
+        live_fair = None
         target_price = target_info['target_price']
         
         # Calculate hold time in UTC so daylight-saving changes cannot make it
@@ -855,6 +932,31 @@ class PositionExitMonitor:
         hold_time = (now - entry_time).total_seconds()
         expired_size = self._expired_size(position, now)
         timed_out = expired_size > 0
+
+        state = position.get('urgent_exit') or {}
+        breach = self._stop_breach_without_executable_bid(position, entry_price, target_info)
+        reason = state.get('reason')
+        if emergency:
+            reason = 'operator_exit' if individual_exit else 'operator_emergency'
+        elif breach and (not timed_out or self._current_bid(ticker, side) is not None):
+            reason = 'stop_loss'
+        elif timed_out:
+            reason = 'timeout'
+        elif breach:
+            reason = 'stop_loss'
+        if reason:
+            required = size if reason in ('stop_loss', 'operator_exit', 'operator_emergency') else (
+                expired_size if timed_out else state.get('remaining', 0))
+            try:
+                state = await self._require_exit(position, reason, required)
+                if not state:
+                    return ExitCondition(False, None, 'position_closed', 'Required quantity has already closed')
+            except Exception:
+                logger.exception('Could not persist urgent exit for %s; retaining entry block and retrying', ticker)
+                return self._record_urgent_check(position, ExitCondition(
+                    False, None, 'exit_state_persistence_failed', 'Urgent exit intent could not be committed'))
+        if urgent_only and not state:
+            return ExitCondition(False, None, 'exit_order_pending', 'No urgent exit trigger while order is pending')
 
         validation = self._validate_emergency_exit_orderbook(position)
         stale_price_fallback = False
@@ -866,22 +968,24 @@ class PositionExitMonitor:
         elif self._can_use_stale_price_for_forced_exit(validation):
             current_bid = self._last_known_exit_bid(ticker, side)
             stale_price_fallback = current_bid is not None
+        if state:
+            if current_bid is None:
+                condition = ExitCondition(False, None, 'exit_liquidity_unavailable',
+                    f"{state['reason']}: {breach + '; ' if breach else ''}no executable structured bid "
+                    f"({validation.reason}); retaining monitoring and pending exits")
+            elif position['size'] < self._min_sell_size(ticker):
+                self.held_to_resolution[self._position_key(ticker, side)] = self._min_sell_size(ticker)
+                condition = ExitCondition(False, None, 'below_market_minimum',
+                    'Remaining position is below the venue minimum; held to resolution')
+            elif state['remaining'] < self._min_sell_size(ticker):
+                condition = ExitCondition(False, None, 'required_quantity_below_minimum',
+                    'Expired quantity is below the venue minimum; waiting for additional lots to expire')
+            else:
+                condition = self._emergency_exit_at_bid(position, current_bid, state['reason'],
+                    f"Persistent {state['reason']} exit; {state['remaining']} contracts still required",
+                    max_size=state['remaining'])
+            return self._record_urgent_check(position, condition)
         if current_bid is None:
-            if timed_out or emergency:
-                return ExitCondition(
-                    False, None, "exit_liquidity_unavailable",
-                    f"timeout: no executable structured bid ({validation.reason}); "
-                    "retaining monitoring and pending exits",
-                )
-            # Bids vanishing is what a crash looks like: report a breached
-            # stop as an urgent exit that is waiting for a bid, not as an
-            # ordinary unusable book.
-            breach = self._stop_breach_without_executable_bid(position, entry_price, target_info)
-            if breach:
-                return ExitCondition(
-                    False, None, "exit_liquidity_unavailable",
-                    f"stop_loss: {breach} ({validation.reason}); waiting for an executable bid",
-                )
             return ExitCondition(False, None, "fresh_orderbook_failed", validation.reason)
         
         # IMPORTANT: This bot is LONG-ONLY (latency arbitrage strategy)
@@ -893,9 +997,6 @@ class PositionExitMonitor:
         # The orderbook manager returns bid/ask in the selected contract's price
         # space, so YES exits use YES bid and NO exits use NO bid.
         current_price = current_bid
-        if emergency:
-            return self._emergency_exit_at_bid(position, current_price, 'operator_exit' if individual_exit else 'operator_emergency',
-                                               'Operator requested immediate exit at available bid depth')
         
         # Calculate price movement (LONG positions only)
         # Both YES and NO: profit when our contract price increases
@@ -912,24 +1013,10 @@ class PositionExitMonitor:
         )
         distance_from_target = target_price - market_price
 
-        # Risk-reducing exits are not entries: wide spreads, a nearby close,
-        # and depth below the entry threshold must not suppress a stop/timeout.
-        # The executable quantity is bounded by actual same-contract bid depth.
-        stop_reference = self._stop_loss_reference(entry_price, target_info)
-        adverse_move = current_price - stop_reference
-        if adverse_move <= -self.config.MAX_LOSS_CENTS:
-            return self._emergency_exit_at_bid(
-                position, current_price, "stop_loss",
-                f"Stop loss triggered: bid moved {adverse_move}¢ from {stop_reference}¢ "
-                f"(max={-self.config.MAX_LOSS_CENTS}¢, entry={entry_price}¢)",
-            )
-        if timed_out:
-            return self._emergency_exit_at_bid(
-                position, current_price, "timeout",
-                f"Max hold time reached for {expired_size}/{size} contracts "
-                f"(oldest held {hold_time:.1f}s)",
-                max_size=expired_size,
-            )
+        # Stop/timeout/operator exits never wait for pricing or rule evidence.
+        live_fair = await self._refresh_target(ticker, side, target_info)
+        target_price = target_info['target_price']
+        distance_from_target = target_price - market_price
 
         # EDGE GONE: the trade was entered expecting Kalshi to reprice toward
         # Pinnacle, after which the bid would sit at fair value minus the
@@ -963,7 +1050,7 @@ class PositionExitMonitor:
 
         # CONVERGENCE TARGET: Kalshi price converged to Pinnacle target
         # A repricing scalp should exit immediately, even within minimum hold.
-        if not stale_price_fallback and distance_from_target <= self.config.CONVERGENCE_THRESHOLD_CENTS:
+        if live_fair is not None and not stale_price_fallback and distance_from_target <= self.config.CONVERGENCE_THRESHOLD_CENTS:
             # Exit estimates are conservative: selling into the bid is taker-like
             # unless a later fill explicitly confirms the order rested first.
             # The entry fee is already paid whether or not the position is
@@ -1073,10 +1160,19 @@ class PositionExitMonitor:
     def _emergency_exit_at_bid(
         self, position: Dict[str, Any], bid: int, reason: str, details: str,
         max_size: Optional[int] = None,
+        price_floor: Optional[float] = None,
     ) -> ExitCondition:
-        """Liquidate visible liquidity down to 0.01 contracts; retry when unavailable."""
+        """Sweep same-contract bids within a bounded marketable sell limit."""
+        from .urgent_exit import bounded_bid_plan
         try:
-            size = self._bid_depth_size(position, bid)
+            slippage = getattr(self.config, 'URGENT_EXIT_MAX_SLIPPAGE_CENTS', 0)
+            if price_floor is not None:
+                if bid < price_floor:
+                    return ExitCondition(False, None, 'exit_liquidity_unavailable', 'Bid moved below approved exit limit')
+                slippage = min(slippage, bid - price_floor)
+            required = min(position['size'], max_size if max_size is not None else position['size'])
+            limit, size = bounded_bid_plan(self.orderbook_manager, position['ticker'], position['side'],
+                                           bid, required, slippage)
         except Exception as exc:
             return ExitCondition(
                 False, None, "exit_liquidity_unavailable",
@@ -1091,8 +1187,8 @@ class PositionExitMonitor:
                 f"{reason}: no executable bid liquidity at {bid}¢; retaining monitoring",
             )
         return ExitCondition(
-            True, bid, reason,
-            f"{details}; liquidating {size}/{position['size']} contracts at visible bid",
+            True, limit, reason,
+            f"{details}; liquidating {size}/{position['size']} contracts with limit {limit}¢",
             exit_size=size,
         )
 
@@ -1307,6 +1403,17 @@ class PositionExitMonitor:
 
         if not exit_condition.should_exit:
             return
+        if reason in URGENT_EXIT_REASONS:
+            try:
+                state = await self._require_exit(position, reason, exit_condition.exit_size or size)
+            except Exception:
+                logger.exception('Urgent exit intent was not committed for %s', ticker)
+                self._record_urgent_check(position, ExitCondition(False, None, 'exit_state_persistence_failed',
+                    'Urgent exit intent could not be committed'))
+                return
+            if not state:
+                return
+            size = min(size, state['remaining'])
         if self.pending_exit_orders.get(self._position_key(ticker, side)):
             return
         # Contracts the bid can absorb, when this sale is limited by it.
@@ -1318,21 +1425,30 @@ class PositionExitMonitor:
                 or self._last_known_exit_bid(ticker, side) is None
             ):
                 logger.warning("Emergency exit deferred for %s: %s", ticker, validation.reason)
+                self._record_urgent_check(position, ExitCondition(False, None, 'exit_liquidity_unavailable',
+                    f'Exit book unavailable: {validation.reason}'))
                 return
             # Recheck depth at the limit immediately before submitting. A quote
             # disappearing since the decision must not become a full-size sell.
-            executable = self._emergency_exit_at_bid(position, exit_price, reason, exit_condition.details)
+            current_bid = validation.best_bid if validation.ok else self._last_known_exit_bid(ticker, side)
+            executable = self._emergency_exit_at_bid(position, current_bid, reason, exit_condition.details,
+                max_size=exit_condition.exit_size, price_floor=exit_price)
             if not executable.should_exit:
                 logger.warning(executable.details)
+                self._record_urgent_check(position, executable)
                 return
             size = min(size, executable.exit_size)
             available = executable.exit_size
+            exit_price = executable.exit_price
         maker = bool(getattr(exit_condition, 'maker', False))
         if available is None and not maker:
             available = getattr(exit_condition, 'bid_depth', None)
         if exit_condition.exit_size is not None:
             size = min(size, exit_condition.exit_size)
         if size <= 0:
+            if position.get('urgent_exit'):
+                self._record_urgent_check(position, ExitCondition(False, None, 'below_market_minimum',
+                    'Remainder is below the venue minimum or executable depth; held and monitored'))
             return
         position_key = self._position_key(ticker, side)
         size = self._sellable_size(
@@ -1341,6 +1457,13 @@ class PositionExitMonitor:
         )
         if size <= 0:
             return
+        if reason == 'timeout' and position.get('urgent_exit'):
+            # Venue-minimum/dust adjustments must not liquidate unexpired lots.
+            size = min(size, position['urgent_exit']['remaining'])
+            if size < self._min_sell_size(ticker):
+                self._record_urgent_check(position, ExitCondition(False, None, 'required_quantity_below_minimum',
+                    'Expired quantity is below the venue minimum; waiting for additional lots to expire'))
+                return
         if maker:
             target_info = self.position_targets.get(position_key)
             if target_info is not None:
@@ -1384,6 +1507,9 @@ class PositionExitMonitor:
                 )
                 if maker:
                     self.maker_exit_orders[position_key] = order_id
+                if position.get('urgent_exit'):
+                    self._record_urgent_check(position, ExitCondition(False, None, 'exit_order_pending',
+                        'Waiting for the pending exit to reconcile'))
                 logger.info(
                     f"Exit order submitted for {ticker}; position will close only after fill "
                     f"(client_order_id={order_id})"
@@ -1391,9 +1517,15 @@ class PositionExitMonitor:
                 return
             else:
                 logger.error(f"Failed to execute exit order for {ticker}")
+                if position.get('urgent_exit'):
+                    self._record_urgent_check(position, ExitCondition(False, None, 'exit_submission_failed',
+                        'Exit order was not admitted; retrying'))
         
         except Exception as e:
             logger.error(f"Error executing exit for {ticker}: {e}", exc_info=True)
+            if position.get('urgent_exit'):
+                self._record_urgent_check(position, ExitCondition(False, None, 'exit_submission_failed',
+                    'Exit submission failed; waiting for reconciliation or retry'))
     
     def _min_sell_size(self, ticker: str) -> float:
         """The venue's minimum order size for ``ticker`` (0: no minimum known).
@@ -1458,6 +1590,23 @@ class PositionExitMonitor:
                 ticker, available, stranded, minimum,
             )
         return size
+
+    def urgent_exit_status(self, position):
+        state = position.get('urgent_exit')
+        if not state or state.get('remaining', 0) <= 0:
+            return None
+        key = self._position_key(position['ticker'], position['side'])
+        target = self.position_targets.get(key, {})
+        blocked_since = target.get('blocked_since')
+        return {
+            'reason': state['reason'],
+            'remaining': min(position['size'], state['remaining']),
+            'required_since': state['started_at'],
+            'duration_seconds': max(0, time.time() - state['started_at']),
+            'blocked_seconds': max(0, time.time() - blocked_since) if blocked_since else 0,
+            'blocked_reason': target.get('blocked_reason'),
+            'held_to_resolution': position['size'] < self._min_sell_size(position['ticker']),
+        }
 
     def get_statistics(self) -> Dict[str, Any]:
         """Get exit monitoring statistics."""

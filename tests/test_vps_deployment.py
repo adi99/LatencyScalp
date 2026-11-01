@@ -167,7 +167,7 @@ def test_failed_update_validates_previous_image_before_recovery(paths, monkeypat
     checks = [(i, a[-1]) for i, a in calls if 'src.deployment.vps_maintenance' in a]
     assert checks == [(IMAGE, 'migrate'), (OLD, 'check')]
     assert calls[-1] == (OLD, ('recovered',))
-    assert not (host.ROOT / 'state.json').exists()
+    assert host.read_json(host.ROOT / 'state.json')['image'] == OLD
 
 
 def test_rollback_checks_current_data_without_restoring_backup(paths, monkeypatch):
@@ -264,3 +264,147 @@ def test_container_drain_waits_until_engine_is_gone(monkeypatch):
     container.drain()
     assert request.call_args_list[1].args[1]['action'] == 'shutdown'
     assert request.call_count == 4
+
+
+def test_update_state_write_failure_restores_old_image(paths, monkeypatch):
+    calls = []
+    monkeypatch.setattr(host, 'compose', lambda image, *args: calls.append((image, args)))
+    monkeypatch.setattr(host, 'quiesce', lambda *_: None)
+    monkeypatch.setattr(host, 'snapshot', lambda: 'backup')
+    monkeypatch.setattr(host, 'start', lambda image: calls.append((image, ('start',))))
+    write = host.write_json
+    def fail_commit(path, value):
+        if path.name == 'state.json' and value['image'] == IMAGE:
+            raise OSError('disk write failed')
+        write(path, value)
+    monkeypatch.setattr(host, 'write_json', fail_commit)
+    with pytest.raises(OSError, match='disk write'):
+        host.replace(argparse.Namespace(action='update', image=IMAGE, drain=False, timeout=1), {'image': OLD})
+    assert calls[-1] == (OLD, ('start',))
+    assert host.read_json(host.ROOT / 'state.json')['image'] == OLD
+    assert not (host.ROOT / 'update.json').exists()
+
+
+@pytest.mark.parametrize('actual', [IMAGE, OLD])
+def test_crashed_update_reconciles_actual_image(paths, monkeypatch, actual):
+    before = {'image': OLD, 'previous_image': None}
+    after = {'image': IMAGE, 'previous_image': OLD, 'backup': 'backup'}
+    host.write_json(host.ROOT / 'state.json', before)
+    host.write_json(host.ROOT / 'update.json', {'before': before, 'after': after})
+    monkeypatch.setattr(host, 'compose', lambda *_: 'container-id')
+    monkeypatch.setattr(host, 'run', lambda *_: actual)
+    verify = Mock()
+    monkeypatch.setattr(host, 'verify', verify)
+    host.reconcile_update()
+    verify.assert_called_once_with(actual)
+    assert host.read_json(host.ROOT / 'state.json') == (after if actual == IMAGE else before)
+    assert not (host.ROOT / 'update.json').exists()
+
+
+def test_recovery_preserves_intent_for_unknown_container(paths, monkeypatch):
+    host.write_json(host.ROOT / 'update.json', {'before': {'image': OLD}, 'after': {'image': IMAGE}})
+    monkeypatch.setattr(host, 'compose', lambda *_: 'container-id')
+    monkeypatch.setattr(host, 'run', lambda *_: 'unknown-image')
+    with pytest.raises(RuntimeError, match='unexpected'):
+        host.reconcile_update()
+    assert (host.ROOT / 'update.json').exists()
+
+
+def test_abandoned_maintenance_is_cleared_only_when_engine_is_idle(paths, monkeypatch):
+    marker = host.DATA / 'vps-maintenance.lock'
+    marker.touch()
+    monkeypatch.setattr(host, 'api', lambda: {**idle(), 'engine_online': True})
+    with pytest.raises(RuntimeError, match='active'):
+        host.recover_maintenance()
+    assert marker.exists()
+    monkeypatch.setattr(host, 'api', idle)
+    host.recover_maintenance()
+    assert not marker.exists()
+    assert host.read_json(host.ROOT / 'job.json')['state'] == 'recovered'
+
+
+def test_controller_cleans_bundle_even_before_action_handler(monkeypatch):
+    import sys
+    stage = '/tmp/latencyscalp-' + 'a' * 32
+    monkeypatch.setattr(sys, 'argv', ['vps_host.py', 'install', '--bundle', stage])
+    monkeypatch.setattr(host, 'main', Mock(side_effect=BlockingIOError('deployment lock held')))
+    cleanup = Mock()
+    monkeypatch.setattr(host.shutil, 'rmtree', cleanup)
+    with pytest.raises(BlockingIOError):
+        host.entrypoint()
+    cleanup.assert_called_once_with(Path(stage), ignore_errors=True)
+
+
+def test_client_upload_and_launch_share_cleanup_ownership(tmp_path, monkeypatch):
+    import sys
+    import shlex
+    monkeypatch.setattr(sys, 'argv', ['vps.py', 'install', '--host', 'server', '--identity', str(tmp_path/'key'),
+        '--known-hosts', str(tmp_path/'known'), '--image', IMAGE])
+    remote = Mock()
+    monkeypatch.setattr(vps.subprocess, 'run', remote)
+    vps.main()
+    remote.assert_called_once()
+    command = remote.call_args.args[0][-1]
+    assert 'tar -xf -' in command and 'sudo -n true ||' in command
+    assert 'ExecStopPost=/usr/bin/rm -rf -- /tmp/latencyscalp-' in command
+    assert 'LoadState,ActiveState,Job' in command
+    assert 'input' in remote.call_args.kwargs
+
+
+@pytest.mark.parametrize('locked', [True, False])
+def test_status_never_recovers_a_live_deployment(paths, monkeypatch, locked):
+    import sys
+    from types import SimpleNamespace
+    marker = host.DATA / 'vps-maintenance.lock'
+    marker.touch()
+    flock = Mock(side_effect=BlockingIOError() if locked else None)
+    monkeypatch.setitem(sys.modules, 'fcntl', SimpleNamespace(flock=flock, LOCK_EX=2, LOCK_NB=4))
+    monkeypatch.setattr(host.os, 'geteuid', lambda: 0, raising=False)
+    monkeypatch.setattr(sys, 'argv', ['vps_host.py', 'status'])
+    monkeypatch.setattr(host, 'api', idle)
+    host.main()
+    assert marker.exists() == locked
+
+
+@pytest.mark.parametrize('output,code,cleans', [
+    ('LoadState=not-found\nActiveState=inactive\nJob=\n', 1, True),
+    ('LoadState=loaded\nActiveState=failed\nJob=\n', 0, True),
+    ('LoadState=loaded\nActiveState=active\nJob=\n', 0, False),
+    ('LoadState=loaded\nActiveState=inactive\nJob=123\n', 0, False),
+    ('', 1, False),
+])
+def test_cleanup_preserves_active_queued_and_unknown_jobs(tmp_path, monkeypatch, output, code, cleans):
+    import sys
+    import shlex
+    from types import SimpleNamespace
+    monkeypatch.setattr(sys, 'argv', ['vps.py', 'install', '--host', 'server', '--identity', str(tmp_path/'key'),
+        '--known-hosts', str(tmp_path/'known'), '--image', IMAGE])
+    remote = Mock()
+    monkeypatch.setattr(vps.subprocess, 'run', remote)
+    vps.main()
+    words = shlex.split(remote.call_args.args[0][-1])
+    source = next(word for word in words if word.startswith('import subprocess, shutil;'))
+    monkeypatch.setattr(vps.subprocess, 'run', Mock(return_value=SimpleNamespace(stdout=output, returncode=code)))
+    cleanup = Mock()
+    monkeypatch.setattr(host.shutil, 'rmtree', cleanup)
+    exec(source, {})
+    assert cleanup.called == cleans
+
+
+def test_offline_interrupted_update_checks_schema_before_restart(paths, monkeypatch):
+    host.write_json(host.ROOT / 'update.json', {'before': {'image': OLD}, 'after': {'image': IMAGE}})
+    calls = []
+    def compose(image, *args):
+        calls.append(args)
+        return ''
+    monkeypatch.setattr(host, 'compose', compose)
+    monkeypatch.setattr(host, 'quiesce', Mock())
+    start = Mock()
+    monkeypatch.setattr(host, 'start', start)
+    with pytest.raises(RuntimeError, match='retry maintenance'):
+        host.reconcile_update()
+    start.assert_not_called()
+    host.reconcile_update(restore=True)
+    assert calls[-1][-1] == 'check'
+    start.assert_called_once_with(OLD)
+    assert host.read_json(host.ROOT / 'state.json')['image'] == OLD

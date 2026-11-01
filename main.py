@@ -415,6 +415,8 @@ class LatencyBot:
             max_correlated_exposure=Config.EFFECTIVE_MAX_CORRELATED_EXPOSURE,
             portfolio_risk=self.portfolio_risk,
             kelly_fraction=Config.KELLY_FRACTION,
+            max_polymarket_dust_exposure=Config.MAX_POLYMARKET_DUST_EXPOSURE,
+            max_urgent_exit_exposure=Config.MAX_URGENT_EXIT_EXPOSURE * allocation,
             fee_coefficient=Config.KALSHI_FEE_COEFFICIENT,
         )
         
@@ -460,7 +462,13 @@ class LatencyBot:
                 latency_seconds=self._paper_latency_seconds, sports_delay=self._paper_sports_delay,
                 latency_jitter=Config.SHADOW_LATENCY_JITTER,
                 max_book_age_seconds=Config.ORDERBOOK_STALENESS_SECONDS,
+                confirmation_seconds=Config.SHADOW_POLYMARKET_CONFIRMATION_SECONDS,
+                confirmation_failure_probability=Config.SHADOW_POLYMARKET_FAILURE_PROBABILITY,
             )
+            if self.polymarket:
+                # Admission, the execution-value horizon and the paper fill all
+                # assume the same minimum sports delay.
+                self.polymarket.trading.delay_budget.delay_floor = Config.SHADOW_POLYMARKET_SECONDS_DELAY
             executor_client = PaperTradingClient(
                 executor_client, self.paper_exchange,
                 polymarket_trading=self.polymarket.trading if self.polymarket else None,
@@ -1032,165 +1040,53 @@ class LatencyBot:
                 f"{home_ticker} ({home_fair_prob}) / {away_ticker} ({away_fair_prob})"
             )
             
-            # Check for staleness before trading (check both home and away)
-            home_metadata = self.mapping_pipeline.market_index.get_market_metadata(home_ticker)
-            away_metadata = self.mapping_pipeline.market_index.get_market_metadata(away_ticker)
-            
-            if not home_metadata or not away_metadata:
-                self._staleness_rejection_count += 1
-                logger.warning(
-                    f"Missing market metadata for {home_ticker} or {away_ticker}, skipping trade "
-                    f"(home_metadata: {bool(home_metadata)}, away_metadata: {bool(away_metadata)})"
-                )
-                await self._capture_rejection(
-                    "missing_market_metadata", event_id=event_id,
-                    home_ticker=home_ticker, away_ticker=away_ticker,
-                )
-                return
-
-            try:
-                home_closing = await self.mapping_pipeline.market_index.check_market_closing_soon(
-                    home_ticker,
-                    buffer_seconds=Config.MARKET_STALENESS_BUFFER_SECONDS,
-                )
-                away_closing = await self.mapping_pipeline.market_index.check_market_closing_soon(
-                    away_ticker,
-                    buffer_seconds=Config.MARKET_STALENESS_BUFFER_SECONDS,
-                )
-            except StaleCloseTimeError as e:
-                self._staleness_rejection_count += 1
-                logger.warning(
-                    f"Stale close time data for {home_ticker} or {away_ticker}, skipping trade: {e}"
-                )
-                await self._capture_rejection(
-                    "stale_close_time", event_id=event_id, error=str(e),
-                    home_ticker=home_ticker, away_ticker=away_ticker,
-                )
-                return
-            
-            if home_closing or away_closing:
-                self._staleness_rejection_count += 1
-                logger.warning(
-                    f"Market {home_ticker} or {away_ticker} is closing soon "
-                    f"(within {Config.MARKET_STALENESS_BUFFER_SECONDS}s), skipping trade. "
-                    f"Home close: {home_metadata['close_time_utc']}, "
-                    f"Away close: {away_metadata['close_time_utc']}"
-                )
-                await self._capture_rejection(
-                    "market_closing_soon", event_id=event_id,
-                    home_ticker=home_ticker, away_ticker=away_ticker,
-                )
-                return
-            
-            logger.debug(
-                f"Matched: {home_team} vs {away_team} → "
-                f"{home_ticker} ({home_fair_prob}) / {away_ticker} ({away_fair_prob})"
-            )
-            
-            # Get current Kalshi orderbook from WebSocket (ULTRA-LOW LATENCY).
-            # Every side must pass the strict fresh-book guard before prices are
-            # read; there is no REST fallback trading path.
-            if not self._validate_entry_orderbook(
-                ticker=home_ticker,
-                side="yes",
-                price=None,
-                size=1,
-                require_depth=False,
-            ) or not self._validate_entry_orderbook(
-                ticker=home_ticker,
-                side="no",
-                price=None,
-                size=1,
-                require_depth=False,
+            # The game identity is shared; executable markets are independent.
+            for role, ticker, fair, check_fair, team_code, team_name in (
+                ('home', home_ticker, home_fair_prob, home_check_fair_prob, home_team_code, home_team),
+                ('away', away_ticker, away_fair_prob, away_check_fair_prob, away_team_code, away_team),
             ):
-                await self._capture_rejection(
-                    "home_orderbook_validation", event_id=event_id,
-                    ticker=home_ticker,
-                )
-                return
-
-            if not self._validate_entry_orderbook(
-                ticker=away_ticker,
-                side="yes",
-                price=None,
-                size=1,
-                require_depth=False,
-            ) or not self._validate_entry_orderbook(
-                ticker=away_ticker,
-                side="no",
-                price=None,
-                size=1,
-                require_depth=False,
-            ):
-                await self._capture_rejection(
-                    "away_orderbook_validation", event_id=event_id,
-                    ticker=away_ticker,
-                )
-                return
-            
-            # Get orderbook data (guaranteed to exist after readiness check)
-            yes_bid, yes_ask = self.orderbook_manager.get_best_bid_ask(home_ticker, 'yes')
-            no_bid, no_ask = self.orderbook_manager.get_best_bid_ask(home_ticker, 'no')
-            
-            # STRICT MODE: Fail fast if orderbook data is None despite being ready
-            if yes_ask is None or no_ask is None:
-                logger.error(
-                    f"CRITICAL: Orderbook ready but data is None for {home_ticker}. "
-                    f"yes_ask={yes_ask}, no_ask={no_ask}. "
-                    f"This indicates a bug in KalshiOrderbookManager."
-                )
-                await self._capture_rejection(
-                    "home_orderbook_missing_prices", event_id=event_id,
-                    ticker=home_ticker, yes_ask=yes_ask, no_ask=no_ask,
-                )
-                return
-            
-            # Evaluate the home team independently on each available venue
-            await self._evaluate_routed('home', routed, odds_data, dict(
-                ticker=home_ticker,
-                fair_prob=home_fair_prob,
-                check_fair_prob=home_check_fair_prob,
-                kalshi_yes_ask=yes_ask,
-                kalshi_no_ask=no_ask,
-                team_name=home_team,
-                odds_data=odds_data,
-                team_code=home_team_code,
-                kalshi_yes_bid=yes_bid,
-                kalshi_no_bid=no_bid,
-                outcome_count=len(team_assignments),
-            ))
-            
-            # Get away ticker orderbook (guaranteed to exist after readiness check)
-            yes_bid, yes_ask = self.orderbook_manager.get_best_bid_ask(away_ticker, 'yes')
-            no_bid, no_ask = self.orderbook_manager.get_best_bid_ask(away_ticker, 'no')
-            
-            # STRICT MODE: Fail fast if orderbook data is None despite being ready
-            if yes_ask is None or no_ask is None:
-                logger.error(
-                    f"CRITICAL: Orderbook ready but data is None for {away_ticker}. "
-                    f"yes_ask={yes_ask}, no_ask={no_ask}. "
-                    f"This indicates a bug in KalshiOrderbookManager."
-                )
-                await self._capture_rejection(
-                    "away_orderbook_missing_prices", event_id=event_id,
-                    ticker=away_ticker, yes_ask=yes_ask, no_ask=no_ask,
-                )
-                return
-            
-            # Evaluate away team opportunity
-            await self._evaluate_routed('away', routed, odds_data, dict(
-                ticker=away_ticker,
-                fair_prob=away_fair_prob,
-                check_fair_prob=away_check_fair_prob,
-                kalshi_yes_ask=yes_ask,
-                kalshi_no_ask=no_ask,
-                team_name=away_team,
-                odds_data=odds_data,
-                team_code=away_team_code,
-                kalshi_yes_bid=yes_bid,
-                kalshi_no_bid=no_bid,
-                outcome_count=len(team_assignments),
-            ))
+                try:
+                    metadata = self.mapping_pipeline.market_index.get_market_metadata(ticker)
+                    if not metadata:
+                        self._staleness_rejection_count += 1
+                        await self._capture_rejection(
+                            "missing_market_metadata", event_id=event_id, ticker=ticker, role=role)
+                        continue
+                    try:
+                        closing = await self.mapping_pipeline.market_index.check_market_closing_soon(
+                            ticker, buffer_seconds=Config.MARKET_STALENESS_BUFFER_SECONDS)
+                    except StaleCloseTimeError as exc:
+                        self._staleness_rejection_count += 1
+                        await self._capture_rejection(
+                            "stale_close_time", event_id=event_id, ticker=ticker, role=role, error=str(exc))
+                        continue
+                    if closing:
+                        self._staleness_rejection_count += 1
+                        await self._capture_rejection(
+                            "market_closing_soon", event_id=event_id, ticker=ticker, role=role)
+                        continue
+                    if not all(self._validate_entry_orderbook(
+                        ticker=ticker, side=side, price=None, size=1, require_depth=False,
+                    ) for side in ('yes', 'no')):
+                        await self._capture_rejection(
+                            f"{role}_orderbook_validation", event_id=event_id, ticker=ticker)
+                        continue
+                    yes_bid, yes_ask = self.orderbook_manager.get_best_bid_ask(ticker, 'yes')
+                    no_bid, no_ask = self.orderbook_manager.get_best_bid_ask(ticker, 'no')
+                    if yes_ask is None or no_ask is None:
+                        await self._capture_rejection(
+                            f"{role}_orderbook_missing_prices", event_id=event_id,
+                            ticker=ticker, yes_ask=yes_ask, no_ask=no_ask)
+                        continue
+                    await self._evaluate_routed(role, routed, odds_data, dict(
+                        ticker=ticker, fair_prob=fair, check_fair_prob=check_fair,
+                        kalshi_yes_ask=yes_ask, kalshi_no_ask=no_ask,
+                        team_name=team_name, odds_data=odds_data, team_code=team_code,
+                        kalshi_yes_bid=yes_bid, kalshi_no_bid=no_bid,
+                        outcome_count=len(team_assignments),
+                    ))
+                except Exception:
+                    logger.exception("Failed to evaluate %s outcome %s", role, ticker)
         
         except Exception as e:
             logger.error(f"Error handling odds update: {e}", exc_info=True)
@@ -1381,7 +1277,7 @@ class LatencyBot:
             "pinnacle_entry_max_age_seconds": Config.entry_reference_max_age(),
         }
 
-    def _cap_size_to_liquidity(self, ticker: str, side: str, ask: int, size: int):
+    def _cap_size_to_liquidity(self, ticker: str, side: str, ask: int, size: int, *, exclude_client_order_id=None):
         """Shrink a Kelly size to what the book can take in and let out.
 
         Entry: an IOC buy at the ask can fill at most the contracts offered
@@ -1398,7 +1294,17 @@ class LatencyBot:
         offered = int(ask_depth(self.orderbook_manager, ticker, side, ask))
         bid = self.orderbook_manager.get_best_bid(ticker, side)
         bid_depth = self.orderbook_manager.get_depth(ticker, side, bid) if bid is not None else 0
-        exit_capacity = math.floor(bid_depth * Config.MAX_ENTRY_TO_BID_DEPTH_RATIO)
+        # The buffer covers the whole position, including buys already in flight.
+        held = getattr(self.position_manager, 'positions', {})
+        pending = getattr(self.position_manager, 'pending_orders', {})
+        existing = sum(row['size'] for row in held.values()
+                       if row.get('ticker') == ticker and row.get('side') == side) if isinstance(held, dict) else 0
+        reserved = sum(row['size'] for row in pending.values()
+                       if row.get('ticker') == ticker and row.get('side') == side
+                       and row.get('action') == 'buy'
+                       and (exclude_client_order_id is None or row.get('client_order_id') != exclude_client_order_id)
+                       ) if isinstance(pending, dict) else 0
+        exit_capacity = math.floor(bid_depth * Config.MAX_ENTRY_TO_BID_DEPTH_RATIO - existing - reserved)
         capped = max(0, min(size, offered, exit_capacity))
         limited_by = None
         if capped < size:
@@ -1535,7 +1441,7 @@ class LatencyBot:
 
         # Check YES side
         if yes_passes:
-            await self._evaluate_side_entry(
+            return await self._evaluate_side_entry(
                 side="yes",
                 label=f"YES ({team_name})",
                 fair_prob=fair_prob,
@@ -1607,7 +1513,7 @@ class LatencyBot:
         odds_data: Dict[str, Any] | None,
         team_code: str | None,
         outcome_count: int | None,
-    ) -> None:
+    ) -> bool | None:
         """Size, guard, and route one side that cleared the edge threshold.
 
         Args:
@@ -1624,6 +1530,17 @@ class LatencyBot:
 
         if side != "yes":
             await self._capture_rejection("yes_only_entries", ticker=ticker, side=side)
+            return
+
+        block = await self.position_manager.urgent_entry_block_reason(ticker)
+        if block:
+            await self._capture_strategy_evaluation(calculation, 'rejected', block)
+            return
+
+        rules = self._contract_rules_check(odds_data, ticker)
+        if not rules['verified']:
+            await self._capture_strategy_evaluation(
+                {**calculation, 'contract_rules': rules}, 'rejected', rules['reason'])
             return
 
         side_name = side.upper()
@@ -1668,6 +1585,20 @@ class LatencyBot:
             )
             return
         logger.info(f"Edge found on {ticker} {label}: {edge:.2%} (after fees)")
+
+        verified_fair, price_evidence = await self._verified_price(
+            odds_data or {}, ticker, fair_prob, ask=ask)
+        if verified_fair is None:
+            await self._capture_strategy_evaluation(
+                {**calculation, 'price_evidence': price_evidence}, 'rejected', 'current_price_unverified')
+            return
+        if verified_fair < fair_prob:
+            edge_raw, exit_price, edge = self._fee_adjusted_exit_edge(
+                verified_fair, ask, self.orderbook_manager.get_best_bid(ticker, side), side, ticker=ticker)
+        fair_prob = verified_fair
+        if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
+            await self._capture_strategy_evaluation(calculation, 'rejected', 'verified_price_edge_gone')
+            return
 
         size = await self.position_manager.calculate_position_size(
             ticker=ticker,
@@ -1738,6 +1669,7 @@ class LatencyBot:
             ticker=ticker, side=side, market_metadata=market_metadata,
             odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
         )
+        risk_context.update(contract_rules=rules, price_evidence=price_evidence)
         if is_polymarket_ticker(ticker) and self._ticker_pinnacle_role.get(ticker):
             # Kept with the position so a restart can restore its live fair value.
             risk_context["pinnacle_role"] = self._ticker_pinnacle_role[ticker]
@@ -1798,7 +1730,7 @@ class LatencyBot:
         if (not self.opportunity_scorer or
                 (betfair_odds is not None and betfair_odds.incident_supported)):
             # Incident-confirmed latency entries submit without ranking delay.
-            await self.executor.execute_trade(
+            order_id = await self.executor.execute_trade(
                 ticker=ticker,
                 side=side,
                 action="buy",
@@ -1813,7 +1745,7 @@ class LatencyBot:
                     risk_context, ticker=ticker, side=side,
                 ),
             )
-            return
+            return order_id is not None
 
         opportunity = self.opportunity_scorer.score_opportunity(
             ticker=ticker,
@@ -1840,6 +1772,7 @@ class LatencyBot:
                 sizing_edge=edge,
                 risk_context=risk_context,
             )
+            return True
         elif opportunity:
             await self._capture_scored_opportunity(
                 opportunity, "rejected", "score_below_threshold"
@@ -1919,8 +1852,9 @@ class LatencyBot:
             "pinnacle_event_id": odds_data.get("id") or odds_data.get("event_id"),
             "source_updated_at": odds_data.get("source_updated_at"),
         }
-        if market_metadata.get("venue") == "polymarket":
+        if is_polymarket_ticker(ticker):
             context["venue"] = "polymarket"
+            context['min_order_size'] = market_metadata.get('min_order_size')
             context["market_label"] = (
                 f"{market_metadata.get('outcome_name')} — {market_metadata.get('title')}"
             )
@@ -1953,6 +1887,8 @@ class LatencyBot:
             if not (isinstance(bid, int) and isinstance(ask, int) and 0 < bid < ask < 100):
                 return context
             context["spread_cents"] = ask - bid
+            if is_polymarket_ticker(ticker):
+                context['entry_bid_cents'] = bid
             depth = self.orderbook_manager.get_depth(ticker, side, bid)
         except Exception:
             logger.debug("Could not read book liquidity for %s %s", ticker, side, exc_info=True)
@@ -2001,10 +1937,11 @@ class LatencyBot:
         return milliseconds / 1000
 
     def _paper_sports_delay(self, ticker: str) -> Optional[float]:
-        """The Polymarket market's own matching delay, as live orders wait it."""
+        """The Polymarket market's own matching delay, at least SHADOW_POLYMARKET_SECONDS_DELAY."""
         from src.polymarket_venue.delay import seconds_delay
         metadata = self.market_index.get_market_metadata(ticker) or {}
-        return seconds_delay(metadata.get('seconds_delay'))
+        delay = seconds_delay(metadata.get('seconds_delay'))
+        return max(delay or 0.0, Config.SHADOW_POLYMARKET_SECONDS_DELAY)
 
     def _paper_on_kalshi_book(self, update: Dict[str, Any]) -> None:
         ticker = (update.get('msg') or {}).get('market_ticker') if isinstance(update, dict) else None
@@ -2045,9 +1982,14 @@ class LatencyBot:
         if self.market_index.get_market_metadata(ticker):
             self.exit_monitor.on_orderbook_update({'type': 'orderbook_delta', 'msg': {'market_ticker': ticker}})
 
-    async def _fresh_fair_prob(self, event: Dict[str, Any], ticker: str) -> Optional[float]:
-        """Fresh fair probability for a ticker on either venue."""
+    async def _fresh_fair_prob(
+        self, event: Dict[str, Any], ticker: str, *, check_probabilities: list | None = None,
+    ) -> Optional[float]:
+        """Fresh primary and optional check probabilities from the same normalization."""
         if not is_polymarket_ticker(ticker):
+            if check_probabilities is not None:
+                return await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(
+                    event, ticker, check_probabilities=check_probabilities)
             return await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(event, ticker)
         role = self._ticker_pinnacle_role.get(ticker)
         if not role:
@@ -2058,9 +2000,111 @@ class LatencyBot:
             logger.warning("Failed to refresh fair probability for %s", ticker, exc_info=True)
             return None
         fair_prob = (normalized or {}).get(f'fair_{role}_prob')
+        check_fair = (normalized or {}).get(f'check_fair_{role}_prob')
+        if check_probabilities is not None and check_fair is not None:
+            check_probabilities.append(check_fair)
         if isinstance(fair_prob, (int, float)) and not isinstance(fair_prob, bool) and 0 < fair_prob < 1:
             return float(fair_prob)
         return None
+
+    def _contract_rules_check(self, event, ticker):
+        from src.matching.contract_rules import ContractRuleBook
+        book = getattr(self, '_contract_rule_book', None)
+        if book is None or str(book.path) != str(Path(Config.CONTRACT_RULES_FILE)):
+            book = self._contract_rule_book = ContractRuleBook(Config.CONTRACT_RULES_FILE)
+        return book.check(event or {}, ticker, self.market_index.get_market_metadata(ticker) or {})
+
+    async def _verified_rest_snapshot(self, event, *, wait=True):
+        """Coalesce bounded REST observations without renewing alert freshness."""
+        from src.matching.contract_rules import digest, source_identity
+        event_id = str(event.get('id') or event.get('event_id') or '')
+        key = (event_id, digest(source_identity(event)), str(event.get('source_updated_at')),
+               str(event.get('alert_id')))
+        cache = getattr(self, '_verified_price_cache', None)
+        if cache is None:
+            cache = self._verified_price_cache = OrderedDict()
+            self._verified_price_tasks = {}
+        def fresh(snapshot):
+            if not isinstance(snapshot, dict):
+                return False
+            if (snapshot.get('source') != 'pinnodds_rest_verification'
+                    or snapshot.get('outcome_count') != event.get('outcome_count')
+                    or snapshot.get('period', 0) != event.get('period', 0)):
+                return False
+            stamp, age, duration = (snapshot.get('observation_monotonic'), snapshot.get('board_age_seconds'),
+                                    snapshot.get('request_duration_seconds'))
+            return (all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                        for v in (stamp, age, duration)) and age >= 0 and duration >= 0
+                    and time.monotonic() >= stamp
+                    and 0 <= time.monotonic() - stamp + age + duration <= Config.VERIFIED_PRICE_MAX_AGE_SECONDS)
+        snapshot = cache.get(key)
+        if fresh(snapshot):
+            cache.move_to_end(key)
+            return snapshot
+        tasks = self._verified_price_tasks
+        if key not in tasks:
+            if len(tasks) >= 32:
+                return None
+            async def observe():
+                try:
+                    value = await self.pinnodds_feed.verify_rest_event(
+                        event, timeout_seconds=Config.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS)
+                    if fresh(value):
+                        cache[key] = value
+                        while len(cache) > 5000:
+                            cache.popitem(last=False)
+                        return value
+                    return None
+                except Exception:
+                    logger.warning('Current Pinnodds price observation unavailable for %s', event_id, exc_info=True)
+                    return None
+                finally:
+                    tasks.pop(key, None)
+            task = asyncio.create_task(observe())
+            tasks[key] = task
+            self._reevaluation_tasks.add(task)
+            task.add_done_callback(self._reevaluation_tasks.discard)
+        return await asyncio.shield(tasks[key]) if wait else None
+
+    async def _verified_price(self, event, ticker, fair_prob, *, ask, size=None,
+                              stage='decision', betfair=None, snapshot=None):
+        """Return an evidenced probability, never promote an alert/incident to a price."""
+        details = dict(status='recent_alert', verified=False, reason='current_price_unverified')
+        if betfair is None:
+            betfair = await self._betfair_odds_check(
+                event, ticker=ticker, fair_prob=fair_prob, ask=ask, stage=stage, size=size)
+        if (betfair is not None and betfair.price_verified
+                and self._contract_rules_check(event, ticker).get('betfair_compatible') is True):
+            probability = betfair.betfair_odds_prob
+            age = betfair.quote_age_seconds
+            if (isinstance(probability, (int, float)) and not isinstance(probability, bool)
+                    and math.isfinite(probability) and 0 < probability < 1
+                    and isinstance(age, (int, float)) and not isinstance(age, bool)
+                    and math.isfinite(age) and 0 <= age <= Config.VERIFIED_PRICE_MAX_AGE_SECONDS):
+                return min(fair_prob, probability), dict(status='verified_price', verified=True,
+                    source='betfair_price', quote_age_seconds=age, fair_probability=min(fair_prob, probability),
+                    valid_until_monotonic=time.monotonic() + Config.VERIFIED_PRICE_MAX_AGE_SECONDS - age)
+        if not Config.pinnodds_rest_verification_for(not self._betfair_uncovered_sport(event.get('sport_id'))):
+            return None, details
+        snapshot = snapshot or await self._verified_rest_snapshot(event, wait=stage != 'exit')
+        if not isinstance(snapshot, dict):
+            return None, details
+        probability = await self._fresh_fair_prob(snapshot, ticker)
+        stamp, age, duration = (snapshot.get('observation_monotonic'), snapshot.get('board_age_seconds'),
+                                snapshot.get('request_duration_seconds'))
+        if (not isinstance(probability, (int, float)) or isinstance(probability, bool)
+                or not math.isfinite(probability) or not 0 < probability < 1
+                or snapshot.get('source') != 'pinnodds_rest_verification'
+                or snapshot.get('outcome_count') != event.get('outcome_count')
+                or snapshot.get('period', 0) != event.get('period', 0)
+                or any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)
+                       for v in (stamp, age, duration)) or age < 0 or duration < 0 or time.monotonic() < stamp
+                or not 0 <= time.monotonic() - stamp + age + duration <= Config.VERIFIED_PRICE_MAX_AGE_SECONDS):
+            return None, details
+        return min(fair_prob, probability), dict(status='verified_price', verified=True,
+            source='pinnodds_rest', observation_monotonic=stamp, board_age_seconds=age,
+            fair_probability=min(fair_prob, probability),
+            valid_until_monotonic=stamp + Config.VERIFIED_PRICE_MAX_AGE_SECONDS - age - duration)
 
     def _cross_venue_event_key(self, pinnacle_event_id: str) -> str:
         """Portfolio-risk event id: the game's Kalshi event when mapped there."""
@@ -2159,51 +2203,171 @@ class LatencyBot:
             if delay is None:
                 return None
             horizon = self.polymarket.trading.delay_budget.horizon(delay, elapsed=elapsed)
-        return estimate(ask=ask, bid=bid, fair=fair, size=size, horizon=horizon,
+        quality = getattr(self.executor, 'execution_quality', None)
+        summary = quality.net_execution_summary() if quality is not None else {}
+        venue = 'polymarket' if is_polymarket_ticker(ticker) else 'kalshi'
+        observed = summary.get(venue, {}) if isinstance(summary, dict) else {}
+        from src.strategy.net_execution import observed_cap, execution_cohort, cohort_evidence, summarize_exits
+        bound = observed_cap(observed) if isinstance(observed, dict) else None
+        depth = self.orderbook_manager.get_depth(ticker, 'yes', bid)
+        cohort = execution_cohort((odds_data or {}).get('sport_id'),
+            self._pinnacle_reference_age(odds_data or {}), ask - bid,
+            size / depth if isinstance(depth, (int, float)) and depth > 0 else None, horizon)
+        rows = getattr(quality, 'realized_exits', ()) if quality is not None else ()
+        evidence_provider = getattr(quality, 'admission_execution_evidence', None)
+        if callable(evidence_provider):
+            rows = evidence_provider()
+            historical_bound = observed_cap(summarize_exits(rows)[venue])
+            if historical_bound is not None:
+                bound = historical_bound if bound is None else min(bound, historical_bound)
+        evidence = cohort_evidence(rows, venue, cohort)
+        cohort_bound = observed_cap(evidence)
+        if cohort_bound is not None:
+            bound = cohort_bound if bound is None else min(bound, cohort_bound)
+        if Config.DEPLOYMENT_STAGE == 'production' and not evidence['qualified']:
+            return None
+        result = estimate(ask=ask, bid=bid, fair=fair, size=size, horizon=horizon,
             fill_probability=(Config.POLYMARKET_EXECUTION_FILL_PROBABILITY if is_polymarket_ticker(ticker)
                               else Config.KALSHI_EXECUTION_FILL_PROBABILITY),
             convergence_probability=Config.EXECUTION_CONVERGENCE_PROBABILITY,
             decay_per_second=Config.EXECUTION_DECAY_PER_SECOND,
+            reversal_probability=Config.EXECUTION_REVERSAL_PROBABILITY,
+            reversal_loss_cents=Config.EXECUTION_REVERSAL_LOSS_CENTS,
+            failed_exit_probability=Config.EXECUTION_FAILED_EXIT_PROBABILITY,
+            observed_net_per_share=bound,
             buffer_cents=Config.EXECUTION_RISK_BUFFER_CENTS,
             fee_calculator=self.fee_calculator, ticker=ticker)
+        if result is not None:
+            result.update(execution_cohort=cohort, cohort_samples=evidence['closed_positions'],
+                          cohort_qualified=evidence['qualified'])
+        return result
+
+    async def _routing_candidate_value(self, candidate, odds_data):
+        """Preview executable size and admission without reserving or submitting."""
+        from src.utils.liquidity_filter import check_market_liquidity_and_fees
+
+        ticker, ask = candidate['ticker'], candidate['kalshi_yes_ask']
+        rule_check = self._contract_rules_check(odds_data, ticker)
+        if not rule_check['verified']:
+            await self._capture_rejection(rule_check['reason'], ticker=ticker, contract_rules=rule_check)
+            return None
+        if not isinstance(ask, (int, float)) or isinstance(ask, bool) or not 0 < ask < 100:
+            return None
+        if candidate['fair_prob'] is None:
+            return None
+        metadata = self.market_index.get_market_metadata(ticker)
+        book = self.orderbook_manager.get_orderbook_snapshot(ticker)
+        if not metadata or not book:
+            return None
+        fee = metadata.get('fee')
+        if fee is not None and not fee.priceable:
+            return None
+        if (not is_polymarket_ticker(ticker)
+                and getattr(self.position_manager, 'enforce_shard_cash', False)):
+            # The account total is not spendable on every Kalshi shard. Use
+            # the same authoritative resolver as admission before sizing.
+            try:
+                index = await self.executor.kalshi_client.resolve_exchange_index(ticker)
+                self.position_manager.register_market_shard(ticker, index)
+            except Exception:
+                logger.warning("Cannot preview Kalshi shard cash for %s", ticker, exc_info=True)
+                return None
+        bid = self.orderbook_manager.get_best_bid(ticker, 'yes')
+        raw, exit_price, edge = self._fee_adjusted_exit_edge(
+            candidate['fair_prob'], ask, bid, 'yes', ticker=ticker)
+        if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
+            return None
+        check_fair = candidate.get('check_fair_prob')
+        if check_fair is not None:
+            check_edge = self._fee_adjusted_exit_edge(check_fair, ask, bid, 'yes', ticker=ticker)[2]
+            if check_edge is None or check_edge < Config.MIN_EDGE_THRESHOLD:
+                return None
+        risk_context = self._static_risk_context(
+            ticker=ticker, side='yes', market_metadata=metadata,
+            odds_data=odds_data, team_code=candidate.get('team_code'),
+            outcome_count=candidate.get('outcome_count'))
+        if self.polymarket:
+            await self._share_game_risk_key(risk_context, ticker)
+        risk_context = self._entry_risk_context(risk_context, ticker=ticker, side='yes')
+        size = await self.position_manager.calculate_position_size(
+            ticker=ticker, edge=edge, price=ask, risk_context=risk_context)
+        size, depth = self._cap_size_to_liquidity(ticker, 'yes', ask, size)
+        if size <= 0:
+            return None
+        if is_polymarket_ticker(ticker):
+            minimum = metadata.get('min_order_size')
+            if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
+                    or not math.isfinite(minimum) or minimum <= 0 or size < minimum):
+                return None
+        if self._edge_at_size(raw, ask, size, 'yes', exit_price, ticker=ticker) < Config.MIN_EDGE_THRESHOLD:
+            return None
+        if not self._validate_entry_orderbook(ticker=ticker, side='yes', price=ask, size=size):
+            return None
+        allowed, _ = check_market_liquidity_and_fees(
+            market={'ticker': ticker, 'volume_24h': metadata.get('volume_24h', 0)},
+            orderbook=book, edge=raw, price=ask, size=size, side='yes',
+            liquidity_filter=self.liquidity_filter, fee_calculator=self.fee_calculator,
+            exit_price=exit_price)
+        if not allowed:
+            return None
+        value = self._execution_value(ticker, candidate['fair_prob'], ask, bid, size, odds_data)
+        if value is None or value['net_per_share'] < Config.MIN_PROFIT_AFTER_FEES:
+            return None
+        return dict(ticker=ticker, depth=depth, size=size, execution_value=value)
 
     async def _select_directional_venue(self, odds_data, role, candidates):
-        ranked, evidence = [], []
-        for candidate in candidates:
-            if candidate is None:
-                continue
-            ticker, ask = candidate['ticker'], candidate['kalshi_yes_ask']
-            if not isinstance(ask, (int, float)) or isinstance(ask, bool) or not 0 < ask < 100:
-                continue
-            bid = self.orderbook_manager.get_best_bid(ticker, 'yes')
-            # Compare equal reference capital, capped by both entry and exit depth.
-            size, depth = self._cap_size_to_liquidity(ticker, 'yes', ask, max(1, int(10000 / ask)))
-            value = self._execution_value(ticker, candidate['fair_prob'], ask, bid, size, odds_data)
-            evidence.append(dict(ticker=ticker, depth=depth, execution_value=value))
-            if (value and value['net_per_share'] >= Config.MIN_PROFIT_AFTER_FEES
-                    and self._validate_entry_orderbook(ticker=ticker, side='yes', price=ask, size=size)):
-                ranked.append((value['expected_net_dollars'], candidate))
-        ranked.sort(key=lambda item: item[0], reverse=True)
-        if not ranked:
-            await self._capture_strategy_evaluation({'venues': evidence}, 'rejected', 'no_executable_venue')
-            return
-        chosen = ranked[0][1]
         key = (self._pinnacle_event_id_from_odds(odds_data), role,
                str((odds_data or {}).get('alert_id') or (odds_data or {}).get('source_updated_at')))
         selections = getattr(self, '_venue_selections', None)
         if selections is None:
             selections = self._venue_selections = OrderedDict()
-        if key in selections:
-            return  # Includes late resolution of the other venue and unknown submissions.
-        selections[key] = chosen['ticker']
-        while len(selections) > 5000:
-            selections.popitem(last=False)
-        await self._capture_strategy_evaluation(
-            {'venues': evidence, 'selected_ticker': chosen['ticker'], 'role': role}, 'routed', 'expected_net_execution_value')
-        await self._evaluate_opportunity(**{**chosen, 'odds_data': {
-            **(chosen.get('odds_data') or odds_data or {}),
-            '_routing_evidence': {'selected_ticker': chosen['ticker'], 'venues': evidence, 'selected_at': time.time()},
-        }})
+        selection = selections.get(key)
+        if selection is not None and selection['state'] != 'retryable':
+            return
+        if selection is None:
+            selection = selections[key] = {'ticker': None, 'state': 'retryable'}
+        # Claim before the first await: concurrent retries cannot both admit.
+        selection['state'] = 'evaluating'
+        try:
+            ranked, evidence = [], []
+            for candidate in candidates:
+                if candidate is None or (selection['ticker'] is not None
+                                         and candidate['ticker'] != selection['ticker']):
+                    continue
+                preview = await self._routing_candidate_value(candidate, odds_data)
+                evidence.append(preview or dict(ticker=candidate['ticker'], rejection='routing_ineligible'))
+                if preview:
+                    ranked.append((preview['execution_value']['expected_net_dollars'], candidate))
+            ranked.sort(key=lambda item: item[0], reverse=True)
+            if not ranked:
+                await self._capture_strategy_evaluation({'venues': evidence}, 'rejected', 'no_executable_venue')
+                return
+            chosen = ranked[0][1]
+            selection['ticker'] = chosen['ticker']
+            await self._capture_strategy_evaluation(
+                {'venues': evidence, 'selected_ticker': chosen['ticker'], 'role': role},
+                'routed', 'expected_net_execution_value')
+            # Once evaluation crosses into queue admission, an exception or
+            # cancellation must not reopen an order with an unknown outcome.
+            selection['state'] = 'admitting'
+            admitted = await self._evaluate_opportunity(**{**chosen, 'odds_data': {
+                **(chosen.get('odds_data') or odds_data or {}),
+                '_routing_evidence': {'selected_ticker': chosen['ticker'], 'venues': evidence, 'selected_at': time.time()},
+            }})
+            selection['state'] = 'committed' if admitted else 'retryable'
+        finally:
+            if selection['state'] == 'admitting':
+                selection['state'] = 'committed'
+            if selection['state'] == 'evaluating':
+                selection['state'] = 'retryable'
+            if selection['ticker'] is None:
+                selections.pop(key, None)
+            # Never evict an in-flight evaluation while it can still submit.
+            for old_key in list(selections):
+                if len(selections) <= 5000:
+                    break
+                if old_key != key and selections[old_key]['state'] not in ('evaluating', 'admitting'):
+                    selections.pop(old_key)
 
     async def _evaluate_polymarket_only(self, odds_data: Dict[str, Any], routed: set) -> None:
         """Outcomes Kalshi could not evaluate (unmapped, closing, bad book) on Polymarket."""
@@ -2217,9 +2381,11 @@ class LatencyBot:
                 await self._select_directional_venue(odds_data, role, [candidate])
 
     async def _live_fair_value(self, ticker: str, side: str) -> Optional[float]:
-        """Fair probability of a held YES contract from fresh Pinnacle odds."""
+        """Only a currently verified price may move a held position's target."""
         if side != 'yes':
             return None
+        target_info = self.exit_monitor.position_targets.get(f'{ticker}:{side}', {})
+        target_info['price_evidence'] = dict(status='unverified', verified=False, reason='current_price_unavailable')
         event_id = self._ticker_pinnacle_event.get(ticker)
         if not event_id:
             return None
@@ -2231,7 +2397,13 @@ class LatencyBot:
         fair_prob = await self._fresh_fair_prob(event, ticker)
         if fair_prob is None or not 0 < fair_prob < 1:
             return None
-        return fair_prob
+        if not self._contract_rules_check(event, ticker)['verified']:
+            return None
+        bid = self.orderbook_manager.get_best_bid(ticker, side)
+        verified, evidence = await self._verified_price(event, ticker, fair_prob,
+            ask=bid if isinstance(bid, (int, float)) else 50, stage='exit')
+        self.exit_monitor.position_targets.get(f'{ticker}:{side}', {}).update(price_evidence=evidence)
+        return verified
 
     def _queue_selective_opportunity(
         self,
@@ -2304,6 +2476,9 @@ class LatencyBot:
         monitor = self.exit_monitor
         if f"{metadata.get('ticker')}:{metadata.get('side')}" in getattr(monitor, 'operator_exit_positions', set()):
             return 'operator_exit_in_progress'
+        block = await self.position_manager.urgent_entry_block_reason(metadata.get('ticker'))
+        if block:
+            return block
         if metadata.get("side") != "yes":
             return "yes_only_entries"
         health = self.pinnodds_health
@@ -2326,7 +2501,12 @@ class LatencyBot:
             if not event:
                 return "stale_pinnacle_signal"
         ticker, side = metadata["ticker"], metadata["side"]
-        fair_prob = await self._fresh_fair_prob(event, ticker)
+        rules = self._contract_rules_check(event, ticker)
+        context['contract_rules'] = rules
+        if not rules['verified']:
+            return rules['reason']
+        check_probabilities = []
+        fair_prob = await self._fresh_fair_prob(event, ticker, check_probabilities=check_probabilities)
         if fair_prob is None:
             return "mapping_invalidated"
         latest_event = self.pinnodds_feed.get_latest_pipeline_event(
@@ -2334,15 +2514,15 @@ class LatencyBot:
         )
         if latest_event != event:
             return "pinnacle_signal_changed"
+        snapshot = None
         if (Config.pinnodds_rest_verification_for(not self._betfair_uncovered_sport(event.get("sport_id")))
                 and Config.OPERATING_MODE != "replay"):
-            snapshot = await self.pinnodds_feed.verify_rest_event(
-                event, timeout_seconds=Config.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS,
-            )
+            snapshot = await self._verified_rest_snapshot(event)
             if snapshot is None:
                 await self._record_rest_verification(ticker, context, False, 'unavailable')
                 return "pinnodds_rest_unavailable"
-            rest_fair = await self._fresh_fair_prob(snapshot, ticker)
+            rest_fair = await self._fresh_fair_prob(
+                snapshot, ticker, check_probabilities=check_probabilities)
             if rest_fair is None:
                 await self._record_rest_verification(ticker, context, False, 'mapping_invalidated')
                 return "rest_mapping_invalidated"
@@ -2362,6 +2542,12 @@ class LatencyBot:
             }
             fair_prob = min(fair_prob, rest_fair)
             await self._record_rest_verification(ticker, context, True, 'snapshot_confirmed')
+        verified_fair, proof = await self._verified_price(event, ticker, fair_prob,
+            ask=metadata['price'], size=metadata['quantity'], stage='submission', snapshot=snapshot)
+        context['price_evidence'] = proof
+        if verified_fair is None:
+            return 'current_price_unverified'
+        fair_prob = verified_fair
         # The age of the price this entry is sent on; it travels with the
         # position to its exits, where Analytics groups P&L by it.
         context["pinnacle_reference_age_seconds"] = self._pinnacle_reference_age(event)
@@ -2378,23 +2564,50 @@ class LatencyBot:
             return 'original_entry_limit_no_longer_executable'
         if not self._validate_entry_orderbook(ticker=ticker, side=side, price=price, size=size):
             return "orderbook_validation_failed"
+        capacity, _ = self._cap_size_to_liquidity(ticker, side, price, size,
+            exclude_client_order_id=metadata.get('client_order_id'))
+        if capacity < size:
+            return 'entry_exit_depth_insufficient'
         bid = self.orderbook_manager.get_best_bid(ticker, side)
         _raw, _exit_price, edge = self._fee_adjusted_exit_edge(
             fair_prob, price, bid, side, size=size, ticker=ticker,
         )
         if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
             return "entry_edge_expired"
+        for check_fair in check_probabilities:
+            if (isinstance(check_fair, bool) or not isinstance(check_fair, (int, float))
+                    or not math.isfinite(check_fair) or not 0 < check_fair < 1):
+                return "devig_sensitive_edge"
+            check_edge = self._fee_adjusted_exit_edge(
+                check_fair, price, bid, side, size=size, ticker=ticker,
+            )[2]
+            if check_edge is None or check_edge < Config.MIN_EDGE_THRESHOLD:
+                return "devig_sensitive_edge"
         original_receipt = (signal.get('received') or {}).get('monotonic_ns')
         value = self._execution_value(ticker, fair_prob, price, bid, size,
             {**event, **({'alert_received_monotonic_ns': original_receipt} if original_receipt else {})})
         if value is None or value['net_per_share'] < Config.MIN_PROFIT_AFTER_FEES:
             return 'execution_value_expired'
+        context['execution_value'] = value
         if self._betfair_enforced(event.get("sport_id")):
             betfair_odds = await self._betfair_odds_check(
                 event, ticker=ticker, fair_prob=fair_prob, ask=price, stage="submission", size=size,
             )
             if betfair_odds is None or not betfair_odds.verified:
                 return betfair_odds.reason if betfair_odds is not None else "betfair_odds_unavailable"
+        if self.pinnodds_feed.get_latest_pipeline_event(
+                str(event_id), max_age_seconds=Config.entry_reference_max_age()) != event:
+            return 'pinnacle_signal_changed'
+        if time.monotonic() > proof['valid_until_monotonic']:
+            return 'current_price_verification_expired'
+        rules = self._contract_rules_check(event, ticker)
+        if not rules['verified']:
+            return rules['reason']
+        if is_polymarket_ticker(ticker):
+            minimum = (self.market_index.get_market_metadata(ticker) or {}).get('min_order_size')
+            self.position_manager.set_market_minimum(ticker, minimum)
+            if not await self.position_manager.polymarket_dust_within_limit():
+                return 'polymarket_dust_exposure_limit'
         return None
 
     @staticmethod
@@ -2525,6 +2738,7 @@ class LatencyBot:
             pinnacle_prob=fair_prob, ask_cents=ask,
             bid_cents=self.orderbook_manager.get_best_bid(ticker, "yes"),
             size=size, ticker=ticker, fee_calculator=self.fee_calculator,
+            **({'price_only': True} if stage == 'exit' else {}),
         )
         if stage == "decision" and Config.BETFAIR_ODDS_VERIFICATION_MODE == "enforce":
             pending = self._pending_betfair_alerts
@@ -3148,6 +3362,8 @@ class LatencyBot:
         risk = await self.executor.risk_snapshot()
         portfolio_risk = await self.position_manager.get_portfolio_risk_snapshot()
         execution_quality = self.executor.get_execution_quality_summary()
+        execution_quality['net_execution_open_positions'] = len(positions)
+        execution_quality['net_execution_pending_orders'] = len(pending)
         from src.dashboard.settings_evidence import loaded_values
         reconciliation = self.executor.last_reconciliation or {}
         from src.dashboard.readiness import book_evidence
@@ -3203,6 +3419,18 @@ class LatencyBot:
 
         alert(bool(reconciliation.get("discrepancy_count")), "reconciliation_mismatch", reconciliation.get("discrepancies"))
         alert(bool(unmanaged), "position_without_exit_management", unmanaged)
+        urgent = [dict(ticker=p['ticker'], side=p['side'], **status)
+                  for p in positions
+                  if (status := self.exit_monitor.urgent_exit_status(p))]
+        alert(any(p['duration_seconds'] >= Config.URGENT_EXIT_ALERT_SECONDS for p in urgent),
+              'urgent_exit_unresolved', urgent)
+        urgent_exposure = sum(p['entry_price'] * min(p['size'], (p.get('urgent_exit') or {}).get('remaining', 0)) / 100
+                              for p in positions if p.get('urgent_exit'))
+        alert(urgent_exposure > 0 and urgent_exposure >= self.position_manager.max_urgent_exit_exposure,
+              'urgent_exit_exposure_limit', {'exposure_dollars': urgent_exposure})
+        risk['urgent_exit_exposure_dollars'] = urgent_exposure
+        risk['urgent_exit_exposure_limit_dollars'] = self.position_manager.max_urgent_exit_exposure
+        risk['urgent_exit_markets'] = sorted({p['ticker'] for p in urgent})
         alert(self.executor.fill_mismatch_count > 0, "unknown_or_conflicting_fill", self.executor.fill_mismatch_count)
         alert(gap_count > 0, "websocket_sequence_gap", gap_count)
         # Stale upstream data is pinnodds_upstream_degraded (/health) below.
@@ -3262,6 +3490,8 @@ class LatencyBot:
         self._active_alert_codes = alert_codes
 
         reasons = []
+        if urgent_exposure > 0 and urgent_exposure >= self.position_manager.max_urgent_exit_exposure:
+            reasons.append('urgent_exit_exposure_limit')
         if not kalshi_connected: reasons.append("kalshi_disconnected")
         if not pinnodds_connected: reasons.append("pinnodds_disconnected")
         if pinnodds_health_status and pinnodds_health_status["degraded"]:
@@ -3292,6 +3522,9 @@ class LatencyBot:
         metric_values = {
             "latency_scalp_ready": int(ready),
             "latency_scalp_open_positions": len(positions),
+            "latency_scalp_urgent_exit_positions": len(urgent),
+            "latency_scalp_urgent_exit_exposure_dollars": urgent_exposure,
+            "latency_scalp_oldest_urgent_exit_seconds": max((p['duration_seconds'] for p in urgent), default=0),
             "latency_scalp_open_orders": len(pending),
             "latency_scalp_reconciliation_discrepancies": reconciliation.get("discrepancy_count", 0),
             "latency_scalp_websocket_sequence_gaps_total": gap_count,
@@ -3358,6 +3591,10 @@ class LatencyBot:
             metric_values['latency_scalp_timing_dropped_events_total'] = latency_timing['dropped_events']
             metric_values['latency_scalp_timing_persistence_failures_total'] = latency_timing['persistence_failures']
             metric_values['latency_scalp_timing_observed_fill_rate'] = latency_timing['observed_order_fill_rate'] or 0
+        exposure_source = (self.paper_exchange if self.paper_exchange is not None else
+                           self.polymarket.trading if self.polymarket else None)
+        exposure_reader = getattr(exposure_source, 'pending_matched_exposure', None)
+        pending_matches = exposure_reader() if callable(exposure_reader) else []
         return {
             "strategy_run_id": self.strategy_run_id,
             "process_instance": os.getenv('LATENCYSCALP_PROCESS_INSTANCE') or self.strategy_run_id,
@@ -3398,6 +3635,7 @@ class LatencyBot:
             "runtime_timing": runtime_timing,
             "diagnostic_logging": diagnostic_logging,
             "trading_venues": Config.TRADING_VENUES,
+            "pending_matched_exposure": pending_matches if isinstance(pending_matches, list) else [],
             "provider_errors": self._provider_errors(),
             "polymarket_feed_connected": getattr(getattr(getattr(self, 'polymarket', None), 'stream', None), 'connected', None),
             "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "pinnodds_health": pinnodds_health_status, "pinnodds_volleyball_board": (self.pinnodds_sport_board.status() if self.pinnodds_sport_board else None), "books_synchronized": books_synchronized},

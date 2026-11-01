@@ -30,9 +30,9 @@ A session is an HttpOnly, same-site cookie plus a session key that the page stor
 origin's local storage and sends as the `X-Dashboard-Key` header (or, for the WebSocket,
 as a `key.` subprotocol). Browsers send cookies to every port on 127.0.0.1, so another
 local web app could receive the cookie, but it cannot read this origin's storage; neither
-half works alone. Sessions end after 30 minutes without operator activity (the page
-reports real use to `POST /api/session/activity`; its background refreshes do not count)
-and after eight hours regardless. A live start, an emergency exit and saving or removing a
+half works alone. A session lasts until sign-out or a password change and never times
+out; it survives restarts because `data/dashboard-sessions.json` keeps SHA-256 digests of
+the cookie and key (never the values themselves). A live start, an emergency exit and saving or removing a
 connection answer `428` until the password is re-entered at `POST /api/session/confirm`;
 one confirmation covers one action within 60 seconds. `POST /api/account/password`
 changes the password and ends every session. The password and exchange credentials are
@@ -114,6 +114,14 @@ applies to full-production live Resume, not paper trading, a tiny-stage live run
 - Trade history: one row per **executed sell fill**, including partial exits.
   Rows distinguish partial exits, fully closed positions, and older exits whose
   closure state is unknown. An accepted order is not a completed trade.
+- Removing orders or trades only hides them from these two lists (selected rows or all
+  recorded so far; new records still appear). The hidden IDs are kept in the operator
+  journal (`hidden_records` in `data/operator.db`); the trading ledger is never written, so
+  reconciliation, positions, P&L, Analytics and loss limits are unaffected. **Show hidden**
+  lists them, dimmed, with **Restore selected** and **Restore all**. API:
+  `POST /api/records/{orders|trades}/{hide|restore}` with `{"ids": [...]}` or `{"all": true}`;
+  `GET /api/orders` and `/api/trades` accept `hidden=show`. Hiding is reversible, so it does
+  not ask for the password again; it is recorded in audit history.
 - Live updates: a full snapshot every two seconds over an authenticated WebSocket.
   Sequence checks avoid duplicate application; reconnect receives authoritative state.
   The UI flags delayed delivery. History pages refresh independently with current filters.
@@ -166,7 +174,6 @@ Session endpoints:
 | --- | --- |
 | `POST /api/session` | Sign in with `{ "username": "...", "password": "..." }`. Sets an HttpOnly session cookie and returns a session key, sent afterwards as `X-Dashboard-Key`. `401` for wrong credentials, `429` after 10 failures a minute, `503` when no admin account exists yet. |
 | `DELETE /api/session` | Sign out; ends the session and its WebSocket connections. |
-| `POST /api/session/activity` | Reports that the operator is using the page, which resets the 30-minute idle limit. |
 | `POST /api/session/confirm` | Re-enter `{ "password": "..." }` before a request that answered `428`; `403` for a wrong password. |
 | `POST /api/account/password` | `{ "current_password": "...", "new_password": "..." }`; ends every session. |
 
@@ -178,7 +185,7 @@ dashboard login credential.
 ## Milestone 2: local operation
 
 Connections and Settings are available after login with the admin account (see above):
-two-part sessions, idle sign-out, logout and a delay on failed logins. The correct
+two-part sessions that last until sign-out, logout and a delay on failed logins. The correct
 password always works, so password rules (12+ characters) and the scrypt cost are what
 stop guessing.
 Both the dashboard and engine must use the same CONTROL_PLANE_TOKEN and port. The engine
@@ -311,6 +318,15 @@ Operations shows process status, durable command history and a paginated operato
 It starts the engine in paper trading or live mode. A live start without a valid measured
 latency baseline runs at the `tiny_production` stage to collect one; Resume for full
 production needs the baseline. Live starts and emergency exits ask for the password again.
+Command and audit history each have **Remove selected** and **Remove all**, through
+`POST /api/history/{commands|audit}/remove` with `{"ids": [...]}` or `{"all": true}`.
+Incidents offers the same for **Current effect** (`incident-effects`, ids are
+`[venue, code]` pairs) and **Recorded transitions** (`incidents`). Ongoing effects, observed
+in the last 15 seconds, cannot be selected and are kept by **Remove all stale**; only
+effects marked STALE are removed, so they do not come back on the next check. Removal
+asks for the password again and cannot be undone. Queued or running commands are never
+removed, a removed command ID cannot be submitted again, and the removal is itself recorded
+in audit history.
 Analytics provides UTC date, sport, operating-mode and venue filters, recorded exit-fill performance
 (including by venue and by Pinnacle price age), skipped-entry reasons, CSV export, execution timing percentiles, competition (who traded the target ask before us)
 and captured verification outcomes. Missing historical

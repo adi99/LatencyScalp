@@ -4,6 +4,7 @@ breached stop without an executable bid is reported as an urgent exit."""
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from unittest.mock import AsyncMock
 
 from tests.test_emergency_exits import setup as _emergency_setup
 from tests.test_stop_loss_reference import _monitor as _stop_monitor
@@ -95,6 +96,9 @@ def _converged(size=50, depth=20, bid=64, ask=66, maker=False):
     """Entered at 50 (entry bid 48) with a 65 target; the mid is now at it."""
     monitor, position, book, _index = _emergency_setup("yes", "stop_loss", size=size, depth=depth)
     monitor.config.MAKER_EXITS_ENABLED = maker
+    # A current price just above the ask keeps the separate edge-gone exit
+    # inactive while this fixture tests convergence sizing and profit guards.
+    monitor.fair_value_provider = AsyncMock(return_value=.67)
     book.bid, book.ask = bid, ask
     return monitor, position, book
 
@@ -150,6 +154,7 @@ async def test_maker_exit_rests_the_whole_position_without_bid_depth():
 @pytest.mark.asyncio
 async def test_maker_exit_still_requires_a_sane_spread():
     monitor, position, book = _converged(depth=5, maker=True, bid=60, ask=70)
+    monitor.fair_value_provider.return_value = .71
 
     condition = await monitor._check_exit_conditions(position)
 
@@ -162,6 +167,7 @@ async def test_partial_profit_exit_must_clear_the_minimum_on_its_own():
     # 50 contracts at a 56 bid would clear $1; the 10 the bid holds do not.
     monitor, position, _book = _converged(depth=10, bid=56, ask=58)
     monitor.position_targets["TEST:yes"]["target_price"] = 57
+    monitor.fair_value_provider.return_value = .59
     monitor.config.MIN_NET_PROFIT_DOLLARS = 1.0
 
     assert not (await monitor._check_exit_conditions(position)).should_exit
@@ -169,6 +175,7 @@ async def test_partial_profit_exit_must_clear_the_minimum_on_its_own():
     _full = _converged(depth=100, bid=56, ask=58)
     full_monitor, full_position, _ = _full
     full_monitor.position_targets["TEST:yes"]["target_price"] = 57
+    full_monitor.fair_value_provider.return_value = .59
     full_monitor.config.MIN_NET_PROFIT_DOLLARS = 1.0
     assert (await full_monitor._check_exit_conditions(full_position)).should_exit
 

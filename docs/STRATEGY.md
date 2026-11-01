@@ -3,7 +3,7 @@
 How LatencyScalp prices, matches, enters and exits trades. See the [README](../README.md) for an overview.
 
 ## Edge and fees
-Positions are sold at the bid within `MAX_HOLD_TIME_SECONDS` rather than held to settlement, so the gap between Pinnacle's fair value and the Kalshi ask is not all profit. The bot buys at the ask and models the exit at the bid after Kalshi reprices, so it subtracts the current bid/ask spread and then estimated round-trip Kalshi fees. The entry is considered only if the remaining edge passes `MIN_EDGE_THRESHOLD`:
+Positions are intended to be scalped rather than held to settlement; `MAX_HOLD_TIME_SECONDS` triggers liquidation attempts, not guaranteed completion. The gap between Pinnacle's fair value and the Kalshi ask is not all profit. The bot buys at the ask and models the exit at the bid after Kalshi reprices, so it subtracts the current bid/ask spread and then estimated round-trip Kalshi fees. The entry is considered only if the remaining edge passes `MIN_EDGE_THRESHOLD`:
 
 ```text
 realizable edge = fair probability − ask − (ask − bid)
@@ -66,7 +66,7 @@ So when the bot devigs a complete home/draw/away book itself, it also devigs it 
 Limits:
 
 - **Single-outcome alerts are not checked.** Three-way soccer alerts priced from Pinnodds' own `nvp` carry only the alerted outcome's no-vig price, with no full book to devig a second way. Both fields are `null` for them.
-- **The check runs once, at evaluation.** A queued entry is revalidated before sending against the primary fair value only.
+- **The check runs again before submission.** Each queued entry rebuilds the primary and alternate probabilities from the same fresh normalization and tests the alternate edge at the actual order size. When REST verification is enabled, alternate estimates from both the stream and REST snapshot must pass; a passing snapshot cannot erase a failing stream estimate.
 
 SportsMeld is a remote, rate-limited service, so it is never called while an odds update is being processed. The first update for a new game is queued and held. A background task batches queued events, asks SportsMeld, and stores the ticker mapping. As soon as the match lands, the held alert is evaluated against fresh books and the latest fair value, with the usual staleness checks. A game matched on both venues in the same pass has its alert evaluated once across both, and each outcome then trades on the single venue chosen by [venue routing](#venue-routing). Later updates use the stored mapping and rebuild probabilities from the fresh odds. Every doubtful answer is rejected rather than guessed: no match, more than one candidate game, a same-day doubleheader that start times cannot separate, or a team that does not resolve to exactly one distinct outcome.
 
@@ -76,7 +76,7 @@ Queued entries are checked again by the executor and immediately before every HT
 
 Pinnodds freshness uses upstream `alerted` timestamps conservatively at their supplied precision and `age_s` when supplied, preserving the oldest source time for cached outcomes. Dispatch and flush timestamps are telemetry only and never extend signal lifetime. Older source updates and duplicates do not replace cached prices or renew their freshness. Conflicting same-side prices at the same source timestamp invalidate the book until strictly newer evidence arrives. Old or invalid source alerts are rejected before updating the cache. Receipt time is recorded separately; missing source timestamps/ages are rejected rather than replaced by receipt time. SSE delivers filtered drop alerts, not every price movement. A recent alert is evidence of a recent signal, not proof that no later unreported change occurred.
 
-Market structure requires finite decimal prices greater than one. An explicitly invalid draw price makes the outcome count unknown; it is not evidence of a two-way market. Boards retain established three-way evidence across malformed or incomplete refreshes until the event's retained identity expires.
+Market structure requires finite decimal prices greater than one. An invalid non-null draw price makes the outcome count unknown. A complete full-match snapshot with both home and away priced can omit a null draw slot for tennis/volleyball match-winner markets, or when explicit or previously validated two-way evidence is available. For other sports a null draw alone does not establish two-way structure. Soccer, an explicit three-outcome declaration, and previously observed three-way structure still require a valid draw price. The snapshot parser and Stream-plan sport boards use the same rules, and boards retain established three-way evidence across malformed or incomplete refreshes until the event's retained identity expires.
 
 ## Pinnacle stake limit
 
@@ -104,11 +104,13 @@ See `src/matching/README.md` for the matching model and maintenance guidance.
 
 ## Venue routing
 
-With `TRADING_VENUES=both`, each alerted outcome trades on at most one venue. The bot compares the Kalshi and Polymarket candidates by estimated net execution value at a $100 reference entry budget, capped by ask depth and exit bid capacity, and keeps only candidates whose conditional net profit per share reaches `MIN_PROFIT_AFTER_FEES` and whose book passes validation. The one with the highest expected net dollars is selected, and only that venue goes on to the entry checks below (`MIN_EDGE_THRESHOLD`, spread, risk and sizing). If no candidate qualifies, the evaluation is recorded as `no_executable_venue`.
+With `TRADING_VENUES=both`, each alerted outcome trades on at most one venue. The bot compares Kalshi and Polymarket at feasible position sizes after available cash, exposure, edge, fee, minimum-size and liquidity checks, capped by ask depth and exit bid capacity. Candidates must also reach `MIN_PROFIT_AFTER_FEES`. The one with the highest expected net dollars is selected; its admission checks run again before capital is reserved. If no candidate qualifies, the evaluation is recorded as `no_executable_venue`.
 
-The selection is remembered per alert and outcome, so a SportsMeld match that lands later for the other venue cannot submit the same alert there. Selection is not a reservation: if the chosen venue then fails a later check, the other venue is not tried as a fallback. Games without a usable Kalshi market (unmapped, closing, or with a bad book) are evaluated on Polymarket alone. Positions on both venues count toward the game's one portfolio-risk event. See [EXECUTION_VALUE.md](EXECUTION_VALUE.md) for the model and [POLYMARKET.md](POLYMARKET.md#routing-between-venues).
+The selection is remembered per alert and outcome, so a SportsMeld match that lands later for the other venue cannot submit the same alert there. Selection is not a reservation: if the chosen venue then fails a later check, the other venue is not tried as a fallback. A definite rejection before queue admission permits another evaluation on the same selected venue, including when Betfair verification arrives later. Concurrent evaluations, accepted admissions and uncertain outcomes block retries. Games without a usable Kalshi market (unmapped, closing, or with a bad book) are evaluated on Polymarket alone. Positions on both venues count toward the game's one portfolio-risk event. See [EXECUTION_VALUE.md](EXECUTION_VALUE.md) for the model and [POLYMARKET.md](POLYMARKET.md#routing-between-venues).
 
 ## Entry path
+
+After validating the shared game mapping, Kalshi checks each team's market independently. Missing metadata, an imminent close, a stale book, or missing prices on one outcome do not suppress evaluation of the other outcome.
 
 Before an entry is queued, the bot requires:
 
@@ -125,11 +127,17 @@ Entries are sized by fractional Kelly: `KELLY_FRACTION` × edge ÷ (1 − price)
 
 Kalshi entries are IOC limit buys at the ask. Polymarket entries are share-sized GTD limit buys whose unfilled remainder is cancelled immediately (after the market's sports delay when the order is delayed); see [POLYMARKET.md](POLYMARKET.md#trading).
 
-The Kelly size then shrinks to the book's liquidity rather than being rejected for it: to the contracts offered at the ask, which is the most an IOC buy can fill, and to `MAX_ENTRY_TO_BID_DEPTH_RATIO` times the contracts at the bid, since stop-loss and timeout exits sell only the visible bid. The edge is checked again at the smaller size, where per-order fee rounding is worse, and `MIN_ORDERBOOK_DEPTH` still applies as a market-quality floor. An entry with no bid to exit into is rejected as `no_executable_liquidity`. Evaluations record `kelly_size`, `ask_depth`, `bid_depth` and `size_limited_by`.
+The Kelly size shrinks to the contracts offered at the ask and the available exit capacity. Combined held quantity, pending buys and the new entry must fit within `MAX_ENTRY_TO_BID_DEPTH_RATIO` times best-bid depth (default 0.5, leaving half the displayed depth as headroom). This capacity is checked again before submission, excluding that order's own reservation from pending buys. The edge is checked again at the smaller size, where per-order fee rounding is worse, and `MIN_ORDERBOOK_DEPTH` still applies as a market-quality floor. An entry with no remaining capacity is rejected as `no_executable_liquidity`. Evaluations record `kelly_size`, `ask_depth`, `bid_depth` and `size_limited_by`. Displayed depth can vanish after any check.
 
 Queued orders reserve risk capacity before they fill. This prevents concurrent signals from sizing against the same available exposure.
 
 ## Exit path
+
+Maker-order cancellations run as tracked tasks, with at most one cancellation
+request in flight per order. A slow cancellation does not block the monitoring
+pass from checking other positions' stops. Existing retry backoff and terminal
+reconciliation still apply; cancellation alone does not release an exit reservation.
+Shutdown cancels and joins these tasks.
 
 Open positions are checked immediately after Kalshi or Polymarket WebSocket order-book snapshots and deltas, with `EXIT_MONITOR_INTERVAL` as a periodic fallback for timeouts and recovery. Updates wake a single exit-monitoring task rather than submitting orders from the WebSocket callback; bursts are coalesced and pending exits suppress duplicate sells. Each position is checked independently, so an error on one position is logged without skipping the stop-loss and timeout checks of the others. Sell orders go to a dedicated exit queue with its own submission worker, so they are never delayed by entry validation, which can include a REST verification of up to `PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS`. This follows Kalshi's [snapshot-then-delta stream](https://docs.kalshi.com/websockets/orderbook-updates). Exit triggers are evaluated in this order:
 
@@ -151,7 +159,11 @@ A resting maker exit is cancelled as soon as the bid falls below the bid it was 
 
 Polymarket maker exits work the same way under their own switch, `POLYMARKET_MAKER_EXITS_ENABLED`, which is on by default; see [POLYMARKET.md](POLYMARKET.md#trading) for how the venue's three-minute GTD minimum is handled.
 
-Stop-loss, timeout and edge-gone exits may sell only the quantity available at the visible bid, rechecked just before the order is sent. Missing liquidity is reported and retried; it is never counted as a completed exit.
+Urgent exits inspect same-contract bid levels and sell only the visible quantity within `URGENT_EXIT_MAX_SLIPPAGE_CENTS` below the current best bid (default 2 cents). The lowest included bid becomes the limit price. Depth is rechecked before enqueueing, and that check cannot lower the approved limit. The exchange may still fill less as liquidity changes. The bound applies per attempt relative to the current bid; it does not cap total loss from entry or from the original stop price. Missing liquidity is reported and retried; it is never counted as a completed exit.
+
+Stop-loss, timeout and operator requests commit an `urgent_exit` requirement to the position before looking for liquidity. Once committed, a price recovery cannot cancel it. Timeout requirements cover expired lots only; stops and operator requests cover the whole position. Confirmed sell fills reduce the required quantity in the same durable fill transaction as the position update. Restart restores the remaining requirement. Pending orders still prevent duplicate sells, and persistence failure blocks a new sell until the intent can be committed.
+
+The affected market cannot open additional entries while an urgent exit is unresolved. When remaining urgent quantity valued at entry cost reaches `MAX_URGENT_EXIT_EXPOSURE` (default $100, scaled by deployment allocation), all new entries are blocked until exposure falls below the limit. Exits and reconciliation continue. The dashboard shows required quantity, original reason, outstanding duration, blocked duration and blocking reason; an operational alert is raised after `URGENT_EXIT_ALERT_SECONDS` (default 5 seconds). A below-minimum Polymarket remainder remains required, visible and counted toward exposure until settlement; the bot does not buy more merely to make it sellable.
 
 When the order book is stale, stop-loss and timeout exits may still decide on, and sell at, its last two-sided quote, but only while the book is at most `STALE_EXIT_BID_MAX_AGE_SECONDS` old (default 30). An older book, or one with no known age, is not used: the exit waits for a fresh book and is reported as deferred.
 
@@ -163,7 +175,7 @@ Shadow mode trades exactly as live does, except that the exchange is simulated (
 
 How the paper exchange matches orders:
 
-- **Latency.** Each order samples a lognormal round trip with the configured venue latency as its mean and `SHADOW_LATENCY_JITTER` (default 0.35) as log-space spread; zero restores fixed latency. An order reaches the exchange after half that sampled round trip (`SHADOW_KALSHI_LATENCY_MS`, default 20; `SHADOW_POLYMARKET_LATENCY_MS`, default 100, both set for a VPS in Ohio or Chicago) and is matched against the live order book as it stands then. A Polymarket order also waits the market's own sports delay (`secondsDelay`), as live orders do. A price move or pulled depth during that time costs the fill. Fill and order notifications take the remaining half-trip to reach the bot. Cancels use the correct venue and wait for both outbound and acknowledgement legs; orders can fill before cancellation arrives.
+- **Latency.** Each order samples a lognormal round trip with the configured venue latency as its mean and `SHADOW_LATENCY_JITTER` (default 0.35) as log-space spread; zero restores fixed latency. An order reaches the exchange after half that sampled round trip (`SHADOW_KALSHI_LATENCY_MS`, default 20; `SHADOW_POLYMARKET_LATENCY_MS`, default 100, both set for a VPS in Ohio or Chicago) and is matched against the live order book as it stands then. A marketable Polymarket order (an entry or a taker exit) also waits the market's sports delay (`secondsDelay`), as live orders do, but never less than `SHADOW_POLYMARKET_SECONDS_DELAY` (default 1 s). The same minimum feeds shadow admission's delay budget and the execution-value horizon, so routing, entry checks and paper fills all assume it. Some games report 0 until they go live and the catalog refreshes only every 15 minutes, so the floor keeps paper results from assuming an instant match. A price move or pulled depth during that time costs the fill. Fill and order notifications take the remaining half-trip to reach the bot. Cancels use the correct venue and wait for both outbound and acknowledgement legs; orders can fill before cancellation arrives.
 - **Taker orders** (entries and stop, timeout and edge-gone exits) walk the book's levels within their limit and fill at each level's price; the rest is cancelled. Depth the paper exchange already took stays deducted across size changes; it resets when a book update removes the level. Only additional displayed size replenishes available depth. No fill without a ready book whose age is within `ORDERBOOK_STALENESS_SECONDS`.
 - **Resting maker sells** are refused if they would cross or the book is stale. Otherwise they queue behind displayed size. Public buyer trades at or above their price must consume the estimated queue first; the remaining observed volume may fill the paper order. One print's volume is shared across eligible paper orders, never multiplied. A rising bid or disappearing ask alone does not prove a fill or advancement in the queue. This deliberately conservative model may undercount fills. Orders expire at their `expiration_ts`.
 - **Fees** are the bot's own per-market fees at the maker or taker rate.
@@ -176,7 +188,13 @@ What the model can't tell you:
 - Latency is a configurable distribution, not measured execution. Set its mean and spread from a representative live run's measured acknowledgement times (execution-quality `ack_latency_ms`) on the machine you'll trade from.
 - Paper orders don't move the real book or other traders. Only depth the paper exchange took itself is remembered.
 - Maker fills rest on public trades and an estimated queue. Hidden or reserved size and venue-specific priority rules are not modelled.
-- Polymarket fills are treated as confirmed at once; on-chain confirmation delays and failures are not modelled.
+- Polymarket paper fills wait `SHADOW_POLYMARKET_CONFIRMATION_SECONDS` (default 2)
+  and fail with `SHADOW_POLYMARKET_FAILURE_PROBABILITY` (default 0.01). Matched
+  quantity remains reserved and visible as pending exposure, but is not sellable
+  or returned as a fill until confirmation. A failed match creates no position.
+  Both settings are assumptions to replace with measured venue behavior, not
+  proof of live performance. Hold times use the original match timestamp in both
+  live and paper trading; confirmation never restarts the clock.
 - After a restart, resting paper orders are gone: each is cancelled with the fills it had. Positions resume from the shadow ledger.
 
 Treat shadow P&L as what the strategy would have earned at modelled execution, then confirm it against small live runs before sizing up.

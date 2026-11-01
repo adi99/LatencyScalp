@@ -61,6 +61,9 @@ class _CapturingKalshiClient(_FlatKalshiClient):
 
 
 class _PositionManager:
+    async def urgent_entry_block_reason(self, ticker):
+        return None
+
     def __init__(self):
         self.added = []
         self.released = []

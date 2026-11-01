@@ -326,6 +326,8 @@ class MarketMappingPipeline:
         self,
         pinnacle_event: Dict,
         ticker: str,
+        *,
+        check_probabilities: Optional[list] = None,
     ) -> Optional[float]:
         """
         Rebuild fair probability for a ticker from the latest Pinnodds odds.
@@ -333,6 +335,8 @@ class MarketMappingPipeline:
         Uses the stored ticker mapping with fresh odds normalization, matching
         the hot odds callback. Exit checks and entry validation call this
         repeatedly for one alert, so it is not reported to ``on_normalized``.
+        If supplied, check_probabilities receives the alternate devig estimate
+        from this same normalization, without a second mapping or odds read.
         """
         if not self._initialized:
             return None
@@ -352,6 +356,8 @@ class MarketMappingPipeline:
 
         for team_data in assignment["team_assignments"].values():
             if team_data["ticker"] == ticker:
+                if check_probabilities is not None and team_data.get("check_fair_prob") is not None:
+                    check_probabilities.append(team_data["check_fair_prob"])
                 fair_prob = team_data["fair_prob"]
                 if isinstance(fair_prob, (int, float)) and fair_prob > 0:
                     return float(fair_prob)

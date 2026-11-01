@@ -1,11 +1,11 @@
-import React, {useEffect, useState} from "react";
+import React, {useEffect, useRef, useState} from "react";
 import {apiFetch} from "./session";
 
 type Target = {host: string; user: string; identity: string; known_hosts: string};
 type Job = {id: string; action: string; state: string; created_at: number; message: string; target: Target; evidence: Record<string, unknown>};
 type Release = {version: string; image: string; commit: string; published_at: string; migration_policy: string};
 type Data = {jobs: Job[]; releases: Release[]; connections: Record<string, boolean>; ssh_available: boolean; catalog_error: string};
-type Review = {review_token: string; fingerprints: string[]; effect: string; exposure: string; access: string; revision: number};
+type Review = {review_token: string; target: Target; action: string; connections: string[]; fingerprints: string[]; effect: string; exposure: string; access: string; revision: number};
 const initial: Target = {host: "", user: "root", identity: "", known_hosts: ""};
 
 export function Deployment() {
@@ -14,6 +14,11 @@ export function Deployment() {
   const [connections, setConnections] = useState<string[]>([]), [drain, setDrain] = useState(false);
   const [review, setReview] = useState<Review | null>(null), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [confirmed, setConfirmed] = useState(false), [stale, setStale] = useState(false);
+  const formKey = JSON.stringify({target, action, image, venues, connections, drain});
+  const currentForm = useRef(formKey);
+  currentForm.current = formKey;
+  const reviewRequest = useRef(0);
+  useEffect(() => () => {reviewRequest.current++;}, []);
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -29,7 +34,7 @@ export function Deployment() {
     load();
     return () => {controller.abort(); clearTimeout(timer);};
   }, []);
-  useEffect(() => {setReview(null); setConfirmed(false);}, [target, action, image, venues, connections, drain]);
+  useEffect(() => {reviewRequest.current++; setReview(null); setConfirmed(false);}, [target, action, image, venues, connections, drain]);
   async function request(path: string, body: unknown) {
     const response = await apiFetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     if (!response.ok) throw Error(await response.text());
@@ -37,7 +42,11 @@ export function Deployment() {
   }
   async function prepare() {
     setBusy(true); setError(""); setReview(null); setConfirmed(false);
-    try {setReview(await request("/api/deployment/review", {...target, action, image, venues, connections, drain}));}
+    const sequence = ++reviewRequest.current, submittedForm = formKey;
+    try {
+      const next = await request("/api/deployment/review", {...target, action, image, venues, connections, drain});
+      if (sequence === reviewRequest.current && submittedForm === currentForm.current) setReview(next);
+    }
     catch (e) {setError((e as Error).message);}
     finally {setBusy(false);}
   }
@@ -105,15 +114,15 @@ export function Deployment() {
       <button disabled={busy || !data?.ssh_available} onClick={prepare}>Review {action}</button>
       {error && <p role="alert">{error}</p>}
     </section>
-    {review && <section className="product-card" aria-label="Deployment review"><h2>Confirm {action} on {target.host}</h2>
+    {review && <section className="product-card" aria-label="Deployment review"><h2>Confirm {review.action} on {review.target.host}</h2>
       <p>Trusted host fingerprints: {review.fingerprints.join(", ")}</p>
-      <p>Saved settings revision: {review.revision}. Connections to transfer: {action === "install" ? connections.join(", ") || "None" : "None"}.</p>
+      <p>Saved settings revision: {review.revision}. Connections to transfer: {review.connections.join(", ") || "None"}.</p>
       <p>{review.effect}</p><p>{review.exposure}</p>
       <p>Private access command (run on this computer):</p><pre className="deployment-digest">{review.access}</pre>
       <label className="deployment-check"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
         I verified the host fingerprint and reviewed the action, credential transfer and shutdown behavior.
       </label>
-      <button disabled={busy || !confirmed} onClick={submit}>Confirm and run {action}</button>
+      <button disabled={busy || !confirmed} onClick={submit}>Confirm and run {review.action}</button>
       <button disabled={busy} onClick={() => setReview(null)}>Cancel</button>
     </section>}
     <section className="product-card"><h2>Deployment history</h2>

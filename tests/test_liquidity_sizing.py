@@ -101,4 +101,4 @@ async def test_entry_without_exit_liquidity_is_rejected(monkeypatch):
 ])
 def test_depth_ratio_is_validated(name, value, message):
     assert message in type("TestConfig", (config.Config,), {name: value}).validate()
-    assert config.Config.MAX_ENTRY_TO_BID_DEPTH_RATIO == 1.0
+    assert config.Config.MAX_ENTRY_TO_BID_DEPTH_RATIO == 0.5

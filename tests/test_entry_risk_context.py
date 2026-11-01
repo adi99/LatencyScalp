@@ -128,7 +128,9 @@ async def test_direct_entry_passes_complete_context(monkeypatch):
     )
 
     context = bot.executor.execute_trade.await_args.kwargs["execution_context"]
-    assert context.pop('execution_value')['model'] == 'conditional_bid_v1'
+    assert context.pop('execution_value')['model'] == 'conditional_scenarios_v2'
+    assert context.pop('contract_rules')['verified']
+    assert context.pop('price_evidence')['status'] == 'verified_price'
     assert context == {**_static(), "spread_cents": 1, "book_depth_dollars": pytest.approx(51.0)}
 
 

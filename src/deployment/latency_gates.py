@@ -58,6 +58,8 @@ class LatencyBudgets:
             count, mean = markout.get('count'), markout.get('mean')
             if not number(count) or count < self.minimum_samples or not number(mean) or mean <= 0:
                 failures.append('markouts: insufficient samples or nonpositive mean')
+            from src.strategy.net_execution import profitability_failures
+            failures.extend(profitability_failures(snapshot, self.minimum_samples))
         clock = snapshot.get('clock_sync') or {}
         observed, offset = clock.get('observed_at'), clock.get('offset_ms')
         if (clock.get('synchronized') is not True or not clock.get('source') or

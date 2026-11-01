@@ -219,7 +219,8 @@ async def test_reservations_respect_the_venue_cash():
     pm = PositionManager(1000, 1000)
     pm.set_venue_cash({"polymarket": 5.0})
     approved = await pm.reserve_pending_order(client_order_id="p1", ticker=PM, side="yes",
-                                              action="buy", size=100, price=52, edge=.07)
+                                              action="buy", size=100, price=52, edge=.07,
+                                              risk_context={'min_order_size': 5})
     assert approved == int(5 / _per_contract(52)) == 9
 
 

@@ -102,6 +102,9 @@ class ActiveLedgerReader:
     def page(self, *args, **kwargs):
         return self.readers[self.active].page(*args, **kwargs)
 
+    def record_ids(self, table):
+        return self.readers[self.active].record_ids(table)
+
     def snapshot(self):
         return {**self.readers[self.active].snapshot(), 'ledger': self.active}
 
@@ -118,11 +121,27 @@ class LedgerReader:
         db.execute('BEGIN')
         return db
 
-    def page(self, table, limit=25, offset=0, search='', mode='all', venue='all'):
+    def page(self, table, limit=25, offset=0, search='', mode='all', venue='all', *, hidden_uri=None,
+             show_hidden=False):
+        """A page of orders or exit fills. With ``hidden_uri`` (the operator journal), records the
+        operator hid are left out, or with ``show_hidden`` included and flagged."""
         with closing(self.connect()) as db:
-            return self._page(db, table, limit, offset, search, mode, venue)
+            if hidden_uri:
+                db.execute('ATTACH DATABASE ? AS ops', (hidden_uri,))
+            return self._page(db, table, limit, offset, search, mode, venue,
+                              hidden=bool(hidden_uri), show_hidden=show_hidden)
 
-    def _page(self, db, table, limit=25, offset=0, search='', mode='all', venue='all'):
+    def record_ids(self, table):
+        """Every order or exit-fill ID the ledger holds, for hiding them all."""
+        if table not in ('orders', 'trades'):
+            raise ValueError('Unsupported view')
+        query = ("SELECT exchange_fill_id FROM fills WHERE action='sell'" if table == 'trades'
+                 else 'SELECT client_order_id FROM orders')
+        with closing(self.connect()) as db:
+            return [row[0] for row in db.execute(query)]
+
+    def _page(self, db, table, limit=25, offset=0, search='', mode='all', venue='all', *, hidden=False,
+              show_hidden=False):
         if table not in ('orders', 'trades'):
             raise ValueError('Unsupported view')
         if not 1 <= limit <= 100 or not 0 <= offset <= 100000 or len(search) > 100:
@@ -134,8 +153,12 @@ class LedgerReader:
         is_trade = table == 'trades'
         source = 'fills f LEFT JOIN trade_records t ON t.exchange_fill_id=f.exchange_fill_id' if is_trade else 'orders f'
         details = 't.details' if is_trade else 'f.details'
+        key = 'f.exchange_fill_id' if is_trade else 'f.client_order_id'
         where = ["f.action='sell'"] if is_trade else ['1=1']
         args = []
+        if hidden and not show_hidden:
+            where.append(f'{key} NOT IN (SELECT record_id FROM ops.hidden_records WHERE kind=?)')
+            args.append(table)
         if search:
             label = (f"json_extract({details}, '$.market_label')" if is_trade
                      else "json_extract(f.details, '$.execution_context.market_label')")
@@ -174,7 +197,16 @@ class LedgerReader:
                     'time': iso(row['updated_at']), 'action': row['action'], 'price': money(row['price_cents']),
                     'quantity': money(row['quantity']), 'filled_quantity': money(row['filled_quantity']),
                     'fees': money(row['fees']), 'status': row['status']})
-        return {'items': items, 'total': total, 'limit': limit, 'offset': offset}
+        result = {'items': items, 'total': total, 'limit': limit, 'offset': offset}
+        if hidden:
+            hidden_ids = {row[0] for row in db.execute(
+                'SELECT record_id FROM ops.hidden_records WHERE kind=? AND record_id IN (SELECT value FROM json_each(?))',
+                (table, json.dumps([item['id'] for item in items])))}
+            for item in items:
+                item['hidden'] = item['id'] in hidden_ids
+            result['hidden_total'] = db.execute(
+                'SELECT count(*) FROM ops.hidden_records WHERE kind=?', (table,)).fetchone()[0]
+        return result
 
     def _pnl_scopes(self, db):
         # Sum recorded exit accounting, including partial exits, without a page limit.

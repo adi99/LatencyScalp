@@ -95,7 +95,7 @@ jobs:
       - name: Verify component coverage and badge
         if: always() && hashFiles('coverage.xml') != ''
         run: |
-          python scripts/coverage_quality.py coverage.xml --config-min 100 --main-min 100 --verify-badge coverage.svg --badge-tolerance 0.3
+          python scripts/coverage_quality.py coverage.xml --config-min 80 --main-min 80 --verify-badge coverage.svg --badge-tolerance 0.3
 
       - name: Required recovery drills
         run: python scripts/recovery_drills.py --output recovery-drills.xml

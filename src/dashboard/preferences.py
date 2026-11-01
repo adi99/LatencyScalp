@@ -32,13 +32,17 @@ FIELDS = {
     'MAX_SPORT_EXPOSURE': ('Sport exposure limit ($)', 800, .01, 1000000, False),
     'MAX_HOLD_TIME_SECONDS': ('Maximum hold (seconds)', 60, 1, 86400, False),
     'MAX_LOSS_CENTS': ('Stop loss (cents)', 5, 1, 99, True),
+    'MAX_ENTRY_TO_BID_DEPTH_RATIO': ('Position / best-bid depth (%)', .5, .01, 1, False),
+    'URGENT_EXIT_MAX_SLIPPAGE_CENTS': ('Urgent exit slippage per attempt (cents)', 2, 0, 99, False),
+    'MAX_URGENT_EXIT_EXPOSURE': ('Urgent exposure blocking all entries ($)', 100, .01, 1000000, False),
+    'URGENT_EXIT_ALERT_SECONDS': ('Unresolved urgent exit alert after (seconds)', 5, .1, 86400, False),
     'PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS': ('REST verification timeout (seconds)', 1, .1, 30, False),
     'PINNODDS_ENTRY_MAX_AGE_SECONDS': ('Oldest Pinnacle price an entry may use (seconds)', 5, .5, 15, False),
     'POLYMARKET_MIN_DAILY_VOLUME_USD': ('Polymarket minimum 24h volume ($)', 1000, 0, 1000000000, False),
     'POLYMARKET_MAX_GAME_HOURS': ('Polymarket entries stop this long after game start (hours)', 5, .5, 48, False),
 }
 # Stored as fractions, shown and entered as percentages in the UI.
-PERCENT_FIELDS = {'MIN_EDGE_THRESHOLD'}
+PERCENT_FIELDS = {'MIN_EDGE_THRESHOLD', 'MAX_ENTRY_TO_BID_DEPTH_RATIO'}
 VENUES = ['kalshi', 'polymarket', 'both']
 # Connections each venue choice needs to trade live (Pinnodds always). Each
 # entry is a group: any one connection in a group satisfies it.

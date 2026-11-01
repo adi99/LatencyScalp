@@ -484,6 +484,17 @@ class TransactionalLedger:
                  'details': json_safe(sample['details']), 'observed_at': now} for sample in samples
             ]).on_conflict_do_nothing(index_elements=['sample_id']))
 
+    async def recent_live_execution_exits(self, since, limit=500):
+        """Restore bounded actual-fill evidence; paper returns never qualify live."""
+        query = (select(execution_samples.c.details)
+                 .where(execution_samples.c.kind == 'realized_exit',
+                        execution_samples.c.observed_at >= since,
+                        execution_samples.c.details['mode'].as_string() == 'live')
+                 .order_by(execution_samples.c.sequence.desc()).limit(limit))
+        async with self.engine.connect() as connection:
+            rows = list((await connection.execute(query)).scalars())
+        return list(reversed(rows))
+
     async def latency_evidence(self, *, limit_signals=512, run_id=None):
         """Bound by signals, never truncate a selected signal's evidence."""
         if not 1 <= limit_signals <= 10000:
@@ -821,6 +832,15 @@ class TransactionalLedger:
                 exchange_fill_id=fill_id, details=json_safe(fill.get("trade", fill)), created_at=now,
             ))
             self._trip("trade", failure_injector)
+            trade = fill.get('trade') or {}
+            net_exit, evidence_run = trade.get('net_execution'), trade.get('net_execution_run')
+            if net_exit is not None and evidence_run is not None:
+                from sqlalchemy.dialects.sqlite import insert as upsert
+                await connection.execute(upsert(execution_samples).values(
+                    sample_id=f"realized_exit:{fill_id}", run_id=evidence_run['run_id'], kind='realized_exit',
+                    details=json_safe({**evidence_run, **net_exit, 'observed_at': now.timestamp()}),
+                    observed_at=now,
+                ).on_conflict_do_nothing(index_elements=['sample_id']))
             for event in outbox_events or []:
                 await connection.execute(insert(outbox).values(
                     event_id=event_id, topic=event["topic"], payload=json_safe(event.get("payload", {})),

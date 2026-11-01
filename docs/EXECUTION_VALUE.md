@@ -8,26 +8,40 @@ prevention and portfolio controls remain in force. Selection is not a reservatio
 or a promise of execution: if the chosen venue fails subsequent checks, the bot
 does not automatically submit the other candidate.
 
-Comparison uses a $100 reference entry budget, capped to visible ask depth and
-the configured fraction of visible exit bid depth. Actual position sizing still
-uses capital/risk limits. Ranking uses estimated net dollars at that reference
-size; queued opportunities use estimated net dollars at their actual sized
-quantity. This is an experiment, not a calibrated return forecast.
+Comparison uses each venue's feasible position size, accounting for Kelly
+sizing, available venue cash, exposure capacity, visible ask depth and the
+configured fraction of visible exit bid depth. Candidates must pass the edge,
+fee, book and liquidity checks before ranking; Polymarket's minimum order size
+also applies. Ranking uses estimated net dollars at that feasible size.
+Admission still rechecks the live state and reserves capital atomically.
+This is an experiment, not a calibrated return forecast.
 
-The taker model estimates a future executable bid conditional on filling:
+A rejected evaluation may retry on its already selected venue while no order
+has been admitted. Concurrent evaluations are serialized per alert/outcome.
+Once queued, or if admission raises with an uncertain outcome, the selection
+cannot retry or switch venues. This permits a delayed verification signal to
+unblock a previously rejected entry without submitting the alert on both venues.
+
+The taker model prices four outcomes conditional on filling:
 
 ```
 survival = convergence_probability * exp(-decay_per_second * execution_horizon)
-expected_exit_bid = current_bid + max(0, fair_price - entry_ask) * survival
-conditional_net = quantity * (expected_exit_bid - entry_ask)
-                  - entry_fee - exit_fee - quantity * risk_buffer
+ordinary = 1 - reversal_probability - failed_exit_probability
+convergence: probability ordinary * survival; bid current_bid + max(0, fair_price - entry_ask)
+unchanged:   probability ordinary * (1 - survival); bid current_bid
+reversal:    probability reversal_probability; bid max(0.01 cents, current_bid - reversal_loss)
+failed exit: probability failed_exit_probability; zero proceeds (lose the premium)
+conditional_net = sum(probability * net_after_both_fees_for_that_outcome)
+                  - quantity * risk_buffer
 expected_net = fill_probability * conditional_net
 ```
 
 Prices in the formula are dollars. The implementation uses cents at its book
 boundary. Today's bid already incorporates spread, so spread is not subtracted
 again. Future liquidity is uncertain: current bid depth limits size but cannot
-guarantee an exit. Both fees use the market's fee model and taker treatment;
+guarantee an exit. Each scenario charges its own rounded entry/exit fees; failed
+liquidation retains the entry fee and assumes no exit proceeds or exit order.
+Fees use the market's fee model and taker treatment;
 missing Polymarket delay prevents admission. Polymarket's horizon includes elapsed
 processing/queue time, its rolling request/queue tail estimates and exchange
 delay. Kalshi uses elapsed processing time plus a configurable request-tail
@@ -36,14 +50,58 @@ refreshed source quote does not reset the original receipt clock when available.
 
 Defaults are deliberately explicit assumptions: fill probability 0.5,
 convergence probability 0.5, decay 0.1 per second, risk buffer 0.5 cents/share,
-and Kalshi request-tail allowance 1 second. Override `EXECUTION_*` settings in
+and Kalshi request-tail allowance 1 second. Conditional-on-fill reversal risk is
+25%, with a 5-cent bid drop, and failed-liquidation risk is 2%, with the whole
+premium lost. These are configurable stress assumptions, not measured rates.
+Override `EXECUTION_*` settings in
 `.env` only after measuring fills; per-venue `KALSHI_EXECUTION_FILL_PROBABILITY` and
 `POLYMARKET_EXECUTION_FILL_PROBABILITY` allow different measured fill rates.
 Do not interpret these priors as measured probabilities. Calibrate on comparable
 actual fills and rejected/unfilled submissions, separating sports, delays,
 order sizes and incident-supported versus price-verified cohorts. No online
-auto-fitting is enabled. The new admission gate can reject trades that passed
+auto-fitting of scenario probabilities is enabled. After at least 20 completely
+closed positions with known fees on a venue, the model can only tighten its
+estimate using that venue's observed net return per share minus 1.96 standard
+errors across positions. This broad historical cap is a conservative diagnostic,
+not a forecast for a different sport, price or execution environment. An incomplete
+exit does not discard the bound from completed positions. Negative bounds from
+smaller samples also tighten the estimate; they never raise it.
+
+Normal `production` admission additionally requires at least 20 fully closed,
+fee-accounted positions in a comparable execution cohort on that venue. Cohorts
+use source sport ID, source-price age (1/3/5-second boundaries), spread
+(1/2/3 cents), order quantity relative to bid depth (10/25/50%), and estimated
+execution horizon (1/3/5 seconds). Unknown inputs, mixed-cohort positions and
+incomplete histories cannot establish qualification. Actual net returns conditional
+on fills cap the configured estimate; the lower of venue and cohort bounds wins.
+The cohort is checked again immediately before submission and saved with the
+position and its realized exits. This does not fit or validate the scenario
+probabilities, nor does it remove adverse selection or sampling uncertainty.
+
+Shadow and `tiny_production` runs can collect samples without a qualified cohort.
+Production entries with insufficient evidence are rejected, while exits continue.
+On live startup, the latest 500 exit records (the execution-quality window) from
+the preceding 24 hours are restored from the ledger. Only live records are loaded;
+records expire for cohort admission after 24 hours. Restored evidence constrains
+admission but is not republished or counted as this run's baseline evidence.
+Old records lacking cohort metadata cannot qualify a cohort. A truncated position
+history is incomplete, not a profitable completed sample. Collect new tiny-stage
+evidence before promoting a previously unmeasured cohort to production.
+The new admission gate can reject trades that passed
 the previous full-convergence estimate.
+
+Production baseline qualification separately requires at least 20 completely
+closed positions on **each enabled venue**, positive net dollars and net dollars
+per share after both actual fees, and a positive lower bound as above. Partial
+sells count as one position, losses and settlement exits remain included, and
+missing fee evidence or incomplete exit histories block qualification. A positive
+gross midpoint markout alone cannot qualify a baseline. The normal approximation
+does not prove profitability under heavy tails or changing market conditions.
+Sell evidence is committed atomically with the fill and rebuilt identically for
+running and stopped-run baselines. Old baselines without it must be recaptured.
+Capture also requires a flat portfolio and no pending orders, so profitable
+closed trades cannot conceal trapped losing positions or unconfirmed matches.
+Pause new entries, let exits and reconciliation finish, then capture the baseline.
 
 Durable fill trade records now include `verification_cohort` for both buys and
 exits. Positions accumulating entries from different cohorts become `mixed`;

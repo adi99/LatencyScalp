@@ -105,6 +105,11 @@ class ExecutionQualityEngine:
         self.fill_latencies_ms: Deque[float] = deque(maxlen=maxlen)
         self.cancel_latencies_ms: Deque[float] = deque(maxlen=maxlen)
         self.fills: Deque[Dict[str, Any]] = deque(maxlen=maxlen)
+        self.realized_exits: Deque[Dict[str, Any]] = deque(maxlen=maxlen)
+        # Prior live runs may constrain admission, but must never count as
+        # evidence collected by this run's deployment baseline.
+        self.execution_history: Deque[Dict[str, Any]] = deque(maxlen=maxlen)
+        self._net_execution_cache = None
         self.queue_outcomes: Deque[Dict[str, Any]] = deque(maxlen=maxlen)
         self.markouts: Dict[int, Deque[Dict[str, Any]]] = {
             horizon: deque(maxlen=maxlen) for horizon in self.MARKOUT_HORIZONS_MS
@@ -349,6 +354,28 @@ class ExecutionQualityEngine:
             self._markout_tasks.add(task)
             task.add_done_callback(self._markout_tasks.discard)
 
+    def record_realized_exit(self, sample):
+        """Observe a durable sell once, including losses and settlement exits."""
+        if any(row['fill_id'] == sample['fill_id'] for row in self.realized_exits):
+            return
+        self.realized_exits.append({'observed_at': time.time(), **sample})
+        self._net_execution_cache = None
+        self._publish_sample('realized_exit', f"realized_exit:{sample['fill_id']}", dict(sample))
+
+    def net_execution_summary(self):
+        if self._net_execution_cache is None:
+            from .net_execution import summarize_exits
+            self._net_execution_cache = summarize_exits(self.realized_exits)
+        return self._net_execution_cache
+
+    def admission_execution_evidence(self):
+        """Only recent completed-fill evidence may qualify a production cohort."""
+        now = time.time()
+        return [row for row in [*self.execution_history, *self.realized_exits]
+                if isinstance(row.get('observed_at'), (int, float))
+                and not isinstance(row['observed_at'], bool)
+                and 0 <= now - row['observed_at'] <= 86400]
+
     async def _capture_markout(self, fill: Dict[str, Any], horizon_ms: int) -> None:
         await asyncio.sleep(horizon_ms / 1000.0)
         try:
@@ -534,6 +561,7 @@ class ExecutionQualityEngine:
                         sum(row['after_entry_fee_cents'] * row['quantity'] for row in net) / quantity if quantity else None),
                 }
         return {
+            'net_execution_by_venue': self.net_execution_summary(),
             'actual_filled_entry_markouts_by_venue': filled_entry_markouts,
             "enabled": self.config.enabled,
             "suspended": self.suspended,

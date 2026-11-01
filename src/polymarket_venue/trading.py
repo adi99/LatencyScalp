@@ -416,6 +416,8 @@ class PolymarketTradingClient:
         if tick and tick > 0 and price % tick != 0:
             return f"polymarket_price_off_tick_{tick}"
         minimum = _decimal(metadata.get("min_order_size"))
+        if action == 'buy' and (minimum is None or minimum <= 0):
+            return 'polymarket_min_order_size_unknown'
         # The CLOB rejects any order below the minimum, sells included; the exit
         # monitor holds a smaller position until the market resolves.
         if minimum and size < minimum:
@@ -646,7 +648,21 @@ class PolymarketTradingClient:
         if order.get("finished"):
             payload["fill_count_fp"] = _amount(order["delivered"])
             payload["ts_ms"] = int(order["finished_at"] * 1000)
+        payload['pending_matched_count_fp'] = _amount(sum(
+            (state['size'] for state in self._trades_of(order['order_id'])
+             if not state['delivered'] and not state['failed']), Decimal(0)))
         return payload
+
+    def pending_matched_exposure(self):
+        """Matched but not yet sellable; reservations remain held until delivery.
+
+        Do not book provisional positions or sell unconfirmed shares. This
+        view makes the exposure and original match clock visible to operators.
+        """
+        return [dict(ticker=polymarket_ticker(s['asset_id']), action=s['side'].lower(),
+                     quantity=float(s['size']), notional_dollars=float(s['size'] * s['price']),
+                     matched_at=s['matched_at'], status=s['status'])
+                for s in self.trades.values() if not s['delivered'] and not s['failed']]
 
     def _note_delay_resolved(self, order: Optional[Dict[str, Any]], status: str, observed_by: str) -> None:
         """Time the end of a sports delay: the order matched, rested or was killed.

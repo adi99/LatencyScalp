@@ -121,8 +121,9 @@ def main():
             member.size, member.mode = len(data), 0o600
             tar.addfile(member, io.BytesIO(data))
     # Random private directory, fixed local archive members, no remote secret arguments.
-    command = 'umask 077; mkdir ' + shlex.quote(stage) + ' && tar -xf - -C ' + shlex.quote(stage)
-    subprocess.run(base + [command], input=payload.getvalue(), check=True)
+    upload = 'umask 077; mkdir ' + shlex.quote(stage) + ' && tar -xf - -C ' + shlex.quote(stage)
+    cleanup = 'import shutil; shutil.rmtree(' + repr(stage) + ', ignore_errors=True)'
+    cleanup_command = shlex.join(['python3', '-c', cleanup])
     argv = ['python3', stage + '/vps_host.py', args.action, '--bundle', stage,
             '--timeout', str(args.timeout)]
     if args.image:
@@ -132,13 +133,30 @@ def main():
     if args.action in ('install', 'update', 'rollback', 'backup'):
         # systemd owns the job even if SSH disconnects. Reconnect with status.
         argv = ['systemd-run', '--quiet', '--wait', '--pipe', '--collect',
+                '--property=ExecStopPost=/usr/bin/rm -rf -- ' + stage,
                 '--unit=latencyscalp-deploy-' + uuid.uuid4().hex[:12], *argv]
+        # The service owns cleanup once submitted, including controller crashes.
+        # A failed launch is cleaned up only with positive evidence there is no
+        # active or queued unit; losing the SSH pipe is not evidence of failure.
+        unit = next(a.split('=', 1)[1] for a in argv if a.startswith('--unit='))
+        guarded_cleanup = (
+            'import subprocess, shutil; '
+            'r = subprocess.run(["systemctl", "show", ' + repr(unit) +
+            ', "--property=LoadState,ActiveState,Job"], capture_output=True, text=True); '
+            's = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line); '
+            'safe = s.get("LoadState") == "not-found" or '
+            '(r.returncode == 0 and s.get("ActiveState") in ("inactive", "failed") and s.get("Job") == ""); '
+            'shutil.rmtree(' + repr(stage) + ', ignore_errors=True) if safe else None'
+        )
+        cleanup_command = shlex.join(['python3', '-c', guarded_cleanup])
     command = shlex.join(['sudo', '-n', *argv])
-    subprocess.run(base + [command], check=True)
-    # Only after job completion. On SSH loss the bundle must remain available
-    # to the independent systemd job; the root controller removes secret input.
-    cleanup = 'import shutil; shutil.rmtree(' + repr(stage) + ')'
-    subprocess.run(base + [shlex.join(['sudo', '-n', 'python3', '-c', cleanup])], check=True)
+    # Upload and launch in one remote shell, with cleanup on extraction/sudo
+    # failure. No separate SSH round-trip leaves an uploaded secret orphaned.
+    unconditional_cleanup = shlex.join(['python3', '-c', cleanup])
+    command = ('(' + upload + ') || { ' + unconditional_cleanup + '; exit 1; }; '
+               'sudo -n true || { ' + unconditional_cleanup + '; exit 1; }; '
+               + command + '; result=$?; ' + cleanup_command + '; exit "$result"')
+    subprocess.run(base + [command], input=payload.getvalue(), check=True)
 
 
 if __name__ == '__main__':

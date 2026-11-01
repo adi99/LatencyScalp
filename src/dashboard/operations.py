@@ -14,6 +14,11 @@ ACTIVE_STATES = ('requested', 'running')
 AUDIT_RETENTION_DAYS = 365
 AUDIT_MAX_ROWS = 100000
 PRUNE_EVERY = 1000
+# Most rows one remove request may name; "remove all" has no limit.
+MAX_REMOVE_IDS = 500
+# A current effect observed this recently is ongoing (the monitor samples every
+# 5 seconds) and cannot be removed; the Incidents page marks older ones STALE.
+INCIDENT_ONGOING_SECONDS = 15
 
 
 def now():
@@ -36,7 +41,14 @@ class Journal:
               instance TEXT);
               CREATE TABLE IF NOT EXISTS audit (
               id INTEGER PRIMARY KEY, time TEXT NOT NULL, actor TEXT NOT NULL,
-              action TEXT NOT NULL, outcome TEXT NOT NULL, revision TEXT, command_id TEXT);''')
+              action TEXT NOT NULL, outcome TEXT NOT NULL, revision TEXT, command_id TEXT);
+              -- IDs of removed commands, so a late retry cannot run one again.
+              CREATE TABLE IF NOT EXISTS removed_commands (id TEXT PRIMARY KEY);
+              -- Ledger orders and exit fills hidden from the Orders and Trade
+              -- history tables. The trading ledger itself is never changed.
+              CREATE TABLE IF NOT EXISTS hidden_records (
+              kind TEXT NOT NULL, record_id TEXT NOT NULL, hidden_at TEXT NOT NULL,
+              PRIMARY KEY(kind, record_id));''')
             db.executescript('''CREATE TABLE IF NOT EXISTS incident_state (
               venue TEXT, code TEXT, state TEXT, observed_at TEXT, effect TEXT,
               PRIMARY KEY(venue,code));
@@ -51,6 +63,40 @@ class Journal:
         db = sqlite3.connect(self.memory_uri or self.path, timeout=3, uri=bool(self.memory_uri))
         db.row_factory = sqlite3.Row
         return db
+
+    @property
+    def attach_uri(self):
+        """Read-only URI the ledger reader ATTACHes to leave hidden records out."""
+        return self.memory_uri or self.path.resolve().as_uri() + '?mode=ro'
+
+    def hide_records(self, kind, ids):
+        """Hide ledger records (``kind`` is orders or trades) from their table. Returns the count newly hidden."""
+        _record_ids(kind, ids)
+        stamp = now()
+        with self._lock, closing(self.connect()) as db:
+            before = db.total_changes
+            db.executemany('INSERT OR IGNORE INTO hidden_records(kind,record_id,hidden_at) VALUES(?,?,?)',
+                           [(kind, i, stamp) for i in dict.fromkeys(ids)])
+            hidden = db.total_changes - before
+            db.commit()
+        return hidden
+
+    def restore_records(self, kind, ids=None):
+        """Show hidden records again: the named ones, or all of ``kind``. Returns the count."""
+        if ids is not None:
+            _record_ids(kind, ids)
+            ids = list(dict.fromkeys(ids))
+        elif kind not in ('orders', 'trades'):
+            raise ValueError('Unknown record kind')
+        with self._lock, closing(self.connect()) as db:
+            if ids is None:
+                restored = db.execute('DELETE FROM hidden_records WHERE kind=?', (kind,)).rowcount
+            else:
+                marks = ','.join('?' * len(ids))
+                restored = db.execute(f'DELETE FROM hidden_records WHERE kind=? AND record_id IN ({marks})',
+                                      [kind, *ids]).rowcount
+            db.commit()
+        return restored
 
     def prune(self):
         cutoff = (datetime.now(timezone.utc) - timedelta(days=AUDIT_RETENTION_DAYS)).isoformat()
@@ -79,6 +125,8 @@ class Journal:
             raise ValueError('Invalid mode or configuration revision')
         with self._lock, closing(self.connect()) as db:
             db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM removed_commands WHERE id=?', (command['id'],)).fetchone():
+                raise ValueError('Command ID belongs to a removed command; send a new request')
             old = db.execute('SELECT * FROM commands WHERE id=?', (command['id'],)).fetchone()
             if old:
                 if any(old[k] != command[k] for k in ('action', 'mode', 'revision')):
@@ -130,6 +178,84 @@ class Journal:
             where = "WHERE state IN ('requested','running')" if active else ''
             return [dict(r) for r in db.execute(f'SELECT * FROM commands {where} ORDER BY created_at DESC LIMIT 50')]
 
+    def remove_commands(self, ids=None):
+        """Delete finished commands: the named ones, or all when ``ids`` is None.
+
+        Queued and running commands are kept, since the supervisor is still
+        acting on them. Returns (removed, kept) counts for the request.
+        """
+        ids = _ids(ids, str)
+        with self._lock, closing(self.connect()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            if ids is None:
+                rows = db.execute("SELECT id FROM commands WHERE state NOT IN ('requested','running')").fetchall()
+                kept = db.execute("SELECT count(*) FROM commands WHERE state IN ('requested','running')").fetchone()[0]
+            else:
+                marks = ','.join('?' * len(ids))
+                rows = db.execute(f"SELECT id FROM commands WHERE id IN ({marks}) "
+                                  "AND state NOT IN ('requested','running')", ids).fetchall()
+                kept = db.execute(f"SELECT count(*) FROM commands WHERE id IN ({marks}) "
+                                  "AND state IN ('requested','running')", ids).fetchone()[0]
+            removed = [row['id'] for row in rows]
+            db.executemany('INSERT OR IGNORE INTO removed_commands(id) VALUES(?)', [(i,) for i in removed])
+            db.executemany('DELETE FROM commands WHERE id=?', [(i,) for i in removed])
+            db.commit()
+        return len(removed), kept
+
+    def remove_audit(self, ids=None):
+        """Delete audit rows: the named ones, or all when ``ids`` is None. Returns the count."""
+        ids = _ids(ids, int)
+        with self._lock, closing(self.connect()) as db:
+            if ids is None:
+                removed = db.execute('DELETE FROM audit').rowcount
+            else:
+                marks = ','.join('?' * len(ids))
+                removed = db.execute(f'DELETE FROM audit WHERE id IN ({marks})', ids).rowcount
+            db.commit()
+        return removed
+
+    def remove_incident_state(self, keys=None, *, clock=None):
+        """Forget stale current effects: the named [venue, code] pairs, or all when ``keys`` is None.
+
+        Ongoing effects (observed within INCIDENT_ONGOING_SECONDS) are kept:
+        the monitor would record them again on its next check. Returns
+        (removed, kept) counts for the request.
+        """
+        keys = _ids(keys, list)
+        if keys is not None and any(len(k) != 2 or not all(isinstance(v, str) and 1 <= len(v) <= 64 for v in k)
+                                    for k in keys):
+            raise ValueError('Each current effect is [venue, code]')
+        moment = clock() if clock else datetime.now(timezone.utc)
+        cutoff = (moment - timedelta(seconds=INCIDENT_ONGOING_SECONDS)).isoformat()
+        with self._lock, closing(self.connect()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            if keys is None:
+                kept = db.execute('SELECT count(*) FROM incident_state WHERE observed_at >= ?', (cutoff,)).fetchone()[0]
+                removed = db.execute('DELETE FROM incident_state WHERE observed_at < ?', (cutoff,)).rowcount
+            else:
+                removed = kept = 0
+                for venue, code in keys:
+                    gone = db.execute('DELETE FROM incident_state WHERE venue=? AND code=? AND observed_at < ?',
+                                      (venue, code, cutoff)).rowcount
+                    removed += gone
+                    if not gone:
+                        kept += db.execute('SELECT count(*) FROM incident_state WHERE venue=? AND code=?',
+                                           (venue, code)).fetchone()[0]
+            db.commit()
+        return removed, kept
+
+    def remove_incident_events(self, ids=None):
+        """Delete recorded transitions: the named ones, or all when ``ids`` is None. Returns the count."""
+        ids = _ids(ids, int)
+        with self._lock, closing(self.connect()) as db:
+            if ids is None:
+                removed = db.execute('DELETE FROM incident_events').rowcount
+            else:
+                marks = ','.join('?' * len(ids))
+                removed = db.execute(f'DELETE FROM incident_events WHERE id IN ({marks})', ids).rowcount
+            db.commit()
+        return removed
+
     def observe_incidents(self, observations):
         stamp = now()
         with self._lock, closing(self.connect()) as db:
@@ -158,3 +284,25 @@ class Journal:
         with self._lock, closing(self.connect()) as db:
             return {'total': db.execute('SELECT count(*) FROM audit').fetchone()[0],
                     'items': [dict(r) for r in db.execute('SELECT * FROM audit ORDER BY id DESC LIMIT ? OFFSET ?', (limit, offset))]}
+
+
+def _ids(ids, kind):
+    """A validated, de-duplicated list of row IDs, or None for every row."""
+    if ids is None:
+        return None
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_REMOVE_IDS
+            or any(type(i) is not kind for i in ids)
+            or (kind is str and any(not 1 <= len(i) <= 64 for i in ids))):
+        raise ValueError(f'Select between 1 and {MAX_REMOVE_IDS} rows')
+    if kind is list:
+        return list({tuple(i): list(i) for i in ids}.values())
+    return list(dict.fromkeys(ids))
+
+
+def _record_ids(kind, ids):
+    """Validate a selection of ledger order or exit-fill IDs."""
+    if kind not in ('orders', 'trades'):
+        raise ValueError('Unknown record kind')
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_REMOVE_IDS
+            or any(not isinstance(i, str) or not 1 <= len(i) <= 255 for i in ids)):
+        raise ValueError(f'Select between 1 and {MAX_REMOVE_IDS} records')

@@ -21,6 +21,7 @@ import random
 import time
 import uuid
 from copy import deepcopy
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -33,6 +34,7 @@ from ..utils.provider_errors import ProviderErrorLog
 from .health import retry_after_seconds
 from .sport_board import resolve_other_sport
 from .sports import canonical_sport_id, resolve_pinnodds_sports
+from .moneyline import SnapshotValidationError, full_match_moneyline
 
 logger = get_logger(__name__)
 
@@ -174,6 +176,8 @@ class PinnoddsSSEClient:
         self._snapshot_drops: Dict[str, Dict[str, Any]] = {}
         self.snapshot_requests = 0
         self.snapshot_failures = 0
+        self.snapshot_failure_reasons = Counter()
+        self.last_snapshot_failure = None
         # Reconnect backfill from /api/drops (off on the Stream plan).
         self.backfill_enabled = backfill_enabled
         self._disconnected_at: Optional[float] = None
@@ -774,16 +778,13 @@ class PinnoddsSSEClient:
             # does provide, then retain the triggering alert's explicit aliases.
             identity = self._game_identity(snapshot)
             if identity and identity != self._game_identity(latest):
-                raise ValueError("Snapshot game metadata changed")
+                raise SnapshotValidationError('snapshot_game_metadata_changed')
             snapshot = {**snapshot, **self._game_identity(latest)}
-            adapted = self._event_object_to_pipeline_message(snapshot)
+            adapted = self._event_object_to_pipeline_message(snapshot, strict=True)
             if adapted is None or self._raw_identity_changed(adapted, latest, sport_id):
-                raise ValueError("Snapshot does not match the latest alert's event identity")
-            periods = snapshot.get("periods") or {}
-            period = periods.get("num_0", periods.get("0", {}))
-            moneyline = period.get("money_line", period.get("moneyline", {}))
-            if (adapted["outcome_count"] == 3 or "draw" in moneyline) and "draw" not in adapted["moneyline"]:
-                raise ValueError("Snapshot draw price is missing or invalid")
+                raise SnapshotValidationError('snapshot_event_identity_mismatch')
+            if adapted['outcome_count'] == 3 and 'draw' not in adapted['moneyline']:
+                raise SnapshotValidationError('snapshot_required_draw_missing')
             # REST has board health, but no documented per-price publication time.
             # Retain structural information for subsequent timestamped drop alerts;
             # never dispatch a REST observation as a newly published moneyline.
@@ -812,10 +813,23 @@ class PinnoddsSSEClient:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.snapshot_failures += 1
+            self._record_snapshot_failure(key, exc, 'bootstrap')
             self._snapshot_retry_at[key] = time.time() + self._snapshot_retry_delay_seconds
-            logger.warning("Pinnodds moneyline snapshot failed for event %s: %s", key, type(exc).__name__)
             return False
+
+    def _record_snapshot_failure(self, key, error, operation):
+        self.snapshot_failures += 1
+        reason = error.reason if isinstance(error, SnapshotValidationError) else (
+            'snapshot_timeout' if isinstance(error, TimeoutError) else
+            'snapshot_transport_error' if isinstance(error, aiohttp.ClientError) else 'snapshot_unexpected_error')
+        evidence = error.evidence if isinstance(error, SnapshotValidationError) else {}
+        self.snapshot_failure_reasons[reason] += 1
+        self.last_snapshot_failure = dict(event_id=str(key), operation=operation, reason=reason,
+            evidence=evidence, error_type=type(error).__name__, observed_at=time.time())
+        # Only locally defined codes and safe structure metadata are logged;
+        # arbitrary exception messages/response bodies can contain credentials.
+        logger.warning('Pinnodds snapshot rejected for event %s (%s): %s evidence=%s',
+                       key, operation, reason, json.dumps(evidence, sort_keys=True))
 
     async def verify_rest_event(self, signal: Dict[str, Any], *, timeout_seconds: float) -> Optional[Dict[str, Any]]:
         """Observe current REST prices without refreshing SSE source-time evidence.
@@ -840,17 +854,17 @@ class PinnoddsSSEClient:
                 return None
             elapsed = time.monotonic() - started
             if elapsed > timeout_seconds or snapshot["board_age_seconds"] + elapsed > timeout_seconds:
-                return None
+                raise SnapshotValidationError('snapshot_observation_expired')
             if self._reject_prematch(snapshot):
-                return None
+                raise SnapshotValidationError('snapshot_not_live')
             identity = self._game_identity(snapshot)
             if identity != self._game_identity(signal):
-                return None
-            adapted = self._event_object_to_pipeline_message(snapshot)
+                raise SnapshotValidationError('snapshot_game_metadata_changed')
+            adapted = self._event_object_to_pipeline_message(snapshot, strict=True)
             if adapted is None or self._raw_identity_changed(signal, snapshot, adapted["sport_id"]):
-                return None
+                raise SnapshotValidationError('snapshot_event_identity_mismatch')
             if (signal.get("outcome_count") == 3 or adapted["outcome_count"] == 3) and "draw" not in adapted["moneyline"]:
-                return None
+                raise SnapshotValidationError('snapshot_required_draw_missing')
             return {**adapted, "source": "pinnodds_rest_verification",
                     "source_updated_at": None,
                     "observation_received_at": snapshot["received_at"],
@@ -859,9 +873,8 @@ class PinnoddsSSEClient:
                     "request_duration_seconds": elapsed}
         except asyncio.CancelledError:
             raise
-        except Exception:
-            self.snapshot_failures += 1
-            logger.warning("Pinnodds REST verification unavailable for event %s", key)
+        except Exception as exc:
+            self._record_snapshot_failure(key, exc, 'entry_verification')
             return None
 
     async def _fetch_moneyline_snapshot(self, key: str, *, verification: bool = False) -> Optional[Dict[str, Any]]:
@@ -896,14 +909,20 @@ class PinnoddsSSEClient:
                 if response.status == 429:
                     delay = await self._note_rate_limited(response, body)
                 self._snapshot_next_request_at = max(self._snapshot_next_request_at, time.monotonic() + delay)
-                raise ValueError("Snapshot HTTP request rejected")
+                raise SnapshotValidationError('snapshot_http_rejected', http_status=response.status)
             self.errors.clear("snapshot")
             expected_board = "live"
-            age_ms = float(response.headers.get("X-Data-Age-Ms", "nan"))
+            try:
+                age_ms = float(response.headers.get("X-Data-Age-Ms", "nan"))
+            except (TypeError, ValueError, OverflowError):
+                age_ms = float('nan')
             if (response.headers.get("X-Data-Status") != "fresh"
                     or response.headers.get("X-Data-Board") != expected_board
                     or not math.isfinite(age_ms) or not 0 <= age_ms <= self._source_max_age_seconds * 1000):
-                raise ValueError("Snapshot board is not fresh")
+                raise SnapshotValidationError('snapshot_board_not_fresh',
+                    fresh=response.headers.get('X-Data-Status') == 'fresh',
+                    live_board=response.headers.get('X-Data-Board') == expected_board,
+                    board_age_ms=age_ms if math.isfinite(age_ms) and age_ms >= 0 else None)
             observed_at = time.time()
             payload = await response.json()
             events = payload.get("events") if isinstance(payload, dict) else None
@@ -912,7 +931,9 @@ class PinnoddsSSEClient:
             matches = [event for event in events if isinstance(event, dict)
                        and str(self._first_present(event, "event_id", "id")) == key]
             if len(matches) != 1 or matches[0].get("special") or matches[0].get("special_category"):
-                raise ValueError("Snapshot event missing, ambiguous or a special market")
+                raise SnapshotValidationError('snapshot_event_missing_ambiguous_or_special',
+                    matching_events=len(matches), special=bool(matches and (
+                        matches[0].get('special') or matches[0].get('special_category'))))
             return {**matches[0], "source_updated_at": None, "board_age_seconds": age_ms / 1000, "received_at": observed_at}
         finally:
             response.release()
@@ -1007,39 +1028,47 @@ class PinnoddsSSEClient:
             return None
         return min(candidates) if candidates else None
 
-    def _event_object_to_pipeline_message(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def _event_object_to_pipeline_message(self, data: Dict[str, Any], *, strict: bool = False) -> Optional[Dict[str, Any]]:
         """Adapt a Pinnodds event object with periods.num_0.money_line."""
-        periods = data.get("periods")
-        if not isinstance(periods, dict):
-            return None
-
-        # Both spellings identify full game. An explicitly malformed num_0
-        # must not be rescued by a conflicting alias or side-specific drop.
-        period = periods.get("num_0") if "num_0" in periods else periods.get("0")
-        if not isinstance(period, dict):
-            return None
-
-        money_line = period.get("money_line") or period.get("moneyline")
-        if not isinstance(money_line, dict):
-            return None
-        if "draw" in money_line and self._coerce_decimal_odds(money_line["draw"]) is None:
-            return None
-
         event_id = self._first_present(data, "event_id", "id")
         sport_id = self._sport_id(data)
         previous = self._event_books.get(str(event_id))
-        if (previous and not self._raw_identity_changed(previous, data, sport_id)
-                and previous.get("outcome_count") == 3 and "draw" not in money_line):
+        previous_count = (previous.get('outcome_count') if previous
+                          and not self._raw_identity_changed(previous, data, sport_id) else None)
+        # The existing provider reads complete, fresh Betfair/board caches.
+        # Use that structural evidence for nullable draws on ambiguous sports,
+        # while preserving any three-way evidence already held for this game.
+        periods = data.get('periods')
+        period = (periods.get('num_0') if 'num_0' in periods else periods.get('0')) if isinstance(periods, dict) else None
+        raw_prices = (period.get('money_line') if 'money_line' in period else period.get('moneyline')) if isinstance(period, dict) else None
+        if (isinstance(raw_prices, dict) and 'draw' in raw_prices and raw_prices['draw'] is None
+                and previous_count != 3 and self._outcome_count_provider is not None):
+            identity = {**data, 'sport_id': sport_id,
+                        'starts': self._format_starts(self._first_present(data, 'starts', 'start_ts', 'start_time'))}
+            count = self._outcome_count_provider(identity)
+            if not isinstance(count, bool) and count in (2, 3):
+                previous_count = count
+        try:
+            outcome_count, money_line = full_match_moneyline(data, sport_id=sport_id, previous_count=previous_count)
+        except SnapshotValidationError:
+            if strict:
+                raise
             return None
         home = data.get("home")
         away = data.get("away")
         starts = self._format_starts(self._first_present(data, "starts", "start_ts", "start_time"))
 
         if event_id is None or sport_id is None or not home or not away or not starts:
+            if strict:
+                raise SnapshotValidationError('snapshot_identity_fields_missing', event_id_present=event_id is not None,
+                    sport_id_present=sport_id is not None, home_present=bool(home), away_present=bool(away),
+                    start_present=bool(starts))
             return None
 
         if self._subscribed_sport_ids and sport_id not in self._subscribed_sport_ids:
             self.filtered_sport_count += 1
+            if strict:
+                raise SnapshotValidationError('snapshot_sport_not_subscribed', sport_id=sport_id)
             return None
 
         moneyline: dict[str, int] = {}
@@ -1062,7 +1091,7 @@ class PinnoddsSSEClient:
             "period": 0,
             "liveStatus": 1,
             "moneyline": moneyline,
-            "outcome_count": 3 if sport_id == self.SOCCER_SPORT_ID or "draw" in moneyline else 2,
+            "outcome_count": outcome_count,
             "source": "pinnodds_sse_event",
             "source_updated_at": data.get("source_updated_at", time.time()),
             "received_at": data.get("received_at", time.time()),
@@ -1908,6 +1937,8 @@ class PinnoddsSSEClient:
             "rest_snapshot_sport_ids": sorted(self.rest_snapshot_sport_ids),
             "snapshot_requests": self.snapshot_requests,
             "snapshot_failures": self.snapshot_failures,
+            "snapshot_failure_reasons": dict(self.snapshot_failure_reasons),
+            "last_snapshot_failure": deepcopy(self.last_snapshot_failure),
             "pending_snapshots": len(self._snapshot_tasks),
             "sse_frames": self.sse_frames_count,
             "control_messages": self.control_messages_count,

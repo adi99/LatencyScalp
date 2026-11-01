@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 import pytest
 from tests.test_emergency_exits import setup
 
@@ -9,6 +10,7 @@ from tests.test_emergency_exits import setup
 @pytest.mark.asyncio
 async def test_convergence_ignores_sunk_entry_fee():
     monitor, position, book, _ = setup("yes", size=8, depth=100)
+    monitor.fair_value_provider = AsyncMock(return_value=.65)
     position["entry_time"] = datetime.now(timezone.utc)
     book.bid, book.ask = 64, 66
     with_entry = monitor._calculate_net_profit(50, 64, 8, "yes", ticker="TEST")

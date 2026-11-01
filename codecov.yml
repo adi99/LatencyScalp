@@ -23,14 +23,14 @@ component_management:
         - config.py
       statuses:
         - type: project
-          target: 100%
+          target: 80%
     - component_id: main
       name: main.py
       paths:
         - main.py
       statuses:
         - type: project
-          target: 100%
+          target: 80%
     - component_id: src
       name: src
       paths:

@@ -3,6 +3,14 @@ export type Position = {
   game_id_source?: string;
   outcome?: string | null;
   exit_state?: string;
+  urgent_exit_status?: {
+    reason: string;
+    remaining: number;
+    duration_seconds: number;
+    blocked_seconds: number;
+    blocked_reason?: string | null;
+    held_to_resolution: boolean;
+  } | null;
   uncertain_orders?: number | null;
   id: string;
   venue: string;
@@ -25,6 +33,8 @@ export type Position = {
 };
 export type Order = {
   id: string;
+  // Hidden from the Orders table by the operator; still in the ledger.
+  hidden?: boolean;
   venue: string;
   market: string;
   exchange_id: string | null;
@@ -42,6 +52,8 @@ export type Order = {
 };
 export type Trade = {
   id: string;
+  // Hidden from Trade history by the operator; still in the ledger.
+  hidden?: boolean;
   venue: string;
   market: string;
   ticker: string;
@@ -63,6 +75,7 @@ export type Trade = {
 export type Page<T> = {
   items: T[];
   total: number;
+  hidden_total?: number;
   limit: number;
   offset: number;
 };

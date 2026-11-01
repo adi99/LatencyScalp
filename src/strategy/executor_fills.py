@@ -285,6 +285,9 @@ class FillProcessingMixin:
             payload = self._order_response_payload(response)
             self._note_terminal_order(metadata, payload, 'canceled')
             await self._handle_terminal_order(client_order_id, [])
+        except asyncio.CancelledError:
+            metadata['cancel_requested'] = False
+            raise
         except Exception as e:
             metadata['cancel_requested'] = False
             logger.error(
@@ -418,6 +421,26 @@ class FillProcessingMixin:
                         'position_closed': await self.position_manager.get_position(fill_ticker, side=side) is None,
                         'reason': metadata.get('close_reason') or 'fill',
                     }
+                    from ..venues.tickers import is_polymarket_ticker
+                    trade['net_execution'] = {
+                        'fill_id': fill_key, 'ticker': fill_ticker,
+                        'venue': 'polymarket' if is_polymarket_ticker(fill_ticker) else 'kalshi',
+                        'position_id': before.get('position_id'),
+                        'execution_cohort': ((before.get('risk_context') or {}).get('execution_value') or {}).get('execution_cohort'),
+                        'entry_quantity': before.get('lifetime_entry_quantity'),
+                        'quantity': applied_size,
+                        'position_closed': trade['exit_accounting']['position_closed'],
+                        'fees_known': before.get('entry_fees_known') is True and reported_fee is not None,
+                        'net_pnl_dollars': float(gross - entry_fees - Decimal(str(fee)))
+                            if gross is not None and entry_fees is not None else None,
+                        'reason': metadata.get('close_reason') or 'fill',
+                    }
+                    # Put qualification evidence in the SAME transaction as
+                    # the sell. A crash must not selectively lose a bad exit.
+                    from .execution_samples import ExecutionSampleRecorder
+                    recorder = self._quality_engine().sample_sink
+                    if isinstance(recorder, ExecutionSampleRecorder):
+                        trade['net_execution_run'] = dict(recorder.run)
                 committed = await self.ledger.commit_fill(
                     fill={
                         'exchange_fill_id': fill_key,
@@ -466,6 +489,7 @@ class FillProcessingMixin:
                 'fill_price': fill_price, 'reported_fee': reported_fee,
                 'ticker': fill_ticker,
                 'timestamp': self._event_timestamp_seconds(payload) or time.time(),
+                'net_execution': trade.get('net_execution'),
                 'completed': set(),
             }
             await self._retry_committed_fill_unlocked(fill_key)
@@ -500,6 +524,8 @@ class FillProcessingMixin:
                 elif step == 'terminal' and metadata.get('terminal_status'):
                     await self._finalize_terminal_order(metadata)
                 elif step == 'quality':
+                    if work.get('net_execution'):
+                        self._quality_engine().record_realized_exit(work['net_execution'])
                     predicted_fee = self._calculate_estimated_fill_fee(
                         work['fill_price'], work['applied_size'],
                         self._fill_is_maker(payload), ticker=work['ticker'],
@@ -762,6 +788,8 @@ class FillProcessingMixin:
                     client_order_id=metadata.get('client_order_id'),
                     risk_context=metadata.get('execution_context'),
                     entry_fee=fill_fee,
+                    matched_at=self._event_timestamp_seconds(payload),
+                    entry_fees_known=reported_fee is not None,
                 )
                 state['position_applied'] = True
             if not state.get('reservation_released'):
@@ -795,6 +823,10 @@ class FillProcessingMixin:
                     fill_price=fill_price,
                     added_size=fill_size,
                     position_size=position['size'] if position else fill_size,
+                    entry_bid=(
+                        (metadata.get('execution_context') or {}).get('entry_bid_cents', fill_price)
+                        if ticker.startswith('PM-') else None
+                    ),
                 )
                 state['exit_registered'] = True
 
@@ -873,13 +905,10 @@ class FillProcessingMixin:
         # Only do final cleanup when position is fully closed
         if position_before and not position_after and not state.get('close_cleanup_done'):
             if entry_client_order_id:
-                # Final trade closure (metadata cleanup)
-                await self.close_trade(
-                    trade_id=entry_client_order_id,
-                    exit_price=fill_price,
-                    fees_paid=0.0,  # Fees already recorded in partial exits
-                    close_reason=metadata.get('close_reason') or 'fill'
-                )
+                # record_partial_exit also records the final slice and removes
+                # its open metrics. Only metadata cleanup remains; recording a
+                # second full exit would warn or double-count the last slice.
+                self._remove_order_metadata(entry_client_order_id)
 
             exit_monitor = metadata.get('exit_monitor')
             if exit_monitor and hasattr(exit_monitor, "mark_position_closed"):

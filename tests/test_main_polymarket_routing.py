@@ -191,7 +191,7 @@ async def test_routing_selects_one_venue(candidate, values, expected):
     bot._execution_value = lambda ticker, *args: (dict(net_per_share=.02, expected_net_dollars=values[ticker])
                                                 if values.get(ticker) is not None else None)
     bot._validate_entry_orderbook = Mock(return_value=True)
-    bot._evaluate_opportunity = AsyncMock()
+    bot._evaluate_opportunity = AsyncMock(return_value=True)
     bot._capture_strategy_evaluation = AsyncMock()
     routed = set()
     await bot._evaluate_routed("home", routed, ODDS, KALSHI)

@@ -28,6 +28,15 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `SHADOW_LEDGER_DATABASE_URL` | `sqlite+aiosqlite:///./data/ledger-shadow.db` | Shadow paper trading's own ledger. Must differ from `LEDGER_DATABASE_URL` |
 | `SHADOW_KALSHI_LATENCY_MS` | `20` | Simulated round trip for a Kalshi paper order. The default assumes a VPS in Ohio (AWS us-east-2, where Kalshi's engine reportedly runs) or Chicago; confirm it from live acknowledgement times on that VPS |
 | `SHADOW_POLYMARKET_LATENCY_MS` | `100` | Simulated round trip for a Polymarket paper order, before the market's own sports delay. The default assumes the same US VPS (about 90 ms to Polymarket's London servers); note Polymarket blocks opening positions from US addresses |
+| `SHADOW_POLYMARKET_CONFIRMATION_SECONDS` | `2` | Additional match-to-confirmation wait before paper shares become sellable; hold age still starts at match |
+| `SHADOW_POLYMARKET_FAILURE_PROBABILITY` | `0.01` | Probability a matched paper trade fails confirmation and produces no fill |
+| `EXECUTION_REVERSAL_PROBABILITY` | `0.25` | Conditional-on-fill probability of the adverse-price scenario |
+| `EXECUTION_REVERSAL_LOSS_CENTS` | `5` | Bid decline in the reversal scenario, in cents per share |
+| `EXECUTION_FAILED_EXIT_PROBABILITY` | `0.02` | Conditional-on-fill probability of losing the whole premium when liquidation fails; together with reversal probability must sum to at most 1 |
+| `CONTRACT_RULES_FILE` | `data/contract-rules.json` | Expiring source/venue payout-rule reviews; missing or changed rules block new entries. See [setup](CONTRACT_RULES.md) |
+| `VERIFIED_PRICE_MAX_AGE_SECONDS` | `1` | Maximum age of a qualifying REST or independent price observation; recent alerts and incident-only confirmation do not qualify |
+| `MAX_POLYMARKET_DUST_EXPOSURE` | `10` | Maximum dollars of potential unsellable residual premium across holdings and pending buys; `0` blocks entries that could create dust |
+| `SHADOW_POLYMARKET_SECONDS_DELAY` | `1` | Minimum sports matching delay, in seconds, that a marketable Polymarket paper order (entry or taker exit) waits, and that shadow admission and the execution-value horizon assume. A market's longer `secondsDelay` still applies. Gamma reports 0 for some games until they go live, so this keeps shadow fills and P&L from assuming an instant match. `0` uses the market's value only |
 | `INSTANCE_ROLE` | `writer` | `writer` owns the lease; `standby` is exchange-monitoring-only |
 | `SPORTS_TO_MONITOR` | `soccer,tennis,basketball,ice_hockey,american_football,baseball,rugby,volleyball` | All eight SportsMeld sports; comma-separated sports requested from Pinnodds. Only these eight are accepted: games are matched to venue markets through SportsMeld, so any other sport (MMA, boxing, esports, golf, handball, sport 10 "Other") or an unknown name is a configuration error |
 | `SPORTSMELD_API_KEY` | unset | SportsMeld token; required except in replay mode |
@@ -72,7 +81,10 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `PINNODDS_STREAM_IDLE_SECONDS` | `180` | Reconnect the drop stream after this long without any bytes; the kill switch stops trading if it stays silent for this plus `DISCONNECT_GRACE_SECONDS`. Pinnodds does not document stream keep-alives, so a quiet market can be this silent; the feed stats report `idle_timeout_count` and `keepalive_comments`, and the first idle reconnect with no keep-alive seen logs a warning |
 | `PINNODDS_SSE_URL` | `https://pinnodds.com/odds-drop` | Live drop stream; streams drops of 5% or more (Pinnodds default). Append `?min_drop=N` (floor 1) to change the threshold |
 | `KELLY_FRACTION` | `0.25` | Fraction of full settlement Kelly used to size entries, in (0, 1]. The bankroll is read from the accounts (see `MAX_TOTAL_EXPOSURE`) |
-| `MAX_ENTRY_TO_BID_DEPTH_RATIO` | `1.0` | Largest entry relative to the contracts resting at the current bid |
+| `MAX_ENTRY_TO_BID_DEPTH_RATIO` | `0.5` | Maximum combined held quantity, pending buys and new entry relative to best-bid depth |
+| `URGENT_EXIT_MAX_SLIPPAGE_CENTS` | `2` | Maximum distance below the current best bid for each urgent sell attempt; zero uses the best bid only |
+| `MAX_URGENT_EXIT_EXPOSURE` | `100` | Pause all new entries when unresolved urgent-exit quantity at entry cost reaches this dollar amount, scaled by deployment allocation; the affected market is always blocked |
+| `URGENT_EXIT_ALERT_SECONDS` | `5` | Alert after an urgent exit remains unresolved for this many seconds |
 | `MAX_TOTAL_EXPOSURE` | `1000` | Not a limit you set for live trading. The bankroll and total-exposure cap are the trading accounts' equity (cash plus open positions, summed over Kalshi and Polymarket), read at startup and on every reconciliation (`RECONCILIATION_INTERVAL_SECONDS`). This value is used only until the first read and, in shadow mode, as the paper exchange's starting balance (paper equity adds the shadow ledger's realized P&L) |
 | `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
 | `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |

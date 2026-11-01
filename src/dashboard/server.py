@@ -1,11 +1,9 @@
 """Local monitoring server: python -m src.dashboard."""
 import argparse
 import asyncio
-import hmac
 import hashlib
 import json
 import os
-import secrets
 import time
 from contextlib import suppress
 from decimal import Decimal
@@ -27,10 +25,9 @@ SECURITY_HEADERS = {
 # bounded by the password rules (admin.password_problem) and the scrypt cost.
 FAILED_LOGIN_DELAY_SECONDS = 0.5
 FAILED_LOGIN_LIMIT = 10
-SESSION_LIFETIME_SECONDS = 8 * 3600
-# Signed out after this long without the operator touching the page; the
-# page's own refreshes do not count (see /api/session/activity).
-IDLE_TIMEOUT_SECONDS = 30 * 60
+# Sessions never time out; they end at sign-out or a password change. The
+# cookie uses the longest lifetime browsers keep (400 days).
+SESSION_COOKIE_MAX_AGE = 400 * 24 * 3600
 # A re-entered password authorizes one sensitive request within this window.
 CONFIRM_WINDOW_SECONDS = 60
 SESSION_KEY_HEADER = 'X-Dashboard-Key'
@@ -39,7 +36,7 @@ WS_PROTOCOL = 'latencyscalp'
 
 
 async def _sensitive(request, action):
-    """Requests that move real money or change credentials need the password again."""
+    """Requests that move real money, change credentials or erase history need the password again."""
     if action == 'command.submit':
         try:
             body = await request.json()  # aiohttp keeps the body for the handler
@@ -48,17 +45,19 @@ async def _sensitive(request, action):
         if not isinstance(body, dict):
             return False
         return body.get('action') == 'emergency_exit' or (body.get('action') == 'start' and body.get('mode') == 'live')
-    return action == 'deployment.submit' or (action.startswith('connection.') and not action.endswith('.test'))
+    return (action == 'deployment.submit' or action.startswith('history.')
+            or (action.startswith('connection.') and not action.endswith('.test')))
 
 
 def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_token='', interval=2, preferences=None,
-               journal=None, supervisor_url='http://127.0.0.1:9091'):
+               journal=None, supervisor_url='http://127.0.0.1:9091', sessions=None):
     from .operations import Journal
     from .preferences import Preferences
+    from .sessions import SessionStore
     journal = journal or Journal(':memory:')
     preferences = preferences or Preferences()
     app = web.Application(client_max_size=32768)
-    sessions = {}
+    sessions = sessions if sessions is not None else SessionStore()
     peers = {}
     # The admin account is re-read every few seconds, so a reset from the
     # terminal signs every session out without restarting the dashboard.
@@ -71,20 +70,16 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
             try:
                 account['value'] = await asyncio.to_thread(admin.load)
             except Exception:
+                # Keep the last account read: a passing credential-store error
+                # must not sign the admin out. A reset or deletion still does.
                 logger.exception('Dashboard admin account could not be read')
-                account['value'] = None
             account['read_at'] = now
         return account['value']
 
-    def live_session(cookie):
-        """The session behind a cookie while it is unexpired, recently used and current."""
-        session = sessions.get(cookie or '')
-        now = time.monotonic()
+    def signed_in(cookie):
+        """Whether the cookie belongs to a session for the current admin password."""
         current = account['value']
-        if (not session or session['expires'] <= now or now - session['active'] > IDLE_TIMEOUT_SECONDS
-                or current is None or session['account'] != current.fingerprint):
-            return None
-        return session
+        return sessions.valid(cookie, current.fingerprint if current else None)
     snapshot = {'sequence': 0, 'ledger_available': False, 'engine_online': False, 'error': 'Connecting to ledger',
                 'positions': [], 'orders': {'items': [], 'total': 0}, 'trades': {'items': [], 'total': 0}, 'feeds': {}}
 
@@ -92,18 +87,18 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
         # Browsers send the cookie to every port on this host, so the cookie
         # alone is not enough: the page also proves it holds the session key,
         # which other origins cannot read.
-        session = live_session(request.cookies.get('monitor_session'))
-        if session is None:
+        cookie = request.cookies.get('monitor_session')
+        if not signed_in(cookie):
             return False
         supplied = request.headers.get(SESSION_KEY_HEADER, '')
         if not supplied and request.path == '/api/stream':
             # Browsers cannot set WebSocket headers; the key travels as a subprotocol.
             offered = (p.strip() for p in request.headers.get('Sec-WebSocket-Protocol', '').split(','))
             supplied = next((p[len(SESSION_KEY_PROTOCOL):] for p in offered if p.startswith(SESSION_KEY_PROTOCOL)), '')
-        return hmac.compare_digest(supplied.encode(), session['key'].encode())
+        return sessions.key_matches(cookie, supplied)
 
     def session_expired(cookie):
-        return live_session(cookie) is None
+        return not signed_in(cookie)
 
     def origin_ok(request):
         origin = request.headers.get('Origin')
@@ -132,9 +127,7 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
         await current_account()
         if request.path.startswith('/api/') and request.path != '/api/session' and not authorized(request):
             raise web.HTTPUnauthorized()
-        session = live_session(request.cookies.get('monitor_session'))
-        if session is not None and request.method in ('POST', 'PUT', 'DELETE'):
-            session['active'] = time.monotonic()  # Changes are always the operator's own
+        cookie = request.cookies.get('monitor_session')
         request['actor'] = 'session:' + hashlib.sha256(request.cookies.get('monitor_session', '').encode()).hexdigest()[:16]
         action = None
         if request.method in ('POST', 'PUT', 'DELETE'):
@@ -151,15 +144,20 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
                 if provider in CONNECTIONS:
                     action = 'connection.' + provider + ('.test' if request.path.endswith('/test') else
                                                          '.remove' if request.method == 'DELETE' else '.save')
+            elif request.path.startswith('/api/records/') and request.path.count('/') == 4:
+                action = 'records.' + '.'.join(request.path.split('/')[3:5])
+            elif request.path in ('/api/history/commands/remove', '/api/history/audit/remove',
+                                  '/api/history/incidents/remove', '/api/history/incident-effects/remove'):
+                action = 'history.' + request.path.split('/')[3] + '.remove'
             elif request.path in ('/api/control/pause', '/api/control/resume'):
                 action = 'control.' + request.path.rsplit('/', 1)[1]
         if action:
             await asyncio.to_thread(journal.audit, request['actor'], action, 'requested')
-        if action and session is not None and await _sensitive(request, action):
-            if session['confirmed_until'] <= time.monotonic():
+        if action and signed_in(cookie) and await _sensitive(request, action):
+            # One confirmation, one action.
+            if not sessions.take_confirmation(cookie, time.monotonic()):
                 await asyncio.to_thread(journal.audit, request['actor'], action, 'confirmation_required')
                 raise web.HTTPPreconditionRequired(text='Re-enter your password to confirm this action')
-            session['confirmed_until'] = 0  # One confirmation, one action
         try:
             response = await handler(request)
         except web.HTTPException as exc:
@@ -217,36 +215,19 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
     async def login(request):
         body = await json_body(request)
         current = await check_password(body.get('username'), body.get('password'))
-        now = time.monotonic()
-        for cookie in list(sessions):
-            if sessions[cookie]['expires'] <= now:
-                del sessions[cookie]
-        if len(sessions) >= 32:
-            del sessions[next(iter(sessions))]
-        session = secrets.token_urlsafe(32)
-        key = secrets.token_urlsafe(32)
-        sessions[session] = {'expires': now + SESSION_LIFETIME_SECONDS, 'key': key, 'active': now,
-                             'account': current.fingerprint, 'confirmed_until': 0}
+        session, key = await asyncio.to_thread(sessions.create, current.fingerprint)
         # The page keeps the key in this origin's storage and sends it with
         # every request; see authorized().
-        response = web.json_response({'authenticated': True, 'key': key, 'username': current.username,
-                                      'idle_timeout_seconds': IDLE_TIMEOUT_SECONDS})
+        response = web.json_response({'authenticated': True, 'key': key, 'username': current.username})
         response.set_cookie('monitor_session', session, httponly=True, samesite='Strict',
-                            max_age=SESSION_LIFETIME_SECONDS)
+                            max_age=SESSION_COOKIE_MAX_AGE)
         return response
-
-    async def activity(request):
-        # Sent by the page while the operator is using it (the middleware
-        # records the time); background refreshes never call this, so an
-        # unattended page signs out.
-        return web.json_response({'idle_timeout_seconds': IDLE_TIMEOUT_SECONDS})
 
     async def confirm(request):
         body = await json_body(request)
         current = account['value']
         await check_password(current.username if current else None, body.get('password'), web.HTTPForbidden)
-        session = live_session(request.cookies.get('monitor_session'))
-        session['confirmed_until'] = time.monotonic() + CONFIRM_WINDOW_SECONDS
+        sessions.confirm(request.cookies.get('monitor_session'), time.monotonic() + CONFIRM_WINDOW_SECONDS)
         return web.json_response({'confirmed': True, 'expires_in_seconds': CONFIRM_WINDOW_SECONDS})
 
     async def change_password(request):
@@ -263,13 +244,13 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
             raise web.HTTPBadRequest(text=str(exc)) from None
         await asyncio.to_thread(admin.save, replacement)
         await current_account(force=True)
-        sessions.clear()  # Every session, this one included, signs in again
+        await asyncio.to_thread(sessions.clear)  # Every session, this one included, signs in again
         response = web.json_response({'changed': True})
         response.del_cookie('monitor_session')
         return response
 
     async def logout(request):
-        sessions.pop(request.cookies.get('monitor_session'), None)
+        await asyncio.to_thread(sessions.remove, request.cookies.get('monitor_session'))
         response = web.json_response({'authenticated': False})
         response.del_cookie('monitor_session')
         return response
@@ -285,10 +266,13 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
 
     async def page(request):
         try:
+            # Records hidden in Orders / Trade history stay in the ledger; the
+            # operator journal lists them and the reader leaves them out.
             data = await asyncio.to_thread(reader.page, request.match_info['view'],
                 int(request.query.get('limit', 25)), int(request.query.get('offset', 0)),
                 request.query.get('search', ''), request.query.get('mode', 'all'),
-                request.query.get('venue', 'all'))
+                request.query.get('venue', 'all'), hidden_uri=journal.attach_uri,
+                show_hidden=request.query.get('hidden') == 'show')
             return web.json_response(data)
         except ValueError:
             raise web.HTTPBadRequest(text='Invalid filter or pagination')
@@ -379,6 +363,7 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
                 p['pending_exit'] = p['pending_exit'] or bool(control.get('exit_requested'))
                 p['exit_state'] = control.get('exit_state', 'Unavailable (engine update required)')
                 p['uncertain_orders'] = control.get('uncertain_orders')
+                p['urgent_exit_status'] = control.get('urgent_exit_status')
                 mark = status.get('position_marks', {}).get(p['id'])
                 if (mark and p['mode'] == status.get('operating_mode') and p['mode'] != 'unknown'
                         and 0 <= time.time() - mark['observed_at'] <= 3
@@ -423,6 +408,9 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
                 await viewers.wait()
             started = time.monotonic()
             await refresh()
+            # A streaming-only page makes no further HTTP requests. Refresh
+            # here too so a terminal password reset revokes its cached account.
+            await current_account()
             for ws in list(peers):
                 try:
                     if session_expired(peers[ws]):
@@ -471,7 +459,6 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
     app.cleanup_ctx.append(lifecycle)
     app.router.add_post('/api/session', login)
     app.router.add_delete('/api/session', logout)
-    app.router.add_post('/api/session/activity', activity)
     app.router.add_post('/api/session/confirm', confirm)
     app.router.add_post('/api/account/password', change_password)
     app.router.add_get('/api/snapshot', state)
@@ -533,7 +520,9 @@ def main():
     from .queries import ledger_path
     from .queries import ActiveLedgerReader, SHADOW_LEDGER
     ledgers = ActiveLedgerReader(LedgerReader(ledger_path(ROOT)), LedgerReader(ledger_path(ROOT, SHADOW_LEDGER)))
+    from .sessions import SessionStore
     app = create_app(ledgers, admin, journal=Journal(None),
+        sessions=SessionStore(ROOT / 'data' / 'dashboard-sessions.json'),
         supervisor_url=f"http://127.0.0.1:{int(os.getenv('SUPERVISOR_PORT', '9091'))}",
         control_url=f"http://127.0.0.1:{os.getenv('CONTROL_PLANE_PORT', '9090')}",
         control_token=os.getenv('CONTROL_PLANE_TOKEN', ''))

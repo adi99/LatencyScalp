@@ -10,24 +10,32 @@ export function PasswordConfirmation() {
   const [pending, setPending] = useState<Pending | null>(null);
   const [password, setPassword] = useState("");
   const input = useRef<HTMLInputElement>(null);
+  const active = useRef<Pending | null>(null);
   useEffect(() => {
     setConfirmer(
       (error) =>
         new Promise((resolve) => {
           setPassword("");
-          setPending({ error, resolve });
+          active.current = { error, resolve };
+          setPending(active.current);
         }),
     );
-    return () => setConfirmer(null);
+    return () => {
+      setConfirmer(null);
+      active.current?.resolve(null);
+      active.current = null;
+    };
   }, []);
   useEffect(() => {
     if (pending) input.current?.focus();
   }, [pending]);
   if (!pending) return null;
   const finish = (value: string | null) => {
+    const request = active.current;
+    active.current = null;
     setPending(null);
     setPassword("");
-    pending.resolve(value);
+    request?.resolve(value);
   };
   return (
     <div className="modal-backdrop centered">
@@ -46,8 +54,8 @@ export function PasswordConfirmation() {
       >
         <h2 id="confirm-password-title">Confirm with your password</h2>
         <p>
-          This action moves real money or changes credentials. Enter the admin
-          password to continue.
+          This action moves real money, changes credentials or removes
+          history. Enter the admin password to continue.
         </p>
         <label htmlFor="confirm-password">Password</label>
         <input

@@ -126,3 +126,17 @@ async def test_actual_fill_cohort_excludes_nonfills(monkeypatch):
     assert report['samples'] == 1
     assert report['after_entry_fee_cents']['mean'] == 2
     await engine.close()
+
+
+def test_shadow_delay_floor_raises_short_delays_and_keeps_unknown_unknown():
+    delays = {'PM-zero': 0, 'PM-slow': 3, 'PM-unknown': None}
+    policy = DelayBudget(lambda ticker: {'seconds_delay': delays[ticker]}, delay_floor=1.0)
+    assert policy.horizon(0) == policy.horizon(1) == 2.1
+    assert policy.horizon(3) == 4.1
+    assert policy.horizon(None) is None
+    reason, details = policy.check('PM-zero', 0, 5)
+    assert reason is None
+    assert (details['seconds_delay'], details['market_seconds_delay'], details['delay_floor_seconds']) == (1.0, 0, 1.0)
+    assert policy.check('PM-unknown', 0, 5)[0] == 'polymarket_delay_unknown'
+    # Without a floor an explicit zero stays zero, as live.
+    assert DelayBudget().horizon(0) == 1.1

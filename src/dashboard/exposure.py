@@ -11,6 +11,8 @@ def exit_evidence(monitor, position, orders):
     maker = getattr(monitor, 'maker_exit_orders', {}).get(key)
     order = next((o for o in matching if o.get('client_order_id') == order_id), {})
     check = getattr(monitor, '_dashboard_exit_checks', {}).get(key, {})
+    urgent_reader = getattr(type(monitor), 'urgent_exit_status', None)
+    urgent = urgent_reader(monitor, position) if urgent_reader else None
     if order_id and order_id in getattr(monitor, 'maker_cancel_requested', set()):
         state = 'Cancel pending'
     elif order_id and float(order.get('filled_size', order.get('filled_quantity')) or 0) > 0:
@@ -21,8 +23,15 @@ def exit_evidence(monitor, position, orders):
         state = 'Exit order pending'
     elif time.time() - check.get('observed_at', 0) <= 5 and check.get('reason') in ('exit_liquidity_unavailable', 'exit_liquidity_empty'):
         state = 'Waiting for liquidity'
+    elif urgent and urgent['held_to_resolution']:
+        state = 'Below venue minimum — held to resolution'
+    elif urgent:
+        state = 'Urgent exit required'
     elif key in getattr(monitor, 'position_targets', {}):
         state = 'Monitoring'
     else:
         state = 'Unavailable (not registered with exit monitor)'
-    return {'exit_state': state, 'uncertain_orders': uncertain}
+    result = {'exit_state': state, 'uncertain_orders': uncertain}
+    if urgent:
+        result['urgent_exit_status'] = urgent
+    return result

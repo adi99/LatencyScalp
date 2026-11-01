@@ -421,6 +421,12 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
         await self.ledger.initialize()
         restored = await self.ledger.load_runtime_state()
+        if self._config_value('OPERATING_MODE', 'shadow') == 'live' and hasattr(self.ledger, 'recent_live_execution_exits'):
+            quality = self._quality_engine()
+            rows = await self.ledger.recent_live_execution_exits(
+                datetime.now(timezone.utc) - timedelta(hours=24), limit=quality.config.window_size)
+            for row in rows:
+                quality.execution_history.append(dict(row))
         activity_since = datetime.now(timezone.utc) - timedelta(
             seconds=max(60.0, self.hard_risk.limits.turnover_window_seconds)
         )
@@ -563,6 +569,15 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # approves, not the requested size that other limits may reduce.
         risk_context = dict(execution_context or {})
         from ..venues.tickers import is_polymarket_ticker
+        if is_polymarket_ticker(ticker):
+            # Resolve authoritative venue metadata even for recovered/direct
+            # executor callers. Never rely on a caller's smaller minimum.
+            client = getattr(self.kalshi_client, 'polymarket', self.kalshi_client)
+            index = getattr(client, 'market_index', None)
+            market = index.get_market_metadata(ticker) if index is not None else None
+            if isinstance(market, dict):
+                risk_context['min_order_size'] = market.get('min_order_size')
+                self.position_manager.set_market_minimum(ticker, market.get('min_order_size'))
         resolver = getattr(self.kalshi_client, 'resolve_exchange_index', None)
         if resolver is not None and not is_polymarket_ticker(ticker):
             try:
@@ -1050,6 +1065,38 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 order_rows,
             )
 
+    async def persist_exit_requirement(self, ticker, side, reason, size, *, timeout_seconds=None):
+        """Commit liquidation intent before a sell, serialized with fill accounting.
+
+        Keep failed writes dirty and block submission until a retry commits.
+        Never roll back the in-memory requirement on a persistence failure.
+        """
+        async with self._fill_state_lock():
+            previous = await self.position_manager.get_position(ticker, side)
+            if previous is not None:
+                if reason == 'timeout' and timeout_seconds is not None:
+                    # A sell may have committed while the monitor waited for
+                    # this lock. Re-evaluate expired lots on the current state.
+                    now = datetime.now(timezone.utc)
+                    lots = previous.get('lots') or [previous]
+                    size = sum(lot['size'] for lot in lots
+                               if (now - lot['entry_time']).total_seconds() >= timeout_seconds)
+                elif reason in ('stop_loss', 'operator_exit', 'operator_emergency'):
+                    size = previous['size']
+            state = self.position_manager.require_urgent_exit(ticker, side, reason, size)
+            dirty = getattr(self, '_urgent_exit_dirty', set())
+            self._urgent_exit_dirty = dirty
+            key = (ticker, side)
+            if state != (previous or {}).get('urgent_exit') or key in dirty:
+                dirty.add(key)
+                try:
+                    await self._persist_runtime_state([])
+                except Exception:
+                    self.persistence_failure_count += 1
+                    raise
+                dirty.discard(key)
+            return state
+
     def _queue_for(self, action: str) -> Optional[asyncio.Queue]:
         """Exits use the dedicated exit queue when the executor has one."""
         if action == 'sell' and self.exit_queue is not None:
@@ -1250,6 +1297,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return None
         if order_request.get('side') != 'yes':
             return 'yes_only_entries'
+        reason = await self.position_manager.urgent_entry_block_reason(order_request.get('ticker'))
+        if reason:
+            return reason
         client_order_id = order_request.get("client_order_id")
         metadata = self.trade_metadata.get(client_order_id)
         if not metadata or metadata.get("discarded") or metadata.get("terminal_status"):
@@ -1500,13 +1550,25 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                     extra={"order_id": order_id, "client_order_id": client_order_id, "market_ticker": ticker},
                 )
                 
-                unmatched_fills = self._link_order_id(client_order_id, order_id)
-                if metadata:
-                    await self.ledger.record_order(metadata)
-                if unmatched_fills:
-                    await self._drain_unmatched_fills(client_order_id, unmatched_fills)
-                if str(order_payload.get('status') or '').lower() in self.TERMINAL_ORDER_STATUSES:
-                    self._handle_order_update({**order_payload, 'client_order_id': client_order_id})
+                async with self._fill_state_lock():
+                    if (metadata and metadata.get('terminal_reconciled')
+                            and str(metadata.get('order_id')) == str(order_id)):
+                        # The stream may durably finalize an IOC before HTTP.
+                        # Never resurrect that order on the slower response.
+                        count = self._terminal_fill_count(order_payload)
+                        if count is not None and count != metadata.get('applied_fill_size', metadata.get('filled_size', 0)):
+                            self.fill_mismatch_count += 1
+                            self.block_new_entries('terminal_response_fill_mismatch')
+                            logger.error('HTTP fill count conflicts with finalized order %s', client_order_id)
+                        return
+                    unmatched_fills = self._link_order_id(client_order_id, order_id)
+                    if metadata:
+                        await self.ledger.record_order(metadata)
+                    if unmatched_fills:
+                        await self._drain_unmatched_fills(client_order_id, unmatched_fills)
+                    if (str(order_payload.get('status') or '').lower() in self.TERMINAL_ORDER_STATUSES
+                            and not (metadata or {}).get('terminal_reconciled')):
+                        self._handle_order_update({**order_payload, 'client_order_id': client_order_id})
                 logger.info(
                     f"Order accepted; waiting for fill before updating position "
                     f"(order_id: {order_id}, client_order_id: {client_order_id})"

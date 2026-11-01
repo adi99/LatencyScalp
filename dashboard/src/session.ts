@@ -36,9 +36,12 @@ export function clearSessionKey() {
 // argument is the error from the previous attempt, if any.
 export type Confirmer = (error: string) => Promise<string | null>;
 let confirmer: Confirmer | null = null;
+let confirmerVersion = 0;
+let confirmationTail: Promise<void> = Promise.resolve();
 
 export function setConfirmer(fn: Confirmer | null) {
   confirmer = fn;
+  confirmerVersion += 1;
 }
 
 function send(input: string, init: RequestInit) {
@@ -53,53 +56,38 @@ function send(input: string, init: RequestInit) {
 export async function apiFetch(input: string, init: RequestInit = {}) {
   const response = await send(input, init);
   if (response.status !== 428 || !confirmer) return response;
-  let error = "";
-  for (;;) {
-    const password = await confirmer(error);
-    if (password === null) return response;
-    const check = await send("/api/session/confirm", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password }),
-    });
-    if (check.ok) return send(input, init);
-    if (check.status === 401) return check; // Session ended meanwhile
-    error =
-      check.status === 429
-        ? "Too many attempts. Wait one minute."
-        : "Wrong password.";
-  }
+  const prompt = confirmer;
+  const version = confirmerVersion;
+  const current = () => confirmer === prompt && confirmerVersion === version;
+  // Serialize the whole confirmation/retry cycle, not just the modal: the
+  // server grants one action per confirmation.
+  const task = confirmationTail.then(async () => {
+    let error = "";
+    while (current()) {
+      const password = await prompt(error);
+      if (password === null || !current()) return response;
+      const check = await send("/api/session/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+      });
+      if (!current()) return response;
+      if (check.ok) return send(input, init);
+      if (check.status === 401) return check; // Session ended meanwhile
+      error =
+        check.status === 429
+          ? "Too many attempts. Wait one minute."
+          : "Wrong password.";
+    }
+    return response;
+  });
+  // A cancelled or failed request must not strand subsequent requests.
+  confirmationTail = task.then(() => {}, () => {});
+  return task;
 }
 
 // Browsers cannot set WebSocket headers, so the key is offered as a subprotocol.
 export function streamProtocols() {
   const key = sessionKey();
   return key ? ["latencyscalp", `key.${key}`] : ["latencyscalp"];
-}
-
-// The server signs a session out after a period with no activity from the
-// operator. The page's own refreshes do not count; this reports real use at
-// most once a minute.
-const ACTIVITY_REPORT_MS = 60_000;
-
-export function trackActivity(onSignedOut: () => void) {
-  let used = false;
-  const mark = () => {
-    used = true;
-  };
-  const events = ["pointerdown", "keydown", "wheel", "touchstart"] as const;
-  for (const name of events) window.addEventListener(name, mark, { passive: true });
-  const timer = setInterval(() => {
-    if (!used) return;
-    used = false;
-    void send("/api/session/activity", { method: "POST" })
-      .then((r) => {
-        if (r.status === 401) onSignedOut();
-      })
-      .catch(() => {});
-  }, ACTIVITY_REPORT_MS);
-  return () => {
-    clearInterval(timer);
-    for (const name of events) window.removeEventListener(name, mark);
-  };
 }

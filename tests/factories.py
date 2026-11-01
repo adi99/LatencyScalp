@@ -98,7 +98,7 @@ BOT_COMPONENTS = (
 )
 
 
-def make_bot():
+def make_bot(*, verified_admission=True):
     """A LatencyBot built by its constructor, with every external component mocked.
 
     The patches apply only while the constructor runs; tests then replace the
@@ -116,6 +116,9 @@ def make_bot():
             patch.object(main.Config, "validate", classmethod(lambda cls: [])), \
             patch.object(main.Config, "print_config", classmethod(lambda cls: None)):
         bot = main.LatencyBot()
+        bot.position_manager.urgent_entry_block_reason.return_value = None
+        bot.position_manager.max_urgent_exit_exposure = 100.0
+        bot.exit_monitor.urgent_exit_status.return_value = None
         # Most orchestration tests assume healthy external dependencies. Supply
         # actual health evidence on a fixed test clock; health tests replace it.
         if bot.pinnodds_health is not None:
@@ -123,4 +126,15 @@ def make_bot():
             bot.pinnodds_health._apply({
                 'status': 'healthy', 'source': 'ws', 'live_write_age_ms': 0,
             })
+        if verified_admission:
+            from unittest.mock import AsyncMock, Mock
+            # Ordinary orchestration tests assume independently tested gates
+            # pass. Safety tests opt out and exercise the actual validators.
+            bot._contract_rules_check = Mock(return_value={'verified': True, 'reason': 'contract_rules_compatible',
+                                                           'betfair_compatible': True})
+            async def verified_price(event, ticker, fair_prob, **kwargs):
+                import time
+                return fair_prob, {'verified': True, 'status': 'verified_price', 'source': 'test',
+                                   'valid_until_monotonic': time.monotonic() + 1}
+            bot._verified_price = AsyncMock(side_effect=verified_price)
         return bot

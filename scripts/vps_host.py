@@ -39,6 +39,12 @@ def write_json(path, value):
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, path)
+    if os.name == 'posix':
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def read_json(path):
@@ -269,6 +275,46 @@ def install(args):
     return {'state': 'installed', 'engine': 'stopped', 'access': 'SSH tunnel to port 8080'}
 
 
+def reconcile_update(*, restore=False):
+    """Called only under deployment.lock; never infer success from metadata alone."""
+    pending = ROOT / 'update.json'
+    intent = read_json(pending)
+    if not intent:
+        return
+    current, target = intent['before']['image'], intent['after']['image']
+    container = compose(target, 'ps', '--status', 'running', '-q', 'app').strip()
+    if not container:
+        if not restore:
+            raise RuntimeError('Interrupted update has no running service; retry maintenance to recover a compatible image')
+        quiesce(False, 0)
+        compose(current, 'run', '--rm', '--no-deps', 'app', 'python', '-m',
+                'src.deployment.vps_maintenance', 'check')
+        start(current)
+        write_json(ROOT / 'state.json', intent['before'])
+        pending.unlink()
+        return
+    actual = run('docker', 'inspect', '--format', '{{.Config.Image}}', container).strip()
+    if actual not in (current, target):
+        raise RuntimeError('Interrupted update has an unexpected running image; recovery refused')
+    verify(actual)
+    compose(actual, 'run', '--rm', '--no-deps', 'app', 'python', '-m',
+            'src.deployment.vps_maintenance', 'check')
+    write_json(ROOT / 'state.json', intent['after'] if actual == target else intent['before'])
+    pending.unlink()
+
+
+def recover_maintenance():
+    """The deployment lock proves the former controller no longer owns maintenance."""
+    marker = DATA / 'vps-maintenance.lock'
+    abandoned = marker.exists() or (ROOT / 'update.json').exists()
+    reconcile_update()
+    if marker.exists():
+        quiesce(False, 0)
+        marker.unlink()
+    if abandoned:
+        phase('recovered')
+
+
 def replace(args, state):
     phase('checking')
     preflight()
@@ -280,22 +326,30 @@ def replace(args, state):
     compose(target, 'pull')
     phase('draining' if args.drain else 'checking_engine')
     quiesce(args.drain, args.timeout)
-    compose(current, 'stop')
+    pending = ROOT / 'update.json'
+    after = {'image': target, 'previous_image': current}
+    write_json(pending, {'before': state, 'after': after})
     try:
+        compose(current, 'stop')
         phase('backing_up')
         backup = snapshot()
+        after['backup'] = backup
+        write_json(pending, {'before': state, 'after': after})
         # All rollbacks validate the CURRENT ledger; historical backups are never restored.
         phase('validating_schema' if args.action == 'rollback' else 'migrating')
         compose(target, 'run', '--rm', '--no-deps', 'app', 'python', '-m', 'src.deployment.vps_maintenance',
                 'check' if args.action == 'rollback' else 'migrate')
         start(target)
+        write_json(ROOT / 'state.json', after)
     except Exception:
         compose(target, 'stop')
         # Refuse recovery if the old image cannot read the current schema.
         compose(current, 'run', '--rm', '--no-deps', 'app', 'python', '-m', 'src.deployment.vps_maintenance', 'check')
         start(current)
+        write_json(ROOT / 'state.json', state)
+        pending.unlink(missing_ok=True)
         raise
-    write_json(ROOT / 'state.json', {'image': target, 'previous_image': current, 'backup': backup})
+    pending.unlink(missing_ok=True)
     return {'state': 'completed', 'image': target, 'backup': backup, 'engine': 'stopped'}
 
 
@@ -316,7 +370,21 @@ def main():
         return
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.action == 'status':
+        import fcntl
+        recovery = None
+        with (ROOT / 'deployment.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass  # A live controller owns the marker; never clear it.
+            else:
+                try:
+                    recover_maintenance()
+                except Exception:
+                    recovery = {'state': 'needs_attention'}
         result = {'deployment': read_json(ROOT / 'state.json'), 'last_job': read_json(ROOT / 'job.json')}
+        if recovery:
+            result['last_job'] = {**result['last_job'], **recovery}
         try:
             status = api()
             result['services'] = {k: status.get(k) for k in ('engine_online', 'mode', 'ready', 'trading_mode', 'release_version')}
@@ -328,6 +396,7 @@ def main():
     import fcntl
     with (ROOT / 'deployment.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reconcile_update(restore=args.action in ('install', 'update', 'rollback', 'backup'))
         state = read_json(ROOT / 'state.json')
         if args.action in ('update', 'rollback', 'backup', 'check-connections', 'set-admin') and not state.get('image'):
             raise SystemExit('No completed installation found; finish install first')
@@ -363,10 +432,22 @@ def main():
                 'reason': str(exc), 'finished_at': time.time()})
             raise SystemExit(str(exc)) from None
         finally:
-            maintenance.unlink(missing_ok=True)
+            if not (ROOT / 'update.json').exists():
+                maintenance.unlink(missing_ok=True)
             if args.bundle:
                 (args.bundle / 'connections.json').unlink(missing_ok=True)
 
 
+def entrypoint():
+    try:
+        main()
+    finally:
+        # Includes failures before the deployment lock or action handler is entered.
+        if '--bundle' in os.sys.argv and os.sys.argv.index('--bundle') + 1 < len(os.sys.argv):
+            bundle = Path(os.sys.argv[os.sys.argv.index('--bundle') + 1])
+            if bundle.parent == Path('/tmp') and re.fullmatch(r'latencyscalp-[0-9a-f]{32}', bundle.name):
+                shutil.rmtree(bundle, ignore_errors=True)
+
+
 if __name__ == '__main__':
-    main()
+    entrypoint()

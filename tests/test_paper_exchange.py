@@ -40,6 +40,9 @@ def exchange(book, *, latency=0.0, delay=None, on_sleep=None):
     paper = PaperExchange(book, fee_calculator=FeeCalculator(fee_coefficient=0.07),
                           latency_seconds=lambda ticker: latency, sports_delay=lambda ticker: delay,
                           sleep=sleep, clock=lambda: 1000.0)
+    # Matching-only fixtures explicitly opt out of confirmation simulation.
+    paper.confirmation_seconds = 0
+    paper.confirmation_failure_probability = 0
     fills, updates = [], []
     paper.fill_callbacks.append(lambda update: fills.append(update["msg"]))
     paper.order_callbacks.append(lambda update: updates.append(update["msg"]))
@@ -394,3 +397,39 @@ async def test_order_can_fill_while_cancel_is_in_flight():
     assert response["order"]["fill_count_fp"] == "2.00"
     assert sum(float(fill["count_fp"]) for fill in fills) == 2
     await paper.close()
+
+
+@pytest.mark.parametrize("market_delay, expected", [(0, 1.0), (None, 1.0), (3, 3.0)])
+def test_shadow_polymarket_orders_wait_at_least_the_configured_delay(monkeypatch, market_delay, expected):
+    import main
+    monkeypatch.setattr(main.Config, "SHADOW_POLYMARKET_SECONDS_DELAY", 1.0)
+    index = SimpleNamespace(get_market_metadata=lambda ticker: {"seconds_delay": market_delay})
+    assert main.LatencyBot._paper_sports_delay(SimpleNamespace(market_index=index), PM) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_price_move_during_the_one_second_delay_costs_the_fill():
+    book = Book()
+    book.set(PM, asks=[(40, 10)])
+
+    async def sleep(seconds):
+        if seconds == 1.0:  # the sports delay, not the round trip
+            book.set(PM, asks=[(45, 10)])
+        await asyncio.sleep(0)
+    paper = PaperExchange(book, fee_calculator=FeeCalculator(fee_coefficient=0.07),
+                          latency_seconds=lambda ticker: 0.0, sports_delay=lambda ticker: 1.0,
+                          sleep=sleep, clock=lambda: 1000.0)
+    fills = []
+    paper.fill_callbacks.append(lambda update: fills.append(update["msg"]))
+    response = await buy(client(paper), ticker=PM, price=40, size=4)
+    assert response["order"]["status"] == "delayed"
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert fills == [] and paper.orders[response["order"]["order_id"]].status == "canceled"
+
+
+def test_shadow_polymarket_delay_must_be_a_sane_number_of_seconds():
+    cls = type("TestConfig", (config.Config,), {})
+    assert config.Config.SHADOW_POLYMARKET_SECONDS_DELAY == 1.0
+    cls.SHADOW_POLYMARKET_SECONDS_DELAY = -1.0
+    assert any("SHADOW_POLYMARKET_SECONDS_DELAY" in e for e in cls.validate())

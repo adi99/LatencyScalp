@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef, useCallback } from "react";
 import { modeLabel } from "./modes";
-import { apiFetch, clearSessionKey, setSessionKey, streamProtocols, trackActivity } from "./session";
+import { apiFetch, clearSessionKey, setSessionKey, streamProtocols } from "./session";
 import { ChangePassword, PasswordConfirmation } from "./Account";
 import { createRoot } from "react-dom/client";
 import {
@@ -282,6 +282,12 @@ function Positions({
                 </Badge>
                 {(!evidenceFresh || p.quote_status !== "Fresh") && <small>No fresh quote</small>}
                 {!!p.uncertain_orders && <small>{p.uncertain_orders} uncertain order(s)</small>}
+                {evidenceFresh && p.urgent_exit_status && <small role="status">
+                  Exit required: {p.urgent_exit_status.remaining} remaining ({p.urgent_exit_status.reason}),
+                  {" "}{Math.floor(p.urgent_exit_status.duration_seconds)}s outstanding.
+                  {p.urgent_exit_status.blocked_reason && <> Blocked {Math.floor(p.urgent_exit_status.blocked_seconds)}s: {p.urgent_exit_status.blocked_reason}.</>}
+                  {p.urgent_exit_status.held_to_resolution && <> Below venue minimum; held to resolution.</>}
+                </small>}
               </td>
               <td>
                 {exit && (
@@ -334,6 +340,8 @@ export function App() {
     [password, setPassword] = useState(""),
     [error, setError] = useState(""),
     [changingPassword, setChangingPassword] = useState(false);
+  const [logoutBusy, setLogoutBusy] = useState(false);
+  const [logoutError, setLogoutError] = useState("");
   const [s, setSnapshot] = useState<Snapshot | null>(null),
     [tab, setTab] = useState("Overview"),
     [connection, setConnection] = useState("Connecting"),
@@ -345,7 +353,11 @@ export function App() {
     [offset, setOffset] = useState(0),
     [loadedPage, setPage] = useState<Page<Order | Trade> | null>(null),
     [loadedFor, setLoadedFor] = useState(""),
-    [pageError, setPageError] = useState("");
+    [pageError, setPageError] = useState(""),
+    [selectedRecords, setSelectedRecords] = useState<Set<string>>(new Set()),
+    [showHidden, setShowHidden] = useState(false),
+    [recordsBusy, setRecordsBusy] = useState(false),
+    [recordsMessage, setRecordsMessage] = useState("");
   const [selected, setSelected] = useState<Order | Trade | Position | null>(
       null,
     ),
@@ -412,7 +424,37 @@ export function App() {
     }
   }
   const searchRef = useRef<HTMLInputElement>(null);
-  const pageKey = `${tab}:${search}:${mode}:${venue}:${offset}`;
+  const pageKey = `${tab}:${search}:${mode}:${venue}:${offset}:${showHidden}`;
+  const recordKind = tab === "Orders" ? "orders" : "trades";
+  // Hiding changes only these two lists; the ledger, P&L and analytics keep every record.
+  async function changeRecords(verb: "hide" | "restore", ids: string[] | null) {
+    const noun = tab === "Orders" ? "order" : "trade";
+    const count = ids ? ids.length : verb === "hide" ? page?.total ?? 0 : page?.hidden_total ?? 0;
+    const what = ids ? `${count} selected ${noun}${count === 1 ? "" : "s"}` : `all ${noun}s`;
+    const question = verb === "hide"
+      ? `Remove ${what} from this list? They stay in the trading ledger, P&L and analytics, and can be restored with Show hidden.`
+      : `Restore ${what} to this list?`;
+    if (!window.confirm(question)) return;
+    setRecordsBusy(true);
+    setRecordsMessage("");
+    try {
+      const r = await apiFetch(`/api/records/${recordKind}/${verb}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(ids ? { ids } : { all: true }),
+      });
+      if (!r.ok) throw Error((await r.text()) || "Nothing was changed.");
+      const result = await r.json();
+      const changed = verb === "hide" ? result.hidden : result.restored;
+      setRecordsMessage(`${verb === "hide" ? "Removed" : "Restored"} ${changed} ${noun}${changed === 1 ? "" : "s"}.`);
+      setSelectedRecords(new Set());
+      setRefresh((v) => v + 1);
+    } catch (e) {
+      setRecordsMessage((e as Error).message);
+    } finally {
+      setRecordsBusy(false);
+    }
+  }
   const page = loadedFor === pageKey ? loadedPage : null;
   const receive = (v: Snapshot) => {
     if (v.sequence >= seq.current) {
@@ -480,14 +522,16 @@ export function App() {
     setOffset(0);
     setPage(null);
     setPageError("");
-  }, [tab, search, mode, venue]);
+    setSelectedRecords(new Set());
+    setRecordsMessage("");
+  }, [tab, search, mode, venue, showHidden]);
   useEffect(() => {
     if (!auth || !["Orders", "Trade history"].includes(tab)) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const loadPage = () => {
       void apiFetch(
-        `/api/${tab === "Orders" ? "orders" : "trades"}?limit=25&offset=${offset}&search=${encodeURIComponent(search)}&mode=${mode}&venue=${venue}`,
+        `/api/${tab === "Orders" ? "orders" : "trades"}?limit=25&offset=${offset}&search=${encodeURIComponent(search)}&mode=${mode}&venue=${venue}${showHidden ? "&hidden=show" : ""}`,
         { signal: controller.signal },
       )
         .then(async (r) => {
@@ -517,7 +561,7 @@ export function App() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [tab, search, mode, venue, offset, auth, refresh]);
+  }, [tab, search, mode, venue, offset, auth, refresh, showHidden]);
   useEffect(() => {
     const fn = (e: KeyboardEvent) => {
       if (e.key === "Escape") setSelected(null);
@@ -529,14 +573,6 @@ export function App() {
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
   }, []);
-  useEffect(() => {
-    if (!auth) return;
-    // Reports real use so an unattended page signs out after the idle limit.
-    return trackActivity(() => {
-      setError("Signed out after 30 minutes without activity.");
-      setAuth(false);
-    });
-  }, [auth]);
   async function login(e: React.FormEvent) {
     e.preventDefault();
     setError("");
@@ -607,8 +643,8 @@ export function App() {
             </p>
           )}
           <small>
-            <LockKeyhole size={13} /> Admin only · Signs out after 30 minutes
-            idle
+            <LockKeyhole size={13} /> Admin only · Stays signed in until you
+            sign out
           </small>
         </form>
         <footer>
@@ -700,17 +736,28 @@ export function App() {
             Change password
           </button>
           <button
+            disabled={logoutBusy}
             onClick={async () => {
               if (!canLeaveSettings()) return;
-              await apiFetch("/api/session", { method: "DELETE" });
-              clearSessionKey();
-              setAuth(false);
-              setSnapshot(null);
+              setLogoutBusy(true);
+              setLogoutError("");
+              try {
+                const response = await apiFetch("/api/session", { method: "DELETE" });
+                if (!response.ok) throw new Error("Logout was not confirmed.");
+                clearSessionKey();
+                setAuth(false);
+                setSnapshot(null);
+              } catch {
+                setLogoutError("Logout was not confirmed. Your session may still be active. Try again.");
+              } finally {
+                setLogoutBusy(false);
+              }
             }}
           >
             <LogOut size={16} />
-            End session
+            {logoutBusy ? "Ending session…" : "End session"}
           </button>
+          {logoutError && <p role="alert" className="negative">{logoutError}</p>}
           <small>
             LATENCYSCALP <span>DESK v0.4</span>
           </small>
@@ -966,7 +1013,41 @@ export function App() {
                     }
                   />} />
                 </>
-              ) : pageError ? (
+              ) : null}
+              {tab !== "Active positions" && (
+                <div className="record-actions">
+                  <button
+                    className="danger-button"
+                    disabled={recordsBusy || !page?.items.some((r) => selectedRecords.has(r.id) && !r.hidden)}
+                    onClick={() => changeRecords("hide", (page?.items || []).filter((r) => selectedRecords.has(r.id) && !r.hidden).map((r) => r.id))}
+                  >
+                    Remove selected ({(page?.items || []).filter((r) => selectedRecords.has(r.id) && !r.hidden).length})
+                  </button>
+                  <button disabled={recordsBusy || !page?.total || showHidden} onClick={() => changeRecords("hide", null)}>
+                    Remove all
+                  </button>
+                  <label className="record-toggle">
+                    <input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} />
+                    Show hidden ({page?.hidden_total ?? 0})
+                  </label>
+                  {showHidden && (
+                    <>
+                      <button
+                        disabled={recordsBusy || !page?.items.some((r) => selectedRecords.has(r.id) && r.hidden)}
+                        onClick={() => changeRecords("restore", (page?.items || []).filter((r) => selectedRecords.has(r.id) && r.hidden).map((r) => r.id))}
+                      >
+                        Restore selected
+                      </button>
+                      <button disabled={recordsBusy || !page?.hidden_total} onClick={() => changeRecords("restore", null)}>
+                        Restore all
+                      </button>
+                    </>
+                  )}
+                  <span className="product-help">Removing only hides records here; the ledger, P&amp;L and analytics keep them.</span>
+                  {recordsMessage && <span role="status">{recordsMessage}</span>}
+                </div>
+              )}
+              {tab === "Active positions" ? null : pageError ? (
                 <div className="empty" role="alert">
                   <p>{pageError}</p>
                   <button onClick={() => setRefresh((v) => v + 1)}>
@@ -981,13 +1062,28 @@ export function App() {
               ) : !page.items.length ? (
                 <Empty
                   title="No matching records"
-                  text="Try another ticker or mode, or wait for confirmed activity."
+                  text={
+                    !showHidden && page.hidden_total
+                      ? "Every matching record is hidden. Turn on Show hidden to see or restore them."
+                      : "Try another ticker or mode, or wait for confirmed activity."
+                  }
                 />
               ) : (
                 <div className="table-wrap">
                   <table>
                     <thead>
                       <tr>
+                        <th className="select-cell">
+                          <input
+                            type="checkbox"
+                            aria-label="Select all records on this page"
+                            disabled={recordsBusy}
+                            checked={page.items.length > 0 && page.items.every((r) => selectedRecords.has(r.id))}
+                            onChange={(e) =>
+                              setSelectedRecords(e.target.checked ? new Set(page.items.map((r) => r.id)) : new Set())
+                            }
+                          />
+                        </th>
                         {(tab === "Orders"
                           ? [
                               "Market / time",
@@ -1017,7 +1113,23 @@ export function App() {
                         const order = row as Order,
                           trade = row as Trade;
                         return (
-                          <tr key={row.id}>
+                          <tr key={row.id} className={row.hidden ? "hidden-record" : undefined}>
+                            <td className="select-cell">
+                              <input
+                                type="checkbox"
+                                aria-label={`Select record ${row.id}`}
+                                disabled={recordsBusy}
+                                checked={selectedRecords.has(row.id)}
+                                onChange={() =>
+                                  setSelectedRecords((set) => {
+                                    const next = new Set(set);
+                                    if (next.has(row.id)) next.delete(row.id);
+                                    else next.add(row.id);
+                                    return next;
+                                  })
+                                }
+                              />
+                            </td>
                             <td>
                               <Market ticker={row.ticker} sport={row.sport} venue={row.venue} market={row.market} />
                               <small className="row-time">
@@ -1025,6 +1137,7 @@ export function App() {
                                 {tab === "Trade history"
                                   ? ` · ${trade.status}`
                                   : ""}
+                                {row.hidden ? " · Hidden" : ""}
                               </small>
                             </td>
                             {tab === "Orders" ? (

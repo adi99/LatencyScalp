@@ -395,7 +395,7 @@ class Config:
     KELLY_FRACTION = float(os.getenv("KELLY_FRACTION", "0.25"))
     # Largest entry relative to the contracts resting at the current bid, so
     # stop-loss and timeout exits, which sell only the visible bid, can get out.
-    MAX_ENTRY_TO_BID_DEPTH_RATIO = float(os.getenv("MAX_ENTRY_TO_BID_DEPTH_RATIO", "1.0"))
+    MAX_ENTRY_TO_BID_DEPTH_RATIO = float(os.getenv("MAX_ENTRY_TO_BID_DEPTH_RATIO", "0.5"))
     # Bankroll and total-exposure cap until the account balances are read,
     # and the paper bankroll in shadow or replay mode when the accounts hold
     # nothing. Live always sizes against the measured equity.
@@ -455,6 +455,10 @@ class Config:
     
     # Stop Loss: Exit if price moves against us
     MAX_LOSS_CENTS = int(os.getenv("MAX_LOSS_CENTS", "5"))  # Maximum loss in cents before stop loss
+    # Per-attempt slippage from the current best bid, never an unrestricted sell.
+    URGENT_EXIT_MAX_SLIPPAGE_CENTS = float(os.getenv("URGENT_EXIT_MAX_SLIPPAGE_CENTS", "2"))
+    MAX_URGENT_EXIT_EXPOSURE = float(os.getenv("MAX_URGENT_EXIT_EXPOSURE", "100"))
+    URGENT_EXIT_ALERT_SECONDS = float(os.getenv("URGENT_EXIT_ALERT_SECONDS", "5"))
 
     # Edge gone: exit when the live Pinnacle fair value leaves no more than this
     # many cents of upside over selling at the current bid now
@@ -506,6 +510,14 @@ class Config:
     EXECUTION_DECAY_PER_SECOND = float(os.getenv("EXECUTION_DECAY_PER_SECOND", "0.1"))
     EXECUTION_RISK_BUFFER_CENTS = float(os.getenv("EXECUTION_RISK_BUFFER_CENTS", "0.5"))
     EXECUTION_REQUEST_TAIL_SECONDS = float(os.getenv("EXECUTION_REQUEST_TAIL_SECONDS", "1.0"))
+    # Conditional on a fill: adverse price move and inability to liquidate.
+    # Explicit cold-start assumptions, tightened by observed net fill outcomes.
+    EXECUTION_REVERSAL_PROBABILITY = float(os.getenv('EXECUTION_REVERSAL_PROBABILITY', '0.25'))
+    EXECUTION_REVERSAL_LOSS_CENTS = float(os.getenv('EXECUTION_REVERSAL_LOSS_CENTS', '5'))
+    EXECUTION_FAILED_EXIT_PROBABILITY = float(os.getenv('EXECUTION_FAILED_EXIT_PROBABILITY', '0.02'))
+    CONTRACT_RULES_FILE = os.getenv('CONTRACT_RULES_FILE', 'data/contract-rules.json')
+    VERIFIED_PRICE_MAX_AGE_SECONDS = float(os.getenv('VERIFIED_PRICE_MAX_AGE_SECONDS', '1'))
+    MAX_POLYMARKET_DUST_EXPOSURE = float(os.getenv('MAX_POLYMARKET_DUST_EXPOSURE', '10'))
     
     # Risk Management
     MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "500"))
@@ -621,7 +633,13 @@ class Config:
     # Defaults assume a VPS in Ohio (AWS us-east-2, near Kalshi) or Chicago; measure and override.
     SHADOW_KALSHI_LATENCY_MS = float(os.getenv("SHADOW_KALSHI_LATENCY_MS", "20"))
     SHADOW_POLYMARKET_LATENCY_MS = float(os.getenv("SHADOW_POLYMARKET_LATENCY_MS", "100"))
+    SHADOW_POLYMARKET_CONFIRMATION_SECONDS = float(os.getenv('SHADOW_POLYMARKET_CONFIRMATION_SECONDS', '2'))
+    SHADOW_POLYMARKET_FAILURE_PROBABILITY = float(os.getenv('SHADOW_POLYMARKET_FAILURE_PROBABILITY', '0.01'))
     SHADOW_LATENCY_JITTER = float(os.getenv("SHADOW_LATENCY_JITTER", "0.35"))
+    # Minimum Polymarket sports matching delay a paper order waits, and the
+    # execution horizon assumes. Gamma can report 0 before a game goes live and
+    # the catalog refreshes slowly, so shadow assumes at least the usual 1 s.
+    SHADOW_POLYMARKET_SECONDS_DELAY = float(os.getenv("SHADOW_POLYMARKET_SECONDS_DELAY", "1"))
     PAPER_TRADING = OPERATING_MODE == "shadow" and SHADOW_PAPER_TRADING
     LEDGER_DATABASE_URL = SHADOW_LEDGER_DATABASE_URL if PAPER_TRADING else LIVE_LEDGER_DATABASE_URL
     CONTROL_PLANE_ENABLED = os.getenv("CONTROL_PLANE_ENABLED", "false").lower() == "true"
@@ -1091,6 +1109,11 @@ class Config:
         
         if cls.MIN_HOLD_TIME_SECONDS < 0:
             errors.append(f"MIN_HOLD_TIME_SECONDS must be non-negative, got {cls.MIN_HOLD_TIME_SECONDS}")
+        if not 0 <= cls.URGENT_EXIT_MAX_SLIPPAGE_CENTS <= 99:
+            errors.append('URGENT_EXIT_MAX_SLIPPAGE_CENTS must be finite and between 0 and 99')
+        for name in ('MAX_URGENT_EXIT_EXPOSURE', 'URGENT_EXIT_ALERT_SECONDS'):
+            if not 0 < getattr(cls, name) < float('inf'):
+                errors.append(f'{name} must be finite and positive')
         
         if cls.MAX_HOLD_TIME_SECONDS <= 0:
             errors.append(f"MAX_HOLD_TIME_SECONDS must be positive, got {cls.MAX_HOLD_TIME_SECONDS}")
@@ -1183,6 +1206,20 @@ class Config:
                 name.endswith("PROBABILITY") and not 0 < value <= 1
             ):
                 errors.append(f"{name} must be finite and nonnegative (probabilities in (0, 1])")
+        for name in ('EXECUTION_REVERSAL_PROBABILITY', 'EXECUTION_FAILED_EXIT_PROBABILITY',
+                     'SHADOW_POLYMARKET_FAILURE_PROBABILITY'):
+            value = getattr(cls, name)
+            if not math.isfinite(value) or not 0 <= value <= 1:
+                errors.append(f'{name} must be between 0 and 1')
+        if cls.EXECUTION_REVERSAL_PROBABILITY + cls.EXECUTION_FAILED_EXIT_PROBABILITY > 1:
+            errors.append('Execution reversal and failed-exit probabilities must sum to at most 1')
+        for name in ('EXECUTION_REVERSAL_LOSS_CENTS', 'SHADOW_POLYMARKET_CONFIRMATION_SECONDS',
+                     'MAX_POLYMARKET_DUST_EXPOSURE', 'VERIFIED_PRICE_MAX_AGE_SECONDS'):
+            value = getattr(cls, name)
+            if not math.isfinite(value) or value < 0:
+                errors.append(f'{name} must be finite and nonnegative')
+        if cls.VERIFIED_PRICE_MAX_AGE_SECONDS <= 0:
+            errors.append('VERIFIED_PRICE_MAX_AGE_SECONDS must be positive')
         
         # Risk management (must be positive)
         if cls.MAX_DAILY_LOSS <= 0:
@@ -1424,6 +1461,8 @@ class Config:
         
         if not math.isfinite(cls.SHADOW_LATENCY_JITTER) or not 0 <= cls.SHADOW_LATENCY_JITTER <= 2:
             errors.append("SHADOW_LATENCY_JITTER must be between 0 and 2")
+        if not math.isfinite(cls.SHADOW_POLYMARKET_SECONDS_DELAY) or not 0 <= cls.SHADOW_POLYMARKET_SECONDS_DELAY <= 60:
+            errors.append("SHADOW_POLYMARKET_SECONDS_DELAY must be between 0 and 60 seconds")
 
         # Devig method (must be valid)
         valid_devig_methods = ["multiplicative", "power", "additive", "shin"]

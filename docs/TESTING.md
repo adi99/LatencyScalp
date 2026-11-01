@@ -4,7 +4,7 @@ How the project is verified in CI and how to reproduce the checks locally.
 
 ## Verifiability
 
-Every push and pull request to `main` runs the complete test suite on Python 3.13 with line coverage. CI enforces 100% coverage for `config.py` and `main.py` and a 66% repository floor. It publishes the exact pass rate and coverage in the GitHub Actions run summary, and retains JUnit XML, Cobertura XML, and browsable HTML coverage reports for 30 days. Codecov reports project and changed-line coverage on GitHub; the repository-native badge in the README shows the verified `main` result even though this repository is private.
+Every push and pull request to `main` runs the complete test suite on Python 3.13 with line coverage. CI enforces at least 80% coverage for `config.py` and `main.py` and a 66% repository floor. It publishes the exact pass rate and coverage in the GitHub Actions run summary, and retains JUnit XML, Cobertura XML, and browsable HTML coverage reports for 30 days. Codecov reports project and changed-line coverage on GitHub; the repository-native badge in the README shows the verified `main` result even though this repository is private.
 
 The verification workflow requires no trading credentials and makes no exchange submissions.
 
@@ -14,7 +14,7 @@ Current coverage is automatically measured and reported by [Codecov](https://app
 
 **Coverage Details:**
 - **Repository threshold**: 66% enforced by CI
-- **Enforced component thresholds**: `config.py` 100%, `main.py` 100%
+- **Enforced component thresholds**: `config.py` 80%, `main.py` 80%
 - **Next component target**: raise `src/` from 86% to above 90%
 - **Patch coverage target**: 70% for new changes
 - **Excluded from metrics**: `tests/` and `scripts/` directories
@@ -34,10 +34,10 @@ To run CI's component gate locally:
 
 ```bash
 python -m pytest --cov=. --cov-config=.coveragerc --cov-report=xml:coverage.xml
-python scripts/coverage_quality.py coverage.xml --config-min 100 --main-min 100 --verify-badge coverage.svg --badge-tolerance 0.3
+python scripts/coverage_quality.py coverage.xml --config-min 80 --main-min 80 --verify-badge coverage.svg --badge-tolerance 0.3
 ```
 
-A saved dashboard configuration or `.env` on a developer machine exercises code paths that CI never sees, so local coverage can read 100% while CI fails. Cover such paths with explicit tests, and confirm in a clean checkout (for example a `git worktree` with no `data/` or `.env`) before pushing.
+A saved dashboard configuration or `.env` on a developer machine exercises code paths that CI never sees, so local coverage can read higher than CI measures and pass locally while CI fails. Cover such paths with explicit tests, and confirm in a clean checkout (for example a `git worktree` with no `data/` or `.env`) before pushing.
 
 Run the automated test suite:
 

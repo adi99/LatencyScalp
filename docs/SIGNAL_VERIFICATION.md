@@ -2,10 +2,36 @@
 
 How Pinnacle signals are refreshed and cross-checked against Pinnodds REST snapshots and betfair-odds before a buy.
 
+**Current-price admission is mandatory.** A recent SSE alert or a suspended-market
+incident is not a current verified price. New entries require a REST observation
+or rule-compatible Betfair price within `VERIFIED_PRICE_MAX_AGE_SECONDS` (default
+1 second), as well as a current contract-rule review. `off` and `observe` below
+control additional Betfair checks; they cannot waive this price-evidence gate.
+Disabling REST without another qualifying price source blocks entries. Exit
+targets use the same distinction, and observation timestamps are never renewed
+by cache reads. Exit REST work is asynchronous; stops and timeouts do not wait.
+See [rule reviews and evidence](CONTRACT_RULES.md) for setup.
+
 ## Pinnodds REST bootstrap and entry verification
 When `BETFAIR_ODDS_API_KEY` is configured, Pinnodds REST bootstrap and stale-signal refresh are disabled for the sports betfair-odds carries. Rugby and volleyball, which betfair-odds does not carry, keep both, because their two- or three-way structure can only come from Pinnodds REST. Pinnodds SSE supplies the fresh signal; the Betfair WebSocket cache supplies independent price or suspension confirmation and winner-market structure. Missing or stale streamed signals still reject entry. The separate REST entry verification below stays on in `observe` mode and is off by default only in `enforce` mode, unless `PINNODDS_REST_VERIFICATION_ENABLED` is set explicitly.
 
 Without a Betfair key, on the first full-game moneyline alert, the connected feed fetches a complete Pinnodds REST snapshot in the background (`/kit/v1/details`, which must report the live board). The snapshot supplies the two-way or three-way structure; SSE alerts do not need an `outcome_count` field. Subsequent two-way NVP alerts can infer the opponent's probability. Three-way books retain their draw requirement through side updates and price expiry, and unusable books trigger a fresh snapshot. REST data must pass board-health and event-identity checks. `X-Data-Age-Ms` describes the newest data on the board, not this event. REST snapshots retain `board_age_seconds` and `observation_received_at` for diagnostics, with unknown price-update times. They seed event structure but cannot dispatch a fresh signal or refresh cached price ages. Soccer NVP alerts can instead price one outcome directly without a snapshot. Two-way NVP alerts can supply a recent probability after bootstrap; three-way prices require source-time evidence for every outcome. Quiet books may therefore remain unavailable. Failed fetches leave the event uninitialized and retry on later alerts after a cooldown. Pinnodds REST access is also required when REST entry verification is enabled (the default unless betfair-odds is in `enforce` mode).
+
+Pinnodds may serialize an unused draw field as `null`. Complete full-match
+tennis/volleyball snapshots with both participant prices accept that unused slot;
+other sports need explicit or validated two-way structure (including the existing
+fresh Betfair/board structure cache). Missing opponents, invalid non-null draws,
+and any missing draw on a soccer or known three-way game remain rejected. Null
+handling applies to complete snapshots and sport boards, not bare odds drops.
+
+Snapshot diagnostics expose cumulative `snapshot_failure_reasons` and a timestamped
+`last_snapshot_failure` through the feed statistics. Bootstrap and entry-price
+verification log specific codes such as `snapshot_board_not_fresh`,
+`snapshot_required_draw_missing`, `snapshot_null_draw_structure_unknown`, and
+`snapshot_event_identity_mismatch`. The last failure includes event ID, operation,
+error type and safe evidence such as which prices are usable or whether freshness
+headers passed. Arbitrary exception messages, credentials and raw response bodies
+are excluded. Historical failure counters are not a current feed-health verdict.
 
 REST requests have no default pacing delay (`PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS=0`). Before buying, the bot validates the cached signal; if it is stale and no Betfair key is configured, it immediately fetches a snapshot and waits for verification. With a Betfair key, stale streamed signals are rejected immediately. A failed fetch gets one retry after `PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS` (default 0.05 seconds / 50 ms). A successful REST response alone cannot rescue an expired signal because it has no documented event-level price timestamp. Buying remains blocked until qualifying timestamped source data arrives. Pre-buy refreshes return to the original entry rather than dispatching duplicate strategy callbacks. HTTP 429 responses respect `Retry-After`; authentication failures retain their longer cooldown. Cached, usable events still receive the separate REST entry check when enabled. Network response time still contributes to execution latency. Fetching is bounded and deduplicated per event, and replay stays offline. Matching requests invalidated by an index refresh cannot cache a rejection from the obsolete request.
 

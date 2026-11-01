@@ -55,6 +55,16 @@ const VENUE_NAMES: Record<string, string> = {
   both: "Kalshi + Polymarket",
 };
 const stamp = (value: string) => new Date(value).toLocaleString();
+// The supervisor is still acting on these, so they cannot be removed.
+const inProgress = (c: Command) => c.state === "requested" || c.state === "running";
+type HistoryKind = "commands" | "audit";
+
+function toggle<T>(set: Set<T>, value: T) {
+  const next = new Set(set);
+  if (next.has(value)) next.delete(value);
+  else next.add(value);
+  return next;
+}
 
 export function Operations() {
   const [restart, setRestart] = useState<RestartEvidence>();
@@ -70,6 +80,10 @@ export function Operations() {
   const cancelLive = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false),
     [retry, setRetry] = useState<Request | null>(null);
+  const [selectedCommands, setSelectedCommands] = useState<Set<string>>(new Set()),
+    [selectedAudit, setSelectedAudit] = useState<Set<number>>(new Set()),
+    [historyBusy, setHistoryBusy] = useState(false),
+    [historyMessage, setHistoryMessage] = useState<Record<HistoryKind, string>>({ commands: "", audit: "" });
   useEffect(() => {
     if (!confirmLive || busy) return;
     // Focus the safe choice; Escape cancels.
@@ -116,6 +130,41 @@ export function Operations() {
       clearInterval(timer);
     };
   }, [offset]);
+  async function removeHistory(kind: HistoryKind, ids: (string | number)[] | null) {
+    const what = kind === "commands" ? "command" : "audit";
+    const count = ids ? ids.length : kind === "commands" ? removableCommands.length : total;
+    const question = ids
+      ? `Remove ${count} selected ${what} record${count === 1 ? "" : "s"}? This cannot be undone.`
+      : `Remove all ${count} ${what} record${count === 1 ? "" : "s"}? This cannot be undone.` +
+        (kind === "commands" ? " Queued or running commands are kept." : "");
+    if (!count || !window.confirm(question)) return;
+    setHistoryBusy(true);
+    setHistoryMessage((m) => ({ ...m, [kind]: "" }));
+    try {
+      const response = await apiFetch(`/api/history/${kind}/remove`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(ids ? { ids } : { all: true }),
+      });
+      if (response.status === 428) throw Error("Not removed: the password was not confirmed.");
+      if (!response.ok) throw Error((await response.text()) || "Not removed.");
+      const result = await response.json();
+      setHistoryMessage((m) => ({
+        ...m,
+        [kind]:
+          `Removed ${result.removed} record${result.removed === 1 ? "" : "s"}.` +
+          (result.kept ? ` ${result.kept} queued or running command${result.kept === 1 ? " was" : "s were"} kept.` : ""),
+      }));
+      if (kind === "commands") setSelectedCommands(new Set());
+      else setSelectedAudit(new Set());
+      if (kind === "audit") setOffset(0);
+      await load();
+    } catch (e) {
+      setHistoryMessage((m) => ({ ...m, [kind]: (e as Error).message }));
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
   async function send(request: Request) {
     setBusy(true);
     setRetry(request);
@@ -230,6 +279,11 @@ export function Operations() {
     : !status?.engine_online ? "No reachable engine: Pause, Resume and Safe shutdown require a running engine."
     : !status.supervisor_online ? "Supervisor unavailable; supervised controls cannot be delivered. Emergency exit remains available directly."
     : active ? "A command is queued or running; wait for its outcome." : "";
+  const commands = status?.commands || [];
+  const removableCommands = commands.filter((c) => !inProgress(c));
+  const allCommandsSelected =
+    removableCommands.length > 0 && removableCommands.every((c) => selectedCommands.has(c.id));
+  const allAuditSelected = audit.length > 0 && audit.every((row) => selectedAudit.has(row.id));
   // A tiny-stage live engine collects the baseline, so only full production needs it.
   const gateBlocksResume = status?.mode === "live" && !status.latency_gate?.ready
     && status.deployment_stage !== "tiny_production";
@@ -443,6 +497,19 @@ export function Operations() {
           <table>
             <thead>
               <tr>
+                <th className="select-cell">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all removable commands"
+                    checked={allCommandsSelected}
+                    disabled={!removableCommands.length || historyBusy}
+                    onChange={() =>
+                      setSelectedCommands(
+                        allCommandsSelected ? new Set() : new Set(removableCommands.map((c) => c.id)),
+                      )
+                    }
+                  />
+                </th>
                 {[
                   "Requested",
                   "Action / mode",
@@ -455,8 +522,18 @@ export function Operations() {
               </tr>
             </thead>
             <tbody>
-              {status?.commands.map((c) => (
+              {commands.map((c) => (
                 <tr key={c.id}>
+                  <td className="select-cell">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select command ${c.id.slice(0, 8)}`}
+                      title={inProgress(c) ? "Queued or running commands cannot be removed" : undefined}
+                      disabled={inProgress(c) || historyBusy}
+                      checked={selectedCommands.has(c.id)}
+                      onChange={() => setSelectedCommands((set) => toggle(set, c.id))}
+                    />
+                  </td>
                   <td>{stamp(c.created_at)}</td>
                   <td>
                     {human(c.action)}
@@ -474,7 +551,24 @@ export function Operations() {
             </tbody>
           </table>
         </div>
-        {!status?.commands.length && <p>No commands recorded.</p>}
+        {!commands.length && <p>No commands recorded.</p>}
+        <div className="product-actions">
+          <button
+            className="danger-button"
+            disabled={historyBusy || !selectedCommands.size}
+            onClick={() => removeHistory("commands", [...selectedCommands])}
+          >
+            Remove selected ({selectedCommands.size})
+          </button>
+          <button
+            disabled={historyBusy || !removableCommands.length}
+            onClick={() => removeHistory("commands", null)}
+          >
+            Remove all
+          </button>
+          <span className="product-help">Queued or running commands are kept.</span>
+        </div>
+        {historyMessage.commands && <p role="status">{historyMessage.commands}</p>}
       </section>
       <section className="product-card">
         <h2>Audit history</h2>
@@ -486,6 +580,17 @@ export function Operations() {
           <table>
             <thead>
               <tr>
+                <th className="select-cell">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all audit records on this page"
+                    checked={allAuditSelected}
+                    disabled={!audit.length || historyBusy}
+                    onChange={() =>
+                      setSelectedAudit(allAuditSelected ? new Set() : new Set(audit.map((row) => row.id)))
+                    }
+                  />
+                </th>
                 {["Time", "Actor", "Action", "Outcome", "Configuration"].map(
                   (h) => (
                     <th key={h}>{h}</th>
@@ -496,6 +601,15 @@ export function Operations() {
             <tbody>
               {audit.map((row) => (
                 <tr key={row.id}>
+                  <td className="select-cell">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select audit record ${row.id}`}
+                      disabled={historyBusy}
+                      checked={selectedAudit.has(row.id)}
+                      onChange={() => setSelectedAudit((set) => toggle(set, row.id))}
+                    />
+                  </td>
                   <td>{stamp(row.time)}</td>
                   <td>{row.actor}</td>
                   <td>{row.action}</td>
@@ -506,6 +620,20 @@ export function Operations() {
             </tbody>
           </table>
         </div>
+        <div className="product-actions">
+          <button
+            className="danger-button"
+            disabled={historyBusy || !selectedAudit.size}
+            onClick={() => removeHistory("audit", [...selectedAudit])}
+          >
+            Remove selected ({selectedAudit.size})
+          </button>
+          <button disabled={historyBusy || !total} onClick={() => removeHistory("audit", null)}>
+            Remove all ({total})
+          </button>
+          <span className="product-help">The removal itself is recorded.</span>
+        </div>
+        {historyMessage.audit && <p role="status">{historyMessage.audit}</p>}
         <div className="product-actions">
           <button
             disabled={!offset}

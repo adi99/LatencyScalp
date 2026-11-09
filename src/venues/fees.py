@@ -5,7 +5,7 @@ and differ only in rate, rounding and maker treatment:
 
 - Kalshi rounds each order's fee up to the cent; its per-market rates live in
   ``src/utils/fee_schedule.py`` and are applied by ``FeeCalculator``.
-- Polymarket rounds to 5 decimals with a 0.00001 USDC minimum and never charges
+- Polymarket rounds to 5 decimals (anything below 0.00001 USDC is free) and never charges
   makers (https://docs.polymarket.com/trading/fees). Each Gamma market carries
   ``feesEnabled`` and a ``feeSchedule`` such as
   ``{"exponent": 1, "rate": 0.05, "takerOnly": true, "rebateRate": 0.15}``.
@@ -41,7 +41,7 @@ class QuadraticFeeModel:
         if self.rounding == "cent_up":
             return float(raw.quantize(CENT, rounding=ROUND_CEILING))
         fee = raw.quantize(POLYMARKET_FEE_QUANTUM, rounding=ROUND_HALF_UP)
-        return float(max(fee, POLYMARKET_FEE_QUANTUM))
+        return float(fee)
 
 
 

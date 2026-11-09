@@ -6,7 +6,7 @@ import pytest
 from src.matching.contract_rules import ContractRuleBook, DIMENSIONS, digest, source_identity
 from src.polymarket_venue.catalog import parse_games
 from src.polymarket_venue.market_index import PolymarketMarketIndex
-from tests.test_polymarket_observer import two_way
+from tests.polymarket_venue.observer_helpers import two_way
 
 
 def review(event, metadata, ticker='PM-a'):

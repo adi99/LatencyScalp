@@ -12,8 +12,8 @@ from src.strategy.settlement import (
     REDEEM_RETRY_SECONDS, KalshiSettlements, PolymarketSettlements, SettlementMonitor, SettlementStatus,
     resolved_position_row,
 )
-from tests.test_main_orchestration import _bot
-from tests.test_polymarket_trading_e2e import NOW, accepted, stack, trade, until  # noqa: F401 (fixture)
+from tests.main.orchestration_helpers import _bot
+from tests.polymarket_venue.trading_helpers import NOW, accepted, stack, trade, until
 
 PM = "PM-t-mav"
 
@@ -309,7 +309,7 @@ async def test_reconciliation_probe_failures_are_not_settlement():
 # --- engine wiring ----------------------------------------------------------------------
 
 def test_engine_wires_the_monitor_into_reconciliation_and_kalshi_lifecycle(monkeypatch):
-    from tests.test_main_polymarket_routing import _init
+    from tests.main.orchestration_helpers import _init
 
     bot, instances = _init(monkeypatch)
     monitor = bot.settlement_monitor
@@ -320,7 +320,7 @@ def test_engine_wires_the_monitor_into_reconciliation_and_kalshi_lifecycle(monke
 
 
 def test_live_polymarket_gets_a_resolver(monkeypatch):
-    from tests.test_main_polymarket_routing import _init
+    from tests.main.orchestration_helpers import _init
 
     real = main.build_polymarket_venue
 
@@ -440,7 +440,7 @@ async def test_gateway_passes_the_relayer_key_to_the_sdk(monkeypatch):
 
 def test_dashboard_relayer_fields_are_optional_but_paired(tmp_path):
     from src.dashboard.preferences import Preferences
-    from tests.test_dashboard_polymarket import KEY, Vault
+    from tests.dashboard.queries_helpers import KEY, Vault
 
     store = Preferences(tmp_path / "settings.json", vault=Vault())
     saved = store.save_credential("polymarket", {

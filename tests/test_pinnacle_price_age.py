@@ -16,8 +16,8 @@ import main
 from src.dashboard import analytics
 from src.dashboard.queries import LedgerReader
 from src.storage.ledger import TransactionalLedger, fills, strategy_decisions, trade_records
-from tests.test_main_latency_integration import _queued, _tracker
-from tests.test_main_orchestration import _bot
+from tests.main.startup_helpers import _queued, _tracker
+from tests.main.orchestration_helpers import _bot
 from tests.test_pinnacle_signal_quality import _alert, _evaluate
 from tests.factories import make_executor
 
@@ -112,8 +112,8 @@ async def test_a_refused_entry_is_recorded_once_with_its_reason(monkeypatch):
 @pytest.mark.asyncio
 async def test_the_entry_price_age_reaches_the_exit_trade_record():
     from sqlalchemy import select
-    from tests.test_aggregate_position_metrics import setup
-    from tests.test_terminal_order_reconciliation import _fill
+    from tests.storage.ledger_helpers import setup
+    from tests.strategy.executor.reconciliation_helpers import _fill
 
     e, monitor, _ = await setup()
 

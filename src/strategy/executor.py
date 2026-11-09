@@ -170,6 +170,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self.cleanup_task = None
         self.reconciliation_task = None
         self.quality_monitor_task = None
+        self.retention_task = None
         
         # Batch processing
         self.batch_flush_interval = 1.0  # Flush every second
@@ -476,6 +477,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         if self.exit_queue is not None:
             self.exit_worker_task = asyncio.create_task(self._order_worker_loop(self.exit_queue))
         self.cleanup_task = asyncio.create_task(self._cleanup_expired_orders_loop())
+        self.retention_task = self._start_ledger_retention()
 
         if self.submissions_enabled:
             self.reconciliation_task = asyncio.create_task(
@@ -1672,6 +1674,44 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             except Exception as e:
                 logger.error(f"Error in batch flush loop: {e}", exc_info=True)
     
+    # First retention pass this long after start, so startup work comes first.
+    LEDGER_RETENTION_FIRST_DELAY_SECONDS = 60.0
+
+    def _start_ledger_retention(self) -> Optional[asyncio.Task]:
+        """Bound the ledger's growth while this process is its writer.
+
+        Only the lease-holding writer starts it (standby returns before this),
+        and every delete re-checks the writer fence.
+        """
+        from src.storage.ledger import TransactionalLedger
+        if not isinstance(self.ledger, TransactionalLedger) or not self._config_value('LEDGER_RETENTION_ENABLED', True):
+            return None
+        from src.storage.retention import LedgerRetention
+        retention = LedgerRetention(
+            self.ledger,
+            reconciliation_days=int(self._config_value('RECONCILIATION_RETENTION_DAYS', 7)),
+            capture_days=int(self._config_value('CAPTURE_RETENTION_DAYS', 14)),
+            analytics_days=int(self._config_value('CAPTURE_ANALYTICS_RETENTION_DAYS', 400)),
+        )
+        interval = float(self._config_value('LEDGER_RETENTION_INTERVAL_SECONDS', 3600))
+        return asyncio.create_task(self._ledger_retention_loop(retention, interval))
+
+    async def _ledger_retention_loop(self, retention, interval: float) -> None:
+        delay = self.LEDGER_RETENTION_FIRST_DELAY_SECONDS
+        try:
+            while self.running:
+                await asyncio.sleep(delay)
+                delay = interval
+                try:
+                    self.last_retention = await retention.apply()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # A lost lease or a busy ledger: try again next interval.
+                    logger.warning("Ledger retention pass failed", exc_info=True)
+        finally:
+            await retention.close()
+
     async def _cleanup_expired_orders_loop(self):
         """
         Background task to clean up expired pending orders.
@@ -1955,7 +1995,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self.running = False
         for name in (
             'order_worker_task', 'exit_worker_task', 'cleanup_task', 'batch_task',
-            'reconciliation_task', 'quality_monitor_task',
+            'reconciliation_task', 'quality_monitor_task', 'retention_task',
         ):
             task = getattr(self, name, None)
             if task and task is not asyncio.current_task():

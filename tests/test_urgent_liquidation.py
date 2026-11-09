@@ -11,7 +11,7 @@ from src.storage.ledger import TransactionalLedger
 from src.strategy.position_manager import PositionManager
 from src.strategy.urgent_exit import bounded_bid_plan
 from tests.factories import make_executor
-from tests.test_emergency_exits import setup
+from tests.strategy.exit_monitor.exit_orders_helpers import setup
 
 
 @pytest.mark.asyncio
@@ -175,7 +175,7 @@ async def test_dust_remains_required_and_visible_until_resolution():
 
 @pytest.mark.asyncio
 async def test_confirmed_fill_commits_required_remainder_and_rollback_keeps_intent():
-    from tests.test_aggregate_position_metrics import setup as fill_setup, fill_order
+    from tests.storage.ledger_helpers import setup as fill_setup, fill_order
     executor, monitor, _ = await fill_setup()
     try:
         await fill_order(executor, monitor, 'entry', 'buy', 10)
@@ -208,7 +208,7 @@ async def test_delayed_timeout_requirement_does_not_reliquidate_new_lots():
 
 @pytest.mark.asyncio
 async def test_queued_entry_is_rejected_after_urgent_exit_appears():
-    from tests.test_main_orchestration import _bot
+    from tests.main.orchestration_helpers import _bot
     bot = _bot()
     manager = await open_manager()
     bot.position_manager = manager
@@ -218,8 +218,8 @@ async def test_queued_entry_is_rejected_after_urgent_exit_appears():
 
 
 def test_entry_buffer_accounts_for_existing_holdings_and_pending_buys(monkeypatch):
-    from tests.test_main_orchestration import _bot
-    from tests.test_liquidity_sizing import _book
+    from tests.main.orchestration_helpers import _bot
+    from tests.main.entry_sizing_helpers import _book
     from config import Config
     bot = _bot()
     monkeypatch.setattr(Config, 'MAX_ENTRY_TO_BID_DEPTH_RATIO', .5)
@@ -233,7 +233,7 @@ def test_entry_buffer_accounts_for_existing_holdings_and_pending_buys(monkeypatc
 
 @pytest.mark.asyncio
 async def test_unresolved_exit_raises_alert_and_reports_global_entry_block():
-    from tests.test_main_orchestration import _bot
+    from tests.main.orchestration_helpers import _bot
     bot = _bot()
     manager = await open_manager()
     manager.require_urgent_exit('TEST', 'yes', 'stop_loss', 100)

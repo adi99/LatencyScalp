@@ -8,7 +8,7 @@ import main
 from src.pinnacle.nvp import NvpMoveTracker, nvp_probability
 from src.strategy.latency_tracker import alert_context
 from src.strategy.opportunity_scorer import Opportunity, OpportunityScorer
-from tests.test_main_orchestration import _bot
+from tests.main.orchestration_helpers import _bot
 
 
 def _alert(nvp, alert_id, *, event="E1", outcome="Home", limit=5000):

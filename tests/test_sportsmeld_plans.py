@@ -8,7 +8,7 @@ import pytest
 import config as config_module
 from src.dashboard.preferences import Preferences
 from src.matching.sportsmeld_plans import PLANS, describe_plans, plan_summary, resolve_plan
-from tests.test_dashboard_polymarket import Vault
+from tests.dashboard.queries_helpers import Vault
 
 KEY = "sportsmeld_test_token"
 

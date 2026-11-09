@@ -686,6 +686,14 @@ class Config:
     EVENT_CAPTURE_ENABLED = os.getenv("EVENT_CAPTURE_ENABLED", "true").lower() == "true"
     REPLAY_CAPTURE_SESSION_ID = os.getenv("REPLAY_CAPTURE_SESSION_ID", "").strip() or None
     REPLAY_STRATEGY_FACTORY = os.getenv("REPLAY_STRATEGY_FACTORY", "").strip() or None
+    # Ledger retention (src/storage/retention.py): every reconciliation run for
+    # this many full UTC days, then the last run of each day; raw captured feed
+    # events (replay only) and analytics events for these many days.
+    LEDGER_RETENTION_ENABLED = os.getenv("LEDGER_RETENTION_ENABLED", "true").lower() == "true"
+    LEDGER_RETENTION_INTERVAL_SECONDS = float(os.getenv("LEDGER_RETENTION_INTERVAL_SECONDS", "3600"))
+    RECONCILIATION_RETENTION_DAYS = int(os.getenv("RECONCILIATION_RETENTION_DAYS", "7"))
+    CAPTURE_RETENTION_DAYS = int(os.getenv("CAPTURE_RETENTION_DAYS", "14"))
+    CAPTURE_ANALYTICS_RETENTION_DAYS = int(os.getenv("CAPTURE_ANALYTICS_RETENTION_DAYS", "400"))
     
     # Advanced Settings
     MAX_CONCURRENT_ORDERS = int(os.getenv("MAX_CONCURRENT_ORDERS", "10"))
@@ -1375,6 +1383,13 @@ class Config:
         # Execution settings
         if cls.RECONCILIATION_INTERVAL_SECONDS <= 0:
             errors.append("RECONCILIATION_INTERVAL_SECONDS must be positive")
+        if cls.LEDGER_RETENTION_INTERVAL_SECONDS <= 0:
+            errors.append("LEDGER_RETENTION_INTERVAL_SECONDS must be positive")
+        for name in ("RECONCILIATION_RETENTION_DAYS", "CAPTURE_RETENTION_DAYS", "CAPTURE_ANALYTICS_RETENTION_DAYS"):
+            if getattr(cls, name) < 1:
+                errors.append(f"{name} must be at least 1")
+        if cls.CAPTURE_ANALYTICS_RETENTION_DAYS < cls.CAPTURE_RETENTION_DAYS:
+            errors.append("CAPTURE_ANALYTICS_RETENTION_DAYS must be at least CAPTURE_RETENTION_DAYS")
         if cls.RECONCILIATION_LAG_TIMEOUT_SECONDS < 0:
             errors.append("RECONCILIATION_LAG_TIMEOUT_SECONDS must be non-negative")
         if cls.RECONCILIATION_LAG_POLL_SECONDS <= 0:

@@ -718,3 +718,30 @@ def test_source_timestamp_never_falls_back_to_receipt(ws_client):
         "sect": "Moneyline", "outcome": "home", "to_price": 2.0,
         "nvp": 2.0, "received_at": 1000}) == []
     assert ws_client._event_books == {}
+
+
+def test_same_second_conflicting_drops_are_counted(ws_client, monkeypatch):
+    monkeypatch.setattr("src.pinnacle.sse.time.time", lambda: 10000)
+    drop = {"id": 12345, "sport_id": 4, "home": "A", "away": "B", "starts": 1778550000,
+            "sect": "Moneyline", "outcome": "Home", "period": 0, "alerted": 10000,
+            "from_price": 2.1, "to_price": 2.0}
+    ws_client._adapt_to_pipeline_messages(drop)
+    # An exact duplicate is not a conflict.
+    ws_client._adapt_to_pipeline_messages(dict(drop))
+    assert ws_client.get_stats()["same_second_conflicts"] == 0
+    assert ws_client.get_stats()["same_second_conflict_rejections"] == 0
+
+    # A different price for the same side in the same second blanks the book.
+    ws_client._adapt_to_pipeline_messages({**drop, "to_price": 1.9})
+    # Further alerts at that second are discarded while it stays ambiguous.
+    ws_client._adapt_to_pipeline_messages({**drop, "outcome": "Away", "to_price": 1.8})
+    stats = ws_client.get_stats()
+    assert stats["same_second_conflicts"] == 1
+    assert stats["same_second_conflict_rejections"] == 2
+
+    # Strictly newer evidence is accepted and does not count.
+    monkeypatch.setattr("src.pinnacle.sse.time.time", lambda: 10001)
+    ws_client._adapt_to_pipeline_messages({**drop, "alerted": 10001, "to_price": 1.9})
+    stats = ws_client.get_stats()
+    assert stats["same_second_conflicts"] == 1
+    assert stats["same_second_conflict_rejections"] == 2

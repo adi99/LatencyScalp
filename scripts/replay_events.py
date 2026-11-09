@@ -47,6 +47,13 @@ async def replay(database_url: str, session_id: str, factory_path: str) -> dict:
             if isinstance(target, dict)
             else ReplayRunner.from_bot(target, clock=clock)
         )
+        # Ledger retention may have removed the session's oldest events;
+        # replay then starts partway through (src/storage/retention.py).
+        trimmed = await ledger.capture_trim(session_id)
+        if trimmed:
+            print(f"Warning: retention removed {trimmed['trimmed_events']} earlier events of this "
+                  f"session (through {trimmed['trimmed_through']}); replay starts partway through.",
+                  file=sys.stderr)
         processed = await runner.run(events)
         orders = list(getattr(getattr(target, "executor", None), "deterministic_orders", []))
         canonical = json.dumps(orders, sort_keys=True, separators=(",", ":"))
@@ -54,6 +61,7 @@ async def replay(database_url: str, session_id: str, factory_path: str) -> dict:
             "session_id": session_id,
             "processed_events": processed,
             "capture_incomplete": runner.capture_incomplete,
+            "capture_trimmed": trimmed,
             "orders": orders,
             "orders_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
         }

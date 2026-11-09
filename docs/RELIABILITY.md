@@ -81,7 +81,7 @@ Create a consistent backup while the bot is running with `python scripts/backup_
 The crash-recovery acceptance matrix is executable with:
 
 ```bash
-python -m pytest tests/test_transactional_ledger.py -q
+python -m pytest tests/storage/test_ledger.py::TestTransactionalLedger -q
 ```
 
 It force-terminates a child process after every fill-transaction write boundary, reopens the database, replays the fill, and compares the recovered state with an uninterrupted commit.

@@ -9,7 +9,7 @@ import pytest
 from src.pinnacle.moneyline import SnapshotValidationError, full_match_moneyline
 from src.pinnacle.sport_board import PinnoddsSportBoard
 from src.pinnacle.sse import PinnoddsSSEClient
-from tests.test_pinnacle_snapshot_bootstrap import response, drain
+from tests.pinnacle.sse_helpers import response, drain
 
 
 def saved_tennis_snapshot():

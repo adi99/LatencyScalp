@@ -5,8 +5,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tests.test_polymarket_trading_recovery import PM, client
-from tests.test_polymarket_trading_e2e import accepted
+from tests.polymarket_venue.trading_helpers import PM, client
+from tests.polymarket_venue.trading_helpers import accepted
 
 
 @pytest.mark.asyncio

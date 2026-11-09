@@ -14,7 +14,7 @@ from src.polymarket_venue.catalog import (
 )
 from src.polymarket_venue.matcher import EVENT_PREFIX, PolymarketFixtureIndex, PolymarketMatcher
 from tests.sportsmeld_fakes import Clock, FakeSportsMeld
-from tests.test_polymarket_observer import SOCCER, FakeResponse, two_way
+from tests.polymarket_venue.observer_helpers import SOCCER, FakeResponse, two_way
 
 START = datetime(2026, 10, 11, 23, 0, tzinfo=timezone.utc)  # 19:00 ET on 2026-10-11
 

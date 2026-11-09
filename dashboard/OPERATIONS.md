@@ -201,6 +201,29 @@ mode, ledger/account pairing and pending commands before starting. Start paused,
 reconcile the exchange, and only then consider Resume. Never use restore to erase
 unresolved exchange exposure or to bypass a single-writer lease.
 
+## Ledger retention
+
+The engine that holds the writer lease trims the ledger about once an hour
+(`src/storage/retention.py`). It never touches orders, fills, positions, reservations,
+accounting or trade records. What it keeps:
+
+| Data | Kept | Setting (default) |
+|---|---|---|
+| Reconciliation runs | Every run for the last full UTC days; before that, the last run of each UTC day (the bankroll history's daily point) and every run that recorded a discrepancy | `RECONCILIATION_RETENTION_DAYS` (7) |
+| Raw captured events (feed, order and fill traffic used only by replay) | Days | `CAPTURE_RETENTION_DAYS` (14) |
+| Analytics captured events (strategy evaluations, price verifications, capture session headers) | Days, covering the 367-day analytics range | `CAPTURE_ANALYTICS_RETENTION_DAYS` (400) |
+
+`LEDGER_RETENTION_ENABLED=false` turns it off, and `LEDGER_RETENTION_INTERVAL_SECONDS` (3600)
+sets how often it runs. The first pass after an engine start runs one minute in; on a large
+backlog it takes a minute or more. It deletes in small batches on its own
+connection and checks the writer lease in every batch, so fills are not held up and a
+standby or stale engine deletes nothing. Replaying a session that lost events prints a
+warning and reports `capture_trimmed`. Take a backup first if you need older replay data.
+
+SQLite reuses the freed space, so the file stops growing but does not shrink. To
+shrink it, request safe shutdown, take a backup, then run
+`sqlite3 data/ledger.db "VACUUM;"` while the engine, dashboard and supervisor are stopped.
+
 ## Build a release
 
 ```powershell

@@ -157,7 +157,7 @@ npx --prefix dashboard playwright install chromium
 npm run test:e2e --prefix dashboard
 
 # Offline API, read-model and accounting tests:
-.\.venv\Scripts\python.exe -m pytest -q tests/test_dashboard.py
+.\.venv\Scripts\python.exe -m pytest -q tests/dashboard/test_queries.py::TestDashboard
 ```
 
 The Vite development server proxies `/api` to localhost:8080. Production serves
@@ -268,7 +268,7 @@ configuration are labelled as having no dashboard override, not as missing from 
 Configuration and operator regression tests:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests/test_dashboard_product.py tests/test_dashboard.py tests/test_production_controls.py
+.\.venv\Scripts\python.exe -m pytest -q tests/dashboard/test_product.py::TestDashboardProduct tests/dashboard/test_queries.py::TestDashboard tests/strategy/test_hard_risk.py::TestProductionControls
 ```
 
 ## Milestones 3 and 4

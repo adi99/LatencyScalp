@@ -8,7 +8,7 @@ import pytest
 
 import main
 from src.betfair_odds import VerificationResult
-from tests.test_main_orchestration import _bot
+from tests.main.orchestration_helpers import _bot
 
 PINNACLE = {"id": "event", "sport_id": 6, "home": "Yankees", "away": "Red Sox",
             "starts": "2026-10-02T23:05:00Z", "outcome_count": 2}
@@ -256,7 +256,7 @@ async def test_observe_still_allows_unverified_data(monkeypatch, result):
 
 @pytest.mark.asyncio
 async def test_incident_confirmation_submits_without_opportunity_ranking(monkeypatch):
-    from tests.test_main_latency_integration import _tracker
+    from tests.main.startup_helpers import _tracker
     result = VerificationResult(True, "verified_suspension", verification_kind="incident")
     bot = _bot_with_verifier(result, "enforce", monkeypatch)
     bot.latency_tracker = _tracker()

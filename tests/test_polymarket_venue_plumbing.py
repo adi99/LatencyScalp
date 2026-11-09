@@ -17,7 +17,7 @@ from src.venues.composite import VenueMarketIndex, VenueOrderbookManager
 from src.venues.fees import QuadraticFeeModel
 from src.venues.router import VenueRoutingClient
 from src.venues.tickers import asset_id_for, is_polymarket_ticker, polymarket_ticker
-from tests.test_polymarket_trading_e2e import market
+from tests.polymarket_venue.trading_helpers import market
 
 PM = "PM-t-mav"
 

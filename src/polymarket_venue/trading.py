@@ -798,7 +798,9 @@ class PolymarketTradingClient:
         return [fill for fill in fills if fill["size"] is not None and fill["price"] is not None]
 
     def record_trade(self, trade: Dict[str, Any], *, deliver: bool = True, observed_by: str = "poll") -> None:
-        status = str(trade.get("status") or "").upper()
+        # The TypeScript-shaped payloads spell trade statuses TRADE_STATUS_*.
+        # https://docs.polymarket.com/trading/realtime-order-updates
+        status = str(trade.get("status") or "").upper().removeprefix("TRADE_STATUS_")
         for fill in self._fills_in_trade(trade):
             if fill["key"] in self._pruned:
                 continue  # settled and forgotten; already delivered if it ever was going to be

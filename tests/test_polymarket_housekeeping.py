@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from src.venues.router import VenueRoutingClient, _as_of
-from tests.test_polymarket_trading_e2e import accepted, trade
-from tests.test_polymarket_uncertain_and_risk_key import _client, _stamped
+from tests.polymarket_venue.trading_helpers import accepted, trade
+from tests.polymarket_venue.trading_helpers import _client, _stamped
 
 PM = "PM-t-mav"
 

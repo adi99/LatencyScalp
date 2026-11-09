@@ -80,7 +80,8 @@ export type Page<T> = {
   offset: number;
 };
 export type Snapshot = {
-  bankroll_history?: {start: string; end: string; points: BankrollPoint[]};
+  // complete is false while the dashboard is still reading older reconciliation runs.
+  bankroll_history?: {start: string; end: string; points: BankrollPoint[]; complete?: boolean};
   pnl_scopes?: Record<string, {exit_count: number; accounted_exits: number; realized_exit_pnl: string | null; recent_exits: Trade[]}>;
   daily_accounting_count?: number | null;
   account_equity?: {value: string; mode: string; venues: string; as_of: string | null; reconciliation_status: string};

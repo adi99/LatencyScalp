@@ -1,5 +1,31 @@
+import importlib.machinery
+import importlib.util
 import os
+import sys
 import tempfile
+import types
+
+# Tests never call the Kalshi SDK. When it is not installed, a minimal stand-in
+# lets src.kalshi import; it must be in place before any test module imports src.
+if importlib.util.find_spec("kalshi_python_async") is None:
+    _sdk = types.ModuleType("kalshi_python_async")
+    _sdk.__spec__ = importlib.machinery.ModuleSpec("kalshi_python_async", None)
+    _sdk.Configuration = type("Configuration", (), {})
+    _sdk.KalshiClient = type("KalshiClient", (), {})
+    _models = types.ModuleType("kalshi_python_async.models")
+    _models.__spec__ = importlib.machinery.ModuleSpec("kalshi_python_async.models", None)
+
+    class _CreateOrderRequest:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def to_dict(self):
+            return self.kwargs
+
+    _models.CreateOrderRequest = _CreateOrderRequest
+    _models.CreateOrderV2Request = _CreateOrderRequest
+    sys.modules["kalshi_python_async"] = _sdk
+    sys.modules["kalshi_python_async.models"] = _models
 
 # main.py attaches a file handler to Config.LOG_FILE when it is imported. Point
 # it at a throwaway directory before any test imports config or main, so test
@@ -31,6 +57,58 @@ _preferences.Preferences.__init__.__defaults__ = (_preferences.PATH,)
 
 
 import pytest  # noqa: E402
+
+
+def _config_settings(cls):
+    return {name: value for name, value in vars(cls).items() if name.isupper()}
+
+
+@pytest.fixture(autouse=True)
+def _isolate_environment_and_config():
+    """Each test starts from the same environment variables and Config settings.
+
+    Applying dashboard settings and loading admin credentials write into
+    os.environ, and many tests set Config attributes directly. Without this,
+    whatever one test leaves behind changes the next test's results, so the
+    suite would pass or fail depending on the order tests run in.
+    """
+    import config as config_module
+
+    environment = dict(os.environ)
+    config_class = config_module.Config
+    settings = _config_settings(config_class)
+    yield
+    for name in set(os.environ) - set(environment):
+        del os.environ[name]
+    for name, value in environment.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
+    config_module.Config = config_class
+    for name in set(_config_settings(config_class)) - set(settings):
+        delattr(config_class, name)
+    for name, value in settings.items():
+        if vars(config_class).get(name, _MISSING) is not value:
+            setattr(config_class, name, value)
+
+
+_MISSING = object()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_registered_secrets():
+    """Secrets one test registers for log redaction must not redact another test's logs.
+
+    The registry is process-wide; a test that registers a short value such as
+    "key" would otherwise rewrite "api_key=" in every later test's log lines.
+    """
+    from src.utils import logger
+
+    with logger._secret_lock:
+        saved = set(logger._SECRET_VALUES)
+    yield
+    with logger._secret_lock:
+        logger._SECRET_VALUES.clear()
+        logger._SECRET_VALUES.update(saved)
 
 
 @pytest.fixture(autouse=True)

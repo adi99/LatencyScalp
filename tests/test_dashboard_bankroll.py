@@ -50,7 +50,7 @@ def test_daily_bankroll_latest_utc_observation_survives_reopen_without_backfill(
 
 @pytest.mark.asyncio
 async def test_reconciliation_persists_per_venue_bankroll_without_dashboard():
-    from tests.test_continuous_reconciliation import _executor
+    from tests.strategy.executor.reconciliation_helpers import _executor_continuous_reconciliation as _executor
     from sqlalchemy import select
     from src.storage.ledger import reconciliation_runs
     executor = await _executor(balance={'balance': 15000, 'portfolio_value': 0,

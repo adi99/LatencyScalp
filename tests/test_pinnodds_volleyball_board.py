@@ -279,7 +279,7 @@ def test_validation_rejects_stream_plan_settings_it_cannot_serve():
 
 @pytest.fixture
 def engine(monkeypatch):
-    from tests.test_main_initialization import _replace_components
+    from tests.main.startup_helpers import _replace_components
     _replace_components(monkeypatch)
     monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
     monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))

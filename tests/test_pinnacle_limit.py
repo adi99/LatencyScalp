@@ -8,7 +8,7 @@ import config
 import main
 from src.pinnacle.limits import parse_sport_limits, pinnacle_stake_limit
 from src.strategy.latency_tracker import alert_context
-from tests.test_main_orchestration import _bot
+from tests.main.orchestration_helpers import _bot
 
 SOCCER, TENNIS, BASEBALL = 1, 2, 6
 

@@ -20,6 +20,11 @@ it('shows venue balances with dated coverage and gaps instead of connecting miss
   expect(within(kalshi).getByRole('img').querySelectorAll('line')).toHaveLength(2); // axes only: 3-day gap
   expect(screen.queryByLabelText('Kalshi demo bankroll')).toBeNull();
   expect(within(screen.getByLabelText('Polymarket live bankroll')).getByText('—')).toBeTruthy();
+  expect(screen.queryByText(/Loading earlier account evidence/)).toBeNull();
+});
+it('says when older days are still being read', () => {
+  render(<Bankroll scope="live" snapshot={{bankroll_history: {start: '2026-07-21', end: '2026-10-18', points, complete: false}} as Snapshot} />);
+  expect(screen.getByRole('status').textContent).toMatch(/Loading earlier account evidence/);
 });
 it('does not present account balances as a paper trading bankroll', () => {
   render(<Bankroll scope="shadow" snapshot={{bankroll_history: {start: '', end: '', points}} as Snapshot} />);

@@ -185,7 +185,7 @@ def test_rollback_checks_current_data_without_restoring_backup(paths, monkeypatc
 
 @pytest.mark.asyncio
 async def test_supervisor_refuses_start_during_vps_maintenance(tmp_path):
-    from tests.test_dashboard_release import supervisor, command
+    from tests.dashboard.process_helpers import supervisor, command
     service = supervisor(tmp_path)
     (tmp_path / 'data').mkdir()
     (tmp_path / 'data' / 'vps-maintenance.lock').touch()

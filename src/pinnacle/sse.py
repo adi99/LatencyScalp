@@ -219,6 +219,11 @@ class PinnoddsSSEClient:
         self.incomplete_drop_count = 0
         self.unsupported_market_count = 0
         self.unsupported_period_count = 0
+        # `alerted` has one-second precision. Conflicting prices for one side
+        # in the same second blank the event's book until newer evidence;
+        # these count how often that happens and how many alerts it discards.
+        self.same_second_conflict_count = 0
+        self.same_second_conflict_rejected_count = 0
         self._message_sequence = 0
         self._latest_event_sequence: Dict[str, int] = {}
         self._event_locks: Dict[str, asyncio.Lock] = {}
@@ -1225,11 +1230,14 @@ class PinnoddsSSEClient:
             return False
         if state and stamp == state["stamp"]:
             if state["ambiguous"]:
+                self.same_second_conflict_rejected_count += 1
                 return False
             competing_nvp = synthetic and state.get("nvp_side") not in (None, side)
             if side in state["values"] or competing_nvp:
                 if competing_nvp or state["values"][side] != value:
                     state["ambiguous"] = True
+                    self.same_second_conflict_count += 1
+                    self.same_second_conflict_rejected_count += 1
                     book = self._event_books.get(key)
                     if book:
                         book["moneyline"] = {}
@@ -1946,6 +1954,8 @@ class PinnoddsSSEClient:
             "incomplete_drops": self.incomplete_drop_count,
             "unsupported_markets": self.unsupported_market_count,
             "unsupported_periods": self.unsupported_period_count,
+            "same_second_conflicts": self.same_second_conflict_count,
+            "same_second_conflict_rejections": self.same_second_conflict_rejected_count,
             "last_message_at": self.last_message_at,
             "last_data_at": self.last_data_at,
             "rest_budget_denials": self.rest_budget_denials,

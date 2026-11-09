@@ -192,6 +192,15 @@ captured_events = Table(
     Column("fencing_token", BigInteger),
     UniqueConstraint("capture_session_id", "event_id", name="uq_capture_session_event"),
 )
+# Capture sessions that ledger retention trimmed: replay of such a session
+# starts partway through, and says so (src/storage/retention.py).
+capture_retention = Table(
+    "capture_retention", metadata,
+    Column("capture_session_id", String(255), primary_key=True),
+    Column("trimmed_events", BigInteger, nullable=False),
+    Column("trimmed_through", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
 outbox = Table(
     "side_effect_outbox", metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
@@ -727,6 +736,17 @@ class TransactionalLedger:
             if not event.get("normalized"):
                 event["normalized"] = event["payload"]
         return events
+
+    async def capture_trim(self, capture_session_id: str) -> Optional[Dict[str, Any]]:
+        """How many of a session's events ledger retention removed, or None."""
+        async with self.engine.connect() as connection:
+            row = (await connection.execute(select(capture_retention).where(
+                capture_retention.c.capture_session_id == capture_session_id
+            ))).mappings().first()
+        if row is None:
+            return None
+        return {"trimmed_events": int(row["trimmed_events"]),
+                "trimmed_through": json_safe(row["trimmed_through"])}
 
     async def record_raw_message(self, event_id: str, event_type: str, payload: Dict[str, Any]) -> bool:
         """Persist an inbound message; return False when it already exists."""

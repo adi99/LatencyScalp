@@ -11,7 +11,7 @@ from src.dashboard.operations import Journal
 from src.dashboard.preferences import Preferences
 from src.dashboard.server import create_app
 from src.strategy.latency_report import build_latency_report
-from tests.test_dashboard import reader  # noqa: F401  (fixture)
+from tests.dashboard.queries_helpers import reader
 
 CLOCK = 'clock-a'
 

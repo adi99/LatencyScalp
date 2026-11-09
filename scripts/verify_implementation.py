@@ -132,7 +132,7 @@ def check_files():
         "src/matching/sportsmeld_matcher.py",
         "src/storage/ledger.py",
         "scripts/check_sports_expansion.py",
-        "tests/test_transactional_ledger.py",
+        "tests/storage/test_ledger.py",
     ]
     
     all_exist = True

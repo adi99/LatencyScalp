@@ -28,6 +28,7 @@ export function Bankroll({snapshot, scope}: {snapshot: Snapshot | null; scope: s
       <p>Bankroll = venue-reported cash + holdings value · USD · Live accounts only</p></div></div>
     <p className="bankroll-note">Latest observation for each UTC day over 90 days. Today updates as the engine reconciles accounts, including while this dashboard is closed. Missing days remain gaps. Balance changes include deposits, withdrawals and valuation changes; they are not trading P&amp;L.</p>
     {!history && <p className="bankroll-note">Bankroll history unavailable. Update the dashboard service to load recorded account evidence.</p>}
+    {history?.complete === false && <p className="bankroll-note" role="status">Loading earlier account evidence; more days appear over the next few updates.</p>}
     {!["live", "all"].includes(scope) ? <p className="bankroll-note">No venue account bankroll for {modeLabel(scope)}. Select Live to inspect funded account evidence.</p> : modes.map(mode => <div key={mode}>
       <h3 className="bankroll-mode">{mode.toUpperCase()} accounts</h3>
       <div className="bankroll-grid">{["kalshi", "polymarket"].map(venue => {

@@ -160,7 +160,7 @@ def test_an_unreadable_or_unknown_plan_falls_back_to_the_setting(detection):
 
 @pytest.fixture
 def engine(monkeypatch):
-    from tests.test_main_initialization import _replace_components
+    from tests.main.startup_helpers import _replace_components
     _replace_components(monkeypatch)
     monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
     monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))

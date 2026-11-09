@@ -161,7 +161,7 @@ async def test_executor_persists_route_with_atomic_reservation():
 @pytest.mark.asyncio
 async def test_sql_admission_and_restart_preserve_shard(tmp_path):
     from src.storage.ledger import TransactionalLedger
-    from tests.test_incremental_admission import admission
+    from tests.storage.ledger_helpers import admission
     ledger = TransactionalLedger(f"sqlite+aiosqlite:///{(tmp_path / 'shards.db').as_posix()}")
     await ledger.initialize()
     order, reservation = admission()

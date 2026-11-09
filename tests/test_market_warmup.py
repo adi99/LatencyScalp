@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from src.matching.warmup import MarketWarmup, fixture_identity
-from tests.test_sportsmeld_matcher import make_matcher, normalized, MATCHED
+from tests.matching.sportsmeld_matcher_helpers import make_matcher, normalized, MATCHED
 
 NOW = datetime(2026, 10, 1, 2, tzinfo=timezone.utc)
 

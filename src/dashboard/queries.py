@@ -1,10 +1,12 @@
 """Bounded, read-only ledger projections for the monitoring API."""
+from collections import deque
 from contextlib import closing
 import json
 import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+import threading
 
 
 def obj(value):
@@ -109,9 +111,76 @@ class ActiveLedgerReader:
         return {**self.readers[self.active].snapshot(), 'ledger': self.active}
 
 
+class ExitTotals:
+    """Realized exit P&L per mode, reading each exit fill once.
+
+    Sums recorded exit accounting, including partial exits, without a page
+    limit; an absent mode or cost basis stays unknown rather than counting as
+    live. Fills and their trade records are insert-only and committed
+    together, so the fill rowid is the read cursor and each refresh reads only
+    exits added since. A ledger replaced underneath is detected by the row at
+    the cursor changing, and is then read again in full.
+    """
+
+    RECENT = 25
+    # Candidates kept per mode in insertion order; the page orders them by
+    # processed_at like Trade history, so a little clock skew cannot drop one.
+    CANDIDATES = 100
+    MODES = ('all', *RECORDED_MODES, 'unknown')
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._reset()
+
+    def _reset(self):
+        self.after = 0
+        self.mark = None
+        self.totals = {mode: {'total': 0, 'accounted': 0, 'value': Decimal(0)} for mode in self.MODES}
+        self.recent = {mode: deque(maxlen=self.CANDIDATES) for mode in self.MODES}
+
+    @staticmethod
+    def _mark(db, rowid):
+        row = db.execute('SELECT exchange_fill_id FROM fills WHERE rowid=?', (rowid,)).fetchone()
+        return row[0] if row else None
+
+    def read(self, db, item):
+        with self._lock:
+            top = db.execute('SELECT max(rowid) FROM fills').fetchone()[0] or 0
+            if top < self.after or self._mark(db, self.after) != self.mark:
+                self._reset()
+            if top > self.after:
+                for row in db.execute("""SELECT f.rowid, t.details FROM fills f LEFT JOIN trade_records t
+                        ON t.exchange_fill_id=f.exchange_fill_id
+                        WHERE f.action='sell' AND f.rowid > ? AND f.rowid <= ? ORDER BY f.rowid""",
+                        (self.after, top)):
+                    details = obj(row['details'])
+                    mode = recorded_mode(details.get('operating_mode'))
+                    value = (details.get('exit_accounting') or {}).get('net_pnl')
+                    for scope in ('all', mode):
+                        self.totals[scope]['total'] += 1
+                        self.recent[scope].append(row[0])
+                        if value is not None:
+                            self.totals[scope]['accounted'] += 1
+                            self.totals[scope]['value'] += Decimal(str(value))
+                self.after, self.mark = top, self._mark(db, top)
+            return {mode: {'exit_count': row['total'], 'accounted_exits': row['accounted'],
+                           'realized_exit_pnl': str(row['value']) if row['accounted'] else None,
+                           'recent_exits': [item(fill, True) for fill in db.execute(
+                               """SELECT f.*, t.details AS trade_details FROM fills f LEFT JOIN trade_records t
+                                  ON t.exchange_fill_id=f.exchange_fill_id
+                                  WHERE f.rowid IN (SELECT value FROM json_each(?))
+                                  ORDER BY f.processed_at DESC, f.exchange_fill_id DESC LIMIT ?""",
+                               (json.dumps(list(self.recent[mode])), self.RECENT))]}
+                    for mode, row in self.totals.items()}
+
+
 class LedgerReader:
     def __init__(self, path):
         self.path = Path(path).resolve()
+        # Both read only what the ledger added since the previous snapshot.
+        self.exits = ExitTotals()
+        from .bankroll import BankrollHistory
+        self.bankroll = BankrollHistory()
 
     def connect(self):
         # mode=ro cannot create a missing database or write to an existing one.
@@ -176,27 +245,7 @@ class LedgerReader:
         fields = 'f.*, t.details AS trade_details' if is_trade else 'f.*'
         order = 'f.processed_at DESC, f.exchange_fill_id DESC' if is_trade else 'f.updated_at DESC, f.client_order_id DESC'
         rows = db.execute(f'SELECT {fields} FROM {source} WHERE {clause} ORDER BY {order} LIMIT ? OFFSET ?', [*args, limit, offset])
-        items = []
-        for row in rows:
-            d = obj(row['trade_details'] if is_trade else row['details'])
-            context = d.get('execution_context') or {}
-            common = {'ticker': row['ticker'], 'side': row['side'], 'mode': recorded_mode(d.get('operating_mode')),
-                      'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], d, context),
-                      'sport': d.get('sport') or context.get('sport') or 'Unknown'}
-            if is_trade:
-                close = d.get('exit_accounting') or {}
-                items.append({**common, 'id': row['exchange_fill_id'], 'time': iso(row['processed_at']),
-                    'quantity': money(row['size']), 'exit_price': money(row['price_cents']),
-                    'entry_cost': close.get('entry_cost'), 'entry_fees': close.get('entry_fees'),
-                    'exit_fees': money(row['fee']), 'net_pnl': close.get('net_pnl'),
-                    'entry_time': close.get('entry_time'), 'reason': close.get('reason', 'Unknown'),
-                    'status': ('Closed' if close['position_closed'] else 'Partial exit') if 'position_closed' in close else 'Executed exit',
-                    'accounting_available': close.get('net_pnl') is not None})
-            else:
-                items.append({**common, 'id': row['client_order_id'], 'exchange_id': row['exchange_order_id'],
-                    'time': iso(row['updated_at']), 'action': row['action'], 'price': money(row['price_cents']),
-                    'quantity': money(row['quantity']), 'filled_quantity': money(row['filled_quantity']),
-                    'fees': money(row['fees']), 'status': row['status']})
+        items = [self._item(row, is_trade) for row in rows]
         result = {'items': items, 'total': total, 'limit': limit, 'offset': offset}
         if hidden:
             hidden_ids = {row[0] for row in db.execute(
@@ -208,30 +257,34 @@ class LedgerReader:
                 'SELECT count(*) FROM ops.hidden_records WHERE kind=?', (table,)).fetchone()[0]
         return result
 
+    @staticmethod
+    def _item(row, is_trade):
+        """One Orders or Trade history row as the API shows it."""
+        d = obj(row['trade_details'] if is_trade else row['details'])
+        context = d.get('execution_context') or {}
+        common = {'ticker': row['ticker'], 'side': row['side'], 'mode': recorded_mode(d.get('operating_mode')),
+                  'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], d, context),
+                  'sport': d.get('sport') or context.get('sport') or 'Unknown'}
+        if is_trade:
+            close = d.get('exit_accounting') or {}
+            return {**common, 'id': row['exchange_fill_id'], 'time': iso(row['processed_at']),
+                'quantity': money(row['size']), 'exit_price': money(row['price_cents']),
+                'entry_cost': close.get('entry_cost'), 'entry_fees': close.get('entry_fees'),
+                'exit_fees': money(row['fee']), 'net_pnl': close.get('net_pnl'),
+                'entry_time': close.get('entry_time'), 'reason': close.get('reason', 'Unknown'),
+                'status': ('Closed' if close['position_closed'] else 'Partial exit') if 'position_closed' in close else 'Executed exit',
+                'accounting_available': close.get('net_pnl') is not None}
+        else:
+            return {**common, 'id': row['client_order_id'], 'exchange_id': row['exchange_order_id'],
+                'time': iso(row['updated_at']), 'action': row['action'], 'price': money(row['price_cents']),
+                'quantity': money(row['quantity']), 'filled_quantity': money(row['filled_quantity']),
+                'fees': money(row['fees']), 'status': row['status']}
+
     def _pnl_scopes(self, db):
-        # Sum recorded exit accounting, including partial exits, without a page limit.
-        # Keep absent mode/cost basis unknown rather than assigning it to live.
-        modes = ('all', *RECORDED_MODES, 'unknown')
-        totals = {mode: {'total': 0, 'accounted': 0, 'value': Decimal(0)} for mode in modes}
-        for row in db.execute("""SELECT t.details FROM fills f LEFT JOIN trade_records t
-                ON t.exchange_fill_id=f.exchange_fill_id WHERE f.action='sell'"""):
-            details = obj(row['details'])
-            mode = details.get('operating_mode')
-            mode = mode if mode in modes[1:] else 'unknown'
-            value = (details.get('exit_accounting') or {}).get('net_pnl')
-            for scope in ('all', mode):
-                totals[scope]['total'] += 1
-                if value is not None:
-                    totals[scope]['accounted'] += 1
-                    totals[scope]['value'] += Decimal(str(value))
-        return {mode: {'exit_count': row['total'], 'accounted_exits': row['accounted'],
-                       'realized_exit_pnl': str(row['value']) if row['accounted'] else None,
-                       'recent_exits': self._page(db, 'trades', mode=mode)['items']}
-                for mode, row in totals.items()}
+        return self.exits.read(db, self._item)
 
     def snapshot(self):
         with closing(self.connect()) as db:
-            from .bankroll import daily_bankroll
             positions = []
             exiting = {tuple(r) for r in db.execute(
                 "SELECT DISTINCT ticker, side FROM capital_reservations WHERE action='sell'")}
@@ -259,7 +312,7 @@ class LedgerReader:
                 reserved = db.execute(f"SELECT coalesce(sum(exposure),0) FROM capital_reservations WHERE action='buy' AND {venue_sql('ticker')}=?", (venue,)).fetchone()[0]
                 venue_exposure.append({'venue': venue, 'open_cost': str(cost), 'reserved_principal': money(reserved), 'available_cash': None, 'cash_observed_at': None})
             return {'ledger_available': True, 'positions': positions, 'positions_total': count,
-                'bankroll_history': daily_bankroll(db),
+                'bankroll_history': self.bankroll.read(db),
                 'pnl_scopes': self._pnl_scopes(db),
                 'daily_accounting_count': accounting['trade_count'] if accounting else None,
                 'venue_exposure': venue_exposure,

@@ -11,7 +11,7 @@ from src.strategy.executor_payloads import ExchangePayloadMixin
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.utils.fee_schedule import MarketFee, fee_coefficient
 from src.utils.liquidity_filter import FeeCalculator
-from tests.test_main_orchestration import _bot
+from tests.main.orchestration_helpers import _bot
 from tests.factories import make_executor, make_exit_monitor, make_kalshi_client, make_market_index
 
 

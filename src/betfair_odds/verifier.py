@@ -216,6 +216,37 @@ def is_draw(runner: Any) -> bool:
     return "draw" in clean_name(runner).split()
 
 
+# The Draw's selection id in MATCH_ODDS on every soccer event
+# (https://betfair-odds.com/docs, cross-market participant identity).
+MATCH_ODDS_DRAW_RUNNER_ID = 58805
+
+
+def match_odds_layout(rows: List[Dict[str, Any]], outcome_count: int) -> Optional[Dict[int, Dict[str, Any]]]:
+    """Rows of a MATCH_ODDS market keyed by ``sortPriority``, or None.
+
+    betfair-odds documents the structure: priorities 1 and 2 are the two
+    participants in event-name order (``team1``, ``team2``) and 3 is the Draw.
+    A market that does not follow it exactly is not guessed through.
+    """
+    layout: Dict[int, Dict[str, Any]] = {}
+    for row in rows:
+        priority = row.get("sortPriority")
+        if type(priority) not in (int, float) or priority != int(priority) or int(priority) in layout:
+            return None
+        layout[int(priority)] = row
+    if set(layout) != ({1, 2, 3} if outcome_count == 3 else {1, 2}):
+        return None
+    for priority in (1, 2):
+        participant = layout[priority]
+        if is_draw(participant.get("runner")) or participant.get("runnerId") == MATCH_ODDS_DRAW_RUNNER_ID:
+            return None
+    if outcome_count == 3:
+        draw = layout[3]
+        if draw.get("runnerId") != MATCH_ODDS_DRAW_RUNNER_ID and not is_draw(draw.get("runner")):
+            return None
+    return layout
+
+
 class BetfairOddsVerifier:
     """Matches Pinnodds events to betfair-odds events and applies the edge rule."""
 
@@ -331,6 +362,11 @@ class BetfairOddsVerifier:
                     continue
                 if any(type(row.get("handicap")) not in (int, float) or row["handicap"] != 0 for row in rows):
                     continue
+                if market_type == "MATCH_ODDS":
+                    # Structure, not display names, identifies the outcomes.
+                    if match_odds_layout(rows, outcome_count) is not None:
+                        found.append((market_id, rows))
+                    continue
                 draws = sum(is_draw(row.get("runner")) for row in rows)
                 if len(rows) == outcome_count and draws == (1 if outcome_count == 3 else 0):
                     found.append((market_id, rows))
@@ -355,6 +391,33 @@ class BetfairOddsVerifier:
         if len(scored) > 1 and scored[1][0] >= scored[0][0] - 0.05:
             return None
         return rows[scored[0][1]]
+
+    @classmethod
+    def _select_runner(cls, rows, role, team_name, *, market_type, home_is_team1, outcome_count,
+                       entity_type: Optional[str] = None):
+        """Return (runner row, reason); the row is None when it cannot be identified.
+
+        MATCH_ODDS runners are chosen by the documented ``sortPriority`` rule
+        and must agree with the runner-name match, so neither a misordered
+        market nor a fuzzy name alone can select an outcome. Other markets
+        (``MONEY_LINE``) have no documented ordering and use names only.
+        """
+        if market_type != "MATCH_ODDS":
+            runner = cls._runner(rows, role, team_name, entity_type=entity_type)
+            return runner, "matched" if runner is not None else "runner_not_found"
+        layout = match_odds_layout(rows, outcome_count)
+        if layout is None:
+            return None, "runner_not_found"
+        if role == "draw":
+            return (layout[3], "matched") if outcome_count == 3 else (None, "runner_not_found")
+        team1_role = "home" if home_is_team1 else "away"
+        structural = layout[1] if role == team1_role else layout[2]
+        named = cls._runner(rows, role, team_name, entity_type=entity_type)
+        if named is None:
+            return None, "runner_not_found"
+        if named is not structural:
+            return None, "runner_order_mismatch"
+        return structural, "matched"
 
     def _no_vig_probability(self, rows: List[Dict[str, Any]], runner: Dict[str, Any]):
         """Normalize commission-adjusted back/lay break-even midpoints.
@@ -518,10 +581,12 @@ class BetfairOddsVerifier:
         if quote_age is None or not math.isfinite(quote_age) or quote_age < 0 or quote_age > self.max_quote_age_seconds:
             return VerificationResult(False, "stale_quote", **base)
         team_name = pinnacle.get(role) if role != "draw" else None
-        runner = self._runner(rows, role, team_name,
-                              entity_type="player" if pinnacle.get("sport_id") == 2 else "team")
+        runner, runner_reason = self._select_runner(
+            rows, role, team_name, market_type=rows[0].get("marketType"),
+            home_is_team1=home_is_team1, outcome_count=outcome_count,
+            entity_type="player" if pinnacle.get("sport_id") == 2 else "team")
         if runner is None:
-            return VerificationResult(False, "runner_not_found", **base)
+            return VerificationResult(False, runner_reason, **base)
         betfair_odds_prob, reason = self._no_vig_probability(rows, runner)
         if betfair_odds_prob is None:
             return VerificationResult(False, reason, **base)

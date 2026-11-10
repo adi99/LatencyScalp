@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { modeLabel } from "./modes";
 import { apiFetch } from "./session";
 import type { Snapshot } from "./types";
@@ -14,7 +14,7 @@ export type OperatingEvidence = {
   latency_gate?: {ready: boolean; reasons: string[]};
 };
 type Settings = {revision: string; applied_revision?: string | null; engine_online: boolean;
-  values?: {TRADING_VENUES?: string}; invalid_overrides?: string[]};
+  invalid_overrides?: string[]};
 
 export function engineLabel(status: OperatingEvidence | null, fresh: boolean): string {
   if (!fresh || !status?.supervisor_online) return "Needs attention";
@@ -30,7 +30,6 @@ export function engineLabel(status: OperatingEvidence | null, fresh: boolean): s
   return "Needs attention";
 }
 
-const venueName = (value?: string) => ({kalshi: "Kalshi", polymarket: "Polymarket", both: "Kalshi + Polymarket"}[value || ""] || "Unknown");
 const revisionName = (value?: string | null) => value === "" ? "Environment defaults" : value ?? "Unknown";
 
 export function OperationalStatus({snapshot, connected, navigate}: {
@@ -108,7 +107,6 @@ export function OperationalStatus({snapshot, connected, navigate}: {
   return <section className="operational-shell" aria-label="Operational status">
     <div className="operational-bar">
       <div><small>Mode {current ? "" : "(unconfirmed)"}</small><strong className={mode === "live" ? "live-mode" : ""}>{modeLabel(mode)}</strong></div>
-      <div><small>Venues {current ? "" : "(saved)"}</small><strong>{venueName(current ? snapshot?.trading_venues : settings?.values?.TRADING_VENUES)}</strong></div>
       <div><small>Engine</small><strong>{state}</strong></div>
       <div><small>Engine data age</small><strong>{lastEngine === null ? "Never received" : `${Math.max(0, Math.floor((now - lastEngine) / 1000))}s ago${engineFresh ? "" : " · stale"}`}</strong></div>
       <div><small>Ledger</small><strong>{snapshot?.ledger === "shadow" ? "Paper ledger" : "Live ledger"}</strong></div>
@@ -127,7 +125,7 @@ export function OperationalStatus({snapshot, connected, navigate}: {
     {expanded && <div className="operational-readiness"><Readiness rows={rows} onNavigate={navigate} /></div>}
     <dialog ref={dialog} className="emergency-dialog" aria-labelledby="emergency-title" onCancel={() => setConfirm(false)}>
       <h2 id="emergency-title">Emergency exit all positions and shut down</h2>
-      <p>Mode: {modeLabel(status?.mode)}. Venues: {venueName(snapshot?.trading_venues)}.</p>
+      <p>Mode: {modeLabel(status?.mode)}. Venue: Kalshi.</p>
       <p>Affected engine holdings: {fresh ? status?.positions ?? "Unknown" : "Unknown"}. Open orders: {fresh ? status?.orders ?? "Unknown" : "Unknown"}.</p>
       <p>Last recorded open cost (ledger, all modes): {snapshot?.ledger_available && snapshot.exposure != null ? `$${snapshot.exposure}` : "Unavailable"}. Engine evidence: {engineFresh ? "fresh" : "stale or unavailable"}.</p>
       <p>This blocks entries, requests sales at available bids and shuts down after resolution. Partial fills and losses are possible; acceptance does not mean positions are closed.</p>

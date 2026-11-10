@@ -15,7 +15,6 @@ from typing import Awaitable, Callable, Dict, Any, Optional, Tuple
 from datetime import datetime, timezone
 
 from ..utils.logger import get_logger
-from ..venues.tickers import is_polymarket_ticker
 
 logger = get_logger(__name__)
 
@@ -129,9 +128,6 @@ class PositionExitMonitor:
             'edge_gone': 0,
             'break_even': 0
         }
-        # Position keys below their venue's minimum order size: they cannot be
-        # sold on the order book and are held until the market resolves.
-        self.held_to_resolution: Dict[str, float] = {}
 
     def set_fair_value_provider(
         self, provider: Callable[[str, str], Awaitable[Optional[float]]]
@@ -507,11 +503,6 @@ class PositionExitMonitor:
         """Mark a position as closed after the executor receives a sell fill."""
         self.exits_executed += 1
         self.exits_by_reason[reason] = self.exits_by_reason.get(reason, 0) + 1
-        if side is not None:
-            self.held_to_resolution.pop(self._position_key(ticker, side), None)
-        else:
-            for key in [key for key in self.held_to_resolution if key.startswith(f"{ticker}:")]:
-                del self.held_to_resolution[key]
         self.unregister_position(ticker, side=side)
         logger.info(f"Position closed by fill and removed from exit monitoring: {ticker}")
     
@@ -790,7 +781,7 @@ class PositionExitMonitor:
         Tried once per position; after it expires or is cancelled, later
         profit-taking exits sell at the bid. A price above the bid always
         nets more than selling into it, so the taker-based profit check that
-        admitted the exit still holds. Polymarket has its own switch.
+        admitted the exit still holds.
         """
         price = self._maker_exit_price(target_info, bid, ask)
         if price is None:
@@ -805,10 +796,7 @@ class PositionExitMonitor:
         self, target_info: Dict[str, Any], bid: int, ask: Optional[int],
     ) -> Optional[int]:
         """Price of a maker exit, or None when the next profit exit is a taker sale."""
-        if is_polymarket_ticker(target_info.get('ticker')):
-            enabled = getattr(self.config, "POLYMARKET_MAKER_EXITS_ENABLED", False) is True
-        else:
-            enabled = getattr(self.config, "MAKER_EXITS_ENABLED", False)
+        enabled = getattr(self.config, "MAKER_EXITS_ENABLED", False)
         if not enabled or ask is None:
             return None
         if target_info.get('maker_exit_attempted'):
@@ -973,13 +961,6 @@ class PositionExitMonitor:
                 condition = ExitCondition(False, None, 'exit_liquidity_unavailable',
                     f"{state['reason']}: {breach + '; ' if breach else ''}no executable structured bid "
                     f"({validation.reason}); retaining monitoring and pending exits")
-            elif position['size'] < self._min_sell_size(ticker):
-                self.held_to_resolution[self._position_key(ticker, side)] = self._min_sell_size(ticker)
-                condition = ExitCondition(False, None, 'below_market_minimum',
-                    'Remaining position is below the venue minimum; held to resolution')
-            elif state['remaining'] < self._min_sell_size(ticker):
-                condition = ExitCondition(False, None, 'required_quantity_below_minimum',
-                    'Expired quantity is below the venue minimum; waiting for additional lots to expire')
             else:
                 condition = self._emergency_exit_at_bid(position, current_bid, state['reason'],
                     f"Persistent {state['reason']} exit; {state['remaining']} contracts still required",
@@ -1416,8 +1397,6 @@ class PositionExitMonitor:
             size = min(size, state['remaining'])
         if self.pending_exit_orders.get(self._position_key(ticker, side)):
             return
-        # Contracts the bid can absorb, when this sale is limited by it.
-        available = None
         if reason in URGENT_EXIT_REASONS:
             validation = self._validate_emergency_exit_orderbook(position)
             if not validation.ok and (
@@ -1438,32 +1417,20 @@ class PositionExitMonitor:
                 self._record_urgent_check(position, executable)
                 return
             size = min(size, executable.exit_size)
-            available = executable.exit_size
             exit_price = executable.exit_price
         maker = bool(getattr(exit_condition, 'maker', False))
-        if available is None and not maker:
-            available = getattr(exit_condition, 'bid_depth', None)
         if exit_condition.exit_size is not None:
             size = min(size, exit_condition.exit_size)
         if size <= 0:
             if position.get('urgent_exit'):
-                self._record_urgent_check(position, ExitCondition(False, None, 'below_market_minimum',
-                    'Remainder is below the venue minimum or executable depth; held and monitored'))
+                self._record_urgent_check(position, ExitCondition(False, None, 'exit_quantity_unavailable',
+                    'No executable quantity at the bid; held and monitored'))
             return
         position_key = self._position_key(ticker, side)
-        size = self._sellable_size(
-            position_key, ticker, position['size'], size,
-            available=available, urgent=reason in URGENT_EXIT_REASONS,
-        )
-        if size <= 0:
-            return
+        size = min(size, position['size'])
         if reason == 'timeout' and position.get('urgent_exit'):
-            # Venue-minimum/dust adjustments must not liquidate unexpired lots.
+            # A timeout sells expired lots only, never unexpired ones.
             size = min(size, position['urgent_exit']['remaining'])
-            if size < self._min_sell_size(ticker):
-                self._record_urgent_check(position, ExitCondition(False, None, 'required_quantity_below_minimum',
-                    'Expired quantity is below the venue minimum; waiting for additional lots to expire'))
-                return
         if maker:
             target_info = self.position_targets.get(position_key)
             if target_info is not None:
@@ -1527,70 +1494,6 @@ class PositionExitMonitor:
                 self._record_urgent_check(position, ExitCondition(False, None, 'exit_submission_failed',
                     'Exit submission failed; waiting for reconciliation or retry'))
     
-    def _min_sell_size(self, ticker: str) -> float:
-        """The venue's minimum order size for ``ticker`` (0: no minimum known).
-
-        Kalshi accepts any whole contract. Polymarket rejects orders below the
-        market's ``min_order_size``, sells included.
-        https://docs.polymarket.com/trading/place-orders#place-a-limit-order
-        """
-        if not is_polymarket_ticker(ticker) or self.market_index is None:
-            return 0.0
-        metadata = self.market_index.get_market_metadata(ticker) or {}
-        try:
-            return max(float(metadata.get('min_order_size') or 0), 0.0)
-        except (TypeError, ValueError):
-            return 0.0
-
-    def _sellable_size(
-        self, position_key: str, ticker: str, held: float, size: float, *,
-        available: Optional[float] = None, urgent: bool = True,
-    ) -> float:
-        """Fit an exit to the venue minimum; 0 when the position cannot be sold.
-
-        A position below the minimum is held until the market resolves. An exit
-        smaller than the minimum (e.g. cut to book depth) is raised to it, and
-        one that would leave an unsellable remainder sells the whole position.
-
-        ``available`` is what the bid can absorb when that limits the sale. An
-        order raised past it fills only that much, which can strand a remainder
-        below the minimum until the market resolves. A profit-taking exit then
-        waits for depth; an urgent exit still sells, since cutting the risk
-        now outweighs the stranded remainder, and says so.
-        """
-        minimum = self._min_sell_size(ticker)
-        if not minimum:
-            return size
-        if held < minimum:
-            if position_key not in self.held_to_resolution:
-                logger.critical(
-                    "%s: %s shares is below the market minimum of %s and cannot be sold on the "
-                    "order book; holding until the market resolves", ticker, held, minimum,
-                )
-            self.held_to_resolution[position_key] = minimum
-            return 0
-        if self.held_to_resolution.pop(position_key, None) is not None:
-            logger.info("%s: position is sellable again (%s >= minimum %s)", ticker, held, minimum)
-        size = max(size, minimum)
-        if 0 < held - size < minimum:
-            size = held
-        size = min(size, held)
-        if available is not None and 0 < held - min(size, available) < minimum:
-            stranded = held - min(size, available)
-            if not urgent:
-                logger.debug(
-                    "%s: the bid holds %s shares; selling now would strand %s below the "
-                    "market minimum of %s, so this exit waits for depth",
-                    ticker, available, stranded, minimum,
-                )
-                return 0
-            logger.warning(
-                "%s: the bid holds only %s shares; this exit may leave %s shares below the "
-                "market minimum of %s, held until the market resolves",
-                ticker, available, stranded, minimum,
-            )
-        return size
-
     def urgent_exit_status(self, position):
         state = position.get('urgent_exit')
         if not state or state.get('remaining', 0) <= 0:
@@ -1605,7 +1508,6 @@ class PositionExitMonitor:
             'duration_seconds': max(0, time.time() - state['started_at']),
             'blocked_seconds': max(0, time.time() - blocked_since) if blocked_since else 0,
             'blocked_reason': target.get('blocked_reason'),
-            'held_to_resolution': position['size'] < self._min_sell_size(position['ticker']),
         }
 
     def get_statistics(self) -> Dict[str, Any]:
@@ -1615,6 +1517,5 @@ class PositionExitMonitor:
             'exits_by_reason': self.exits_by_reason.copy(),
             'positions_monitored': len(self.position_targets),
             'pending_exit_orders': len(self.pending_exit_orders),
-            'held_to_resolution': sorted(self.held_to_resolution),
             'running': self.running
         }

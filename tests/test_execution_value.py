@@ -2,17 +2,14 @@ from types import SimpleNamespace
 import pytest
 
 from src.strategy.execution_value import estimate
-from src.venues.fees import QuadraticFeeModel, polymarket_fee_model
+from src.utils.liquidity_filter import FeeCalculator
 
 
 def value(**changes):
-    fee = QuadraticFeeModel(.05)
-    def net(**k):
-        return (k['edge'] * k['size'] - fee.order_fee(k['price']/100, k['size'])
-                - fee.order_fee(k['exit_price']/100, k['size']))
+    # Kalshi taker fees: ceil(0.07 x C x P x (1 - P)) to the cent, each way.
     args = dict(ask=50, bid=49, fair=.55, size=100, horizon=0, fill_probability=1,
                 convergence_probability=1, decay_per_second=.1, buffer_cents=0,
-                fee_calculator=SimpleNamespace(calculate_profit_after_fees=net), ticker='PM-test',
+                fee_calculator=FeeCalculator(fee_coefficient=.07), ticker='KX-test',
                 reversal_probability=0, failed_exit_probability=0)
     return estimate(**{**args, **changes})
 
@@ -20,8 +17,8 @@ def value(**changes):
 def test_round_trip_fees_and_spread_counted_once():
     result = value()
     assert result['expected_exit_bid_cents'] == pytest.approx(54)
-    assert result['round_trip_fees_dollars'] == pytest.approx(2.492)
-    assert result['conditional_net_dollars'] == pytest.approx(1.508)
+    assert result['round_trip_fees_dollars'] == pytest.approx(3.49)
+    assert result['conditional_net_dollars'] == pytest.approx(.51)
 
 
 def test_delay_fill_and_adverse_selection_reduce_expected_value():
@@ -37,7 +34,7 @@ def test_reversals_and_failed_exits_can_reverse_an_apparently_profitable_fill():
     result = value(reversal_probability=.25, failed_exit_probability=.02)
     assert result['conditional_net_dollars'] < 0
     assert sum(s['probability_given_fill'] for s in result['scenarios']) == pytest.approx(1)
-    assert value(failed_exit_probability=1)['conditional_net_dollars'] == pytest.approx(-51.25)
+    assert value(failed_exit_probability=1)['conditional_net_dollars'] == pytest.approx(-51.75)
     assert value(reversal_probability=1)['expected_exit_bid_cents'] == 44
 
 
@@ -52,11 +49,6 @@ def test_observed_losing_fills_cap_the_prior_and_bad_observations_fail_closed():
     dict(size=0), dict(bid=None), dict(ask=True), dict(fill_probability=2)])
 def test_missing_or_invalid_inputs_fail_closed(changes):
     assert value(**changes) is None
-
-
-def test_unknown_fee_schedule_is_not_treated_as_free():
-    assert polymarket_fee_model({'feesEnabled': True}) is None
-    assert polymarket_fee_model({'feeSchedule': {'rate': .05, 'exponent': float('nan')}}) is None
 
 
 def test_execution_value_ranks_above_old_liquidity_weights():
@@ -76,7 +68,7 @@ def test_execution_value_ranks_above_old_liquidity_weights():
 def test_submission_timing_requires_same_clock_and_terminal_evidence(clock, expected):
     from src.strategy.latency_report import build_latency_report
     stamp = lambda ms: {'monotonic_ns': ms * 1_000_000}
-    context = dict(signal_id='s', clock_session_id='session', ticker='PM-x',
+    context = dict(signal_id='s', clock_session_id='session', ticker='KX-x',
                    fair_probability=.6, intended_quantity=1, received=stamp(1),
                    decision_completed=stamp(2))
     base = dict(signal_id='s', client_order_id='o', clock_session_id=clock)

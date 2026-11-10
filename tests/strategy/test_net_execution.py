@@ -1,7 +1,6 @@
 """Net execution value and review regressions."""
 import asyncio
 import time
-from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -50,15 +49,13 @@ class TestNetExecution:
         with pytest.raises(ValueError, match='kalshi net execution'):
             LatencyBudgets.calibrate(sample, now=1000)
 
-    def test_each_enabled_venue_needs_profitable_complete_samples(self):
+    def test_kalshi_needs_profitable_complete_samples(self):
         sample = evidence()
-        sample['trading_venues'] = 'both'
-        assert 'polymarket' in ';'.join(profitability_failures(sample, 20))
-        sample['execution_quality']['net_execution_by_venue']['polymarket'] = deepcopy(
-            sample['execution_quality']['net_execution_by_venue']['kalshi'])
         assert profitability_failures(sample, 20) == []
-        sample['execution_quality']['net_execution_by_venue']['polymarket']['lower_bound_net_per_share'] = -.01
-        assert 'polymarket' in ';'.join(profitability_failures(sample, 20))
+        sample['execution_quality']['net_execution_by_venue']['kalshi']['lower_bound_net_per_share'] = -.01
+        assert 'kalshi' in ';'.join(profitability_failures(sample, 20))
+        del sample['execution_quality']['net_execution_by_venue']['kalshi']
+        assert 'kalshi' in ';'.join(profitability_failures(sample, 20))
 
     def test_one_large_win_does_not_qualify_an_uncertain_sample(self):
         rows = [exit_row(str(i), net_pnl_dollars=100 if i == 0 else -1) for i in range(20)]

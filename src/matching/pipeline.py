@@ -150,8 +150,8 @@ class MarketMappingPipeline:
         self._started = False
         self._refresh_task: Optional[asyncio.Task] = None
         self._volume_task: Optional[asyncio.Task] = None
-        # Observers of every normalized alert, mapped to Kalshi or not
-        # (the Polymarket lag observer). Failures never affect mapping.
+        # Observer of every normalized alert, mapped to Kalshi or not.
+        # Failures never affect mapping.
         self.on_normalized: Optional[Callable[[Dict, Dict], None]] = None
         # Awaited after each rebuild, e.g. to follow newly listed markets' books.
         self.on_index_rebuilt: Optional[Callable[[], Awaitable[None]]] = None

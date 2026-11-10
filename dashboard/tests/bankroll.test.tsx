@@ -11,7 +11,7 @@ const points = [
   // A retired mode's evidence is never shown.
   {mode: 'demo', venue: 'kalshi', day: '2026-10-18', as_of: '2026-10-18T12:00:00Z', cash: '900', holdings: '0', equity: '900'},
 ];
-it('shows venue balances with dated coverage and gaps instead of connecting missing days', () => {
+it('shows the Kalshi balance with dated coverage and gaps instead of connecting missing days', () => {
   render(<Bankroll scope="live" snapshot={{engine_online: false, bankroll_history: {start: '2026-07-21', end: '2026-10-18', points}} as Snapshot} />);
   const kalshi = screen.getByLabelText('Kalshi live bankroll');
   expect(within(kalshi).getByText('$120.00', {selector: 'strong'})).toBeTruthy();
@@ -19,7 +19,6 @@ it('shows venue balances with dated coverage and gaps instead of connecting miss
   expect(within(kalshi).getByText(/Engine offline/)).toBeTruthy();
   expect(within(kalshi).getByRole('img').querySelectorAll('line')).toHaveLength(2); // axes only: 3-day gap
   expect(screen.queryByLabelText('Kalshi demo bankroll')).toBeNull();
-  expect(within(screen.getByLabelText('Polymarket live bankroll')).getByText('—')).toBeTruthy();
   expect(screen.queryByText(/Loading earlier account evidence/)).toBeNull();
 });
 it('says when older days are still being read', () => {
@@ -28,6 +27,6 @@ it('says when older days are still being read', () => {
 });
 it('does not present account balances as a paper trading bankroll', () => {
   render(<Bankroll scope="shadow" snapshot={{bankroll_history: {start: '', end: '', points}} as Snapshot} />);
-  expect(screen.getByText(/No venue account bankroll for Paper trading/)).toBeTruthy();
+  expect(screen.getByText(/No Kalshi account bankroll for Paper trading/)).toBeTruthy();
   expect(screen.queryByRole('img')).toBeNull();
 });

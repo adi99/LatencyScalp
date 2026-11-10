@@ -20,10 +20,9 @@ BATCH_SIZE = 500
 
 class ExecutionSampleRecorder:
     def __init__(self, ledger, *, run_id: str, mode: str, dashboard_revision: Optional[str],
-                 trading_venues: str, maxsize: int = 4096):
+                 maxsize: int = 4096):
         self.ledger = ledger
-        self.run = {'run_id': run_id, 'mode': mode, 'dashboard_revision': dashboard_revision,
-                    'trading_venues': trading_venues}
+        self.run = {'run_id': run_id, 'mode': mode, 'dashboard_revision': dashboard_revision}
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
         self.worker: Optional[asyncio.Task] = None
         self.failures = 0

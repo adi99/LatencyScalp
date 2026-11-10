@@ -1,6 +1,6 @@
 # Market Matching Module
 
-This module maps Pinnacle/Pinnodds odds events to Kalshi sports markets, and supplies the matcher that `src/polymarket_venue/` uses for Polymarket games. Deciding which Kalshi game an event is, and which Kalshi outcome each team is, is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API.
+This module maps Pinnacle/Pinnodds odds events to Kalshi sports markets. Deciding which Kalshi game an event is, and which Kalshi outcome each team is, is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API.
 
 Pinnacle and Kalshi describe the same game differently:
 
@@ -63,12 +63,6 @@ A background task wakes when events are queued, waits `SPORTSMELD_BATCH_INTERVAL
 4. **Market type.** A three-way feed (with a draw price) only matches a Kalshi game that has a tie market, and a two-way feed only one without.
 5. **Side assignment** (`POST /api/match`). Pinnacle's home name and away name are each compared against the two Kalshi outcome names. Each must match exactly one outcome, not be flagged ambiguous, and the two must be different outcomes. The away side is never inferred by elimination.
 
-## Polymarket
-
-`src/polymarket_venue/matcher.py` presents the Polymarket Gamma catalog to the same `SportsMeldMatcher` as fixtures per sport and Eastern-time game date, so every safeguard above applies: background batches only, exactly one candidate game, doubleheaders separated by start time, draw structure must agree, and each team must resolve to one outcome. Each game's sport comes from its league tags, a major-league tag, or a short override list; leagues that cannot be classified are never matched. Rejections are logged with the same reasons.
-
-With both venues active, `joint_resolver.py` drives one resolution loop. Each venue still sends its own two-source request (Pinnacle + that venue) concurrently and validates its own pairings, since SportsMeld does not merge three sources into one cluster. A reschedule seen by one venue applies to both, and a game matched on both venues in the same pass is announced once both have finished, so its waiting alert is evaluated once across both, and each outcome is routed to a single venue. See [POLYMARKET.md](../../docs/POLYMARKET.md#what-is-recorded).
-
 ## Market volume
 
 The index also records each market's 24h volume in contracts (Kalshi's `volume_24h_fp`), which the liquidity filter compares with `MIN_DAILY_VOLUME`. Volume is a rolling figure, so a background task re-reads it every `MARKET_VOLUME_REFRESH_SECONDS` (default 300) without rebuilding the index. A missing or malformed volume counts as zero, so an unknown market is never treated as liquid.
@@ -110,7 +104,6 @@ src/matching/
 |-- sportsmeld_matcher.py    # Background resolution and validation
 |-- sportsmeld_client.py     # SportsMeld HTTP client (rate limit, retries)
 |-- sportsmeld_plans.py      # SportsMeld plans and their API limits
-|-- joint_resolver.py        # One resolution loop for Kalshi and Polymarket
 |-- sports.py                # Pinnodds/Kalshi -> SportsMeld sport vocabulary
 |-- ticker_utils.py          # Kalshi event ticker date/time parsing
 `-- README.md                # This file

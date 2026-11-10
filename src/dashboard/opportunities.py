@@ -3,7 +3,7 @@ from contextlib import closing
 from decimal import Decimal
 
 from .analytics import clause
-from .queries import obj, iso, market_label, recorded_mode, venue_of, money
+from .queries import obj, iso, recorded_mode, money
 from src.strategy.latency_report import build_latency_report, wall_elapsed
 
 LIMIT = 5000
@@ -21,12 +21,12 @@ def listing(reader, filters, offset=0):
         queries, args = [], []
         if 'latency_signals' in available:
             where, params = clause(filters, 'created_at', "json_extract(context,'$.mode')",
-                                   "json_extract(context,'$.sport')", "json_extract(context,'$.ticker')")
+                                   "json_extract(context,'$.sport')")
             queries.append(f"SELECT 'signal:' || signal_id AS id, created_at AS time, context AS data, 'signal' AS kind FROM latency_signals WHERE {where}")
             args.extend(params)
         if 'captured_events' in available:
             where, params = clause(filters, 'wall_time', "json_extract(normalized,'$.operating_mode')",
-                                   "json_extract(normalized,'$.sport')", "coalesce(json_extract(normalized,'$.ticker'),json_extract(normalized,'$.selected_ticker'))")
+                                   "json_extract(normalized,'$.sport')")
             queries.append(f"SELECT 'evaluation:' || sequence AS id, wall_time AS time, normalized AS data, 'evaluation' AS kind FROM captured_events WHERE event_type='strategy_evaluation' AND {where}")
             args.extend(params)
         if not queries:
@@ -35,10 +35,9 @@ def listing(reader, filters, offset=0):
         items = []
         for row in rows[:25]:
             data = obj(row['data'])
-            ticker = data.get('ticker') or data.get('selected_ticker')
+            ticker = data.get('ticker')
             items.append({'id': row['id'], 'kind': row['kind'], 'time': iso(row['time']),
-                          'ticker': ticker, 'market': market_label(ticker, data) if ticker else 'Market unavailable',
-                          'venue': venue_of(ticker) if ticker else 'unknown',
+                          'ticker': ticker, 'market': ticker or 'Market unavailable',
                           'mode': recorded_mode(data.get('mode') or data.get('operating_mode')),
                           'decision': data.get('decision') or 'Tracked signal', 'reason': data.get('reason')})
         return {'items': items, 'has_more': len(rows) > 25, 'offset': offset,
@@ -83,7 +82,7 @@ def detail(reader, identity):
                 fills.append({'id': fill['exchange_fill_id'], 'order_id': fill['client_order_id'], 'action': fill['action'],
                               'time': iso(fill['processed_at']), 'quantity': money(fill['size']), 'price': money(fill['price_cents']),
                               'fees': money(fill['fee']), 'net_pnl': accounting.get('net_pnl'), 'position_closed': accounting.get('position_closed')})
-        reduced = build_latency_report([{'signal_id': key, 'context': context}], events, by_venue=False) if kind == 'signal' else None
+        reduced = build_latency_report([{'signal_id': key, 'context': context}], events) if kind == 'signal' else None
         def event_time(stage, field='boundary'):
             event = next((e for e in events if e.get('stage') == stage), {})
             return (event.get(field) or {}).get('wall_time')
@@ -98,7 +97,6 @@ def detail(reader, identity):
             ('Alert received', (context.get('received') or {}).get('wall_time')),
             ('Market matched', matched.get('wall_time')),
             ('Edge checked', (context.get('decision_completed') or {}).get('wall_time') if kind == 'signal' else iso(row['wall_time']) if context.get('fair_prob') is not None or context.get('yes_fee_adjusted_edge') is not None else None),
-            ('Venue selected', (context.get('routing') or {}).get('selected_at') or (iso(row['wall_time']) if kind == 'evaluation' and context.get('decision') == 'routed' else event_time('venue_selected'))),
             ('Order queued', event_time('order_queued', 'observed')),
             ('Order sent', event_time('http_attempt_started', 'observed')),
             ('Fill received', receipt),
@@ -116,7 +114,7 @@ def detail(reader, identity):
         age = wall_elapsed(source, context.get('received')) if kind == 'signal' else None
         sell_fills = [f for f in fills if f['action'] == 'sell']
         known = [f for f in sell_fills if f['net_pnl'] is not None]
-        ticker = context.get('ticker') or context.get('selected_ticker')
+        ticker = context.get('ticker')
         return {'id': identity, 'kind': kind, 'ticker': ticker,
                 'stages': [{'label': label, 'time': at, 'note': notes.get(label)} for label, at in stage_times],
                 'source_age_ms': age if age is not None and age >= 0 else None,
@@ -124,8 +122,6 @@ def detail(reader, identity):
                 'fair_probability': context.get('fair_probability', context.get('fair_prob', context.get('fair_probability_yes'))),
                 'decision_book': context.get('decision_book') or {'bid': context.get('kalshi_yes_bid_cents'), 'ask': context.get('kalshi_yes_ask_cents')},
                 'execution_values': values or ([{k: context['execution_value'].get(k) for k in ('expected_net_dollars', 'conditional_net_dollars', 'net_per_share', 'calibration')}] if context.get('execution_value') else []),
-                'selected_ticker': (context.get('routing') or {}).get('selected_ticker') or context.get('selected_ticker'),
-                'alternatives': [{'ticker': v.get('ticker'), 'expected_net_dollars': (v.get('execution_value') or {}).get('expected_net_dollars')} for v in (context.get('routing') or context).get('venues', [])],
                 'reasons': list(dict.fromkeys(rejected)), 'orders': orders, 'fills': fills,
                 'timing': reduced['latency_ms'] if reduced else None, 'outcomes': reduced['orders'] if reduced else [],
                 'incomplete': bool(reduced and reduced['incomplete_signals']),

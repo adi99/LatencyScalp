@@ -19,10 +19,6 @@ from urllib.parse import urlparse
 from config import Config
 from src.dashboard.exposure import exit_evidence
 from src.kalshi.async_client import KalshiAsyncClient
-from src.polymarket_venue import build_lag_observer, build_polymarket_venue
-from src.venues import KalshiVenue
-from src.venues.disabled import DisabledKalshiClient
-from src.venues.tickers import is_polymarket_ticker, polymarket_ticker
 from src.kalshi.websocket import KalshiOrderbookManager
 from src.pinnacle.limits import pinnacle_stake_limit
 from src.pinnacle.nvp import NvpMoveTracker
@@ -34,7 +30,6 @@ from src.pinnacle.sports import resolve_pinnodds_sports
 from src.pinnacle.sse import PinnoddsSSEClient
 from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier, VerificationResult, covers_sport
 from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
-from src.matching.joint_resolver import JointEventResolver
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
 from src.matching.market_index import StaleCloseTimeError
 from src.strategy.position_manager import PositionManager
@@ -43,7 +38,7 @@ from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.opportunity_scorer import OpportunityScorer
 from src.strategy.latency_tracker import LatencyTracker, alert_context, ask_depth, timestamp
 from src.strategy.lifecycle import ExchangeLifecycleSupervisor
-from src.strategy.settlement import KalshiSettlements, PolymarketSettlements, SettlementMonitor
+from src.strategy.settlement import KalshiSettlements, SettlementMonitor
 from src.strategy.portfolio_risk import PortfolioRiskEngine, PortfolioRiskLimits
 from src.storage import DatabaseLeaderLease, LeaseUnavailable, TransactionalLedger
 from src.replay import DeterministicEventRecorder, configuration_fingerprint, git_commit_sha
@@ -56,7 +51,7 @@ from src.utils.health_check import ControlPlaneServer
 
 logger = get_logger(__name__, log_file=Config.LOG_FILE, level=Config.LOG_LEVEL)
 
-# Alerts kept while their game's SportsMeld match is pending (one per game and venue).
+# Alerts kept while their game's SportsMeld match is pending (one per game).
 MAX_PENDING_ALERTS = 5000
 
 
@@ -81,12 +76,6 @@ class LatencyBot:
             Config.BETFAIR_ODDS_API_KEY,
             Config.CONTROL_PLANE_TOKEN,
             Config.LEDGER_DATABASE_URL,
-            Config.POLYMARKET_PRIVATE_KEY,
-            Config.POLYMARKET_SESSION_KEY,
-            Config.POLYMARKET_API_KEY,
-            Config.POLYMARKET_API_SECRET,
-            Config.POLYMARKET_API_PASSPHRASE,
-            Config.POLYMARKET_RELAYER_API_KEY,
         )
         logger.info("Initializing Kalshi Latency Bot...")
         self.strategy_run_id = str(uuid.uuid4())
@@ -156,29 +145,25 @@ class LatencyBot:
         # Orderbook manager for maintaining local orderbook state
         self.orderbook_manager = KalshiOrderbookManager()
         
-        if Config.KALSHI_TRADING_ENABLED:
-            # Initialize Kalshi async client (official SDK with async support)
-            # Pass orderbook_manager so WebSocket updates are automatically fed into it
-            self.kalshi_client = KalshiAsyncClient(
-                base_url=Config.KALSHI_BASE_URL,
-                ws_url=Config.KALSHI_WS_URL,
-                key_id=Config.KALSHI_API_KEY_ID,
-                private_key_path=Config.KALSHI_PRIVATE_KEY_PATH,
-                read_rate_limit=Config.KALSHI_READ_RATE_LIMIT,
-                write_rate_limit=Config.KALSHI_WRITE_RATE_LIMIT,
-                read_token_capacity=Config.KALSHI_READ_TOKEN_CAPACITY,
-                write_token_capacity=Config.KALSHI_WRITE_TOKEN_CAPACITY,
-                rest_connect_timeout_seconds=Config.KALSHI_REST_CONNECT_TIMEOUT_SECONDS,
-                rest_request_timeout_seconds=Config.KALSHI_REST_REQUEST_TIMEOUT_SECONDS,
-                rest_operation_timeout_seconds=Config.KALSHI_REST_OPERATION_TIMEOUT_SECONDS,
-                orderbook_manager=self.orderbook_manager,
-                subaccount=Config.KALSHI_SUBACCOUNT,
-                order_group_id=Config.KALSHI_ORDER_GROUP_ID,
-                event_recorder=self.event_recorder,
-            )
-        else:
-            # Polymarket only: an idle Kalshi stand-in with no credentials or connection.
-            self.kalshi_client = DisabledKalshiClient(self.orderbook_manager)
+        # Initialize Kalshi async client (official SDK with async support)
+        # Pass orderbook_manager so WebSocket updates are automatically fed into it
+        self.kalshi_client = KalshiAsyncClient(
+            base_url=Config.KALSHI_BASE_URL,
+            ws_url=Config.KALSHI_WS_URL,
+            key_id=Config.KALSHI_API_KEY_ID,
+            private_key_path=Config.KALSHI_PRIVATE_KEY_PATH,
+            read_rate_limit=Config.KALSHI_READ_RATE_LIMIT,
+            write_rate_limit=Config.KALSHI_WRITE_RATE_LIMIT,
+            read_token_capacity=Config.KALSHI_READ_TOKEN_CAPACITY,
+            write_token_capacity=Config.KALSHI_WRITE_TOKEN_CAPACITY,
+            rest_connect_timeout_seconds=Config.KALSHI_REST_CONNECT_TIMEOUT_SECONDS,
+            rest_request_timeout_seconds=Config.KALSHI_REST_REQUEST_TIMEOUT_SECONDS,
+            rest_operation_timeout_seconds=Config.KALSHI_REST_OPERATION_TIMEOUT_SECONDS,
+            orderbook_manager=self.orderbook_manager,
+            subaccount=Config.KALSHI_SUBACCOUNT,
+            order_group_id=Config.KALSHI_ORDER_GROUP_ID,
+            event_recorder=self.event_recorder,
+        )
         
         logger.info("Pinnodds SSE feed enabled")
         # Every Pinnodds REST call shares the plan's request allowance. On Stream
@@ -330,18 +315,10 @@ class LatencyBot:
             config=mapping_config
         )
 
-        # Polymarket as a second venue. When enabled, books, market metadata and
-        # orders for PM- tickers route to Polymarket; Kalshi tickers are unchanged.
-        self.polymarket = None
-        self._venue_market_index = None
-        # Normalized Pinnacle alerts by event, for routing and Polymarket fair values.
-        self._normalized_events: OrderedDict = OrderedDict()
-        # (venue, Pinnacle event id) -> latest alert skipped while SportsMeld was
+        # Pinnacle event id -> latest alert skipped while SportsMeld was
         # matching that game; evaluated the moment the match lands.
         self._pending_alerts: OrderedDict = OrderedDict()
         self._reevaluation_tasks: set = set()
-        # Pinnacle event id -> venues matched together, awaiting one re-evaluation.
-        self._resolved_venues: Dict[str, set] = {}
         # Alerts awaiting a Betfair confirmation (enforce mode), by event.
         self._pending_betfair_alerts: Dict[str, Any] = {}
         self._shutdown_requested = False
@@ -349,18 +326,7 @@ class LatencyBot:
         self._position_exit_lock = asyncio.Lock()
         self._position_exit_requests: Dict[str, Any] = {}
         self.stats_logging_task: Optional[asyncio.Task] = None
-        if Config.POLYMARKET_TRADING_ENABLED and Config.OPERATING_MODE != 'replay':
-            # Games are matched by SportsMeld, sharing the Kalshi pipeline's client.
-            self.polymarket = build_polymarket_venue(
-                Config, kalshi_index=self.mapping_pipeline.market_index,
-                kalshi_books=self.orderbook_manager,
-                sportsmeld_client=self.mapping_pipeline.sportsmeld_client,
-            )
-            self._venue_market_index = self.polymarket.market_index
-            self.orderbook_manager = self.polymarket.orderbook_manager
-            # Finished games are unsubscribed, but never one still held.
-            self.polymarket.held_tickers = self._held_polymarket_tickers
-        
+
         # Initialize circuit breaker for market mapping pipeline
         circuit_config = CircuitBreakerConfig(
             failure_threshold=Config.CIRCUIT_BREAKER_FAILURE_THRESHOLD,
@@ -415,7 +381,6 @@ class LatencyBot:
             max_correlated_exposure=Config.EFFECTIVE_MAX_CORRELATED_EXPOSURE,
             portfolio_risk=self.portfolio_risk,
             kelly_fraction=Config.KELLY_FRACTION,
-            max_polymarket_dust_exposure=Config.MAX_POLYMARKET_DUST_EXPOSURE,
             max_urgent_exit_exposure=Config.MAX_URGENT_EXIT_EXPOSURE * allocation,
             fee_coefficient=Config.KALSHI_FEE_COEFFICIENT,
         )
@@ -447,9 +412,7 @@ class LatencyBot:
             market_index=self.market_index
         )
         
-        executor_client = (
-            self.polymarket.routing_client(self.kalshi_client) if self.polymarket else self.kalshi_client
-        )
+        executor_client = self.kalshi_client
         # Shadow paper trading: the executor runs its live path against a
         # paper exchange; the real clients are used for market data only.
         self.paper_exchange = None
@@ -459,20 +422,11 @@ class LatencyBot:
             from src.shadow.paper_exchange import PaperExchange, PaperTradingClient
             self.paper_exchange = PaperExchange(
                 self.orderbook_manager, fee_calculator=self.fee_calculator,
-                latency_seconds=self._paper_latency_seconds, sports_delay=self._paper_sports_delay,
+                latency_seconds=self._paper_latency_seconds,
                 latency_jitter=Config.SHADOW_LATENCY_JITTER,
                 max_book_age_seconds=Config.ORDERBOOK_STALENESS_SECONDS,
-                confirmation_seconds=Config.SHADOW_POLYMARKET_CONFIRMATION_SECONDS,
-                confirmation_failure_probability=Config.SHADOW_POLYMARKET_FAILURE_PROBABILITY,
             )
-            if self.polymarket:
-                # Admission, the execution-value horizon and the paper fill all
-                # assume the same minimum sports delay.
-                self.polymarket.trading.delay_budget.delay_floor = Config.SHADOW_POLYMARKET_SECONDS_DELAY
-            executor_client = PaperTradingClient(
-                executor_client, self.paper_exchange,
-                polymarket_trading=self.polymarket.trading if self.polymarket else None,
-            )
+            executor_client = PaperTradingClient(executor_client, self.paper_exchange)
         self.executor = TradeExecutor(
             kalshi_client=executor_client,
             position_manager=self.position_manager,
@@ -510,49 +464,17 @@ class LatencyBot:
         # Which Pinnacle outcome (home/away/draw) each ticker pays out on.
         self._ticker_pinnacle_role: Dict[str, str] = {}
         self.exit_monitor.set_fair_value_provider(self._live_fair_value)
-        # Exchange-neutral view of Kalshi books and fees (venue layer).
-        self.kalshi_venue = KalshiVenue(self.orderbook_manager, self.fee_calculator)
-        # Read-only Polymarket lag measurement; it never places orders.
-        self.polymarket_observer = None
-        if Config.POLYMARKET_OBSERVER_ENABLED and Config.OPERATING_MODE != 'replay':
-            shared = (
-                (self.polymarket.catalog, self.polymarket.stream, self.polymarket.matcher)
-                if self.polymarket else None
-            )
-            self.polymarket_observer = build_lag_observer(
-                Config, kalshi_quote=self._kalshi_quote, market_data=shared,
-                sportsmeld_client=self.mapping_pipeline.sportsmeld_client,
-            )
-            if self.polymarket:
-                self.polymarket_observer.delay_budget = self.polymarket.trading.delay_budget
-        if self.polymarket_observer or self.polymarket:
-            self.mapping_pipeline.on_normalized = self._on_normalized
         self.mapping_pipeline.on_index_rebuilt = self._subscribe_new_orderbooks
-        if self.polymarket:
-            # Exits on Polymarket positions react to their book changes too.
-            self.polymarket.stream.books.on_update(self._on_polymarket_book_update)
-        # With Kalshi and Polymarket both matched, one SportsMeld loop drives both
-        # venues (one two-source request per venue), so they stay consistent.
-        self.sportsmeld_resolver = None
-        polymarket_market_data = self.polymarket or self.polymarket_observer
-        if Config.KALSHI_TRADING_ENABLED and polymarket_market_data is not None:
-            self.sportsmeld_resolver = JointEventResolver(
-                [self.mapping_pipeline.matcher, polymarket_market_data.matcher.sportsmeld],
-                batch_interval_seconds=Config.SPORTSMELD_BATCH_INTERVAL_SECONDS,
-            )
         # The client's book-maintenance callback is registered first, so exit
         # checks see the applied snapshot/delta rather than the previous book.
         self.kalshi_client.on_orderbook_update(self.exit_monitor.on_orderbook_update)
         from src.matching.warmup import MarketWarmup
-        warm_matchers = ([self.mapping_pipeline.matcher] if Config.KALSHI_TRADING_ENABLED else [])
-        if polymarket_market_data is not None:
-            warm_matchers.append(polymarket_market_data.matcher.sportsmeld)
         self.market_warmup = MarketWarmup(
             base_url=pinnodds_base_url, api_key=Config.PINNODDS_API_KEY or "",
             budget=self.pinnodds_rest_budget, sports=monitored_sport_ids,
-            matchers=warm_matchers, polymarket=polymarket_market_data,
+            matchers=[self.mapping_pipeline.matcher],
             recurring=not boards_only,
-        ) if warm_matchers and Config.OPERATING_MODE != "replay" else None
+        ) if Config.OPERATING_MODE != "replay" else None
         self.nvp_tracker = NvpMoveTracker()
         self.latency_tracker = (
             LatencyTracker(
@@ -574,35 +496,23 @@ class LatencyBot:
             from src.strategy.execution_samples import ExecutionSampleRecorder
             self.execution_sample_recorder = ExecutionSampleRecorder(
                 self.ledger, run_id=self.strategy_run_id, mode=Config.OPERATING_MODE,
-                dashboard_revision=Config.DASHBOARD_REVISION, trading_venues=Config.TRADING_VENUES)
+                dashboard_revision=Config.DASHBOARD_REVISION)
             quality.sample_sink = self.execution_sample_recorder
-        if self.polymarket:
-            self.polymarket.trading.latency_tracker = self.latency_tracker
         if self.latency_tracker:
             self.kalshi_client.on_orderbook_update(self.latency_tracker.on_orderbook_update)
             self.kalshi_client.stream_ws.on_disconnect(self.latency_tracker.on_disconnect)
             # Public trades show when someone else takes the target ask first.
             self.kalshi_client.stream_ws.trade_stream = True
             self.kalshi_client.on_trade(self.latency_tracker.on_trade)
-            if self.polymarket:
-                # Polymarket book milestones and competing trades, from its market channel.
-                self.polymarket.stream.books.on_update(self.latency_tracker.on_polymarket_book_update)
-                self.polymarket.stream.books.on_trade(self.latency_tracker.on_polymarket_trade)
 
         if self.paper_exchange is not None:
             from src.shadow.paper_exchange import PaperBankroll
-            # Resting paper sells hear book changes and public trades on both venues.
+            # Resting paper sells hear book changes and public trades.
             self.kalshi_client.on_orderbook_update(self._paper_on_kalshi_book)
             self.kalshi_client.stream_ws.trade_stream = True
             self.kalshi_client.on_trade(self._paper_on_kalshi_trade)
-            if self.polymarket:
-                self.polymarket.stream.books.on_update(
-                    lambda asset_id: self.paper_exchange.on_book_update(polymarket_ticker(asset_id)))
-                self.polymarket.stream.books.on_trade(self._paper_on_polymarket_trade)
             self.paper_bankroll = PaperBankroll(
                 self.ledger, self.position_manager, starting_balance=Config.EFFECTIVE_MAX_TOTAL_EXPOSURE,
-                venues=[venue for venue, enabled in (("kalshi", Config.KALSHI_TRADING_ENABLED),
-                                                     ("polymarket", Config.POLYMARKET_TRADING_ENABLED)) if enabled],
             )
 
         self.kill_switch = KillSwitchManager(
@@ -628,8 +538,6 @@ class LatencyBot:
             )
         )
         self.kalshi_client.on_api_error(lambda event: self.kill_switch.record_api_error())
-        if self.polymarket:
-            self.polymarket.trading.on_api_error(lambda event: self.kill_switch.record_api_error())
         self.executor.on_fill_mismatch(lambda event: self.kill_switch.record_fill_mismatch())
         self.exchange_lifecycle = ExchangeLifecycleSupervisor(
             self.kalshi_client,
@@ -641,25 +549,16 @@ class LatencyBot:
         )
         # Positions that reach their market's settlement are booked at the
         # payout; until then reconciliation treats the market as settling.
-        polymarket_live = bool(self.polymarket and self.polymarket.live)
         self.settlement_monitor = SettlementMonitor(
             self.executor, self.position_manager,
-            kalshi=KalshiSettlements(self.kalshi_client) if Config.KALSHI_TRADING_ENABLED else None,
-            polymarket=(PolymarketSettlements(self.polymarket.trading.gateway, self.polymarket.index)
-                        if polymarket_live else None),
+            kalshi=KalshiSettlements(self.kalshi_client),
             exit_monitor=self.exit_monitor,
         )
         self.executor.settlement_probe = self.settlement_monitor.is_settling
         self.kalshi_client.on_market_update(self.settlement_monitor.on_market_update)
-        if self.polymarket:
-            self.polymarket.resolution_listeners.append(self.settlement_monitor.on_polymarket_resolved)
         if Config.OPERATING_MODE != 'replay':
             # An alert that found its game pending is evaluated once SportsMeld answers.
-            self.mapping_pipeline.matcher.on_resolved(
-                lambda event_id: self._on_match_resolved("kalshi", event_id))
-            if self.polymarket:
-                self.polymarket.matcher.on_resolved(
-                    lambda event_id: self._on_match_resolved("polymarket", event_id))
+            self.mapping_pipeline.matcher.on_resolved(self._on_match_resolved)
         if getattr(Config, 'DASHBOARD_REVISION', '') or os.getenv('DASHBOARD_START_PAUSED') == 'true':
             # New local-product configurations always need an explicit resume after
             # startup reconciliation. Restarting must not silently enable entries.
@@ -884,35 +783,17 @@ class LatencyBot:
         self._forget_pending_alerts(odds_data)
         await self._evaluate_alert(odds_data)
 
-    async def _evaluate_alert(self, odds_data: Dict[str, Any], *, only_venue: Optional[str] = None):
+    async def _evaluate_alert(self, odds_data: Dict[str, Any]):
         sport = PINNODDS_SPORTSMELD_SPORTS.get((odds_data or {}).get('sport_id'), 'Unknown')
         token = _EVALUATION_SPORT.set(sport)
         try:
-            await self._evaluate_alert_venues(odds_data, only_venue=only_venue)
+            await self._evaluate_alert_markets(odds_data)
         finally:
             _EVALUATION_SPORT.reset(token)
 
-    async def _evaluate_alert_venues(self, odds_data: Dict[str, Any], *, only_venue: Optional[str] = None):
-        """Evaluate an alert on every venue, or only ``only_venue`` when re-evaluating.
-
-        A re-evaluation (``_on_match_resolved``) covers just the venue whose
-        SportsMeld match was pending, so the other venue's decision on the
-        same alert is not repeated.
-        """
-        # Outcomes already evaluated on some venue during this alert.
-        routed: set = set()
+    async def _evaluate_alert_markets(self, odds_data: Dict[str, Any]):
+        """Evaluate an alert on each of its game's Kalshi markets."""
         try:
-            if only_venue == "polymarket":
-                return  # Only the Polymarket pass below.
-            if not Config.KALSHI_TRADING_ENABLED:
-                # Polymarket only: no Kalshi mapping (an unmapped game is not an
-                # error here). Normalize for fair values; the Polymarket pass in
-                # ``finally`` evaluates every outcome.
-                normalized = await self.mapping_pipeline.normalizer.normalize(odds_data)
-                if normalized:
-                    self._on_normalized(odds_data, normalized)
-                return
-
             # Extract event information (using correct field names from WebSocket validator)
             event_id = odds_data.get('id')
             home_team = odds_data.get('home')
@@ -953,7 +834,7 @@ class LatencyBot:
             if not assignment:
                 if self.mapping_pipeline.is_match_pending(odds_data):
                     # SportsMeld has not answered yet: evaluated again on its answer.
-                    self._remember_pending_alert("kalshi", odds_data)
+                    self._remember_pending_alert(odds_data)
                     logger.debug(
                         f"Match pending for {home_team} vs {away_team} (event_id: {event_id})"
                     )
@@ -1078,33 +959,24 @@ class LatencyBot:
                             f"{role}_orderbook_missing_prices", event_id=event_id,
                             ticker=ticker, yes_ask=yes_ask, no_ask=no_ask)
                         continue
-                    await self._evaluate_routed(role, routed, odds_data, dict(
+                    await self._evaluate_opportunity(
                         ticker=ticker, fair_prob=fair, check_fair_prob=check_fair,
                         kalshi_yes_ask=yes_ask, kalshi_no_ask=no_ask,
                         team_name=team_name, odds_data=odds_data, team_code=team_code,
                         kalshi_yes_bid=yes_bid, kalshi_no_bid=no_bid,
                         outcome_count=len(team_assignments),
-                    ))
+                    )
                 except Exception:
                     logger.exception("Failed to evaluate %s outcome %s", role, ticker)
         
         except Exception as e:
             logger.error(f"Error handling odds update: {e}", exc_info=True)
         finally:
-            if self.polymarket and only_venue != "kalshi":
-                try:
-                    await self._evaluate_polymarket_only(odds_data, routed)
-                except Exception:
-                    logger.exception("Polymarket evaluation failed")
             self._signal_selective_flush()
 
-    def _pending_alert_key(self, venue: str, odds_data: Dict[str, Any]) -> Optional[tuple]:
-        event_id = self._pinnacle_event_id_from_odds(odds_data)
-        return (venue, event_id) if event_id else None
-
-    def _remember_pending_alert(self, venue: str, odds_data: Dict[str, Any]) -> None:
-        """Keep the latest alert whose game SportsMeld has not matched yet on ``venue``."""
-        key = self._pending_alert_key(venue, odds_data)
+    def _remember_pending_alert(self, odds_data: Dict[str, Any]) -> None:
+        """Keep the latest alert whose game SportsMeld has not matched yet."""
+        key = self._pinnacle_event_id_from_odds(odds_data)
         if key is None:
             return
         pending = self._pending_alerts
@@ -1114,49 +986,35 @@ class LatencyBot:
             pending.popitem(last=False)
 
     def _forget_pending_alerts(self, odds_data: Dict[str, Any]) -> None:
-        for venue in ("kalshi", "polymarket"):
-            key = self._pending_alert_key(venue, odds_data)
-            if key is not None:
-                self._pending_alerts.pop(key, None)
+        key = self._pinnacle_event_id_from_odds(odds_data)
+        if key is not None:
+            self._pending_alerts.pop(key, None)
 
-    def _on_match_resolved(self, venue: str, event_id: str) -> None:
+    def _on_match_resolved(self, event_id: str) -> None:
         """SportsMeld matched a game: evaluate the alert that found it pending, now.
 
         The hot path never waits for SportsMeld. Instead the alert that was
         skipped as pending is evaluated as soon as the match lands (about one
-        SportsMeld round trip later), on that venue only, against fresh books
-        and the latest fair value. The usual staleness checks still apply.
-
-        The joint resolver reports a game matched on both venues in the same
-        pass back to back. Both answers then join one evaluation across both
-        venues, which routes each outcome to a single venue.
+        SportsMeld round trip later), against fresh books and the latest fair
+        value. The usual staleness checks still apply.
         """
-        odds_data = self._pending_alerts.pop((venue, str(event_id)), None)
+        odds_data = self._pending_alerts.pop(str(event_id), None)
         if odds_data is None or not self.running:
             return
         # This alert waited for the match, so its market was matched now.
         odds_data = {**odds_data, '_market_matched_at': time.time()}
-        batch = self._resolved_venues.get(str(event_id))
-        if batch is not None:
-            batch.add(venue)  # Its evaluation has not started yet: evaluate both.
-            return
-        self._resolved_venues[str(event_id)] = {venue}
-        logger.info("SportsMeld matched event %s on %s; evaluating its pending alert", event_id, venue)
-        task = asyncio.create_task(self._evaluate_resolved_alert(str(event_id), odds_data))
+        logger.info("SportsMeld matched event %s; evaluating its pending alert", event_id)
+        task = asyncio.create_task(self._evaluate_resolved_alert(odds_data))
         self._reevaluation_tasks.add(task)
         task.add_done_callback(self._reevaluation_tasks.discard)
 
-    async def _evaluate_resolved_alert(self, event_id: str, odds_data: Dict[str, Any]) -> None:
-        venues = self._resolved_venues.pop(event_id)
-        only_venue = next(iter(venues)) if len(venues) == 1 else None
-        label = only_venue or "all"
+    async def _evaluate_resolved_alert(self, odds_data: Dict[str, Any]) -> None:
         await self.event_recorder.capture(
             "match_resolved_reevaluation", source="sportsmeld",
-            payload={"venue": label, "venues": sorted(venues),
-                     "event_id": self._pinnacle_event_id_from_odds(odds_data)},
-            normalized={"venue": label},
+            payload={"event_id": self._pinnacle_event_id_from_odds(odds_data)},
+            normalized={},
         )
-        await self._evaluate_alert(odds_data, only_venue=only_venue)
+        await self._evaluate_alert(odds_data)
 
     def _signal_selective_flush(self) -> None:
         """Wake the ranking loop once an odds update has queued everything.
@@ -1600,6 +1458,16 @@ class LatencyBot:
             await self._capture_strategy_evaluation(calculation, 'rejected', 'verified_price_edge_gone')
             return
 
+        if getattr(self.position_manager, 'enforce_shard_cash', False):
+            # The account total is not spendable on every Kalshi shard. Use
+            # the same authoritative resolver as admission before sizing.
+            try:
+                index = await self.executor.kalshi_client.resolve_exchange_index(ticker)
+                self.position_manager.register_market_shard(ticker, index)
+            except Exception:
+                logger.warning("Cannot resolve Kalshi shard cash for %s", ticker, exc_info=True)
+                await self._capture_strategy_evaluation(calculation, 'rejected', 'exchange_shard_unresolved')
+                return
         size = await self.position_manager.calculate_position_size(
             ticker=ticker,
             edge=edge,
@@ -1670,11 +1538,6 @@ class LatencyBot:
             odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
         )
         risk_context.update(contract_rules=rules, price_evidence=price_evidence)
-        if is_polymarket_ticker(ticker) and self._ticker_pinnacle_role.get(ticker):
-            # Kept with the position so a restart can restore its live fair value.
-            risk_context["pinnacle_role"] = self._ticker_pinnacle_role[ticker]
-        if self.polymarket:
-            await self._share_game_risk_key(risk_context, ticker)
         betfair_odds = await self._betfair_odds_check(
             odds_data, ticker=ticker, fair_prob=fair_prob, ask=ask, stage="decision", size=size,
         )
@@ -1713,7 +1576,6 @@ class LatencyBot:
                 alert = (odds_data or {}).get('_latency_alert') or alert_context(odds_data or {})
                 matched_at = (odds_data or {}).get('_market_matched_at')
                 alert = {**alert, 'execution_value': execution_value,
-                         'routing': (odds_data or {}).get('_routing_evidence'),
                          # Without a pending match, the mapping was cached before the alert.
                          'market_matched': {'wall_time': matched_at,
                                             'source': 'pending_alert' if matched_at else 'cached_mapping'}}
@@ -1852,12 +1714,6 @@ class LatencyBot:
             "pinnacle_event_id": odds_data.get("id") or odds_data.get("event_id"),
             "source_updated_at": odds_data.get("source_updated_at"),
         }
-        if is_polymarket_ticker(ticker):
-            context["venue"] = "polymarket"
-            context['min_order_size'] = market_metadata.get('min_order_size')
-            context["market_label"] = (
-                f"{market_metadata.get('outcome_name')} — {market_metadata.get('title')}"
-            )
         if side == "yes" and outcome_count and outcome_count >= 2:
             context.update(
                 outcome_group=f"event:{event_id}",
@@ -1887,8 +1743,6 @@ class LatencyBot:
             if not (isinstance(bid, int) and isinstance(ask, int) and 0 < bid < ask < 100):
                 return context
             context["spread_cents"] = ask - bid
-            if is_polymarket_ticker(ticker):
-                context['entry_bid_cents'] = bid
             depth = self.orderbook_manager.get_depth(ticker, side, bid)
         except Exception:
             logger.debug("Could not read book liquidity for %s %s", ticker, side, exc_info=True)
@@ -1904,44 +1758,14 @@ class LatencyBot:
         event_id = odds_data.get("id") or odds_data.get("event_id")
         return str(event_id) if event_id is not None else None
 
-    def _kalshi_quote(self, event_id: str, role: str):
-        """Kalshi YES top and per-contract fee for a Pinnacle outcome, once mapped."""
-        size = Config.POLYMARKET_OBSERVER_REFERENCE_SIZE
-        for ticker, mapped_event in self._ticker_pinnacle_event.items():
-            if mapped_event == event_id and self._ticker_pinnacle_role.get(ticker) == role:
-                def fee(price: float, ticker: str = ticker) -> float:
-                    return self.kalshi_venue.order_fee(ticker, price, size) / size
-                return ticker, self.kalshi_venue.book_top(ticker, 'yes'), fee
-        return None
-
     @property
     def market_index(self):
-        """Market metadata for every venue: Kalshi's index, plus PM- tickers when enabled."""
-        return self._venue_market_index or self.mapping_pipeline.market_index
-
-    def _on_normalized(self, pinnacle_event: Dict[str, Any], normalized: Dict[str, Any]) -> None:
-        """Keep each event's latest normalized odds and feed the lag observer."""
-        event_id = str(normalized.get('event_id') or '')
-        if event_id:
-            self._normalized_events[event_id] = normalized
-            self._normalized_events.move_to_end(event_id)
-            while len(self._normalized_events) > 5000:
-                self._normalized_events.popitem(last=False)
-        if self.polymarket_observer:
-            self.polymarket_observer.on_normalized(pinnacle_event, normalized)
+        """Kalshi market metadata."""
+        return self.mapping_pipeline.market_index
 
     def _paper_latency_seconds(self, ticker: str) -> float:
-        """Configured round trip to the venue for a paper order."""
-        milliseconds = (Config.SHADOW_POLYMARKET_LATENCY_MS if is_polymarket_ticker(ticker)
-                        else Config.SHADOW_KALSHI_LATENCY_MS)
-        return milliseconds / 1000
-
-    def _paper_sports_delay(self, ticker: str) -> Optional[float]:
-        """The Polymarket market's own matching delay, at least SHADOW_POLYMARKET_SECONDS_DELAY."""
-        from src.polymarket_venue.delay import seconds_delay
-        metadata = self.market_index.get_market_metadata(ticker) or {}
-        delay = seconds_delay(metadata.get('seconds_delay'))
-        return max(delay or 0.0, Config.SHADOW_POLYMARKET_SECONDS_DELAY)
+        """Configured round trip to Kalshi for a paper order."""
+        return Config.SHADOW_KALSHI_LATENCY_MS / 1000
 
     def _paper_on_kalshi_book(self, update: Dict[str, Any]) -> None:
         ticker = (update.get('msg') or {}).get('market_ticker') if isinstance(update, dict) else None
@@ -1964,48 +1788,14 @@ class LatencyBot:
         self.paper_exchange.on_trade(msg['market_ticker'], taker == 'yes', yes_price, quantity,
                                      trade_id=msg.get('trade_id'))
 
-    def _paper_on_polymarket_trade(self, message) -> None:
-        """Polymarket ``last_trade_price``: a taker BUY of the token buys its YES contract."""
-        if message.get('event_type') != 'last_trade_price' or not message.get('asset_id'):
-            return
-        try:
-            quantity = float(message['size'])
-            yes_price = float(message['price']) * 100
-        except (KeyError, TypeError, ValueError):
-            return
-        self.paper_exchange.on_trade(polymarket_ticker(str(message['asset_id'])),
-                                     str(message.get('side') or '').upper() == 'BUY', yes_price, quantity,
-                                     trade_id=message.get('transaction_hash'))
-
-    def _on_polymarket_book_update(self, asset_id: str) -> None:
-        ticker = polymarket_ticker(asset_id)
-        if self.market_index.get_market_metadata(ticker):
-            self.exit_monitor.on_orderbook_update({'type': 'orderbook_delta', 'msg': {'market_ticker': ticker}})
-
     async def _fresh_fair_prob(
         self, event: Dict[str, Any], ticker: str, *, check_probabilities: list | None = None,
     ) -> Optional[float]:
         """Fresh primary and optional check probabilities from the same normalization."""
-        if not is_polymarket_ticker(ticker):
-            if check_probabilities is not None:
-                return await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(
-                    event, ticker, check_probabilities=check_probabilities)
-            return await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(event, ticker)
-        role = self._ticker_pinnacle_role.get(ticker)
-        if not role:
-            return None
-        try:
-            normalized = await self.mapping_pipeline.normalizer.normalize(event)
-        except Exception:
-            logger.warning("Failed to refresh fair probability for %s", ticker, exc_info=True)
-            return None
-        fair_prob = (normalized or {}).get(f'fair_{role}_prob')
-        check_fair = (normalized or {}).get(f'check_fair_{role}_prob')
-        if check_probabilities is not None and check_fair is not None:
-            check_probabilities.append(check_fair)
-        if isinstance(fair_prob, (int, float)) and not isinstance(fair_prob, bool) and 0 < fair_prob < 1:
-            return float(fair_prob)
-        return None
+        if check_probabilities is not None:
+            return await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(
+                event, ticker, check_probabilities=check_probabilities)
+        return await self.mapping_pipeline.get_fresh_fair_prob_for_ticker(event, ticker)
 
     def _contract_rules_check(self, event, ticker):
         from src.matching.contract_rules import ContractRuleBook
@@ -2106,89 +1896,6 @@ class LatencyBot:
             fair_probability=min(fair_prob, probability),
             valid_until_monotonic=stamp + Config.VERIFIED_PRICE_MAX_AGE_SECONDS - age - duration)
 
-    def _cross_venue_event_key(self, pinnacle_event_id: str) -> str:
-        """Portfolio-risk event id: the game's Kalshi event when mapped there."""
-        index = self.mapping_pipeline.market_index
-        for ticker, event_id in self._ticker_pinnacle_event.items():
-            if event_id == pinnacle_event_id and not is_polymarket_ticker(ticker):
-                event_ticker = (index.get_market_metadata(ticker) or {}).get('event_ticker')
-                if event_ticker:
-                    return event_ticker
-        return f"PIN-{pinnacle_event_id}"
-
-    async def _share_game_risk_key(self, risk_context: Dict[str, Any], ticker: str) -> None:
-        """Keep every position on one game under one portfolio-risk event.
-
-        A game is keyed by its Kalshi event, or by ``PIN-<id>`` when it reached
-        Polymarket before any Kalshi mapping. A new entry joins the key its
-        game's open positions and orders already use, so per-event limits see
-        all of them. Hedge credit is not claimed across keys: the venues name
-        outcomes differently, so they could not be told apart.
-        """
-        pinnacle_event_id = self._ticker_pinnacle_event.get(ticker)
-        if not pinnacle_event_id:
-            return
-        positions = await self.position_manager.get_all_positions()
-        pending = await self.position_manager.get_pending_orders()
-        for row in [*positions, *pending]:
-            other = row.get('ticker')
-            if other == ticker or self._ticker_pinnacle_event.get(other) != pinnacle_event_id:
-                continue
-            key = (row.get('risk_context') or row.get('execution_context') or {}).get('event_id')
-            if not key:
-                continue
-            if key != risk_context.get('event_id'):
-                logger.info("%s joins risk event %s held by %s", ticker, key, other)
-                risk_context.update(event_id=key, correlation_group=key)
-                for field in ('outcome_group', 'outcome', 'outcome_count'):
-                    risk_context.pop(field, None)
-            return
-
-    async def _polymarket_candidate(self, odds_data: Dict[str, Any], role: str) -> Optional[Dict[str, Any]]:
-        """``_evaluate_opportunity`` arguments for this role on Polymarket, if tradeable."""
-        if not self.polymarket:
-            return None
-        event_id = self._pinnacle_event_id_from_odds(odds_data)
-        normalized = self._normalized_events.get(event_id or '')
-        fair_prob = (normalized or {}).get(f'fair_{role}_prob')
-        if fair_prob is None:
-            return None
-        match, reason = self.polymarket.matcher.match(normalized)
-        outcome = match.outcomes.get(role) if match else None
-        if outcome is None:
-            if reason == "pending":
-                # Evaluated again on SportsMeld's answer.
-                self._remember_pending_alert("polymarket", odds_data)
-            await self._capture_rejection(f"polymarket_{reason}", event_id=event_id, role=role)
-            return None
-        ticker = await self.polymarket.register(
-            match.game, outcome, event_ticker=self._cross_venue_event_key(event_id),
-        )
-        self._ticker_pinnacle_event[ticker] = event_id
-        self._ticker_pinnacle_role[ticker] = role
-        if not self._validate_entry_orderbook(ticker=ticker, side='yes', price=None, size=1, require_depth=False):
-            await self._capture_rejection("polymarket_orderbook_validation", event_id=event_id, ticker=ticker)
-            return None
-        yes_bid, yes_ask = self.orderbook_manager.get_best_bid_ask(ticker, 'yes')
-        no_bid, no_ask = self.orderbook_manager.get_best_bid_ask(ticker, 'no')
-        if yes_ask is None or no_ask is None:
-            await self._capture_rejection("polymarket_orderbook_missing_prices", event_id=event_id, ticker=ticker)
-            return None
-        return dict(
-            ticker=ticker, fair_prob=fair_prob, check_fair_prob=normalized.get(f'check_fair_{role}_prob'),
-            kalshi_yes_ask=yes_ask, kalshi_no_ask=no_ask,
-            team_name=outcome.name, odds_data=odds_data, team_code=outcome.name,
-            kalshi_yes_bid=yes_bid, kalshi_no_bid=no_bid, outcome_count=len(match.outcomes),
-        )
-
-    async def _evaluate_routed(
-        self, role: str, routed: set, odds_data: Dict[str, Any], kalshi: Dict[str, Any],
-    ) -> None:
-        """Choose one directional venue; never construct complementary legs."""
-        routed.add(role)
-        candidate = await self._polymarket_candidate(odds_data, role)
-        await self._select_directional_venue(odds_data, role, [kalshi, candidate])
-
     def _execution_value(self, ticker, fair, ask, bid, size, odds_data):
         from src.strategy.execution_value import estimate
         elapsed = 0.0
@@ -2196,17 +1903,9 @@ class LatencyBot:
         if isinstance(stamp, int):
             elapsed = max(0.0, (time.monotonic_ns() - stamp) / 1e9)
         horizon = elapsed + Config.EXECUTION_REQUEST_TAIL_SECONDS
-        if is_polymarket_ticker(ticker):
-            metadata = self.market_index.get_market_metadata(ticker) or {}
-            from src.polymarket_venue.delay import seconds_delay
-            delay = seconds_delay(metadata.get('seconds_delay'))
-            if delay is None:
-                return None
-            horizon = self.polymarket.trading.delay_budget.horizon(delay, elapsed=elapsed)
         quality = getattr(self.executor, 'execution_quality', None)
         summary = quality.net_execution_summary() if quality is not None else {}
-        venue = 'polymarket' if is_polymarket_ticker(ticker) else 'kalshi'
-        observed = summary.get(venue, {}) if isinstance(summary, dict) else {}
+        observed = summary.get('kalshi', {}) if isinstance(summary, dict) else {}
         from src.strategy.net_execution import observed_cap, execution_cohort, cohort_evidence, summarize_exits
         bound = observed_cap(observed) if isinstance(observed, dict) else None
         depth = self.orderbook_manager.get_depth(ticker, 'yes', bid)
@@ -2217,18 +1916,17 @@ class LatencyBot:
         evidence_provider = getattr(quality, 'admission_execution_evidence', None)
         if callable(evidence_provider):
             rows = evidence_provider()
-            historical_bound = observed_cap(summarize_exits(rows)[venue])
+            historical_bound = observed_cap(summarize_exits(rows)['kalshi'])
             if historical_bound is not None:
                 bound = historical_bound if bound is None else min(bound, historical_bound)
-        evidence = cohort_evidence(rows, venue, cohort)
+        evidence = cohort_evidence(rows, 'kalshi', cohort)
         cohort_bound = observed_cap(evidence)
         if cohort_bound is not None:
             bound = cohort_bound if bound is None else min(bound, cohort_bound)
         if Config.DEPLOYMENT_STAGE == 'production' and not evidence['qualified']:
             return None
         result = estimate(ask=ask, bid=bid, fair=fair, size=size, horizon=horizon,
-            fill_probability=(Config.POLYMARKET_EXECUTION_FILL_PROBABILITY if is_polymarket_ticker(ticker)
-                              else Config.KALSHI_EXECUTION_FILL_PROBABILITY),
+            fill_probability=Config.KALSHI_EXECUTION_FILL_PROBABILITY,
             convergence_probability=Config.EXECUTION_CONVERGENCE_PROBABILITY,
             decay_per_second=Config.EXECUTION_DECAY_PER_SECOND,
             reversal_probability=Config.EXECUTION_REVERSAL_PROBABILITY,
@@ -2241,144 +1939,6 @@ class LatencyBot:
             result.update(execution_cohort=cohort, cohort_samples=evidence['closed_positions'],
                           cohort_qualified=evidence['qualified'])
         return result
-
-    async def _routing_candidate_value(self, candidate, odds_data):
-        """Preview executable size and admission without reserving or submitting."""
-        from src.utils.liquidity_filter import check_market_liquidity_and_fees
-
-        ticker, ask = candidate['ticker'], candidate['kalshi_yes_ask']
-        rule_check = self._contract_rules_check(odds_data, ticker)
-        if not rule_check['verified']:
-            await self._capture_rejection(rule_check['reason'], ticker=ticker, contract_rules=rule_check)
-            return None
-        if not isinstance(ask, (int, float)) or isinstance(ask, bool) or not 0 < ask < 100:
-            return None
-        if candidate['fair_prob'] is None:
-            return None
-        metadata = self.market_index.get_market_metadata(ticker)
-        book = self.orderbook_manager.get_orderbook_snapshot(ticker)
-        if not metadata or not book:
-            return None
-        fee = metadata.get('fee')
-        if fee is not None and not fee.priceable:
-            return None
-        if (not is_polymarket_ticker(ticker)
-                and getattr(self.position_manager, 'enforce_shard_cash', False)):
-            # The account total is not spendable on every Kalshi shard. Use
-            # the same authoritative resolver as admission before sizing.
-            try:
-                index = await self.executor.kalshi_client.resolve_exchange_index(ticker)
-                self.position_manager.register_market_shard(ticker, index)
-            except Exception:
-                logger.warning("Cannot preview Kalshi shard cash for %s", ticker, exc_info=True)
-                return None
-        bid = self.orderbook_manager.get_best_bid(ticker, 'yes')
-        raw, exit_price, edge = self._fee_adjusted_exit_edge(
-            candidate['fair_prob'], ask, bid, 'yes', ticker=ticker)
-        if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
-            return None
-        check_fair = candidate.get('check_fair_prob')
-        if check_fair is not None:
-            check_edge = self._fee_adjusted_exit_edge(check_fair, ask, bid, 'yes', ticker=ticker)[2]
-            if check_edge is None or check_edge < Config.MIN_EDGE_THRESHOLD:
-                return None
-        risk_context = self._static_risk_context(
-            ticker=ticker, side='yes', market_metadata=metadata,
-            odds_data=odds_data, team_code=candidate.get('team_code'),
-            outcome_count=candidate.get('outcome_count'))
-        if self.polymarket:
-            await self._share_game_risk_key(risk_context, ticker)
-        risk_context = self._entry_risk_context(risk_context, ticker=ticker, side='yes')
-        size = await self.position_manager.calculate_position_size(
-            ticker=ticker, edge=edge, price=ask, risk_context=risk_context)
-        size, depth = self._cap_size_to_liquidity(ticker, 'yes', ask, size)
-        if size <= 0:
-            return None
-        if is_polymarket_ticker(ticker):
-            minimum = metadata.get('min_order_size')
-            if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
-                    or not math.isfinite(minimum) or minimum <= 0 or size < minimum):
-                return None
-        if self._edge_at_size(raw, ask, size, 'yes', exit_price, ticker=ticker) < Config.MIN_EDGE_THRESHOLD:
-            return None
-        if not self._validate_entry_orderbook(ticker=ticker, side='yes', price=ask, size=size):
-            return None
-        allowed, _ = check_market_liquidity_and_fees(
-            market={'ticker': ticker, 'volume_24h': metadata.get('volume_24h', 0)},
-            orderbook=book, edge=raw, price=ask, size=size, side='yes',
-            liquidity_filter=self.liquidity_filter, fee_calculator=self.fee_calculator,
-            exit_price=exit_price)
-        if not allowed:
-            return None
-        value = self._execution_value(ticker, candidate['fair_prob'], ask, bid, size, odds_data)
-        if value is None or value['net_per_share'] < Config.MIN_PROFIT_AFTER_FEES:
-            return None
-        return dict(ticker=ticker, depth=depth, size=size, execution_value=value)
-
-    async def _select_directional_venue(self, odds_data, role, candidates):
-        key = (self._pinnacle_event_id_from_odds(odds_data), role,
-               str((odds_data or {}).get('alert_id') or (odds_data or {}).get('source_updated_at')))
-        selections = getattr(self, '_venue_selections', None)
-        if selections is None:
-            selections = self._venue_selections = OrderedDict()
-        selection = selections.get(key)
-        if selection is not None and selection['state'] != 'retryable':
-            return
-        if selection is None:
-            selection = selections[key] = {'ticker': None, 'state': 'retryable'}
-        # Claim before the first await: concurrent retries cannot both admit.
-        selection['state'] = 'evaluating'
-        try:
-            ranked, evidence = [], []
-            for candidate in candidates:
-                if candidate is None or (selection['ticker'] is not None
-                                         and candidate['ticker'] != selection['ticker']):
-                    continue
-                preview = await self._routing_candidate_value(candidate, odds_data)
-                evidence.append(preview or dict(ticker=candidate['ticker'], rejection='routing_ineligible'))
-                if preview:
-                    ranked.append((preview['execution_value']['expected_net_dollars'], candidate))
-            ranked.sort(key=lambda item: item[0], reverse=True)
-            if not ranked:
-                await self._capture_strategy_evaluation({'venues': evidence}, 'rejected', 'no_executable_venue')
-                return
-            chosen = ranked[0][1]
-            selection['ticker'] = chosen['ticker']
-            await self._capture_strategy_evaluation(
-                {'venues': evidence, 'selected_ticker': chosen['ticker'], 'role': role},
-                'routed', 'expected_net_execution_value')
-            # Once evaluation crosses into queue admission, an exception or
-            # cancellation must not reopen an order with an unknown outcome.
-            selection['state'] = 'admitting'
-            admitted = await self._evaluate_opportunity(**{**chosen, 'odds_data': {
-                **(chosen.get('odds_data') or odds_data or {}),
-                '_routing_evidence': {'selected_ticker': chosen['ticker'], 'venues': evidence, 'selected_at': time.time()},
-            }})
-            selection['state'] = 'committed' if admitted else 'retryable'
-        finally:
-            if selection['state'] == 'admitting':
-                selection['state'] = 'committed'
-            if selection['state'] == 'evaluating':
-                selection['state'] = 'retryable'
-            if selection['ticker'] is None:
-                selections.pop(key, None)
-            # Never evict an in-flight evaluation while it can still submit.
-            for old_key in list(selections):
-                if len(selections) <= 5000:
-                    break
-                if old_key != key and selections[old_key]['state'] not in ('evaluating', 'admitting'):
-                    selections.pop(old_key)
-
-    async def _evaluate_polymarket_only(self, odds_data: Dict[str, Any], routed: set) -> None:
-        """Outcomes Kalshi could not evaluate (unmapped, closing, bad book) on Polymarket."""
-        if not self.polymarket:
-            return
-        for role in ('home', 'away'):
-            if role in routed:
-                continue
-            candidate = await self._polymarket_candidate(odds_data, role)
-            if candidate is not None:
-                await self._select_directional_venue(odds_data, role, [candidate])
 
     async def _live_fair_value(self, ticker: str, side: str) -> Optional[float]:
         """Only a currently verified price may move a held position's target."""
@@ -2603,11 +2163,6 @@ class LatencyBot:
         rules = self._contract_rules_check(event, ticker)
         if not rules['verified']:
             return rules['reason']
-        if is_polymarket_ticker(ticker):
-            minimum = (self.market_index.get_market_metadata(ticker) or {}).get('min_order_size')
-            self.position_manager.set_market_minimum(ticker, minimum)
-            if not await self.position_manager.polymarket_dust_within_limit():
-                return 'polymarket_dust_exposure_limit'
         return None
 
     @staticmethod
@@ -3231,43 +2786,6 @@ class LatencyBot:
             except Exception as e:
                 logger.error(f"Error in kill switch monitor: {e}", exc_info=True)
 
-    async def _held_polymarket_tickers(self) -> set:
-        """PM- tickers with a position or pending order in the ledger."""
-        positions = await self.position_manager.get_all_positions()
-        pending_orders = await self.position_manager.get_pending_orders()
-        return {row.get('ticker') for row in [*positions, *pending_orders]
-                if is_polymarket_ticker(row.get('ticker'))}
-
-    async def _restore_polymarket_markets(self):
-        """Re-index Polymarket outcomes held across a restart, before exits resume.
-
-        Polymarket outcomes are otherwise indexed only when an alert matches
-        their game, so restored positions would have no metadata, book or
-        Pinnacle link until the next alert for that game.
-        """
-        if not self.polymarket:
-            return
-        positions = await self.position_manager.get_all_positions()
-        pending_orders = await self.position_manager.get_pending_orders()
-        held: Dict[str, Dict[str, Any]] = {}
-        for row in [*positions, *pending_orders]:
-            ticker = row.get('ticker')
-            if is_polymarket_ticker(ticker) and not held.get(ticker):
-                held[ticker] = dict(row.get('risk_context') or row.get('execution_context') or {})
-        if not held:
-            return
-        try:
-            await self.polymarket.restore(held)
-        except Exception:
-            # Exits still go out: Polymarket sells do not require indexed metadata.
-            logger.exception("Could not re-index held Polymarket outcomes")
-        for ticker, context in held.items():
-            if context.get('pinnacle_event_id'):
-                self._ticker_pinnacle_event.setdefault(ticker, str(context['pinnacle_event_id']))
-            if context.get('pinnacle_role'):
-                self._ticker_pinnacle_role.setdefault(ticker, context['pinnacle_role'])
-        logger.info("Restored %d held Polymarket outcome(s)", len(held))
-
     async def _restore_exit_monitor_state(self):
         """Register exchange-restored positions and open exits after reconciliation."""
         positions = await self.position_manager.get_all_positions()
@@ -3325,13 +2843,12 @@ class LatencyBot:
         return await self.exchange_lifecycle.operator_resume()
 
     def _provider_errors(self) -> list:
-        """Current Pinnodds, SportsMeld, Kalshi and Polymarket failures with their documented causes."""
+        """Current Pinnodds, SportsMeld and Kalshi failures with their documented causes."""
         errors = []
         for log in (getattr(self.pinnodds_feed, "errors", None),
                     getattr(getattr(self.mapping_pipeline, "sportsmeld_client", None),
                             "errors", None),
-                    getattr(self.kalshi_client, "errors", None),
-                    getattr(getattr(self.polymarket, "trading", None), "errors", None)):
+                    getattr(self.kalshi_client, "errors", None)):
             if isinstance(log, ProviderErrorLog):
                 errors.extend(log.active())
         return sorted(errors, key=lambda entry: entry["at"], reverse=True)
@@ -3591,10 +3108,6 @@ class LatencyBot:
             metric_values['latency_scalp_timing_dropped_events_total'] = latency_timing['dropped_events']
             metric_values['latency_scalp_timing_persistence_failures_total'] = latency_timing['persistence_failures']
             metric_values['latency_scalp_timing_observed_fill_rate'] = latency_timing['observed_order_fill_rate'] or 0
-        exposure_source = (self.paper_exchange if self.paper_exchange is not None else
-                           self.polymarket.trading if self.polymarket else None)
-        exposure_reader = getattr(exposure_source, 'pending_matched_exposure', None)
-        pending_matches = exposure_reader() if callable(exposure_reader) else []
         return {
             "strategy_run_id": self.strategy_run_id,
             "process_instance": os.getenv('LATENCYSCALP_PROCESS_INSTANCE') or self.strategy_run_id,
@@ -3634,10 +3147,7 @@ class LatencyBot:
             "admission_timing": admission_timing,
             "runtime_timing": runtime_timing,
             "diagnostic_logging": diagnostic_logging,
-            "trading_venues": Config.TRADING_VENUES,
-            "pending_matched_exposure": pending_matches if isinstance(pending_matches, list) else [],
             "provider_errors": self._provider_errors(),
-            "polymarket_feed_connected": getattr(getattr(getattr(self, 'polymarket', None), 'stream', None), 'connected', None),
             "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "pinnodds_health": pinnodds_health_status, "pinnodds_volleyball_board": (self.pinnodds_sport_board.status() if self.pinnodds_sport_board else None), "books_synchronized": books_synchronized},
             "reconciliation": reconciliation,
             "book_evidence": venue_book_evidence,
@@ -3684,15 +3194,11 @@ class LatencyBot:
             await self.exchange_lifecycle.prepare()
             
             # Load Kalshi markets and subscribe to orderbooks
-            if Config.KALSHI_TRADING_ENABLED:
-                await self.load_kalshi_markets()
+            await self.load_kalshi_markets()
             
             # Subscribe to order and fill updates
             await self.kalshi_client.subscribe_orders()
             await self.kalshi_client.subscribe_fills()
-            # Polymarket must be connected before startup reconciliation reads it.
-            if self.polymarket:
-                await self.polymarket.start()
 
             # Start executor background tasks after asyncio.run() has created
             # the active event loop.
@@ -3710,7 +3216,6 @@ class LatencyBot:
             # Re-register positions restored from Kalshi so restart exposure is
             # actively managed before the monitor loop begins.
             if Config.INSTANCE_ROLE != "standby":
-                await self._restore_polymarket_markets()
                 await self._restore_exit_monitor_state()
                 if self.settlement_monitor:
                     self.settlement_monitor.start()
@@ -3743,10 +3248,6 @@ class LatencyBot:
             
             if self.betfair_odds_feed:
                 await self.betfair_odds_feed.start()
-            if self.polymarket_observer:
-                await self.polymarket_observer.start()
-            if self.sportsmeld_resolver:
-                await self.sportsmeld_resolver.start()
 
             # Register Pinnacle odds update handler
             self.pinnodds_feed.on_odds_update(self.handle_odds_update)
@@ -3846,9 +3347,6 @@ class LatencyBot:
         for task in reevaluations:
             task.cancel()
         await asyncio.gather(*reevaluations, return_exceptions=True)
-        if self.sportsmeld_resolver:
-            # Before the pipeline closes the SportsMeld client it shares.
-            await self.sportsmeld_resolver.stop()
 
         if self.opportunity_execution_task and self.opportunity_execution_task is not asyncio.current_task():
             self.opportunity_execution_task.cancel()
@@ -3914,15 +3412,8 @@ class LatencyBot:
             await board.stop()
         if self.betfair_odds_feed:
             await self.betfair_odds_feed.close()
-        if self.polymarket_observer:
-            await self.polymarket_observer.stop()
         if self.settlement_monitor:
             await self.settlement_monitor.stop()
-        if self.polymarket:
-            await self.polymarket.stop()
-            # Its matcher shares the pipeline's SportsMeld client, which the
-            # pipeline closes only if it ever started (not when Polymarket-only).
-            await self.mapping_pipeline.sportsmeld_client.close()
         control_plane = self.control_plane
         if control_plane and self._control_plane_started:
             await control_plane.stop()

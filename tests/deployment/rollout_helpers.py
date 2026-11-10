@@ -6,7 +6,6 @@
 def evidence():
     dist = lambda value: {'samples': 30, 'p50': value, 'p95': value}
     return {
-        'trading_venues': 'kalshi',
         'ready': True, 'reconciliation': {'status': 'completed'},
         'clock_sync': {'source': 'test-ntp', 'synchronized': True, 'observed_at': 1000, 'offset_ms': 2},
         'latency_timing': {

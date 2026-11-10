@@ -17,9 +17,6 @@ def money(value):
     return str(Decimal(str(value))) if value is not None else None
 
 
-VENUES = ('all', 'kalshi', 'polymarket')
-
-
 # Modes the engine records. Anything else (absent, or a retired mode) is unknown.
 RECORDED_MODES = ('live', 'shadow', 'replay')
 
@@ -31,31 +28,6 @@ def recorded_mode(value):
 def mode_sql(expression):
     """SQL for ``recorded_mode`` of a JSON-extracted mode."""
     return f"CASE WHEN {expression} IN {RECORDED_MODES} THEN {expression} ELSE 'unknown' END"
-
-
-def venue_sql(column):
-    """Venue of a ledger row: Polymarket tickers are ``PM-<asset_id>``.
-
-    A record without a ticker (an alert rejected before any market was chosen)
-    has no venue, so it matches only the ``all`` filter.
-    """
-    return (f"(CASE WHEN {column} IS NULL THEN NULL "
-            f"WHEN substr({column}, 1, 3) = 'PM-' THEN 'polymarket' ELSE 'kalshi' END)")
-
-
-def venue_of(ticker):
-    return 'polymarket' if str(ticker or '').startswith('PM-') else 'kalshi'
-
-
-def market_label(ticker, *contexts):
-    """Readable market name; Polymarket tickers are long asset ids."""
-    for context in contexts:
-        label = (context or {}).get('market_label')
-        if label:
-            return label
-    if venue_of(ticker) == 'polymarket' and len(ticker) > 14:
-        return f'Polymarket …{ticker[-8:]}'
-    return ticker
 
 
 def iso(value):
@@ -190,14 +162,14 @@ class LedgerReader:
         db.execute('BEGIN')
         return db
 
-    def page(self, table, limit=25, offset=0, search='', mode='all', venue='all', *, hidden_uri=None,
+    def page(self, table, limit=25, offset=0, search='', mode='all', *, hidden_uri=None,
              show_hidden=False):
         """A page of orders or exit fills. With ``hidden_uri`` (the operator journal), records the
         operator hid are left out, or with ``show_hidden`` included and flagged."""
         with closing(self.connect()) as db:
             if hidden_uri:
                 db.execute('ATTACH DATABASE ? AS ops', (hidden_uri,))
-            return self._page(db, table, limit, offset, search, mode, venue,
+            return self._page(db, table, limit, offset, search, mode,
                               hidden=bool(hidden_uri), show_hidden=show_hidden)
 
     def record_ids(self, table):
@@ -209,7 +181,7 @@ class LedgerReader:
         with closing(self.connect()) as db:
             return [row[0] for row in db.execute(query)]
 
-    def _page(self, db, table, limit=25, offset=0, search='', mode='all', venue='all', *, hidden=False,
+    def _page(self, db, table, limit=25, offset=0, search='', mode='all', *, hidden=False,
               show_hidden=False):
         if table not in ('orders', 'trades'):
             raise ValueError('Unsupported view')
@@ -217,8 +189,6 @@ class LedgerReader:
             raise ValueError('Invalid pagination or search')
         if mode not in ('all', 'unknown', *RECORDED_MODES):
             raise ValueError('Invalid operating mode')
-        if venue not in VENUES:
-            raise ValueError('Invalid venue')
         is_trade = table == 'trades'
         source = 'fills f LEFT JOIN trade_records t ON t.exchange_fill_id=f.exchange_fill_id' if is_trade else 'orders f'
         details = 't.details' if is_trade else 'f.details'
@@ -229,13 +199,8 @@ class LedgerReader:
             where.append(f'{key} NOT IN (SELECT record_id FROM ops.hidden_records WHERE kind=?)')
             args.append(table)
         if search:
-            label = (f"json_extract({details}, '$.market_label')" if is_trade
-                     else "json_extract(f.details, '$.execution_context.market_label')")
-            where.append(f"instr(lower(f.ticker || ' ' || coalesce({label}, '')), lower(?)) > 0")
+            where.append("instr(lower(f.ticker), lower(?)) > 0")
             args.append(search)
-        if venue != 'all':
-            where.append(f"{venue_sql('f.ticker')} = ?")
-            args.append(venue)
         if mode != 'all':
             mode_column = f"json_extract({details}, '$.operating_mode')"
             where.append(f'{mode_sql(mode_column)} = ?')
@@ -263,7 +228,7 @@ class LedgerReader:
         d = obj(row['trade_details'] if is_trade else row['details'])
         context = d.get('execution_context') or {}
         common = {'ticker': row['ticker'], 'side': row['side'], 'mode': recorded_mode(d.get('operating_mode')),
-                  'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], d, context),
+                  'venue': 'kalshi', 'market': row['ticker'],
                   'sport': d.get('sport') or context.get('sport') or 'Unknown'}
         if is_trade:
             close = d.get('exit_accounting') or {}
@@ -296,7 +261,7 @@ class LedgerReader:
                     'game_id_source': 'pinnacle' if risk.get('pinnacle_event_id') else 'event',
                     'outcome': risk.get('pinnacle_role') or risk.get('outcome'),
                     'exit_state': 'Unavailable (engine evidence required)',
-                    'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], risk),
+                    'venue': 'kalshi', 'market': row['ticker'],
                     'quantity': money(row['size']), 'cost': money(Decimal(str(row['cost_cents'])) / 100),
                     'entry_price': money(Decimal(str(row['cost_cents'])) / Decimal(str(row['size']))),
                     'entry_fees': d.get('remaining_entry_fees'), 'entry_time': d.get('entry_time'),
@@ -306,11 +271,10 @@ class LedgerReader:
             count, exposure = db.execute('SELECT count(*), coalesce(sum(cost_cents),0) FROM position_cost_lots WHERE size>0').fetchone()
             day = datetime.now(timezone.utc).date().isoformat()
             accounting = db.execute('SELECT * FROM daily_accounting WHERE accounting_day=?', (day,)).fetchone()
-            venue_exposure = []
-            for venue in ('kalshi', 'polymarket'):
-                cost = sum((Decimal(p['cost']) for p in positions if p['venue'] == venue), Decimal(0))
-                reserved = db.execute(f"SELECT coalesce(sum(exposure),0) FROM capital_reservations WHERE action='buy' AND {venue_sql('ticker')}=?", (venue,)).fetchone()[0]
-                venue_exposure.append({'venue': venue, 'open_cost': str(cost), 'reserved_principal': money(reserved), 'available_cash': None, 'cash_observed_at': None})
+            cost = sum((Decimal(p['cost']) for p in positions), Decimal(0))
+            reserved = db.execute("SELECT coalesce(sum(exposure),0) FROM capital_reservations WHERE action='buy'").fetchone()[0]
+            venue_exposure = [{'venue': 'kalshi', 'open_cost': str(cost), 'reserved_principal': money(reserved),
+                               'available_cash': None, 'cash_observed_at': None}]
             return {'ledger_available': True, 'positions': positions, 'positions_total': count,
                 'bankroll_history': self.bankroll.read(db),
                 'pnl_scopes': self._pnl_scopes(db),

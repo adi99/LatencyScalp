@@ -1,4 +1,4 @@
-"""Shared builders for test_orchestration.py (latencyBot orchestration: feeds, venue routing and uncovered sports); other test modules use them too."""
+"""Shared builders for test_orchestration.py (latencyBot orchestration: feeds and uncovered sports); other test modules use them too."""
 from collections import OrderedDict, defaultdict, deque
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -19,7 +19,6 @@ def _bot():
     bot._ticker_pinnacle_role = {}
     bot._pending_alerts = OrderedDict()
     bot._reevaluation_tasks = set()
-    bot._resolved_venues = {}
     bot._staleness_rejection_count = 0
     bot._orderbook_staleness_rejection_count = 0
     bot._active_alert_codes = set()
@@ -72,7 +71,6 @@ def _bot():
     bot.liquidity_filter = Mock()
     bot.position_manager = SimpleNamespace(
         urgent_entry_block_reason=AsyncMock(return_value=None), max_urgent_exit_exposure=100.0,
-        set_market_minimum=Mock(), polymarket_dust_within_limit=AsyncMock(return_value=True),
         calculate_position_size=AsyncMock(return_value=2),
         get_all_positions=AsyncMock(return_value=[]),
         get_pending_orders=AsyncMock(return_value=[]),
@@ -140,16 +138,6 @@ def _bot():
         "observation_monotonic": main.time.monotonic(), "board_age_seconds": 0,
         "request_duration_seconds": .01,
     })
-    # Handler tests isolate downstream admission; routing eligibility has its
-    # own tests using the real preview method.
-    async def routing_preview(candidate, odds):
-        value = bot._execution_value(
-            candidate['ticker'], candidate['fair_prob'], candidate['kalshi_yes_ask'],
-            bot.orderbook_manager.get_best_bid(candidate['ticker'], 'yes'), 2, odds)
-        if value and value['net_per_share'] >= main.Config.MIN_PROFIT_AFTER_FEES:
-            return {'ticker': candidate['ticker'], 'execution_value': value}
-        return None
-    bot._routing_candidate_value = AsyncMock(side_effect=routing_preview)
     return bot
 
 
@@ -163,11 +151,9 @@ def _assignment():
     }
 
 
-def _init(monkeypatch, *, observer=False):
+def _init(monkeypatch):
     instances = _replace_components(monkeypatch)
     monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
     monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
     monkeypatch.setattr(main.Config, "OPERATING_MODE", "shadow")
-    monkeypatch.setattr(main.Config, "POLYMARKET_TRADING_ENABLED", True)
-    monkeypatch.setattr(main.Config, "POLYMARKET_OBSERVER_ENABLED", observer)
     return main.LatencyBot(), instances

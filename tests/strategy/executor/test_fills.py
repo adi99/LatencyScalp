@@ -13,10 +13,6 @@ from tests.factories import make_executor
 from tests.ledger_stub import LedgerStub
 
 
-async def _noop_close_trade(**kwargs):
-    return None
-
-
 class _PositionManager:
     def __init__(self):
         self.recorded = []
@@ -101,7 +97,6 @@ def _executor(metadata):
     executor.fill_mismatch_count = 0
     executor.fill_mismatch_callbacks = []
     executor._fee_config_value = lambda name, default: default
-    executor.close_trade = _noop_close_trade
     return executor
 
 

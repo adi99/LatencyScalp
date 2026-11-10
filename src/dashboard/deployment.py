@@ -103,7 +103,7 @@ def safe_evidence(output):
             elif key in texts and isinstance(item, str) and item in {
                 'completed', 'installed', 'already_installed', 'recovered', 'unchanged', 'stopped', 'running',
                 'needs_attention', 'checking', 'draining', 'backing_up', 'migrating',
-                'deploying', 'verifying', 'validating_schema', 'shadow', 'live', 'demo', *ACTIONS
+                'deploying', 'verifying', 'validating_schema', 'shadow', 'live', *ACTIONS
             }:
                 out[key] = item
             elif key in ('image', 'previous_image') and isinstance(item, str):
@@ -184,16 +184,13 @@ class Deployments:
         if not isinstance(connections, list) or any(not available.get(name) for name in connections):
             raise ValueError('Select only saved connections')
         connections = list(dict.fromkeys(connections))
-        venues = body.get('venues', 'kalshi')
-        if venues not in ('kalshi', 'polymarket', 'kalshi,polymarket'):
-            raise ValueError('Invalid venues')
         keys = fingerprints(config)
         if not keys:
             raise ValueError('No usable SSH host fingerprint found')
         revision = self.preferences.revision()
         digest = hashlib.sha256(Path(config['known_hosts']).read_bytes()).hexdigest()
         reviewed = dict(target=config, action=action, image=image, connections=connections,
-                        venues=venues, drain=body.get('drain') is True, revision=revision,
+                        drain=body.get('drain') is True, revision=revision,
                         fingerprints=keys, known_hosts_digest=digest)
         # Mutations require a successful preflight for this exact target in this session history.
         if action in MUTATIONS and not any(
@@ -257,7 +254,7 @@ class Deployments:
                     argv.append('--drain')
                 if job['action'] == 'install':
                     payload = Path(folder) / 'connections.json'
-                    export_connections(job['connections'], payload, store=self.preferences, venues=job['venues'])
+                    export_connections(job['connections'], payload, store=self.preferences)
                     if self.preferences.revision() != job['revision']:
                         raise ValueError('Configuration changed during export')
                     argv += ['--credentials', str(payload)]

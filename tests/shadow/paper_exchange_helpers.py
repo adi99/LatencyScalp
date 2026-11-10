@@ -7,7 +7,7 @@ from src.shadow.paper_exchange import PaperExchange, PaperTradingClient
 from src.utils.liquidity_filter import FeeCalculator
 
 
-KX, PM = "KX-GAME", "PM-123"
+KX = "KX-GAME"
 
 
 class Book:
@@ -28,7 +28,7 @@ class Book:
         return self.ready and ticker in self.levels
 
 
-def exchange(book, *, latency=0.0, delay=None, on_sleep=None):
+def exchange(book, *, latency=0.0, on_sleep=None):
     async def sleep(seconds):
         if on_sleep:
             on_sleep()
@@ -36,11 +36,8 @@ def exchange(book, *, latency=0.0, delay=None, on_sleep=None):
             await asyncio.Event().wait()  # long waits (expiry) never end on their own here
         await asyncio.sleep(0)
     paper = PaperExchange(book, fee_calculator=FeeCalculator(fee_coefficient=0.07),
-                          latency_seconds=lambda ticker: latency, sports_delay=lambda ticker: delay,
+                          latency_seconds=lambda ticker: latency,
                           sleep=sleep, clock=lambda: 1000.0)
-    # Matching-only fixtures explicitly opt out of confirmation simulation.
-    paper.confirmation_seconds = 0
-    paper.confirmation_failure_probability = 0
     fills, updates = [], []
     paper.fill_callbacks.append(lambda update: fills.append(update["msg"]))
     paper.order_callbacks.append(lambda update: updates.append(update["msg"]))

@@ -24,10 +24,6 @@ class PinnoddsMCP:
         if not token:
             from dotenv import dotenv_values
             token = dotenv_values(Path(__file__).resolve().parents[1] / '.env').get('PINNODDS_API_KEY')
-        if not token and self.misconfigured_env_name:
-            # A legacy client configuration accidentally stored the token in
-            # this field. Use it only at the intended provider, never display it.
-            token = name
         if not token:
             raise RuntimeError('No Pinnodds credential is available')
         self._token, self._session, self._id = token, None, 0

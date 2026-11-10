@@ -544,13 +544,11 @@ class ExecutionQualityEngine:
                 **_distribution(values),
                 "adverse_selection_rate": adverse_rate,
             }
-        from ..venues.tickers import is_polymarket_ticker
         filled_entry_markouts = {}
-        for venue in ('polymarket', 'kalshi'):
+        for venue in ('kalshi',):
             filled_entry_markouts[venue] = {}
             for horizon, rows in self.markouts.items():
-                cohort = [row for row in rows if row.get('action') == 'buy'
-                          and ('polymarket' if is_polymarket_ticker(row['ticker']) else 'kalshi') == venue]
+                cohort = [row for row in rows if row.get('action') == 'buy']
                 net = [row for row in cohort if row.get('after_entry_fee_cents') is not None]
                 quantity = sum(row['quantity'] for row in net)
                 filled_entry_markouts[venue][horizon] = {

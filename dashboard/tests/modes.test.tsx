@@ -17,7 +17,7 @@ it("offers paper trading as the start mode, still sent to the engine as shadow",
     url === "/api/operations" ? {supervisor_online: true, engine_online: false, commands: [], reasons: [], mode: "shadow",
                                  latency_gate: {ready: true, reasons: []}}
     : url.startsWith("/api/activity") ? {items: [], total: 0}
-    : {revision: "r", values: {TRADING_VENUES: "kalshi"}}))));
+    : {revision: "r", values: {}}))));
   render(<Operations />);
   await act(async () => {});
   const option = screen.getByRole("option", {name: "Paper trading (simulated fills, no real orders)"}) as HTMLOptionElement;

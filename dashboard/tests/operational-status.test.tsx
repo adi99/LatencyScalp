@@ -24,7 +24,7 @@ beforeEach(() => {
   HTMLDialogElement.prototype.close = function() { this.removeAttribute("open"); };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (url === "/api/operations") return new Response(JSON.stringify(active));
-    if (url === "/api/settings") return new Response(JSON.stringify({revision: "new", applied_revision: "old", engine_online: true, values: {TRADING_VENUES: "both"}}));
+    if (url === "/api/settings") return new Response(JSON.stringify({revision: "new", applied_revision: "old", engine_online: true}));
     if (url === "/api/commands") {
       requests.push(JSON.parse(String(init?.body)));
       if (failCommand) throw Error("Connection lost");
@@ -35,7 +35,7 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 async function mount() {
-  const snapshot = {engine_online: true, engine_observed_at: Date.now() / 1000, mode: "live", trading_venues: "both", ready: true, ledger_available: true, exposure: "42.50", readiness: []} as unknown as Snapshot;
+  const snapshot = {engine_online: true, engine_observed_at: Date.now() / 1000, mode: "live", ready: true, ledger_available: true, exposure: "42.50", readiness: []} as unknown as Snapshot;
   render(<OperationalStatus snapshot={snapshot} connected={true} navigate={vi.fn()} />);
   await act(async () => {});
 }
@@ -77,7 +77,7 @@ it("keeps Pause available without an emergency confirmation and ages engine evid
 it("offers only emergency exit, sent directly, while the supervisor is down but the engine is reachable", async () => {
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (url === "/api/operations") return new Response(JSON.stringify({...active, supervisor_online: false}));
-    if (url === "/api/settings") return new Response(JSON.stringify({revision: "old", applied_revision: "old", engine_online: true, values: {TRADING_VENUES: "both"}}));
+    if (url === "/api/settings") return new Response(JSON.stringify({revision: "old", applied_revision: "old", engine_online: true}));
     if (url === "/api/commands") {
       requests.push(JSON.parse(String(init?.body)));
       return new Response(JSON.stringify({id: "command", state: "sent_to_engine", message: "Supervisor unavailable: emergency exit was sent directly to the engine."}));
@@ -94,7 +94,7 @@ it("offers only emergency exit, sent directly, while the supervisor is down but 
 });
 it("labels the paper ledger while shadow mode is selected", async () => {
   const snapshot = {engine_online: true, engine_observed_at: Date.now() / 1000, mode: "shadow", ledger: "shadow",
-    trading_venues: "both", ready: true, readiness: []} as unknown as Snapshot;
+    ready: true, readiness: []} as unknown as Snapshot;
   render(<OperationalStatus snapshot={snapshot} connected={true} navigate={vi.fn()} />);
   await act(async () => {});
   expect(screen.getByText("Paper ledger")).toBeTruthy();

@@ -1,4 +1,4 @@
-"""Shared builders for test_latency_tracker.py (latencyTracker on Kalshi and Polymarket); other test modules use them too."""
+"""Shared builders for test_latency_tracker.py (latencyTracker on Kalshi); other test modules use them too."""
 
 from src.kalshi.websocket import KalshiOrderbookManager
 from src.strategy.latency_tracker import LatencyTracker, alert_context

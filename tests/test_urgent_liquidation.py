@@ -156,24 +156,6 @@ async def test_failed_persistence_prevents_sell_and_retries_dirty_requirement():
 
 
 @pytest.mark.asyncio
-async def test_dust_remains_required_and_visible_until_resolution():
-    monitor, position, book, index = setup(size=3)
-    position['ticker'] = 'PM-test'
-    position['urgent_exit'] = {'reason': 'stop_loss', 'remaining': 3, 'started_at': time.time() - 20}
-    index.get_market_metadata = lambda _: {'min_order_size': 5}
-    # This test is about the venue minimum, independent of book guard details.
-    monitor._validate_emergency_exit_orderbook = lambda _: SimpleNamespace(ok=True, best_bid=43, best_ask=45)
-    monitor._stop_breach_without_executable_bid = lambda *_: None
-    monitor.register_reconciled_position(position)
-    result = await monitor._check_exit_conditions(position)
-    assert not result.should_exit and result.reason == 'below_market_minimum'
-    evidence = exit_evidence(monitor, position, [])
-    assert evidence['urgent_exit_status']['remaining'] == 3
-    assert evidence['urgent_exit_status']['held_to_resolution'] is True
-    assert evidence['urgent_exit_status']['duration_seconds'] >= 20
-
-
-@pytest.mark.asyncio
 async def test_confirmed_fill_commits_required_remainder_and_rollback_keeps_intent():
     from tests.storage.ledger_helpers import setup as fill_setup, fill_order
     executor, monitor, _ = await fill_setup()
@@ -246,24 +228,6 @@ async def test_unresolved_exit_raises_alert_and_reports_global_entry_block():
     assert 'urgent_exit_exposure_limit' in status['not_ready_reasons']
     assert status['risk']['urgent_exit_exposure_dollars'] == 50
     assert status['position_controls']['TEST:yes']['urgent_exit_status']['remaining'] == 100
-
-
-@pytest.mark.asyncio
-async def test_expired_slice_below_minimum_waits_instead_of_selling_younger_lots():
-    monitor, position, book, index = setup(reason='timeout', size=8)
-    position['ticker'] = 'PM-test'
-    position['lots'] = [
-        {'size': 3, 'entry_time': datetime.now(timezone.utc) - timedelta(seconds=120)},
-        {'size': 5, 'entry_time': datetime.now(timezone.utc)},
-    ]
-    index.get_market_metadata = lambda _: {'min_order_size': 5}
-    monitor._validate_emergency_exit_orderbook = lambda _: SimpleNamespace(ok=True, best_bid=49, best_ask=51)
-    monitor._stop_breach_without_executable_bid = lambda *_: None
-    monitor.register_reconciled_position(position)
-    result = await monitor._check_exit_conditions(position)
-    assert not result.should_exit and result.reason == 'required_quantity_below_minimum'
-    assert position['urgent_exit']['remaining'] == 3
-    assert not monitor.urgent_exit_status(position)['held_to_resolution']
 
 
 @pytest.mark.parametrize('name,value', [

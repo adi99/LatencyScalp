@@ -90,23 +90,3 @@ def _maker_monitor(bid, ask, *, enabled=True, fair_prob=0.60):
     monitor.pending_exit_orders = {}
     monitor.maker_exit_orders = {}
     return monitor
-
-
-PM = "PM-t-mav"
-
-
-class Index_polymarket_min_order_size:
-    def __init__(self, minimum=5):
-        self.metadata = {PM: {"min_order_size": minimum}}
-
-    def get_market_metadata(self, ticker):
-        return self.metadata.get(ticker)
-
-
-def _monitor_polymarket_min_order_size(minimum=5):
-    executor = SimpleNamespace(execute_trade=AsyncMock(return_value="exit-1"))
-    monitor = PositionExitMonitor(
-        position_manager=SimpleNamespace(), orderbook_manager=SimpleNamespace(), executor=executor,
-        config=SimpleNamespace(), market_index=Index_polymarket_min_order_size(minimum),
-    )
-    return monitor, executor

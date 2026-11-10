@@ -252,7 +252,6 @@ def test_validate_live_replay_and_alternate_ranges(tmp_path: Path):
         CONTROL_PLANE_ENABLED=True,
         CONTROL_PLANE_TOKEN="your-token",
         LEDGER_DATABASE_URL="sqlite+aiosqlite:///state.db",
-        KALSHI_BASE_URL="https://demo.example",
         KALSHI_FEE_FREE_MIN_PRICE=50,
         KALSHI_FEE_FREE_MAX_PRICE=50,
         ORDERBOOK_STALENESS_SECONDS=3,
@@ -261,7 +260,6 @@ def test_validate_live_replay_and_alternate_ranges(tmp_path: Path):
     assert "KALSHI_SUBACCOUNT must be between 0 and 63" in errors
     assert any("ORDER_GROUP_ID" in error and "placeholder" in error for error in errors)
     assert any("CONTROL_PLANE_TOKEN" in error and "placeholder" in error for error in errors)
-    assert "KALSHI_BASE_URL and KALSHI_WS_URL must use Kalshi production" in errors
     assert any("too high" in error for error in errors)
 
     no_subaccount = _variant(
@@ -401,25 +399,6 @@ def test_maker_exit_timeout_is_bounded(timeout, valid):
     errors = _variant(MAKER_EXIT_TIMEOUT_SECONDS=timeout).validate()
     message = f"MAKER_EXIT_TIMEOUT_SECONDS must be between 1 and 30, got {timeout}"
     assert (message not in errors) is valid
-
-
-def test_kalshi_endpoints_must_be_production():
-    demo_rest = "https://external-api.demo.kalshi.co/trade-api/v2"
-    demo_ws = "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
-    prod_rest = "https://external-api.kalshi.com/trade-api/v2"
-    prod_ws = "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
-    production = "KALSHI_BASE_URL and KALSHI_WS_URL must use Kalshi production"
-
-    def endpoint_errors(mode, rest, ws):
-        return [error for error in _variant(
-            OPERATING_MODE=mode, KALSHI_BASE_URL=rest, KALSHI_WS_URL=ws,
-        ).validate() if "KALSHI_BASE_URL" in error]
-
-    assert endpoint_errors("shadow", prod_rest, prod_ws) == []
-    assert endpoint_errors("live", prod_rest, prod_ws) == []
-    assert endpoint_errors("shadow", demo_rest, prod_ws) == [production]
-    assert endpoint_errors("live", prod_rest, demo_ws) == [production]
-    assert endpoint_errors("replay", demo_rest, demo_ws) == []
 
 
 @pytest.mark.parametrize("requested,api_key,expected", [

@@ -365,12 +365,12 @@ class TestDashboardRelease:
             assert response.status == 503 and 'not confirmed' in await response.text()
 
     @pytest.mark.asyncio
-    async def test_skipped_entries_follow_mode_sport_and_venue_filters(self, reader):
+    async def test_skipped_entries_follow_mode_and_sport_filters(self, reader):
         now = datetime.now(timezone.utc).isoformat()
-        rows = [{'decision': 'rejected', 'reason': 'edge_below_threshold', 'ticker': 'PM-1',
+        rows = [{'decision': 'rejected', 'reason': 'edge_below_threshold', 'ticker': 'KX-1',
                  'operating_mode': 'live', 'sport': 'basketball'},
-                # Rejected before any market was chosen: no ticker, so no venue.
-                {'decision': 'rejected', 'reason': 'no_executable_venue', 'operating_mode': 'live', 'sport': 'basketball'}]
+                # Rejected before any market was chosen: no ticker.
+                {'decision': 'rejected', 'reason': 'market_unmapped', 'operating_mode': 'live', 'sport': 'soccer'}]
         with sqlite3.connect(reader.path) as db:
             for index, normalized in enumerate(rows):
                 db.execute('INSERT INTO captured_events(capture_session_id,event_id,event_type,source,payload,normalized,config_version,code_commit_sha,wall_time,monotonic_ns) VALUES(?,?,?,?,?,?,?,?,?,?)',
@@ -378,9 +378,8 @@ class TestDashboardRelease:
         def reasons(**query):
             return {row['reason'] for row in analytics.report(reader, analytics.filters(query))['skips']
                     if row['stage'] == 'evaluation'}
-        assert reasons(mode='live', sport='basketball') == {'edge_below_threshold', 'no_executable_venue'}
-        assert reasons(mode='live', venue='polymarket') == {'edge_below_threshold'}
-        assert reasons(mode='live', venue='kalshi') == set()
+        assert reasons(mode='live') == {'edge_below_threshold', 'market_unmapped'}
+        assert reasons(mode='live', sport='basketball') == {'edge_below_threshold'}
         assert reasons(mode='replay') == set()
 
 

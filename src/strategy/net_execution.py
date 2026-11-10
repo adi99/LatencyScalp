@@ -61,7 +61,7 @@ def summarize_exits(rows):
     by_venue = defaultdict(list)
     incomplete = defaultdict(int)
     for (venue, identity), parts in groups.items():
-        if venue not in ('kalshi', 'polymarket'):
+        if venue != 'kalshi':
             continue
         expected = parts[-1].get('entry_quantity')
         quantity = sum(p.get('quantity', 0) for p in parts if finite(p.get('quantity')))
@@ -76,7 +76,7 @@ def summarize_exits(rows):
         net = sum(p['net_pnl_dollars'] for p in parts)
         by_venue[venue].append((net, quantity))
     result = {}
-    for venue in ('kalshi', 'polymarket'):
+    for venue in ('kalshi',):
         trades = by_venue[venue]
         returns = [net / size for net, size in trades]
         count = len(returns)
@@ -93,12 +93,6 @@ def summarize_exits(rows):
 
 
 def profitability_failures(snapshot, minimum_samples):
-    # Require explicit venue selection. Inferring it from profitable samples
-    # would silently omit an enabled venue that has no successful exits.
-    selected = snapshot.get('trading_venues')
-    venues = ('kalshi', 'polymarket') if selected == 'both' else (selected,)
-    if selected not in ('kalshi', 'polymarket', 'both'):
-        return ['net execution: enabled venues missing']
     evidence = (snapshot.get('execution_quality') or {}).get('net_execution_by_venue') or {}
     failures = []
     quality = snapshot.get('execution_quality') or {}
@@ -106,7 +100,7 @@ def profitability_failures(snapshot, minimum_samples):
     # exited yet. Pause entries and let exits finish before baseline capture.
     if any(quality.get(key) != 0 for key in ('net_execution_open_positions', 'net_execution_pending_orders')):
         failures.append('net execution: a flat portfolio and no pending orders are required')
-    for venue in venues:
+    for venue in ('kalshi',):
         row = evidence.get(venue) or {}
         count = row.get('closed_positions')
         if not finite(count) or count < minimum_samples:

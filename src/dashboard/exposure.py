@@ -23,8 +23,6 @@ def exit_evidence(monitor, position, orders):
         state = 'Exit order pending'
     elif time.time() - check.get('observed_at', 0) <= 5 and check.get('reason') in ('exit_liquidity_unavailable', 'exit_liquidity_empty'):
         state = 'Waiting for liquidity'
-    elif urgent and urgent['held_to_resolution']:
-        state = 'Below venue minimum — held to resolution'
     elif urgent:
         state = 'Urgent exit required'
     elif key in getattr(monitor, 'position_targets', {}):

@@ -1,4 +1,4 @@
-"""SportsMeld matching of Pinnacle events to venue games."""
+"""SportsMeld matching of Pinnacle events to Kalshi games."""
 import asyncio
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
@@ -20,7 +20,6 @@ from src.matching.sportsmeld_matcher import (
 from tests.sportsmeld_fakes import FakeSportsMeld, build_index, epl_game, mlb_game
 from tests.main.orchestration_helpers import _bot
 from tests.matching.sportsmeld_client_helpers import event
-from tests.matching.joint_resolver_helpers import KALSHI_GAME, POLY_GAME, queue, setup, KALSHI_OTHER, OTHER
 from tests.matching.sportsmeld_matcher_helpers import STARTS, make_matcher, normalized
 
 
@@ -864,42 +863,6 @@ and across requests both copies would map to the same venue game."""
         # Its holder is neither matched nor queued, so the copy is answered on its own.
         assert matcher.lookup(boston_copy)[0] == PENDING
 
-    @pytest.mark.asyncio
-    async def test_both_venues_send_each_game_once_and_agree_on_the_holder(self):
-        resolver, kalshi, poly, client = setup([KALSHI_GAME], [POLY_GAME])
-        queue(kalshi, poly, events=(event("1"), event("9")))
-
-        await resolver.resolve_pending_once()
-
-        assert len(client.event_calls) == 2  # one per venue
-        assert all([row["id"] for row in call["sources"][0]["events"]] == ["1"] for call in client.event_calls)
-        assert kalshi.lookup(event("1"))[0] == poly.lookup(event("1"))[0] == MATCHED
-        assert kalshi.duplicate_of("9") == poly.duplicate_of("9") == "1"
-
-    @pytest.mark.asyncio
-    async def test_the_pipeline_and_polymarket_report_duplicates(self):
-        from tests.polymarket_venue.observer_helpers import two_way
-        from tests.test_polymarket_sportsmeld_matching import catalog_of, matcher_for
-        from tests.test_polymarket_sportsmeld_matching import normalized as pm_event
-
-        pm, _ = matcher_for(catalog_of([two_way()]))
-        pm.match(pm_event(event_id="p1"))
-        pm.match(pm_event(event_id="p9"))
-        await pm.sportsmeld.resolve_pending_once()
-        assert pm.match(pm_event(event_id="p9")) == (None, DUPLICATE_LISTING)
-        assert pm.match(pm_event(event_id="p1"))[1] == MATCHED
-
-        class Kalshi:
-            async def get_markets(self, **kwargs):
-                return {"markets": [], "cursor": None}
-
-        pipeline = MarketMappingPipeline(Kalshi(), PipelineConfig(), sportsmeld_client=FakeSportsMeld())
-        pipeline.matcher = pm.sportsmeld
-        assert pipeline.duplicate_of({"id": "p9"}) == "p1"
-        assert pipeline.duplicate_of({"id": "p1"}) is None
-        assert pipeline.duplicate_of({}) is None
-
-
 NYY_BOS = "KXMLBGAME-26SEP302200NYYBOS"
 
 
@@ -1110,27 +1073,6 @@ class TestMatchingRefreshAndRejections:
         assert matcher.get_stats()["request_splits"] == 0
 
     @pytest.mark.asyncio
-    async def test_a_refused_joint_request_is_isolated_per_venue(self):
-        resolver, kalshi, poly, client = setup([KALSHI_GAME, KALSHI_OTHER], [POLY_GAME])
-        original = client.match_events
-
-        async def refuse_boston(sport, sources):
-            if any(row["id"] == "2" for row in sources[0]["events"]):
-                client.event_calls.append({"sport": sport, "sources": sources})
-                raise SportsMeldRequestError("422", detail="invalid row", status=422)
-            return await original(sport, sources)
-
-        client.match_events = refuse_boston
-        queue(kalshi, poly, events=(event(), OTHER))
-
-        await resolver.resolve_pending_once()
-
-        # The game sent alongside the refused row still matches on both venues.
-        assert kalshi.lookup(event())[0] == poly.lookup(event())[0] == MATCHED
-        assert kalshi.lookup(OTHER)[0] == NO_MATCH
-        assert kalshi.get_stats()["rejections"] == {"request_rejected": 1}
-
-    @pytest.mark.asyncio
     async def test_markets_added_by_a_rebuild_are_subscribed_in_batches(self):
         new = [f"KX-{i}" for i in range(150)]
         bot = bot_with(["KX-OLD"], ["KX-OLD", *new])
@@ -1191,41 +1133,28 @@ class TestMatchResolutionReevaluation:
         await matcher.resolve_pending_once()
         assert heard == ["1"]  # only matches are announced
 
-    @pytest.mark.asyncio
-    async def test_the_polymarket_matcher_forwards_resolutions(self):
-        from tests.test_polymarket_sportsmeld_matching import catalog_of, matcher_for
-        from tests.polymarket_venue.observer_helpers import two_way
-        from tests.test_polymarket_sportsmeld_matching import normalized as pm_event
-
-        matcher, _ = matcher_for(catalog_of([two_way()]))
-        heard = []
-        matcher.on_resolved(heard.append)
-        matcher.match(pm_event())
-        await matcher.sportsmeld.resolve_pending_once()
-        assert heard == ["p1"]
-
-    def test_pending_alerts_are_kept_per_game_and_venue_and_bounded(self, monkeypatch):
+    def test_pending_alerts_are_kept_per_game_and_bounded(self, monkeypatch):
         bot = _engine()
-        bot._remember_pending_alert("kalshi", {"home": "no id"})  # nothing to key it by
+        bot._remember_pending_alert({"home": "no id"})  # nothing to key it by
         assert not bot._pending_alerts
-        bot._remember_pending_alert("kalshi", ALERT)
+        bot._remember_pending_alert(ALERT)
         newer = {**ALERT, "seq": 2}
-        bot._remember_pending_alert("kalshi", newer)  # the newest alert replaces the older one
-        bot._remember_pending_alert("polymarket", ALERT)
-        assert bot._pending_alerts == {("kalshi", "e1"): newer, ("polymarket", "e1"): ALERT}
+        bot._remember_pending_alert(newer)  # the newest alert replaces the older one
+        assert bot._pending_alerts == {"e1": newer}
 
         monkeypatch.setattr(main, "MAX_PENDING_ALERTS", 2)
-        bot._remember_pending_alert("kalshi", {"id": "e2"})
-        assert list(bot._pending_alerts) == [("polymarket", "e1"), ("kalshi", "e2")]  # oldest evicted
+        bot._remember_pending_alert({"id": "e2"})
+        bot._remember_pending_alert({"id": "e3"})
+        assert list(bot._pending_alerts) == ["e2", "e3"]  # oldest evicted
 
         bot._forget_pending_alerts({"id": "e2"})
         bot._forget_pending_alerts({"home": "no id"})
-        assert list(bot._pending_alerts) == [("polymarket", "e1")]
+        assert list(bot._pending_alerts) == ["e3"]
 
     @pytest.mark.asyncio
     async def test_a_new_alert_supersedes_the_pending_one_and_is_evaluated(self):
         bot = _engine()
-        bot._remember_pending_alert("kalshi", ALERT)
+        bot._remember_pending_alert(ALERT)
         bot._evaluate_alert = AsyncMock()
         await bot.handle_odds_update({**ALERT, "seq": 2})
         assert not bot._pending_alerts  # the new alert is evaluated (and re-queued if still pending)
@@ -1238,61 +1167,32 @@ class TestMatchResolutionReevaluation:
         bot.mapping_pipeline.is_match_pending.return_value = True
         bot._capture_rejection = AsyncMock()
         await bot.handle_odds_update(ALERT)
-        assert ("kalshi", "e1") in bot._pending_alerts
+        assert "e1" in bot._pending_alerts
 
     @pytest.mark.asyncio
-    async def test_the_polymarket_pending_branch_remembers_the_alert(self):
+    async def test_the_answer_evaluates_the_pending_alert(self):
         bot = _engine()
-        bot._normalized_events = {"e1": {"event_id": "e1", "fair_home_prob": .6, "fair_away_prob": .4}}
-        bot.polymarket = SimpleNamespace(matcher=SimpleNamespace(match=Mock(return_value=(None, "pending"))))
-        bot._capture_rejection = AsyncMock()
-        assert await bot._polymarket_candidate(ALERT, "home") is None
-        assert ("polymarket", "e1") in bot._pending_alerts
-        bot._capture_rejection.assert_awaited_with("polymarket_pending", event_id="e1", role="home")
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("venue", ["kalshi", "polymarket"])
-    async def test_the_answer_evaluates_the_pending_alert_on_that_venue_only(self, venue):
-        bot = _engine()
-        bot._remember_pending_alert(venue, ALERT)
+        bot._remember_pending_alert(ALERT)
         bot._evaluate_alert = AsyncMock()
-        bot._on_match_resolved(venue, "e1")
+        bot._on_match_resolved("e1")
         await asyncio.gather(*list(bot._reevaluation_tasks))
         bot._evaluate_alert.assert_awaited_once()
         evaluated = bot._evaluate_alert.await_args
-        assert evaluated.kwargs == {"only_venue": venue}
+        assert evaluated.kwargs == {}
         # The alert waited for this match, so it carries when the match landed.
         matched_at = evaluated.args[0].pop("_market_matched_at")
         assert isinstance(matched_at, float) and evaluated.args[0] == ALERT
         assert not bot._pending_alerts and not bot._reevaluation_tasks
         capture = bot.event_recorder.capture.await_args
-        assert capture.args[0] == "match_resolved_reevaluation" and capture.kwargs["payload"]["venue"] == venue
+        assert capture.args[0] == "match_resolved_reevaluation" and capture.kwargs["payload"]["event_id"] == "e1"
 
     def test_answers_with_nothing_pending_or_after_shutdown_do_nothing(self):
         bot = _engine()
-        bot._on_match_resolved("kalshi", "e1")  # nothing pending for it
-        bot._remember_pending_alert("kalshi", ALERT)
+        bot._on_match_resolved("e1")  # nothing pending for it
+        bot._remember_pending_alert(ALERT)
         bot.running = False
-        bot._on_match_resolved("kalshi", "e1")
+        bot._on_match_resolved("e1")
         assert not bot._reevaluation_tasks and not bot._pending_alerts
-
-    @pytest.mark.asyncio
-    async def test_a_kalshi_reevaluation_skips_the_polymarket_pass_and_vice_versa(self):
-        bot = _engine()
-        bot.polymarket = SimpleNamespace()
-        bot._evaluate_polymarket_only = AsyncMock()
-        bot.circuit_breaker.call.return_value = None
-        bot.mapping_pipeline.is_match_pending.return_value = False
-        bot._capture_rejection = AsyncMock()
-
-        await bot._evaluate_alert(ALERT, only_venue="kalshi")
-        bot.circuit_breaker.call.assert_awaited_once()  # the Kalshi path ran
-        bot._evaluate_polymarket_only.assert_not_awaited()
-
-        bot.circuit_breaker.call.reset_mock()
-        await bot._evaluate_alert(ALERT, only_venue="polymarket")
-        bot.circuit_breaker.call.assert_not_awaited()  # Kalshi already decided on this alert
-        bot._evaluate_polymarket_only.assert_awaited_once_with(ALERT, set())
 
     @pytest.mark.asyncio
     async def test_shutdown_cancels_reevaluations_in_flight(self, monkeypatch):
@@ -1317,18 +1217,6 @@ class TestMatchResolutionReevaluation:
 
     # --- wiring ---------------------------------------------------------------------------
 
-    def test_engine_listens_for_matches_on_both_venues(self, monkeypatch):
-        from tests.main.orchestration_helpers import _init
-
-        bot, instances = _init(monkeypatch)
-        kalshi_listener = instances["MarketMappingPipeline"].matcher.on_resolved.call_args.args[0]
-        bot._on_match_resolved = Mock()
-        kalshi_listener("e1")
-        bot._on_match_resolved.assert_called_with("kalshi", "e1")
-        assert bot.polymarket.matcher.sportsmeld._resolution_listeners  # Polymarket's matcher too
-        bot.polymarket.matcher.sportsmeld._resolution_listeners[0]("e2")
-        bot._on_match_resolved.assert_called_with("polymarket", "e2")
-
     def test_replay_mode_keeps_its_recorded_decisions(self, monkeypatch):
         from tests.main.startup_helpers import _replace_components
 
@@ -1343,9 +1231,9 @@ class TestMatchResolutionReevaluation:
     async def test_evaluations_record_operating_mode_and_the_alerts_sport(self):
         bot = _engine()
 
-        async def evaluate(odds_data, *, only_venue=None):
+        async def evaluate(odds_data):
             await bot._capture_rejection("edge_below_threshold", ticker="T")
-        bot._evaluate_alert_venues = evaluate
+        bot._evaluate_alert_markets = evaluate
         await bot._evaluate_alert({**ALERT, "sport_id": 3})
         recorded = bot.event_recorder.capture.await_args.kwargs["normalized"]
         assert recorded["sport"] == "basketball"

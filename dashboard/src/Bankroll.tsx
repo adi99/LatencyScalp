@@ -1,4 +1,3 @@
-import React from "react";
 import { modeLabel } from "./modes";
 import type {BankrollPoint, Snapshot} from "./types";
 const usd = (value: string | number) => new Intl.NumberFormat("en-US", {style: "currency", currency: "USD"}).format(Number(value));
@@ -23,19 +22,19 @@ function Graph({points, start, end, name}: {points: BankrollPoint[]; start: stri
 export function Bankroll({snapshot, scope}: {snapshot: Snapshot | null; scope: string}) {
   const history = snapshot?.bankroll_history;
   const modes = ["live"];
-  return <section className="panel bankroll-panel" aria-label="Venue bankroll history">
-    <div className="panel-heading"><div><h2>Kalshi &amp; Polymarket bankroll</h2>
-      <p>Bankroll = venue-reported cash + holdings value · USD · Live accounts only</p></div></div>
+  return <section className="panel bankroll-panel" aria-label="Kalshi bankroll history">
+    <div className="panel-heading"><div><h2>Kalshi bankroll</h2>
+      <p>Bankroll = Kalshi-reported cash + holdings value · USD · Live account only</p></div></div>
     <p className="bankroll-note">Latest observation for each UTC day over 90 days. Today updates as the engine reconciles accounts, including while this dashboard is closed. Missing days remain gaps. Balance changes include deposits, withdrawals and valuation changes; they are not trading P&amp;L.</p>
-    {!history && <p className="bankroll-note">Bankroll history unavailable. Update the dashboard service to load recorded account evidence.</p>}
+    {!history && <p className="bankroll-note">Bankroll history unavailable.</p>}
     {history?.complete === false && <p className="bankroll-note" role="status">Loading earlier account evidence; more days appear over the next few updates.</p>}
-    {!["live", "all"].includes(scope) ? <p className="bankroll-note">No venue account bankroll for {modeLabel(scope)}. Select Live to inspect funded account evidence.</p> : modes.map(mode => <div key={mode}>
+    {!["live", "all"].includes(scope) ? <p className="bankroll-note">No Kalshi account bankroll for {modeLabel(scope)}. Select Live to inspect funded account evidence.</p> : modes.map(mode => <div key={mode}>
       <h3 className="bankroll-mode">{mode.toUpperCase()} accounts</h3>
-      <div className="bankroll-grid">{["kalshi", "polymarket"].map(venue => {
+      <div className="bankroll-grid">{["kalshi"].map(venue => {
         const points = (history?.points || []).filter(p => p.mode === mode && p.venue === venue);
         const latest = points.at(-1);
         const previous = points.at(-2);
-        const name = venue === "kalshi" ? "Kalshi" : "Polymarket";
+        const name = "Kalshi";
         return <article className="bankroll-card" key={venue} aria-label={`${name} ${mode} bankroll`}>
           <h3>{name} <span>{mode.toUpperCase()}</span></h3>
           <strong className="bankroll-value">{latest ? usd(latest.equity) : "—"}</strong>
@@ -49,7 +48,7 @@ export function Bankroll({snapshot, scope}: {snapshot: Snapshot | null; scope: s
               <thead><tr><th>UTC day</th><th>Cash</th><th>Holdings</th><th>Bankroll</th></tr></thead>
               <tbody>{[...points].reverse().map(p => <tr key={p.day}><td>{p.day}</td><td>{usd(p.cash)}</td><td>{usd(p.holdings)}</td><td>{usd(p.equity)}</td></tr>)}</tbody>
             </table></div></details>
-          </> : <p>No recorded balance in this period. History starts when the updated engine reconciles this venue in {mode} mode. An unavailable account is not a zero balance.</p>}
+          </> : <p>No recorded balance in this period. History starts when the engine reconciles the Kalshi account in {mode} mode. An unavailable account is not a zero balance.</p>}
         </article>;
       })}</div>
     </div>)}

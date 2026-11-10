@@ -1502,61 +1502,12 @@ dd {
   background: none;
 }
 
-/* Trading venue picker (Settings) */
-.venue-options {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  margin-top: 4px;
-}
-.product .venue-option {
-  position: relative;
-  display: grid;
-  align-content: start;
-  gap: 8px;
-  margin: 0;
-  padding: 16px;
-  border: 1px solid #d3ded7;
-  border-radius: 10px;
-  background: #fafcfb;
-  cursor: pointer;
-}
-.product .venue-option:hover {
-  border-color: #9fb8aa;
-}
-.product .venue-option:has(input:checked) {
-  border-color: #184f3b;
-  background: #eef6f1;
-  box-shadow: inset 0 0 0 1px #184f3b;
-}
-.product .venue-option:has(input:focus-visible) {
-  outline: 2px solid #184f3b;
-  outline-offset: 2px;
-}
-.venue-option input {
-  position: absolute;
-  opacity: 0;
-  pointer-events: none;
-}
-.venue-option strong {
-  font-size: 15px;
-  color: #233833;
-}
-.venue-option small {
-  color: #60736a;
-  font-size: 13px;
-  line-height: 1.5;
-}
-.venue-needs {
+/* Connection badges (Settings -> Connections) */
+.connection-badges {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
   align-items: center;
-}
-@media (max-width: 900px) {
-  .venue-options {
-    grid-template-columns: 1fr;
-  }
 }
 
 

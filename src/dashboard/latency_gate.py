@@ -45,10 +45,10 @@ def recorded_snapshot(reader, *, window_size=500):
             ids)] if ids else []
     if any(kind == GAP_KIND for kind, _ in samples):
         raise ValueError(f'Recorded run {run_id} lost execution samples; it cannot qualify a baseline')
-    runs = {(d.get('mode'), d.get('dashboard_revision'), d.get('trading_venues')) for _, d in samples}
+    runs = {(d.get('mode'), d.get('dashboard_revision')) for _, d in samples}
     if len(runs) != 1:
-        raise ValueError(f'Recorded run {run_id} has inconsistent mode, settings or venues')
-    (mode, revision, _), = runs
+        raise ValueError(f'Recorded run {run_id} has inconsistent mode or settings')
+    (mode, revision), = runs
     report = build_latency_report(signals, events)
     report.update(run_id=run_id, run_ids=[run_id], mode=mode,
                   modes=sorted({row['context'].get('mode') or 'unknown' for row in signals}),
@@ -72,7 +72,6 @@ def recorded_snapshot(reader, *, window_size=500):
         [d for k, d in samples if k == 'realized_exit'][-window_size:])
     observed = [d.get('observed_at') for _, d in samples if number(d.get('observed_at'))]
     return {'latency_timing': report, 'execution_quality': quality, 'dashboard_revision': revision,
-            'trading_venues': next(iter(runs))[2],
             'evidence_at': max(observed) if observed else None, 'recorded_run_id': run_id}
 
 
@@ -105,12 +104,6 @@ class DashboardLatencyGate:
             raise ValueError('A live run with real fills is required; paper trading cannot prove execution latency')
         if not LatencyValidationPolicy(min_signals=20, min_fill_samples=20).accepts(report, DeploymentStage.PRODUCTION):
             raise ValueError('Baseline needs at least 20 signals/fills with complete, reconciled execution evidence')
-        venues = self.preferences.public()['values']['TRADING_VENUES']
-        if snapshot.get('trading_venues') != venues:
-            raise ValueError('Baseline trading venues do not match saved trading venues')
-        expected = {'kalshi', 'polymarket'} if venues == 'both' else {venues}
-        if set(report.get('venues') or {}) != expected:
-            raise ValueError('Baseline venue coverage does not match saved trading venues')
 
     def capture(self, snapshot, revision):
         if revision != self.preferences.revision() or snapshot.get('dashboard_revision') != revision:
@@ -122,7 +115,7 @@ class DashboardLatencyGate:
         identity = self.identity()
         self.validate_sample(snapshot)
         # Retain only timing/quality evidence, never positions, orders or credentials.
-        sample = {key: snapshot.get(key) for key in ('latency_timing', 'execution_quality', 'trading_venues')}
+        sample = {key: snapshot.get(key) for key in ('latency_timing', 'execution_quality')}
         sample['clock_sync'] = self.read_clock()
         budgets = LatencyBudgets.calibrate(sample, now=self.clock())
         if identity != self.identity():

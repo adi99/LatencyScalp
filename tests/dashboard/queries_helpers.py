@@ -15,7 +15,7 @@ from src.storage.ledger import (
     daily_accounting,
     metadata,
 )
-from tests.dashboard.product_helpers import Vault
+from tests.dashboard.product_helpers import Vault  # noqa: F401  (re-exported for other tests)
 
 
 @pytest_asyncio.fixture
@@ -41,56 +41,6 @@ async def reader(tmp_path):
         await connection.execute(insert(daily_accounting).values(accounting_day=now.date(),net_realized_pnl=Decimal('.16'),fees=Decimal('.04'),trade_count=2,updated_at=now))
     await ledger.close()
     return LedgerReader(path)
-
-
-KEY = "ab" * 32
-
-
-class FakeResponse:
-    def __init__(self, payload):
-        self.payload = payload
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    def raise_for_status(self):
-        return None
-
-    async def json(self):
-        return self.payload
-
-
-class Client:
-    def __init__(self, payload=None, error=None):
-        self.payload, self.error = payload, error
-
-    def get(self, *args, **kwargs):
-        if self.error:
-            raise self.error
-        return FakeResponse(self.payload)
-
-
-class Gateway:
-    def __init__(self, *, private_key, wallet, fail=False, closed=False):
-        self.private_key, self.wallet_arg, self.fail, self.closed = private_key, wallet, fail, closed
-        self.wallet = wallet or "0xDEPOSIT"
-        self.closed_called = False
-
-    async def start(self):
-        if self.fail:
-            raise RuntimeError("rejected")
-
-    async def collateral_balance(self):
-        return Decimal("12.5")
-
-    async def closed_only(self):
-        return self.closed
-
-    async def close(self):
-        raise RuntimeError("close errors are ignored")
 
 
 def ledger(path):

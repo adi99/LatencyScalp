@@ -805,10 +805,10 @@ class TestDashboardHistoryRemoval:
 
     def test_only_stale_current_effects_are_removed(self, tmp_path):
         journal = Journal(tmp_path / 'ops.db')
-        _observe(journal, ('kalshi', 'feed_stale', 'blocked'), ('polymarket', 'book_stale', 'blocked'),
+        _observe(journal, ('kalshi', 'feed_stale', 'blocked'), ('kalshi', 'book_stale', 'blocked'),
                  ('engine', 'connection', 'blocked'))
         _age(journal, 'kalshi', 'feed_stale', 60)
-        _age(journal, 'polymarket', 'book_stale', 60)
+        _age(journal, 'kalshi', 'book_stale', 60)
         # Selected: the stale one goes, the ongoing one (observed just now) stays.
         assert journal.remove_incident_state([['kalshi', 'feed_stale'], ['kalshi', 'feed_stale'],
                                               ['engine', 'connection']]) == (1, 1)
@@ -844,7 +844,7 @@ class TestDashboardHistoryRemoval:
 
     @pytest.mark.asyncio
     async def test_incident_removal_needs_the_password_and_is_audited(self, reader, journal):
-        _observe(journal, ('kalshi', 'feed_stale', 'blocked'), ('polymarket', 'book_stale', 'blocked'))
+        _observe(journal, ('kalshi', 'feed_stale', 'blocked'), ('kalshi', 'book_stale', 'blocked'))
         _age(journal, 'kalshi', 'feed_stale', 60)
         async with TestClient(TestServer(_app_dashboard_history_removal(reader, journal))) as client:
             await login(client, PASSWORD)
@@ -852,7 +852,7 @@ class TestDashboardHistoryRemoval:
             assert {r['code'] for r in journal.incidents()['current']} >= {'feed_stale', 'book_stale'}
             await confirm(client, PASSWORD)
             response = await client.post('/api/history/incident-effects/remove',
-                                         json={'ids': [['kalshi', 'feed_stale'], ['polymarket', 'book_stale']]})
+                                         json={'ids': [['kalshi', 'feed_stale'], ['kalshi', 'book_stale']]})
             assert await response.json() == {'removed': 1, 'kept': 1}  # book_stale is still ongoing
             assert any(r['code'] == 'book_stale' for r in journal.incidents()['current'])
             assert not any(r['code'] == 'feed_stale' for r in journal.incidents()['current'])

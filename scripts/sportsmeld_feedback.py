@@ -1,7 +1,7 @@
 """
 Report a wrong SportsMeld match so it is fixed at the source.
 
-SportsMeld decides which Kalshi or Polymarket game a Pinnacle event is, and
+SportsMeld decides which Kalshi game a Pinnacle event is, and
 which outcome is each team. When the logs show a wrong answer, report it:
 reports go to SportsMeld's review queue and future retraining. Places no
 orders and touches no exchange. Needs SPORTSMELD_API_KEY (environment or .env).

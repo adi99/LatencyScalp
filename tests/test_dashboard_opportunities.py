@@ -24,11 +24,10 @@ def evidence(tmp_path):
         CREATE TABLE strategy_decisions(decision_id TEXT, decision TEXT, reason TEXT);
         CREATE TABLE captured_events(sequence INTEGER PRIMARY KEY, event_type TEXT, wall_time TEXT, normalized TEXT);
         ''')
-        context = {'signal_id': 's1', 'ticker': 'PM-123', 'mode': 'live', 'sport': 'basketball', 'clock_session_id': 'c1',
+        context = {'signal_id': 's1', 'ticker': 'KX-123', 'mode': 'live', 'sport': 'basketball', 'clock_session_id': 'c1',
                    'received': {'wall_time': 100, 'monotonic_ns': 1000000000}, 'source_updated_at': 99,
                    'decision_completed': {'wall_time': 101, 'monotonic_ns': 2000000000},
-                   'fair_probability': .7, 'decision_book': {'bid': 51, 'ask': 52}, 'approved_entry_price_cents': 52,
-                   'routing': {'selected_ticker': 'PM-123', 'selected_at': 100.9, 'venues': [{'ticker': 'PM-123', 'execution_value': {'expected_net_dollars': 2}}]}}
+                   'fair_probability': .7, 'decision_book': {'bid': 51, 'ask': 52}, 'approved_entry_price_cents': 52}
         db.execute('INSERT INTO latency_signals VALUES(?,?,?)', ('s1', json.dumps(context), '2026-10-17T00:00:00'))
         for oid, action, sid in [('buy1', 'buy', 's1'), ('sell1', 'sell', 's1'), ('other', 'sell', 'different')]:
             data = {'execution_context': {'latency_signal': {'signal_id': sid}, 'execution_value': {'expected_net_dollars': 2, 'conditional_net_dollars': 4}}, 'secret': 'DO-NOT-EXPOSE'}
@@ -38,7 +37,7 @@ def evidence(tmp_path):
         db.execute('INSERT INTO strategy_decisions VALUES(?,?,?)', ('buy1:entry-skipped', 'rejected', 'stale_pinnacle_signal'))
         event = {'event_id': 'e1', 'signal_id': 's1', 'clock_session_id': 'c1', 'stage': 'order_queued', 'client_order_id': 'buy1', 'observed': {'wall_time': 102, 'monotonic_ns': 3000000000}}
         db.execute('INSERT INTO latency_observations(signal_id,details) VALUES(?,?)', ('s1', json.dumps(event)))
-        db.execute('INSERT INTO captured_events VALUES(?,?,?,?)', (1, 'strategy_evaluation', '2026-10-17T00:01:00', json.dumps({'ticker': 'PM-123', 'decision': 'rejected', 'reason': 'edge_small', 'fair_probability_yes': .6, 'kalshi_yes_bid_cents': 50, 'kalshi_yes_ask_cents': 52})))
+        db.execute('INSERT INTO captured_events VALUES(?,?,?,?)', (1, 'strategy_evaluation', '2026-10-17T00:01:00', json.dumps({'ticker': 'KX-123', 'decision': 'rejected', 'reason': 'edge_small', 'fair_probability_yes': .6, 'kalshi_yes_bid_cents': 50, 'kalshi_yes_ask_cents': 52})))
     return LedgerReader(path)
 
 
@@ -66,10 +65,10 @@ def test_captured_rejections_prices_and_filters(evidence):
     assert result['decision_book'] == {'bid': 50, 'ask': 52}
     assert result['reasons'] == ['edge_small']
     assert result['orders'] == [] and result['realized_pnl'] is None
-    f = filters({'start': '2026-10-17', 'end': '2026-10-17', 'venue': 'polymarket'})
+    f = filters({'start': '2026-10-17', 'end': '2026-10-17'})
     assert len(listing(evidence, f)['items']) == 2
     assert len(listing(evidence, {**f, 'mode': 'live'})['items']) == 1
-    assert listing(evidence, {**f, 'venue': 'kalshi'})['items'] == []
+    assert listing(evidence, {**f, 'sport': 'soccer'})['items'] == []
     assert detail(evidence, 'signal:missing') is None
     with pytest.raises(ValueError): listing(evidence, f, -1)
 
@@ -87,15 +86,15 @@ def test_missing_exit_link_and_clock_skew_are_not_reconstructed(evidence):
 
 
 def test_exit_states_require_explicit_current_evidence():
-    position = {'ticker': 'PM-1', 'side': 'yes'}
-    monitor = SimpleNamespace(position_targets={'PM-1:yes': {}}, pending_exit_orders={}, maker_exit_orders={}, maker_cancel_requested=set())
+    position = {'ticker': 'KX-1', 'side': 'yes'}
+    monitor = SimpleNamespace(position_targets={'KX-1:yes': {}}, pending_exit_orders={}, maker_exit_orders={}, maker_cancel_requested=set())
     assert exit_evidence(monitor, position, [])['exit_state'] == 'Monitoring'
-    monitor._dashboard_exit_checks = {'PM-1:yes': {'reason': 'exit_liquidity_empty', 'observed_at': time.time()}}
+    monitor._dashboard_exit_checks = {'KX-1:yes': {'reason': 'exit_liquidity_empty', 'observed_at': time.time()}}
     assert exit_evidence(monitor, position, [])['exit_state'] == 'Waiting for liquidity'
-    monitor._dashboard_exit_checks['PM-1:yes']['observed_at'] = 0
+    monitor._dashboard_exit_checks['KX-1:yes']['observed_at'] = 0
     assert exit_evidence(monitor, position, [])['exit_state'] == 'Monitoring'
-    monitor.pending_exit_orders = {'PM-1:yes': ('o', time.time())}
-    monitor.maker_exit_orders = {'PM-1:yes': 'o'}
+    monitor.pending_exit_orders = {'KX-1:yes': ('o', time.time())}
+    monitor.maker_exit_orders = {'KX-1:yes': 'o'}
     order = {**position, 'client_order_id': 'o', 'status': 'resting', 'filled_size': 0, 'submission_uncertain': True}
     assert exit_evidence(monitor, position, [order]) == {'exit_state': 'Maker sell resting', 'uncertain_orders': 1}
     order['filled_size'] = 2
@@ -116,11 +115,3 @@ def test_market_matched_stage_uses_recorded_match_evidence(evidence, matched, ti
     assert stage['time'] == time_shown and stage['note'] == note
 
 
-def test_tickerless_records_are_excluded_from_venue_filters(evidence):
-    with sqlite3.connect(evidence.path) as db:
-        db.execute('INSERT INTO captured_events VALUES(?,?,?,?)', (2, 'strategy_evaluation', '2026-10-17T00:02:00',
-                   json.dumps({'decision': 'rejected', 'reason': 'no_executable_venue'})))
-    f = filters({'start': '2026-10-17', 'end': '2026-10-17'})
-    assert 'evaluation:2' in {item['id'] for item in listing(evidence, f)['items']}
-    for venue in ('kalshi', 'polymarket'):
-        assert 'evaluation:2' not in {item['id'] for item in listing(evidence, {**f, 'venue': venue})['items']}

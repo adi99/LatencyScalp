@@ -514,8 +514,7 @@ class TestNetExecutionFills:
         await ledger.initialize()
         executor.ledger = ledger
         quality = executor._quality_engine()
-        recorder = ExecutionSampleRecorder(ledger, run_id='run', mode='live', dashboard_revision='rev',
-                                           trading_venues='kalshi')
+        recorder = ExecutionSampleRecorder(ledger, run_id='run', mode='live', dashboard_revision='rev')
         quality.sample_sink = recorder
         position = executor.position_manager.positions['TEST:yes']
         position.update(position_id='entry', lifetime_entry_quantity=10,
@@ -551,7 +550,7 @@ class TestNetExecutionFills:
             'net_execution': dict(fill_id='fill-1', venue='kalshi', position_id='entry',
                                   entry_quantity=2, quantity=2, net_pnl_dollars=-1,
                                   fees_known=True, position_closed=True),
-            'net_execution_run': dict(run_id='r', mode='live', dashboard_revision='rev', trading_venues='kalshi'),
+            'net_execution_run': dict(run_id='r', mode='live', dashboard_revision='rev'),
         }
         def fail_after_evidence(step):
             if step == 'outbox':

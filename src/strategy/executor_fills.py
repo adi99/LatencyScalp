@@ -392,13 +392,6 @@ class FillProcessingMixin:
                                   if action == 'sell' else metadata.get('execution_context'))
                 trade['verification_cohort'] = verification_cohort(cohort_context)
                 trade['sport'] = (metadata.get('execution_context') or {}).get('sport')
-                # Readable name for markets whose ticker is opaque (Polymarket).
-                label = (
-                    ((state.get('position_before') or {}).get('risk_context') or {}).get('market_label')
-                    or (metadata.get('execution_context') or {}).get('market_label')
-                )
-                if label:
-                    trade['market_label'] = label
                 if action == 'sell' and state.get('position_before'):
                     before = state['position_before']
                     trade['sport'] = (before.get('risk_context') or {}).get('sport') or trade['sport']
@@ -421,10 +414,9 @@ class FillProcessingMixin:
                         'position_closed': await self.position_manager.get_position(fill_ticker, side=side) is None,
                         'reason': metadata.get('close_reason') or 'fill',
                     }
-                    from ..venues.tickers import is_polymarket_ticker
                     trade['net_execution'] = {
                         'fill_id': fill_key, 'ticker': fill_ticker,
-                        'venue': 'polymarket' if is_polymarket_ticker(fill_ticker) else 'kalshi',
+                        'venue': 'kalshi',
                         'position_id': before.get('position_id'),
                         'execution_cohort': ((before.get('risk_context') or {}).get('execution_value') or {}).get('execution_cohort'),
                         'entry_quantity': before.get('lifetime_entry_quantity'),
@@ -823,10 +815,6 @@ class FillProcessingMixin:
                     fill_price=fill_price,
                     added_size=fill_size,
                     position_size=position['size'] if position else fill_size,
-                    entry_bid=(
-                        (metadata.get('execution_context') or {}).get('entry_bid_cents', fill_price)
-                        if ticker.startswith('PM-') else None
-                    ),
                 )
                 state['exit_registered'] = True
 

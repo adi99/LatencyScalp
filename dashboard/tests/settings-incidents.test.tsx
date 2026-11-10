@@ -15,8 +15,8 @@ it('shows readable changes and explicitly unknown restart evidence', () => {
 });
 it('keeps feed recovery separate from blocked books and command acknowledgement', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
-    current: [{venue: 'polymarket', code: 'books', state: 'blocked', effect: 'Books unready', observed_at: new Date().toISOString()}],
-    events: [{id: 1, venue: 'polymarket', code: 'feed', state: 'healthy', recovery: 'Recovered', effect: 'Connection restored', time: '2026-10-18T00:00:00Z'}], retained_events: 1,
+    current: [{venue: 'kalshi', code: 'books', state: 'blocked', effect: 'Books unready', observed_at: new Date().toISOString()}],
+    events: [{id: 1, venue: 'kalshi', code: 'feed', state: 'healthy', recovery: 'Recovered', effect: 'Connection restored', time: '2026-10-18T00:00:00Z'}], retained_events: 1,
     commands: [{id: 'id1', action: 'pause', mode: 'live', state: 'requested', created_at: 'now', updated_at: 'now'}, {id: 'id2', action: 'start', mode: 'live', state: 'completed', created_at: 'now', updated_at: 'now'}],
   }))));
   render(<Incidents />); await act(async () => {});
@@ -24,6 +24,5 @@ it('keeps feed recovery separate from blocked books and command acknowledgement'
   expect(screen.getByText(/feed · Recovered/)).toBeTruthy();
   expect(screen.getByText(/Request acknowledged; queued, not completed/)).toBeTruthy();
   expect(screen.getByText(/start · LIVE · Completed action/)).toBeTruthy();
-  fireEvent.change(screen.getByLabelText('Incident venue'), {target: {value: 'kalshi'}});
-  expect(screen.queryByText('Connection restored')).toBeNull();
+  expect(screen.getByText('Connection restored')).toBeTruthy();
 });

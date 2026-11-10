@@ -12,7 +12,7 @@ from src.shadow.paper_exchange import PaperExchange, PaperTradingClient
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.position_manager import PositionManager
 from src.utils.liquidity_filter import FeeCalculator
-from tests.shadow.paper_exchange_helpers import Book, KX, PM, client, exchange
+from tests.shadow.paper_exchange_helpers import Book, KX, client, exchange
 
 
 async def buy(paper_client, ticker=KX, price=53, size=12, **kwargs):
@@ -82,18 +82,6 @@ class TestPaperExchange:
         assert [(f["yes_price_dollars"], f["count_fp"]) for f in fills] == [("0.5000", "3.00"), ("0.4900", "2.00")]
         assert response["order"]["status"] == "executed"
         assert (fills[0]["outcome_side"], fills[0]["book_side"]) == ("no", "ask")
-
-    @pytest.mark.asyncio
-    async def test_polymarket_orders_wait_the_markets_sports_delay_then_match(self):
-        book = Book()
-        book.set(PM, asks=[(40, 10)])
-        paper, fills, updates = exchange(book, delay=3.0)
-        response = await buy(client(paper), ticker=PM, price=40, size=4)
-        assert response["order"]["status"] == "delayed" and fills == []
-        for _ in range(5):
-            await asyncio.sleep(0)
-        assert fills[0]["venue"] == "polymarket" and fills[0]["trade_status"] == "CONFIRMED"
-        assert updates[-1]["status"] == "executed"
 
     @pytest.mark.asyncio
     async def test_post_only_sell_that_would_cross_is_refused(self):
@@ -237,7 +225,7 @@ class TestPaperExchange:
         assert float(realized) == pytest.approx(4 * (57 - 52) / 100 - fees, abs=.011)
         real.create_order.assert_not_awaited()
 
-        bankroll = await PaperBankroll(ledger, positions, starting_balance=1000, venues=["kalshi"]).refresh()
+        bankroll = await PaperBankroll(ledger, positions, starting_balance=1000).refresh()
         assert bankroll["equity"] == pytest.approx(1000 + float(realized))
         await executor.ledger.close()
 
@@ -278,20 +266,6 @@ class TestPaperExchange:
         paper.on_trade(KX, True, 57, 3, "sweep")
         assert paper.orders[order_id].filled == 2
         assert fills[0]["count_fp"] == "2.00"
-        await paper.close()
-
-    @pytest.mark.asyncio
-    async def test_polymarket_cancel_uses_its_venue_and_waits_both_legs(self):
-        book = Book()
-        paper, _, _ = exchange(book)
-        paper.latency_seconds = lambda ticker: .4 if ticker == PM else .1
-        order = paper.new_order("cancel", PM, "sell", 55, 4)
-        sleeps = []
-        async def sleep(delay):
-            sleeps.append(delay)
-        paper.sleep = sleep
-        await client(paper).cancel_order(order.order_id)
-        assert sleeps == [.2, .2]
         await paper.close()
 
     @pytest.mark.asyncio
@@ -342,116 +316,11 @@ class TestPaperExchange:
         assert sum(float(fill["count_fp"]) for fill in fills) == 2
         await paper.close()
 
-    @pytest.mark.parametrize("market_delay, expected", [(0, 1.0), (None, 1.0), (3, 3.0)])
-    def test_shadow_polymarket_orders_wait_at_least_the_configured_delay(self, monkeypatch, market_delay, expected):
-        import main
-        monkeypatch.setattr(main.Config, "SHADOW_POLYMARKET_SECONDS_DELAY", 1.0)
-        index = SimpleNamespace(get_market_metadata=lambda ticker: {"seconds_delay": market_delay})
-        assert main.LatencyBot._paper_sports_delay(SimpleNamespace(market_index=index), PM) == expected
-
-    @pytest.mark.asyncio
-    async def test_a_price_move_during_the_one_second_delay_costs_the_fill(self):
-        book = Book()
-        book.set(PM, asks=[(40, 10)])
-
-        async def sleep(seconds):
-            if seconds == 1.0:  # the sports delay, not the round trip
-                book.set(PM, asks=[(45, 10)])
-            await asyncio.sleep(0)
-        paper = PaperExchange(book, fee_calculator=FeeCalculator(fee_coefficient=0.07),
-                              latency_seconds=lambda ticker: 0.0, sports_delay=lambda ticker: 1.0,
-                              sleep=sleep, clock=lambda: 1000.0)
-        fills = []
-        paper.fill_callbacks.append(lambda update: fills.append(update["msg"]))
-        response = await buy(client(paper), ticker=PM, price=40, size=4)
-        assert response["order"]["status"] == "delayed"
-        for _ in range(5):
-            await asyncio.sleep(0)
-        assert fills == [] and paper.orders[response["order"]["order_id"]].status == "canceled"
-
-    def test_shadow_polymarket_delay_must_be_a_sane_number_of_seconds(self):
-        cls = type("TestConfig", (config.Config,), {})
-        assert config.Config.SHADOW_POLYMARKET_SECONDS_DELAY == 1.0
-        cls.SHADOW_POLYMARKET_SECONDS_DELAY = -1.0
-        assert any("SHADOW_POLYMARKET_SECONDS_DELAY" in e for e in cls.validate())
-
-
-class TestConfirmationRisk:
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('failed', [False, True])
-    async def test_paper_matches_reserve_exposure_but_are_not_fills_until_confirmation(self, failed):
-        book, clock, release = Book(), [1000.0], asyncio.Event()
-        book.set(PM, asks=[(50, 10)])
-        async def sleep(seconds):
-            if seconds == 2:
-                await release.wait()
-            else:
-                await asyncio.sleep(0)
-        paper = PaperExchange(book, fee_calculator=FeeCalculator(), latency_seconds=lambda _: 0,
-                              confirmation_seconds=2, confirmation_failure_probability=int(failed),
-                              sleep=sleep, clock=lambda: clock[0])
-        client = PaperTradingClient(SimpleNamespace(), paper)
-        fills, updates = [], []
-        client.on_fill(fills.append)
-        client.on_order_update(updates.append)
-        try:
-            result = await client.create_order(PM, 'yes', 'buy', 10, yes_price=50, client_order_id='c')
-            order_id = result['order']['order_id']
-            assert result['order']['status'] == 'pending_settlement'
-            assert (await client.get_fills())['fills'] == []
-            assert (await client.get_order(order_id))['order']['fill_count_fp'] == '0.00'
-            pending = client.pending_matched_exposure()
-            assert pending[0]['quantity'] == 10 and pending[0]['notional_dollars'] == 5
-            assert pending[0]['matched_at'] == 1000
-            # A cancel cannot erase an already matched, unresolved trade.
-            assert (await client.cancel_order(order_id))['order']['status'] == 'pending_settlement'
-            clock[0] = 1070
-            release.set()
-            for _ in range(5):
-                await asyncio.sleep(0)
-            assert client.pending_matched_exposure() == []
-            assert updates[-1]['msg']['status'] == ('canceled' if failed else 'executed')
-            assert len(fills) == (0 if failed else 1)
-            if not failed:
-                assert fills[0]['msg']['ts_ms'] == 1_000_000
-                assert fills[0]['msg']['trade_status'] == 'CONFIRMED'
-            assert len((await client.get_fills())['fills']) == len(fills)
-        finally:
-            await paper.close()
-
-    @pytest.mark.asyncio
-    async def test_confirmation_does_not_restart_hold_time_and_survives_recovery(self):
-        manager = PositionManager(1000, 1000)
-        matched_at = datetime.now(timezone.utc).timestamp() - 70
-        await manager.add_position(PM, 'yes', 10, 50, .1, client_order_id='entry',
-                                   entry_fee=.1, entry_fees_known=True, matched_at=matched_at)
-        position = await manager.get_position(PM, 'yes', include_cost_basis=True)
-        monitor = PositionExitMonitor.__new__(PositionExitMonitor)
-        monitor.config = SimpleNamespace(MAX_HOLD_TIME_SECONDS=60)
-        assert monitor._expired_size(position, datetime.now(timezone.utc)) == 10
-        assert position['entry_time'].timestamp() == pytest.approx(matched_at)
-        await manager.replace_positions([position])
-        recovered = await manager.get_position(PM, 'yes')
-        assert recovered['entry_time'] == position['entry_time']
-        assert recovered['entry_fees_known'] is True
-        assert recovered['position_id'] == 'entry'
-        assert recovered['lifetime_entry_quantity'] == 10
-
-    @pytest.mark.asyncio
-    async def test_late_confirmation_keeps_lots_sorted_by_match_time(self):
-        manager = PositionManager(1000, 1000)
-        stamp = datetime.now(timezone.utc).timestamp()
-        await manager.add_position(PM, 'yes', 3, 50, .1, matched_at=stamp - 5)
-        await manager.add_position(PM, 'yes', 4, 50, .1, matched_at=stamp - 70)
-        position = await manager.get_position(PM, 'yes')
-        assert [lot['size'] for lot in position['lots']] == [4, 3]
-        assert position['entry_time'].timestamp() == pytest.approx(stamp - 70)
-
+class TestExecutionRiskAssumptions:
     @pytest.mark.parametrize('field,value', [
         ('EXECUTION_REVERSAL_PROBABILITY', -.1), ('EXECUTION_FAILED_EXIT_PROBABILITY', float('nan')),
-        ('EXECUTION_REVERSAL_LOSS_CENTS', -1), ('SHADOW_POLYMARKET_CONFIRMATION_SECONDS', float('inf')),
-        ('SHADOW_POLYMARKET_FAILURE_PROBABILITY', 1.1),
+        ('EXECUTION_REVERSAL_LOSS_CENTS', -1),
     ])
-    def test_invalid_risk_and_confirmation_assumptions_fail_config_validation(self, field, value):
+    def test_invalid_risk_assumptions_fail_config_validation(self, field, value):
         cls = type('TestConfig', (Config,), {field: value})
         assert any(field in message for message in cls.validate())

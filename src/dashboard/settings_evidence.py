@@ -12,8 +12,6 @@ DESCRIPTIONS = {
     'MAX_LOSS_CENTS': 'Adverse price movement that triggers the stop-loss exit policy.',
     'PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS': 'How long a REST verification request may wait.',
     'PINNODDS_ENTRY_MAX_AGE_SECONDS': 'Rejects entry decisions based on older Pinnacle prices.',
-    'POLYMARKET_MIN_DAILY_VOLUME_USD': 'Minimum reported daily market volume for entry eligibility.',
-    'POLYMARKET_MAX_GAME_HOURS': 'Blocks new entries after this many hours from game start.',
     'KALSHI_SUBACCOUNT': 'Account routing identifier. Changing accounts requires resolving existing exposure.',
 }
 

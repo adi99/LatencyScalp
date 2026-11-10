@@ -1,4 +1,3 @@
-import React from "react";
 export type RestartEvidence = {positions: number | null; orders: number | null; uncertain_orders: number | null; trading_mode: string};
 export type ConfigHistory = {time: string; revision: string; previous_revision: string; changes: {key: string; before: unknown; after: unknown; reset: boolean}[]; credentials_changed: boolean; sensitive_settings_changed?: boolean};
 type Fields = Record<string, {label: string; percent?: boolean}>;

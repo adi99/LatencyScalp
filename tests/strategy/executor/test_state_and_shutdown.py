@@ -254,7 +254,6 @@ def _bare_executor_account_bankroll(*, submissions_enabled, multiplier=1.0):
 
 # --- per-venue cash cap -------------------------------------------------------
 
-PM = "PM-1234567890"
 
 
 def _per_contract(price, fee=.07):
@@ -338,12 +337,8 @@ class TestAccountBankroll:
     # --- reconciliation applies it ----------------------------------------------
 
     @pytest.mark.asyncio
-    async def test_startup_reconciliation_sets_the_bankroll_from_both_venues(self):
-        # The venue router reports Kalshi + Polymarket together: $60 + $40 cash.
-        executor = await _executor_account_bankroll(balance={
-            "balance": 10_000, "portfolio_value": 0,
-            "venues": {"kalshi": {"balance": 6000}, "polymarket": {"balance": 4000}},
-        })
+    async def test_startup_reconciliation_sets_the_bankroll_from_the_account(self):
+        executor = await _executor_account_bankroll(balance={"balance": 10_000, "portfolio_value": 0})
         await executor.reconcile_state()
         assert executor.position_manager.bankroll == 100.0
         assert executor.position_manager.max_total_exposure == 100.0
@@ -360,28 +355,25 @@ class TestAccountBankroll:
         assert executor.position_manager.bankroll == 250.0
 
     @pytest.mark.asyncio
-    async def test_no_order_spends_more_than_its_venue_holds(self):
+    async def test_no_order_spends_more_than_the_account_holds(self):
         pm = PositionManager(1000, 1000)   # quarter Kelly alone: 70 contracts at 52c
-        pm.set_venue_cash({"kalshi": 10.0, "polymarket": 0.0})
+        pm.set_venue_cash({"kalshi": 10.0})
         assert await pm.calculate_position_size(TICKER, .07, 52) == int(10 / _per_contract(52)) == 18
-        assert await pm.calculate_position_size(PM, .07, 52) == 0
+        pm.set_venue_cash({"kalshi": 0.0})
+        assert await pm.calculate_position_size(TICKER, .07, 52) == 0
 
     @pytest.mark.asyncio
     async def test_without_a_balance_read_there_is_no_cash_cap(self):
-        pm = PositionManager(1000, 1000)
-        pm.set_venue_cash({"kalshi": 10.0})
-        assert await pm.calculate_position_size(PM, .07, 52) == 70
         assert await PositionManager(1000, 1000).calculate_position_size(TICKER, .07, 52) == 70
 
     @pytest.mark.asyncio
-    async def test_spending_since_the_read_comes_off_that_venue_only(self):
+    async def test_spending_since_the_read_comes_off_the_cash(self):
         pm = PositionManager(1000, 1000)
-        pm.set_venue_cash({"kalshi": 10.0, "polymarket": 10.0})
+        pm.set_venue_cash({"kalshi": 10.0})
         await pm.add_position("KXNFL-26SEP28-KCBUF-KC", "yes", 10, 50, .1)   # $5 filled on Kalshi
         await pm.reserve_pending_order(client_order_id="k2", ticker="KXNHL-26SEP28-BOSNYR-BOS", side="yes",
                                        action="buy", size=4, price=50, edge=.07)  # $2 pending on Kalshi
         assert await pm.calculate_position_size(TICKER, .07, 52) == int(3 / _per_contract(52)) == 5
-        assert await pm.calculate_position_size(PM, .07, 52) == int(10 / _per_contract(52))
 
     @pytest.mark.asyncio
     async def test_positions_held_at_the_read_are_not_counted_twice(self):
@@ -391,11 +383,11 @@ class TestAccountBankroll:
         assert await pm.calculate_position_size(TICKER, .07, 52) == 18
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("ticker,venue", [(TICKER, "kalshi"), (PM, "polymarket")])
     @pytest.mark.parametrize("exit_price", [40, 60])
-    async def test_cash_uses_actual_partial_exit_proceeds_and_all_fees(self, ticker, venue, exit_price):
+    async def test_cash_uses_actual_partial_exit_proceeds_and_all_fees(self, exit_price):
+        ticker, venue = TICKER, "kalshi"
         pm = PositionManager(1000, 1000)
-        pm.set_venue_cash({"kalshi": 10.0, "polymarket": 10.0})
+        pm.set_venue_cash({"kalshi": 10.0})
         await pm.add_position(ticker, "yes", 10, 50, .1, entry_fee=.18)
         await pm.deduct_fees_from_daily_pnl(.18, ticker=ticker)
         assert pm._venue_cash_available_unlocked(venue) == pytest.approx(4.82)
@@ -410,8 +402,6 @@ class TestAccountBankroll:
         expected += 6 * exit_price / 100 - .11
         assert pm._venue_cash_available_unlocked(venue) == pytest.approx(expected)
         assert await pm.calculate_position_size(ticker, .07, 52) == int(expected / _per_contract(52))
-        other = "kalshi" if venue == "polymarket" else "polymarket"
-        assert pm._venue_cash_available_unlocked(other) == 10
 
     @pytest.mark.asyncio
     async def test_balance_refresh_keeps_unsent_buy_cash_reserved(self):
@@ -428,12 +418,11 @@ class TestAccountBankroll:
         assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(8.04)
 
     @pytest.mark.asyncio
-    async def test_reservations_respect_the_venue_cash(self):
+    async def test_reservations_respect_the_account_cash(self):
         pm = PositionManager(1000, 1000)
-        pm.set_venue_cash({"polymarket": 5.0})
-        approved = await pm.reserve_pending_order(client_order_id="p1", ticker=PM, side="yes",
-                                                  action="buy", size=100, price=52, edge=.07,
-                                                  risk_context={'min_order_size': 5})
+        pm.set_venue_cash({"kalshi": 5.0})
+        approved = await pm.reserve_pending_order(client_order_id="p1", ticker=TICKER, side="yes",
+                                                  action="buy", size=100, price=52, edge=.07)
         assert approved == int(5 / _per_contract(52)) == 9
 
     @pytest.mark.parametrize("cash", [float("nan"), None, True, "5"])
@@ -442,33 +431,12 @@ class TestAccountBankroll:
             PositionManager(1000, 1000).set_venue_cash({"kalshi": cash})
 
     @pytest.mark.parametrize("balance,expected", [
-        ({"balance": 9000, "portfolio_value": 0,
-          "venues": {"kalshi": {"balance": 9000}, "polymarket": {"balance": 1000}}},
-         {"kalshi": 90.0, "polymarket": 10.0}),
-        ({"balance": 2500, "portfolio_value": 700}, {"kalshi": 25.0}),        # Kalshi client alone
-        ({"balance": 1, "portfolio_value": 0, "venues": {"kalshi": {}}}, None),
-        ({"balance": 1, "portfolio_value": 0, "venues": {"kalshi": {"balance": -1}}}, None),
-        ({"balance": 1, "portfolio_value": 0, "venues": {"kalshi": None}}, None),
+        ({"balance": 2500, "portfolio_value": 700}, {"kalshi": 25.0}),
+        ({"portfolio_value": 0}, None),
+        ({"balance": -1, "portfolio_value": 0}, None),
+        ({"balance": "x", "portfolio_value": 0}, None),
+        ({"balance": None, "portfolio_value": 0}, None),
     ])
-    def test_cash_is_read_per_venue(self, balance, expected):
+    def test_cash_is_read_from_the_balance(self, balance, expected):
         assert TradeExecutor._venue_cash_dollars(balance) == expected
 
-    def test_unreadable_venue_cash_still_sets_the_bankroll(self):
-        executor = _bare_executor_account_bankroll(submissions_enabled=True)
-        balance = {"balance": 5000, "portfolio_value": 0, "venues": {"kalshi": {"balance": "x"}}}
-        assert executor._update_bankroll(balance) == 50.0
-        assert executor.position_manager._venue_cash == {}
-
-    @pytest.mark.asyncio
-    async def test_reconciliation_caps_each_venue_at_its_own_cash(self):
-        # $100 in total, but only $10 of it on Polymarket.
-        executor = await _executor_account_bankroll(balance={
-            "balance": 10_000, "portfolio_value": 0,
-            "venues": {"kalshi": {"balance": 9000}, "polymarket": {"balance": 1000}},
-        })
-        executor.position_manager.kelly_fraction = 1.0
-        await executor.reconcile_state()
-        pm = executor.position_manager
-        assert pm.bankroll == 100.0
-        assert await pm.calculate_position_size(TICKER, .07, 52) == 28      # full Kelly on $100
-        assert await pm.calculate_position_size(PM, .07, 52) == int(10 / _per_contract(52)) == 18

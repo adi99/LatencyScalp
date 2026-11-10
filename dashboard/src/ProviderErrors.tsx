@@ -1,4 +1,3 @@
-import React from "react";
 import { AlertTriangle, ExternalLink } from "lucide-react";
 import type { ProviderError } from "./types";
 
@@ -6,7 +5,6 @@ const PROVIDERS: Record<ProviderError["provider"], string> = {
   pinnodds: "Pinnodds",
   sportsmeld: "SportsMeld",
   kalshi: "Kalshi",
-  polymarket: "Polymarket",
 };
 
 const WHERE: Record<string, string> = {
@@ -14,10 +12,6 @@ const WHERE: Record<string, string> = {
   websocket: "Kalshi market-data connection",
   websocket_command: "Kalshi subscription",
   order: "Order placement",
-  account: "Polymarket account",
-  geoblock: "Region check",
-  create_order_v2: "Order placement",
-  cancel_order_v2: "Order cancel",
   get_markets: "Market list",
   get_market: "Market details",
   get_events: "Event list",

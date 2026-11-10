@@ -6,13 +6,8 @@ import math
 def book_evidence(manager, max_age_seconds, now=None):
     """Summarize confirmed ages without presenting monotonic values as UTC."""
     now = time.time() if now is None else now
-    kalshi = vars(manager).get('kalshi', manager)
-    pm = vars(manager).get('polymarket')
-    snapshots = getattr(kalshi, 'snapshot_received', {})
+    snapshots = getattr(manager, 'snapshot_received', {})
     groups = {'kalshi': list(snapshots) if isinstance(snapshots, dict) else []}
-    if pm is not None:
-        books = pm.books
-        groups['polymarket'] = ['PM-' + asset for asset in set(books.updated_at) | books.ready]
     result = {}
     for venue, markets in groups.items():
         ages, stale = [], 0
@@ -48,8 +43,7 @@ def readiness(status):
     add('reconciliation', 'healthy' if reconciliation.get('status') == 'completed' else 'blocked',
         reconciliation.get('timestamp'), str(reconciliation.get('status', 'No reconciliation evidence')),
         'Wait for reconciliation; investigate ledger/exchange discrepancies before resuming.')
-    venues = ('kalshi', 'polymarket') if status.get('trading_venues') == 'both' else (status.get('trading_venues', 'kalshi'),)
-    for venue in venues:
+    for venue in ('kalshi',):
         books = status.get('book_evidence', {}).get(venue, {})
         add('books_' + venue, 'unknown' if not books.get('markets') else ('blocked' if books.get('stale') else 'healthy'),
             books.get('oldest_confirmed_at'),

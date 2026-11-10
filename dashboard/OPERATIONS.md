@@ -9,7 +9,7 @@ Expand Error details for a redacted traceback. Startup validation failures and e
 caught by the engine are retained in `data/engine-process.json`, including failures
 that occur after the Start command has completed. A process that disappears without
 writing its final report is shown as an unreported termination, not a confirmed safe
-shutdown. Older engine runs cannot retroactively supply a missing traceback.
+shutdown.
 
 ## Install and launch
 
@@ -104,7 +104,7 @@ shows the reasons when blocked and provides **Capture measured baseline** for a
 qualifying live run. The server reads measured engine telemetry,
 checks complete execution samples and positive markouts, and saves calibrated
 budgets in `data/latency-baseline.json`. A baseline lasts 24 hours and must match
-the current settings and venues. Supply continuously refreshed host time-sync
+the current settings. Supply continuously refreshed host time-sync
 evidence in `data/clock-sync.json`; see [latency setup](../docs/LATENCY.md#dashboard-baseline-workflow).
 Shadow starts, tiny-stage live Resume and risk-reducing controls remain available without a baseline.
 
@@ -118,8 +118,8 @@ because an already running engine may still use them. Include these files in sec
 they are excluded from source releases. Saved credentials apply on the next engine restart.
 
 Run `scripts/start-local.ps1` for the dashboard and supervisor.
-In Connections, save Pinnodds and SportsMeld credentials, Kalshi **production** and/or a
-Polymarket session key or private key for the venues chosen in Settings, and Betfair if required. In Settings, choose `keyring` for UI-stored credentials or `file`
+In Connections, save Pinnodds and SportsMeld credentials, Kalshi **production**,
+and Betfair if required. In Settings, choose `keyring` for UI-stored credentials or `file`
 for mounted secrets. Optionally set both a dedicated Kalshi subaccount (1–63) and its
 existing order group. If either is missing, trading uses primary account 0 without a
 group. Reconciliation and emergency cancellation then cover the primary account.
@@ -138,21 +138,20 @@ Position removal and accounting follow confirmed fills. The intent remains activ
 partial exits during this process and is cleared when closed. After an engine restart,
 inspect reconciled positions and explicitly request any remaining manual exit; stale
 requests from the prior process are rejected. Exits do not shut down other markets.
-The updated engine must be loaded to expose this capability; an older engine shows
-disabled Exit buttons. Do not restart an engine with unresolved exposure merely to update it.
+Do not restart an engine with unresolved exposure merely to update it.
 
 ## Analytics and exports
 
 Analytics reads the existing trading ledger in read-only mode. Dates are inclusive
-UTC calendar dates. Select operating mode, sport and venue; a Performance by venue table
-and a Performance by Pinnacle price age table group the same exits, and Skipped entries
+UTC calendar dates. Select operating mode and sport; a Performance by Pinnacle price age
+table groups the same exits, and Skipped entries
 counts why entries were not sent; the sport table always separates
 modes. Exits and their allocated fees are grouped by **exit fill**, including partial
 exits. Positive-fill rate is not a per-trade win rate. Missing cost basis stays missing
 and is excluded from known P&L; the accounting coverage is displayed. Daily known exit
 P&L is not account equity or the ledger's daily P&L (entry fees can be charged earlier).
 
-CSV contains the matching exit fills with IDs, UTC timestamps, sport, mode, venue, market name, quantity,
+CSV contains the matching exit fills with IDs, UTC timestamps, sport, mode, venue, market, quantity,
 prices, allocated costs, fees, known P&L, exit reason and partial/full closure status.
 Text cells that could execute spreadsheet formulas are escaped. No raw JSON blobs,
 account keys or provider payloads are exported. Export and report queries reject more
@@ -165,8 +164,8 @@ offset; negative/skewed observations are counted separately. Reduction is bounde
 evidence. Narrow filters if a limit is reached. Signal date refers to signal receipt;
 the report can include later lifecycle evidence for that signal.
 
-Competition uses the same bounded evidence and covers both venues. It counts signals where a public
-Kalshi or Polymarket trade bought the same contract at or below the entry limit before our order was sent
+Competition uses the same bounded evidence. It counts signals where a public
+Kalshi trade bought the same contract at or below the entry limit before our order was sent
 (`competing_trade`), the time from alert receipt to that trade, our fill rate on orders
 sent after such a trade versus orders sent with none, a per-sport breakdown, and the 20
 most recent competing trades. Orders that were never sent or have incomplete evidence are
@@ -174,10 +173,10 @@ left out of the fill comparison, not counted as clear. Timing across process res
 shown as unavailable. It is measurement only and never feeds trading decisions.
 
 Verification counts are recorded checks, not distinct trades. They distinguish
-provider, stage, verification mode, operating mode, result and reason. New Betfair
-records include operating mode and sport. New REST confirmations record an unknown
-source-update time separately from observation evidence. Legacy records remain unknown;
-no modes or outcomes are reconstructed from assumptions. EVENT_CAPTURE_ENABLED must
+provider, stage, verification mode, operating mode, result and reason. Betfair
+records include operating mode and sport. REST confirmations record an unknown
+source-update time separately from observation evidence. No modes or outcomes are
+reconstructed from assumptions. EVENT_CAPTURE_ENABLED must
 be enabled for future persisted verification checks. Empty history is shown as
 unavailable, never evidence that every check passed.
 
@@ -185,8 +184,7 @@ unavailable, never evidence that every check passed.
 
 Retain `data/ledger.db` (or your configured ledger), `data/operator.db`,
 `data/dashboard-settings.json`, `.env` and the private-key files referenced by the
-credential store. Polymarket keys live only in the OS credential store (or the file named by
-`POLYMARKET_SESSION_KEY_FILE`); back them up with the wallet's own recovery process. Use the existing `scripts/backup_ledger.py` SQLite backup utility
+credential store. Use the existing `scripts/backup_ledger.py` SQLite backup utility
 for a consistent ledger snapshot, including WAL commits. Credentials in the OS store
 require the OS's own secure backup process; they are deliberately excluded from ZIPs
 and CSVs. Dashboard settings contain opaque keyring references, not the credentials.
@@ -244,7 +242,7 @@ Run `python scripts/recovery_drills.py` from the source checkout. CI and the loc
 release CLI require this suite to pass with no skipped tests. Its JUnit report is
 written to `.pytest-tmp/recovery-drills.xml` (CI uploads `recovery-drills.xml`).
 The suite exercises ambiguous order responses, hard process death during fill
-commits, cancel/fill races, delayed Polymarket confirmation, reconciliation,
+commits, cancel/fill races, reconciliation,
 disk-full transaction boundaries, feed-disconnect safeguards, independent exits,
 process failure diagnostics, and a real SQLite WAL backup/restore. Assertions
 cover order identity, fill deduplication, exposure, fees/cash, and entry blocking.

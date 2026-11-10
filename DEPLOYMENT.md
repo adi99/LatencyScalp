@@ -23,14 +23,6 @@ standbys select `KALSHI_PROD_READ_ONLY_*` and must set `KALSHI_KEY_ACCESS=read_o
 writers set `KALSHI_KEY_ACCESS=trading`. Apply the narrowest account/subaccount
 permissions the exchange supports.
 
-For Polymarket, prefer a session key over the wallet's owner key: it can place and
-cancel CLOB orders but never withdraw, and it can be revoked. Create it with
-`python scripts/polymarket_session_key.py create`, which stores it in the OS credential
-store (or with `--store file` under `data/private-keys/`, used with `SECRET_PROVIDER=file`
-and `POLYMARKET_SESSION_KEY_FILE`), then remove the owner key from the trading machine.
-Session keys expire after 180 days: create a replacement and revoke the old one with
-`revoke --address 0x…` before expiry. Trade from a dedicated wallet.
-
 Rotate an API key as follows:
 
 1. Create a replacement in the same environment with the minimum required access.
@@ -53,8 +45,8 @@ Install only from the hashed lock:
 python -m pip install --require-hashes -r requirements.lock
 ```
 
-The Kalshi SDK is deliberately fixed at `3.30.0` (`kalshi-python-async`) and the Polymarket
-SDK at `0.12.0` (`polymarket-client`). To upgrade either, change the exact version
+The Kalshi SDK is deliberately fixed at `3.30.0` (`kalshi-python-async`). To upgrade it,
+change the exact version
 in `requirements.txt`, regenerate `requirements.lock` with the documented `uv pip
 compile` command in its header, run all tests plus replay/shadow qualification, and
 review the generated client diff before merging.

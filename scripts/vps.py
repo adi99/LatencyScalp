@@ -27,15 +27,13 @@ def ssh_base(args):
             '-i', str(args.identity.resolve()), args.user + '@' + args.host]
 
 
-def export_connections(names, output, *, store=None, venues=None):
+def export_connections(names, output, *, store=None):
     from dotenv import load_dotenv
     load_dotenv(ROOT / '.env')
     from src.dashboard.preferences import Preferences, CONNECTIONS, KEY_FILE_FIELDS, SETTING_CONNECTION_FIELDS, OPTIONAL_CONNECTION_FIELDS
     store = store or Preferences()
     saved = store.read()
     payload = {'settings': {**saved['values'], 'SECRET_PROVIDER': 'file'}, 'connections': {}}
-    if venues is not None:
-        payload['settings']['TRADING_VENUES'] = venues
     for name in names:
         if name not in CONNECTIONS:
             raise ValueError('Unknown connection: ' + name)

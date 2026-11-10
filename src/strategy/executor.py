@@ -570,18 +570,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # is passed per contract so the fee budget sizes the order it actually
         # approves, not the requested size that other limits may reduce.
         risk_context = dict(execution_context or {})
-        from ..venues.tickers import is_polymarket_ticker
-        if is_polymarket_ticker(ticker):
-            # Resolve authoritative venue metadata even for recovered/direct
-            # executor callers. Never rely on a caller's smaller minimum.
-            client = getattr(self.kalshi_client, 'polymarket', self.kalshi_client)
-            index = getattr(client, 'market_index', None)
-            market = index.get_market_metadata(ticker) if index is not None else None
-            if isinstance(market, dict):
-                risk_context['min_order_size'] = market.get('min_order_size')
-                self.position_manager.set_market_minimum(ticker, market.get('min_order_size'))
         resolver = getattr(self.kalshi_client, 'resolve_exchange_index', None)
-        if resolver is not None and not is_polymarket_ticker(ticker):
+        if resolver is not None:
             try:
                 index = await resolver(ticker)
                 self.position_manager.register_market_shard(ticker, index)
@@ -593,16 +583,6 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 )
                 return None
         original_signal = risk_context.get('latency_signal') or {}
-        policy = self._polymarket_delay_budget(ticker)
-        if action == 'buy' and policy is not None:
-            received_ns = (original_signal.get('received') or {}).get('monotonic_ns')
-            elapsed = max(0, (time.monotonic_ns() - received_ns) / 1e9) if isinstance(received_ns, (int, float)) else 0
-            reason, budget = policy.check(ticker, elapsed, self.entry_max_age_seconds)
-            risk_context['execution_delay_budget'] = budget
-            if reason:
-                await self.ledger.record_decision(f'{client_order_id}:delay-rejected', 'rejected', reason,
-                                                {'ticker': ticker, **budget})
-                return None
         if action == 'buy' and price > original_signal.get('approved_entry_price_cents', price):
             self._record_order_rejection()
             return None
@@ -1282,15 +1262,6 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             remaining = min(remaining, self.entry_max_age_seconds - max(0.0, time.time() - source_time))
         return now + max(0.0, remaining)
 
-    def _polymarket_delay_budget(self, ticker):
-        from ..venues.tickers import is_polymarket_ticker
-        from ..polymarket_venue.delay import DelayBudget
-        if not is_polymarket_ticker(ticker):
-            return None
-        client = getattr(self.kalshi_client, 'polymarket', self.kalshi_client)
-        policy = getattr(client, 'delay_budget', None)
-        return policy if isinstance(policy, DelayBudget) else None
-
     async def _entry_submission_reason(self, order_request: Dict[str, Any], *, submitting: bool = True) -> Optional[str]:
         """Require current intent and reserved capital, including after token waits."""
         if order_request.get('side') == 'no':
@@ -1349,15 +1320,6 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return "entry_intent_mismatch"
         if size != metadata["quantity"] or order_request.get("price") != metadata["price"]:
             return "entry_intent_mismatch"
-        policy = self._polymarket_delay_budget(metadata['ticker'])
-        if policy is not None:
-            remaining = self._entry_submission_deadline(client_order_id) - time.monotonic()
-            elapsed = max(0, self.entry_max_age_seconds - remaining)
-            policy.record(queue=elapsed)
-            reason, budget = policy.check(metadata['ticker'], elapsed, self.entry_max_age_seconds, queue_complete=True)
-            metadata.setdefault('execution_context', {})['execution_delay_budget'] = budget
-            if reason:
-                return reason
         async with self._fill_state_lock():
             current_pending = await self.position_manager.get_pending_orders()
             reason = self.hard_risk.reject_reason(
@@ -2023,34 +1985,6 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 # Exit-only _process_order bypasses client batching.
                 await self._process_order({**metadata, 'size': params['count']})
 
-    async def close_trade(
-        self,
-        trade_id: str,
-        exit_price: int,
-        fees_paid: float,
-        close_reason: str = 'manual'
-    ):
-        """
-        Record a trade exit for metrics tracking.
-        
-        Args:
-            trade_id: Client order ID from entry
-            exit_price: Exit price in cents
-            fees_paid: Total fees paid in dollars
-            close_reason: Reason for closing ('profit', 'loss', 'timeout', 'manual')
-        """
-        await self.metrics_tracker.record_trade_exit(
-            trade_id=trade_id,
-            exit_price=exit_price,
-            fees_paid=fees_paid,
-            close_reason=close_reason
-        )
-        
-        # Clean up metadata and exchange order lookup.
-        self._remove_order_metadata(trade_id)
-        
-        logger.info(f"Trade {trade_id} closed at {exit_price} (reason: {close_reason})")
-    
     def get_execution_quality_summary(self) -> Dict[str, Any]:
         """Return the rolling execution-quality diagnostic snapshot."""
         return self._quality_engine().snapshot()

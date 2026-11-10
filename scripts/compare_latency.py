@@ -30,7 +30,6 @@ def summarize(document):
         'run_ids': document.get('run_ids'), 'modes': document.get('modes'),
         'diagnostic_logging': document.get('diagnostic_logging'),
         'benchmark_context': document.get('benchmark_context'),
-        'venues': latency.get('venues'),
         'betfair_cohorts': latency.get('betfair_cohorts'),
         'execution_quality': document.get('execution_quality'),
         'realized_returns': document.get('realized_returns'),

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { modeLabel } from "./modes";
 import { apiFetch } from "./session";
 import { RestartChecklist, type RestartEvidence } from "./SettingsReview";
@@ -47,13 +47,8 @@ type Request = {
   revision: string;
   confirmation?: string;
 };
-type LiveConfirmation = { revision: string; venues: string };
+type LiveConfirmation = { revision: string };
 const human = (value: string) => value.replaceAll("_", " ");
-const VENUE_NAMES: Record<string, string> = {
-  kalshi: "Kalshi",
-  polymarket: "Polymarket",
-  both: "Kalshi + Polymarket",
-};
 const stamp = (value: string) => new Date(value).toLocaleString();
 // The supervisor is still acting on these, so they cannot be removed.
 const inProgress = (c: Command) => c.state === "requested" || c.state === "running";
@@ -72,8 +67,7 @@ export function Operations() {
     [audit, setAudit] = useState<Audit[]>([]);
   const [offset, setOffset] = useState(0),
     [total, setTotal] = useState(0),
-    [mode, setMode] = useState("shadow"),
-    [venues, setVenues] = useState("kalshi");
+    [mode, setMode] = useState("shadow");
   const [confirmLive, setConfirmLive] = useState<LiveConfirmation | null>(null),
     [liveWarning, setLiveWarning] = useState(""),
     [message, setMessage] = useState("");
@@ -107,8 +101,6 @@ export function Operations() {
     if (settings.ok) {
       const settingsData = await settings.json();
       setRestart(settingsData.engine_online ? settingsData.restart : undefined);
-      const saved = String(settingsData.values?.TRADING_VENUES || "kalshi");
-      setVenues(saved);
     }
     setStatus(state);
     setAudit(history.items);
@@ -198,7 +190,7 @@ export function Operations() {
     if (!response.ok) throw Error("Cannot read configuration for confirmation");
     const settings = await response.json();
     if (!settings.revision) throw Error("Configuration revision is unavailable");
-    return { revision: settings.revision, venues: String(settings.values?.TRADING_VENUES || "kalshi") };
+    return { revision: settings.revision };
   }
   async function prepareLiveStart() {
     setBusy(true);
@@ -235,7 +227,7 @@ export function Operations() {
       if (action === "start" && mode === "live") {
         if (!confirmed) throw Error("Review the production confirmation first");
         const current = await liveSettings();
-        if (current.revision !== confirmed.revision || current.venues !== confirmed.venues) {
+        if (current.revision !== confirmed.revision) {
           setConfirmLive(current);
           setLiveWarning("Saved settings changed. Review the updated configuration and confirm again.");
           return;
@@ -319,9 +311,6 @@ export function Operations() {
           <span>
             Pending orders <strong>{status?.orders ?? "Unknown"}</strong>
           </span>
-          <span>
-            Venues for next start <strong>{VENUE_NAMES[venues] || venues}</strong>
-          </span>
         </div>
         {!!status?.reasons.length && (
           <p>{status.reasons.map(human).join(", ")}</p>
@@ -366,7 +355,6 @@ export function Operations() {
           </label>
         </div>
         <p className="product-help">
-          Venues come from Settings &rarr; Trading venues.
           {mode === "live" && status?.latency_gate && !status.latency_gate.ready &&
             " No valid latency baseline: live starts at the tiny stage (PRODUCTION_ALLOCATION_FRACTION, 1% by default) so it can collect one. Capture it below, then restart for full production."}
         </p>
@@ -454,13 +442,7 @@ export function Operations() {
             <div id="live-description">
               <p>
                 The engine will trade with real money on{" "}
-                <strong>
-                  {confirmLive.venues === "both"
-                    ? "your Kalshi production account and your Polymarket wallet"
-                    : confirmLive.venues === "polymarket"
-                      ? "your Polymarket wallet"
-                      : "your Kalshi production account"}
-                </strong>
+                <strong>your Kalshi production account</strong>
                 . Orders placed after you resume use real money and can lose it.
               </p>
               <ul>

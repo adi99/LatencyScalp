@@ -19,7 +19,6 @@ from functools import wraps
 from src.pinnacle.limits import pinnacle_stake_limit
 from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
 from src.utils.logger import get_logger
-from src.venues.tickers import is_polymarket_ticker, polymarket_ticker
 
 logger = get_logger(__name__)
 
@@ -41,15 +40,14 @@ def timestamp() -> dict:
 
 
 def venue_of(ticker) -> str:
-    return 'polymarket' if is_polymarket_ticker(ticker) else 'kalshi'
+    return 'kalshi'
 
 
 def ask_depth(books, ticker, side, ask):
     """Contracts offered at ``ask`` for ``side``; 0 when there is no ask.
 
     Kalshi lists only bids: the YES ask at A is the NO bid at 100 - A. This is
-    the same depth the entry guard requires before a buy. Polymarket books are
-    read through the same interface (``PolymarketOrderbookView``).
+    the same depth the entry guard requires before a buy.
     """
     if ask is None:
         return 0
@@ -395,12 +393,7 @@ class LatencyTracker:
 
     @observational
     def on_disconnect(self):
-        """Kalshi's stream ended: its books may have missed updates.
-
-        Polymarket books are on their own connection; a Polymarket disconnect
-        marks each of its books unready, which ``on_polymarket_book_update``
-        records per ticker.
-        """
+        """Kalshi's stream ended: its books may have missed updates."""
         self._remember({'ticker': None, 'venue': 'kalshi', 'boundary': timestamp(),
                         'uncertain_reason': 'stream_disconnected'})
         self.invalidate(venue='kalshi')
@@ -448,29 +441,6 @@ class LatencyTracker:
             'exchange_ts_ms': msg.get('ts_ms'), 'exchange_ts': msg.get('ts'),
             'sending_ts_ms': update.get('sending_ts_ms'),
             'message_type': update.get('type'),
-        })
-
-    @observational
-    def on_polymarket_book_update(self, asset_id):
-        """A Polymarket book changed (``PolymarketBooks.on_update``).
-
-        Polymarket's market channel has no sequence numbers: a book is trusted
-        from its snapshot until the connection drops, when every book is marked
-        unready. Each applied snapshot or price change bumps the asset's version.
-        https://docs.polymarket.com/market-data/realtime-data
-        """
-        self.expire()
-        ticker = polymarket_ticker(asset_id)
-        if not self.books.is_ready(ticker):
-            self._mark_unready(ticker, 'book_unready_or_stream_disconnected')
-            return
-        reader = getattr(self.books, 'polymarket', None)
-        exchange_ts = getattr(reader, 'exchange_ts_ms', None)
-        self._observe(ticker, {
-            'boundary': timestamp(), 'seq': None, 'sid': None,
-            'exchange_ts_ms': exchange_ts(ticker) if callable(exchange_ts) else None,
-            'exchange_ts': None, 'sending_ts_ms': None,
-            'message_type': 'polymarket_book',
         })
 
     def _mark_unready(self, ticker, reason):
@@ -529,29 +499,6 @@ class LatencyTracker:
         self._competing_trade(msg.get('market_ticker'), msg.get('taker_outcome_side') or msg.get('taker_side'),
                               yes_price, quantity, trade_id=msg.get('trade_id'),
                               exchange_ts_ms=msg.get('ts_ms'), sending_ts_ms=update.get('sending_ts_ms'))
-
-    @observational
-    def on_polymarket_trade(self, message):
-        """The same milestone from Polymarket's public ``last_trade_price`` events.
-
-        https://docs.polymarket.com/market-data/realtime-data
-        A ``PM-`` ticker's YES contract is the outcome token itself, so a taker
-        BUY of the token at or below the approved price takes our target ask.
-        A taker SELL buys the complement (NO) at 1 - price.
-        """
-        if message.get('event_type') != 'last_trade_price':
-            return
-        side = str(message.get('side') or '').upper()
-        if side not in ('BUY', 'SELL') or not message.get('asset_id'):
-            return
-        try:
-            quantity = float(message['size'])
-            yes_price = float(message['price']) * 100
-        except (KeyError, TypeError, ValueError):
-            return
-        self._competing_trade(polymarket_ticker(str(message['asset_id'])), 'yes' if side == 'BUY' else 'no',
-                              yes_price, quantity, trade_id=message.get('transaction_hash'),
-                              exchange_ts_ms=message.get('timestamp'), sending_ts_ms=None)
 
     def _competing_trade(self, ticker, taker_side, yes_price, quantity, *,
                          trade_id, exchange_ts_ms, sending_ts_ms):

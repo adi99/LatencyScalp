@@ -38,64 +38,36 @@ FIELDS = {
     'URGENT_EXIT_ALERT_SECONDS': ('Unresolved urgent exit alert after (seconds)', 5, .1, 86400, False),
     'PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS': ('REST verification timeout (seconds)', 1, .1, 30, False),
     'PINNODDS_ENTRY_MAX_AGE_SECONDS': ('Oldest Pinnacle price an entry may use (seconds)', 5, .5, 15, False),
-    'POLYMARKET_MIN_DAILY_VOLUME_USD': ('Polymarket minimum 24h volume ($)', 1000, 0, 1000000000, False),
-    'POLYMARKET_MAX_GAME_HOURS': ('Polymarket entries stop this long after game start (hours)', 5, .5, 48, False),
 }
 # Stored as fractions, shown and entered as percentages in the UI.
 PERCENT_FIELDS = {'MIN_EDGE_THRESHOLD', 'MAX_ENTRY_TO_BID_DEPTH_RATIO'}
-VENUES = ['kalshi', 'polymarket', 'both']
-# Connections each venue choice needs to trade live (Pinnodds always). Each
-# entry is a group: any one connection in a group satisfies it.
-VENUE_CONNECTIONS = {
-    'kalshi': [['pinnodds'], ['sportsmeld'], ['kalshi_production']],
-    'polymarket': [['pinnodds'], ['sportsmeld'], ['polymarket', 'polymarket_session']],
-    'both': [['pinnodds'], ['sportsmeld'], ['kalshi_production'], ['polymarket', 'polymarket_session']],
-}
+# Connections the engine needs to trade live. Each entry is a group: any one
+# connection in a group satisfies it.
+REQUIRED_CONNECTIONS = [['pinnodds'], ['sportsmeld'], ['kalshi_production']]
 CONNECTIONS = {
     'pinnodds': ['PINNODDS_API_KEY'],
     'sportsmeld': ['SPORTSMELD_API_KEY', 'SPORTSMELD_PLAN'],
     'betfair': ['BETFAIR_ODDS_API_KEY'],
     'kalshi_production': ['KALSHI_PROD_API_KEY_ID', 'KALSHI_PROD_PRIVATE_KEY'],
-    'polymarket': ['POLYMARKET_PRIVATE_KEY'],
-    'polymarket_session': ['POLYMARKET_SESSION_KEY', 'POLYMARKET_WALLET_ADDRESS'],
 }
-# Fields a connection may also carry; an empty value is left out. The API trio
-# is all-or-none (empty: derived from the key at startup).
+# Fields a connection may also carry; an empty value is left out.
 OPTIONAL_CONNECTION_FIELDS = {
     # Required (all three) only with the Custom plan.
     'sportsmeld': list(SPORTSMELD_CUSTOM_FIELDS),
-    'polymarket': ['POLYMARKET_WALLET_ADDRESS', 'POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET',
-                   'POLYMARKET_API_PASSPHRASE', 'POLYMARKET_RELAYER_API_KEY',
-                   'POLYMARKET_RELAYER_API_KEY_ADDRESS'],
 }
-POLYMARKET_API_FIELDS = ('POLYMARKET_API_KEY', 'POLYMARKET_API_SECRET', 'POLYMARKET_API_PASSPHRASE')
 # Not secret: saved as a setting (the engine reads it from the environment),
-# never in the credential store. A session key needs it; a wallet private key
-# needs it for a legacy Proxy or Safe wallet and otherwise uses its own Deposit Wallet.
-SETTING_CONNECTION_FIELDS = {'POLYMARKET_WALLET_ADDRESS', 'SPORTSMELD_PLAN', *SPORTSMELD_CUSTOM_FIELDS}
-WALLET_KEY_FIELDS = {'POLYMARKET_PRIVATE_KEY', 'POLYMARKET_SESSION_KEY'}
-# Kalshi keys are RSA key files; the Polymarket key is a wallet's hex key.
+# never in the credential store.
+SETTING_CONNECTION_FIELDS = {'SPORTSMELD_PLAN', *SPORTSMELD_CUSTOM_FIELDS}
+# Kalshi keys are RSA key files.
 KEY_FILE_FIELDS = {'KALSHI_PROD_PRIVATE_KEY'}
 CHOICES = {
     'SECRET_PROVIDER': ('Credential provider (production requires file or keyring)', 'environment', ['environment', 'file', 'keyring']),
     'BETFAIR_ODDS_VERIFICATION_MODE': ('Betfair verification', 'observe', ['off', 'observe', 'enforce']),
     'PINNODDS_REST_VERIFICATION_ENABLED': ('Pinnodds REST verification', '', ['', 'true', 'false']),
-    'TRADING_VENUES': ('Trading venues', 'kalshi', VENUES),
-    'POLYMARKET_OBSERVER_ENABLED': ('Polymarket lag observer', 'false', ['false', 'true']),
-    'POLYMARKET_FILL_CONFIRMATION': ('Book Polymarket fills when trades are', 'CONFIRMED', ['CONFIRMED', 'MINED']),
-    'POLYMARKET_MAKER_EXITS_ENABLED': ('Polymarket maker exits (post-only sell at the ask)', 'true', ['true', 'false']),
 }
 
 
 SETTING_NAMES = set(FIELDS) | set(CHOICES) | {'SPORTS_TO_MONITOR', 'KALSHI_ORDER_GROUP_ID'} | SETTING_CONNECTION_FIELDS
-
-
-def polymarket_private_key(value):
-    """Normalize a 32-byte hex wallet key to ``0x``-prefixed form."""
-    key = value[2:] if value[:2].lower() == '0x' else value
-    if len(key) != 64 or any(c not in '0123456789abcdefABCDEF' for c in key):
-        raise ValueError('Enter the wallet private key as 64 hexadecimal characters (optionally 0x-prefixed)')
-    return '0x' + key.lower()
 
 
 def sportsmeld_plan_limits(values):
@@ -113,12 +85,6 @@ def validate(values):
         if name == 'KALSHI_ORDER_GROUP_ID':
             if not isinstance(value, str) or len(value) > 128 or any(not (c.isalnum() or c in '-_') for c in value):
                 raise ValueError('Enter a valid existing Kalshi order group ID')
-            result[name] = value
-        elif name == 'POLYMARKET_WALLET_ADDRESS':
-            if not isinstance(value, str) or (value and (
-                    len(value) != 42 or value[:2].lower() != '0x'
-                    or any(c not in '0123456789abcdefABCDEF' for c in value[2:]))):
-                raise ValueError('Enter a 0x-prefixed Polygon wallet address, or leave it empty')
             result[name] = value
         elif name == 'SPORTSMELD_PLAN':
             if not isinstance(value, str) or value not in SPORTSMELD_PLAN_CHOICES:
@@ -268,11 +234,6 @@ class Preferences:
             raise ValueError('Credential fields must be nonempty single-line values')
         # Settings fields keep an explicit empty value (clears the setting).
         values = {k: v for k, v in values.items() if v or k in SETTING_CONNECTION_FIELDS}
-        api = [values.get(k) for k in POLYMARKET_API_FIELDS]
-        if any(api) and not all(api):
-            raise ValueError('Enter the CLOB API key, secret and passphrase together, or leave all three empty')
-        if bool(values.get('POLYMARKET_RELAYER_API_KEY')) != bool(values.get('POLYMARKET_RELAYER_API_KEY_ADDRESS')):
-            raise ValueError('Enter the relayer API key and its address together, or leave both empty')
         settings = {k: values.pop(k) for k in list(values) if k in SETTING_CONNECTION_FIELDS}
         settings = validate(settings)
         if 'SPORTSMELD_PLAN' in settings:
@@ -282,9 +243,7 @@ class Preferences:
             sportsmeld_plan_limits(settings)
         previous = data['credentials'].get(name)
         for field, value in values.items():
-            if field in WALLET_KEY_FIELDS:
-                values[field] = polymarket_private_key(value)
-            elif field in KEY_FILE_FIELDS:
+            if field in KEY_FILE_FIELDS:
                 from src.utils.secrets import SecretResolver
                 from src.kalshi.auth import KalshiAuth, is_supported_private_key
                 path = Path(value).expanduser().resolve()
@@ -363,7 +322,6 @@ class Preferences:
                 environment_errors.append(name)
         defaults['SPORTS_TO_MONITOR'] = os.getenv('SPORTS_TO_MONITOR', ','.join(SPORTS)).split(',')
         defaults['KALSHI_ORDER_GROUP_ID'] = os.getenv('KALSHI_ORDER_GROUP_ID', '')
-        defaults['POLYMARKET_WALLET_ADDRESS'] = os.getenv('POLYMARKET_WALLET_ADDRESS', '')
         defaults['SPORTSMELD_PLAN'] = os.getenv('SPORTSMELD_PLAN', DEFAULT_SPORTSMELD_PLAN).strip().lower()
         if defaults['SPORTSMELD_PLAN'] not in SPORTSMELD_PLAN_CHOICES:
             defaults['SPORTSMELD_PLAN'] = DEFAULT_SPORTSMELD_PLAN
@@ -377,7 +335,7 @@ class Preferences:
                 'fields': {k: {'label': v[0], 'min': v[2], 'max': v[3], 'integer': v[4],
                                'percent': k in PERCENT_FIELDS, 'description': DESCRIPTIONS.get(k, '')} for k, v in FIELDS.items()},
                 'choices': {k: {'label': v[0], 'options': v[2]} for k, v in CHOICES.items()},
-                'sports': SPORTS, 'connections': CONNECTIONS, 'venue_connections': VENUE_CONNECTIONS,
+                'sports': SPORTS, 'connections': CONNECTIONS, 'required_connections': REQUIRED_CONNECTIONS,
                 'optional_connection_fields': OPTIONAL_CONNECTION_FIELDS,
                 'sportsmeld_plans': describe_sportsmeld_plans(),
                 'setting_connection_fields': sorted(SETTING_CONNECTION_FIELDS)}

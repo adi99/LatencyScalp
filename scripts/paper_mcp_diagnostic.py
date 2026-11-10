@@ -58,8 +58,7 @@ async def paper_drills(directory):
 
     book = Book()
     fees = FeeCalculator(fee_coefficient=.07)
-    paper = PaperExchange(book, fee_calculator=fees, latency_seconds=lambda _: .01,
-                          latency_jitter=0, confirmation_seconds=0)
+    paper = PaperExchange(book, fee_calculator=fees, latency_seconds=lambda _: .01, latency_jitter=0)
     # No real venue object is available to receive an order, even on a bug.
     client = PaperTradingClient(SimpleNamespace(orderbook_manager=book), paper)
     manager = PositionManager(1000, 1000)
@@ -118,7 +117,6 @@ async def paper_drills(directory):
 async def run(args):
     from src.pinnacle.sse import PinnoddsSSEClient
     from src.pinnacle.sports import PINNODDS_SPORT_IDS
-    from src.polymarket_venue.catalog import PolymarketCatalog, parse_games
 
     directory = args.output
     directory.mkdir(parents=True, exist_ok=False)
@@ -134,19 +132,6 @@ async def run(args):
         'mode': 'paper diagnostic', 'account': account, 'provider_health': status,
         'misconfigured_mcp_env_name': client.misconfigured_env_name, 'polls': [],
         'live_market_trades': 0, 'live_market_pnl': None, 'issues': []}
-    catalog = PolymarketCatalog(max_pages=10, lookahead_days=1)
-    try:
-        markets = await asyncio.wait_for(catalog.fetch_markets(), timeout=45)
-        games = parse_games(markets)
-        report['venue_catalog'] = {'venue': 'polymarket', 'markets': len(markets), 'games': len(games),
-            'matching_policy': 'exact normalized team pair only; coverage diagnostic, not trading authorization'}
-    except Exception as error:
-        games = []
-        report['venue_catalog'] = {'error_type': type(error).__name__}
-    finally:
-        if catalog._session:
-            await catalog._session.close()
-
     counts = Counter()
     for index in range(args.polls):
         request_start = time.time()
@@ -160,11 +145,9 @@ async def run(args):
         for row in rows:
             counts['rows'] += 1
             age = row.get('age_s')
-            candidates = [g.event_id for g in games
-                if {token(o.name) for o in g.outcomes if not o.is_draw} == {token(row.get('home')), token(row.get('away'))}]
             reason = ('prematch_rejected' if row.get('is_live') is not True else
                 'stale_source' if not isinstance(age, (int, float)) or age + received - request_start > 5 else
-                'no_exact_venue_match' if not candidates else 'requires_reviewed_mapping_rules_and_current_book')
+                'requires_reviewed_mapping_rules_and_current_book')
             counts[reason] += 1
             # Verify that the raw MCP shape is not silently treated as SSE.
             raw = feed._adapt_to_pipeline_messages(dict(row))
@@ -172,7 +155,7 @@ async def run(args):
             sport_id = PINNODDS_SPORT_IDS.get(str(row.get('sport', '')).upper())
             observations.append({'event_id': row.get('event_id'), 'home': row.get('home'),
                 'away': row.get('away'), 'sport_id': sport_id, 'age_s_at_response': age,
-                'is_live': row.get('is_live'), 'decision': reason, 'exact_venue_candidates': candidates})
+                'is_live': row.get('is_live'), 'decision': reason})
         (directory / f'drops-{index + 1}.json').write_text(json.dumps(data, indent=2), encoding='utf-8')
         report['polls'].append({'received_at': datetime.fromtimestamp(received, timezone.utc).isoformat(),
             'request_seconds': received - request_start, 'rows': observations})

@@ -26,7 +26,7 @@ _EVIDENCE = """
     FROM reconciliation_runs r, json_each(r.summary, '$.venue_bankroll') j
     WHERE r.id > ? AND r.id <= ?
       AND json_extract(j.value, '$.mode') = 'live'
-      AND json_extract(j.value, '$.venue') IN ('kalshi', 'polymarket')
+      AND json_extract(j.value, '$.venue') = 'kalshi'
 """
 
 
@@ -61,13 +61,12 @@ class BankrollHistory:
     @staticmethod
     def _first_id(db, start):
         """First run id worth reading for a window starting at ``start``."""
-        columns = {row[1] for row in db.execute('PRAGMA table_info(reconciliation_runs)')}
         # Separate statements: SQLite answers a lone min() or max() from the
         # key index, but scans the table for both in one statement.
         low = db.execute('SELECT min(id) FROM reconciliation_runs').fetchone()[0]
         high = db.execute('SELECT max(id) FROM reconciliation_runs').fetchone()[0]
-        if low is None or 'started_at' not in columns:
-            return low or 0
+        if low is None:
+            return 0
         # Runs are written as they happen, so started_at rises with id: binary
         # search on the primary key costs a few lookups instead of a scan.
         threshold = (datetime.fromisoformat(start) - START_MARGIN).date().isoformat()

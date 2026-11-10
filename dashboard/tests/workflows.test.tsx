@@ -32,10 +32,10 @@ beforeEach(() => {
   vi.stubGlobal("WebSocket", Socket);
   settings = {
     revision: "revision-a", applied_revision: null, engine_online: false, reasons: [],
-    values: { TRADING_VENUES: "kalshi", MIN_EDGE_THRESHOLD: .05, SPORTS_TO_MONITOR: [] },
+    values: { MIN_EDGE_THRESHOLD: .05, SPORTS_TO_MONITOR: [] },
     fields: { MIN_EDGE_THRESHOLD: { label: "Minimum edge", min: 0, max: 1, percent: true } },
     choices: {}, sports: [], overrides: [], invalid_overrides: [], environment_errors: [],
-    environment_values: {}, venue_connections: {}, credentials: {}, connections: {},
+    environment_values: {}, required_connections: [], credentials: {}, connections: {},
   };
   requests = [];
   latencyGate = { ready: true, reasons: [] };
@@ -63,18 +63,18 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it('shows the remaining urgent exit, duration, blocking reason and unsellable dust', async () => {
+it('shows the remaining urgent exit, duration and blocking reason', async () => {
   render(<App />);
   await flush();
   act(() => Socket.latest.onopen?.());
   const position = {
-    id: 'PM-test:yes', ticker: 'PM-test', side: 'yes', venue: 'polymarket',
+    id: 'KXTEST:yes', ticker: 'KXTEST', side: 'yes', venue: 'kalshi',
     market: 'Test match', sport: 'tennis', mode: 'shadow', quantity: '3', cost: '1.50',
     entry_price: '50', entry_time: null, entry_fees: '0', target: 60, bid: null,
     unrealized_pnl: null, quote_status: 'Unavailable', pending_exit: false,
-    exit_state: 'Below venue minimum — held to resolution',
+    exit_state: 'Urgent exit required',
     urgent_exit_status: {reason: 'stop_loss', remaining: 3, duration_seconds: 21,
-      blocked_seconds: 10, blocked_reason: 'No executable bids', held_to_resolution: true},
+      blocked_seconds: 10, blocked_reason: 'No executable bids'},
   };
   act(() => Socket.latest.onmessage?.({data: JSON.stringify({
     ...snapshot(2), engine_online: true, engine_observed_at: Date.now() / 1000,
@@ -82,7 +82,6 @@ it('shows the remaining urgent exit, duration, blocking reason and unsellable du
   })}));
   expect(screen.getByText(/Exit required: 3 remaining/).textContent).toContain('21s outstanding');
   expect(screen.getByText(/Exit required: 3 remaining/).textContent).toContain('Blocked 10s: No executable bids');
-  expect(screen.getByText(/Exit required: 3 remaining/).textContent).toContain('Below venue minimum; held to resolution');
 });
 
 describe("ending a session", () => {
@@ -128,8 +127,7 @@ describe("live confirmation", () => {
     expect((screen.getByRole('button', { name: 'Start engine paused' }) as HTMLButtonElement).disabled).toBe(false);
     expect(requests).toHaveLength(0);
   });
-  it("allows both-venue production confirmation without baseline evidence", async () => {
-    settings.values.TRADING_VENUES = 'both';
+  it("names the Kalshi account in the production confirmation without baseline evidence", async () => {
     latencyGate = {ready: false, reasons: ['No measured baseline saved']};
     render(<Operations />);
     await flush();
@@ -137,7 +135,7 @@ describe("live confirmation", () => {
     expect((screen.getByRole('button', {name: 'Start engine paused'}) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(screen.getByRole('button', {name: 'Start engine paused'}));
     await flush();
-    expect(screen.getByRole('alertdialog').textContent).toContain('your Polymarket wallet');
+    expect(screen.getByRole('alertdialog').textContent).toContain('your Kalshi production account');
     expect(screen.getByText(/No reachable engine: Pause, Resume/)).toBeTruthy();
     expect(requests).toHaveLength(0);
   });
@@ -163,16 +161,15 @@ describe("live confirmation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Start engine paused" }));
     await flush();
   }
-  it("freezes displayed venues and requires confirmation again after a settings change", async () => {
+  it("requires confirmation again after a settings change", async () => {
     await open();
     expect(screen.getByRole("alertdialog").textContent).toContain("your Kalshi production account");
-    settings = { ...settings, revision: "revision-b", values: { ...settings.values, TRADING_VENUES: "both" } };
+    settings = { ...settings, revision: "revision-b", values: { ...settings.values, MIN_EDGE_THRESHOLD: .06 } };
     await tick(3000); // background settings refresh must not rewrite the open confirmation
-    expect(screen.getByRole("alertdialog").textContent).not.toContain("your Polymarket wallet");
+    expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Start production" }));
     await flush();
     expect(requests).toHaveLength(0);
-    expect(screen.getByRole("alertdialog").textContent).toContain("your Polymarket wallet");
     expect(screen.getByRole("alert").textContent).toContain("confirm again");
     fireEvent.click(screen.getByRole("button", { name: "Start production" }));
     await flush();

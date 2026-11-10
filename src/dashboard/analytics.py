@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import io
 import json
-from .queries import RECORDED_MODES, VENUES, iso, market_label, mode_sql, obj, recorded_mode, venue_of, venue_sql
+from .queries import RECORDED_MODES, iso, mode_sql, obj, recorded_mode
 from src.strategy.latency_report import build_latency_report, distribution, elapsed
 
 LIMIT = 50000
@@ -36,14 +36,12 @@ def filters(query):
     start = date.fromisoformat(query.get('start', (end - timedelta(days=29)).isoformat()))
     mode = query.get('mode', 'all')
     sport = query.get('sport', '').lower()
-    venue = query.get('venue', 'all')
-    if (start > end or (end - start).days > 366 or mode not in MODES or len(sport) > 60
-            or venue not in VENUES):
-        raise ValueError('Choose a valid date range (up to 367 days), mode, sport and venue')
-    return {'start': start.isoformat(), 'end': end.isoformat(), 'mode': mode, 'sport': sport, 'venue': venue}
+    if start > end or (end - start).days > 366 or mode not in MODES or len(sport) > 60:
+        raise ValueError('Choose a valid date range (up to 367 days), mode and sport')
+    return {'start': start.isoformat(), 'end': end.isoformat(), 'mode': mode, 'sport': sport}
 
 
-def clause(f, time_column, mode_column, sport_column, ticker_column=None):
+def clause(f, time_column, mode_column, sport_column):
     conditions = [f'julianday({time_column}) >= julianday(?)', f'julianday({time_column}) < julianday(?)']
     args = [f['start'], (date.fromisoformat(f['end']) + timedelta(days=1)).isoformat()]
     if f['mode'] != 'all':
@@ -52,14 +50,11 @@ def clause(f, time_column, mode_column, sport_column, ticker_column=None):
     if f['sport']:
         conditions.append(f"lower(coalesce({sport_column}, 'Unknown')) = ?")
         args.append(f['sport'])
-    if f.get('venue', 'all') != 'all' and ticker_column:
-        conditions.append(f'{venue_sql(ticker_column)} = ?')
-        args.append(f['venue'])
     return ' AND '.join(conditions), args
 
 
 def summarize(rows):
-    groups, days, venues, ages = {}, {}, {}, {}
+    groups, days, ages = {}, {}, {}
     def blank():
         return {'exit_fills': 0, 'accounted_fills': 0, 'wins': 0, 'losses': 0, 'breakeven': 0,
                 'net_pnl': Decimal(0), 'exit_fees': Decimal(0), 'quantity': Decimal(0)}
@@ -67,9 +62,8 @@ def summarize(rows):
     for row in rows:
         group = groups.setdefault((row['sport'], row['mode']), blank())
         day = days.setdefault(row['time'][:10], blank())
-        venue = venues.setdefault(row.get('venue') or venue_of(row.get('ticker')), blank())
         age = ages.setdefault(reference_age_bucket(row.get('reference_age_seconds')), blank())
-        for target in (total, group, day, venue, age):
+        for target in (total, group, day, age):
             target['exit_fills'] += 1
             target['quantity'] += Decimal(str(row['quantity']))
             if row['exit_fees'] is not None:
@@ -87,14 +81,13 @@ def summarize(rows):
     return {'summary': finish(total),
             'by_sport': [{'sport': sport, 'mode': mode, **finish(row)} for (sport, mode), row in sorted(groups.items())],
             'daily': [{'date': day, **finish(row)} for day, row in sorted(days.items())],
-            'by_venue': [{'venue': venue, **finish(row)} for venue, row in sorted(venues.items())],
             'by_reference_age': [{'bucket': bucket, **finish(ages[bucket])}
                                  for bucket in REFERENCE_AGE_ORDER if bucket in ages]}
 
 
 def exits(db, f):
     where, args = clause(f, 'f.processed_at', "json_extract(t.details,'$.operating_mode')",
-                         "json_extract(t.details,'$.sport')", 'f.ticker')
+                         "json_extract(t.details,'$.sport')")
     rows = db.execute(f'''SELECT f.exchange_fill_id,f.ticker,f.side,f.size,f.price_cents,f.fee,
                         f.processed_at,t.details FROM fills f LEFT JOIN trade_records t
                         ON f.exchange_fill_id=t.exchange_fill_id WHERE f.action='sell' AND {where}
@@ -112,7 +105,7 @@ def exits(db, f):
             'exit_fees': str(row['fee']) if row['fee'] is not None else None, 'net_pnl': accounting.get('net_pnl'),
             'reason': accounting.get('reason', 'Unknown'),
             'status': ('Closed' if accounting['position_closed'] else 'Partial exit') if 'position_closed' in accounting else 'Executed exit',
-            'venue': venue_of(row['ticker']), 'market': market_label(row['ticker'], details),
+            'venue': 'kalshi', 'market': row['ticker'],
             'reference_age_seconds': details.get('pinnacle_reference_age_seconds')})
     return result
 
@@ -126,14 +119,13 @@ def skips(db, f, tables):
     counts = []
     if 'strategy_decisions' in tables:
         where, args = clause(f, 'created_at', "json_extract(details,'$.operating_mode')",
-                             "json_extract(details,'$.sport')", "json_extract(details,'$.ticker')")
+                             "json_extract(details,'$.sport')")
         counts += [('submission', r[0], r[1]) for r in db.execute(
             f"SELECT reason, count(*) FROM strategy_decisions WHERE decision='rejected' "
             f"AND json_extract(details,'$.stage')='submission' AND {where} GROUP BY reason", args)]
     if 'captured_events' in tables:
         where, args = clause(f, 'wall_time', "json_extract(normalized,'$.operating_mode')",
-                             "json_extract(normalized,'$.sport')",
-                             "coalesce(json_extract(normalized,'$.ticker'),json_extract(normalized,'$.selected_ticker'))")
+                             "json_extract(normalized,'$.sport')")
         counts += [('evaluation', r[0], r[1]) for r in db.execute(
             f"SELECT json_extract(normalized,'$.reason'), count(*) FROM captured_events "
             f"WHERE event_type='strategy_evaluation' AND json_extract(normalized,'$.decision')='rejected' "
@@ -224,8 +216,7 @@ def report(reader, f):
         result.update(filters=f, generated_at=datetime.now(timezone.utc).isoformat(), latency=None,
                       verification=None, competition=None, skips=skips(db, f, tables))
         if {'latency_signals', 'latency_observations'} <= tables:
-            where, args = clause(f, 'created_at', "json_extract(context,'$.mode')", "json_extract(context,'$.sport')",
-                                 "json_extract(context,'$.ticker')")
+            where, args = clause(f, 'created_at', "json_extract(context,'$.mode')", "json_extract(context,'$.sport')")
             signals = db.execute(f'SELECT * FROM latency_signals WHERE {where} ORDER BY created_at DESC LIMIT 1001', args).fetchall()
             if len(signals) > 1000:
                 result['latency_note'] = 'More than 1,000 signals match. Narrow filters for complete timing evidence.'
@@ -238,7 +229,7 @@ def report(reader, f):
                 else:
                     contexts = [{'signal_id': r['signal_id'], 'context': obj(r['context'])} for r in signals]
                     events = [obj(r['details']) for r in observations]
-                    reduced = build_latency_report(contexts, events, by_venue=False)
+                    reduced = build_latency_report(contexts, events)
                     result['latency'] = {k: reduced[k] for k in ('signal_count', 'incomplete_signals', 'latency_ms', 'outcomes', 'clock_basis', 'clock_skew_samples')}
                     result['competition'] = competition(contexts, events, reduced)
         if 'captured_events' in tables:

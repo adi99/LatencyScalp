@@ -7,12 +7,9 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 DRILLS = [
-    'tests/polymarket_venue/test_trading.py::TestPolymarketUncertainAndRiskKey',
     'tests/storage/test_ledger.py::TestTransactionalLedger',
     'tests/storage/test_ledger.py::TestPostCommitFillRecovery',
     'tests/strategy/executor/test_reconciliation.py::TestTerminalOrderReconciliation',
-    'tests/polymarket_venue/test_trading.py::TestPolymarketTradingRecovery',
-    'tests/polymarket_venue/test_trading.py::TestPolymarketRestartRecovery',
     'tests/strategy/executor/test_reconciliation.py::TestContinuousReconciliation',
     'tests/storage/test_ledger.py::TestUnsentOrderCleanup',
     'tests/strategy/executor/test_state_and_shutdown.py::TestAccountBankroll',

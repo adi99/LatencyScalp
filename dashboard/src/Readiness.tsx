@@ -1,4 +1,3 @@
-import React from "react";
 export type Evidence = {code: string; state: string; evidence_at: number | string | null;
   observed_at: number; detail: string; action: string; last_attempted_at?: number | null};
 const stamp = (v: number | string | null | undefined) => v == null ? "Not reported" :

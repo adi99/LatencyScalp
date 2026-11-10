@@ -100,12 +100,10 @@ function Empty({
 function Market({
   ticker,
   sport,
-  venue = "kalshi",
   market,
 }: {
   ticker: string;
   sport: string;
-  venue?: string;
   market?: string;
 }) {
   return (
@@ -114,7 +112,7 @@ function Market({
       <div>
         <strong title={ticker}>{market || ticker}</strong>
         <small>
-          {sport} · {venue === "polymarket" ? "Polymarket" : "Kalshi"}
+          {sport} · Kalshi
         </small>
       </div>
     </div>
@@ -248,7 +246,7 @@ function Positions({
           {rows.map((p) => (
             <tr key={p.id}>
               <td>
-                <Market ticker={p.ticker} sport={p.sport} venue={p.venue} market={p.market} />
+                <Market ticker={p.ticker} sport={p.sport} market={p.market} />
                 {p.outcome && <small>Recorded outcome: {p.outcome}</small>}
               </td>
               <td>
@@ -286,7 +284,6 @@ function Positions({
                   Exit required: {p.urgent_exit_status.remaining} remaining ({p.urgent_exit_status.reason}),
                   {" "}{Math.floor(p.urgent_exit_status.duration_seconds)}s outstanding.
                   {p.urgent_exit_status.blocked_reason && <> Blocked {Math.floor(p.urgent_exit_status.blocked_seconds)}s: {p.urgent_exit_status.blocked_reason}.</>}
-                  {p.urgent_exit_status.held_to_resolution && <> Below venue minimum; held to resolution.</>}
                 </small>}
               </td>
               <td>
@@ -349,7 +346,6 @@ export function App() {
   const [search, setSearch] = useState(""),
     [overviewMode, setOverviewMode] = useState("all"),
     [mode, setMode] = useState("all"),
-    [venue, setVenue] = useState("all"),
     [offset, setOffset] = useState(0),
     [loadedPage, setPage] = useState<Page<Order | Trade> | null>(null),
     [loadedFor, setLoadedFor] = useState(""),
@@ -373,7 +369,6 @@ export function App() {
     setTab(next);
     setSearch("");
     setMode("all");
-    setVenue("all");
   };
   const [exitRequest, setExitRequest] = useState<{
     position: Position;
@@ -424,7 +419,7 @@ export function App() {
     }
   }
   const searchRef = useRef<HTMLInputElement>(null);
-  const pageKey = `${tab}:${search}:${mode}:${venue}:${offset}:${showHidden}`;
+  const pageKey = `${tab}:${search}:${mode}:${offset}:${showHidden}`;
   const recordKind = tab === "Orders" ? "orders" : "trades";
   // Hiding changes only these two lists; the ledger, P&L and analytics keep every record.
   async function changeRecords(verb: "hide" | "restore", ids: string[] | null) {
@@ -524,14 +519,14 @@ export function App() {
     setPageError("");
     setSelectedRecords(new Set());
     setRecordsMessage("");
-  }, [tab, search, mode, venue, showHidden]);
+  }, [tab, search, mode, showHidden]);
   useEffect(() => {
     if (!auth || !["Orders", "Trade history"].includes(tab)) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const loadPage = () => {
       void apiFetch(
-        `/api/${tab === "Orders" ? "orders" : "trades"}?limit=25&offset=${offset}&search=${encodeURIComponent(search)}&mode=${mode}&venue=${venue}${showHidden ? "&hidden=show" : ""}`,
+        `/api/${tab === "Orders" ? "orders" : "trades"}?limit=25&offset=${offset}&search=${encodeURIComponent(search)}&mode=${mode}${showHidden ? "&hidden=show" : ""}`,
         { signal: controller.signal },
       )
         .then(async (r) => {
@@ -561,7 +556,7 @@ export function App() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [tab, search, mode, venue, offset, auth, refresh, showHidden]);
+  }, [tab, search, mode, offset, auth, refresh, showHidden]);
   useEffect(() => {
     const fn = (e: KeyboardEvent) => {
       if (e.key === "Escape") setSelected(null);
@@ -657,7 +652,6 @@ export function App() {
   const positions = (s?.positions || []).filter(
     (p) =>
       (mode === "all" || p.mode === mode) &&
-      (venue === "all" || p.venue === venue) &&
       `${p.ticker} ${p.market} ${p.sport}`
         .toLowerCase()
         .includes(search.toLowerCase()),
@@ -802,11 +796,7 @@ export function App() {
             </div>
             <div className="heading-actions">
               {s?.engine_online && (
-                <Badge tone="neutral">
-                  {s.trading_venues === "both"
-                    ? "KALSHI + POLYMARKET"
-                    : (s.trading_venues || "kalshi").toUpperCase()}
-                </Badge>
+                <Badge tone="neutral">KALSHI</Badge>
               )}
               <Badge tone={s?.mode === "live" ? "green" : "neutral"}>
                 {modeLabel(s?.mode).toUpperCase()}
@@ -977,15 +967,6 @@ export function App() {
                     ),
                   )}
                 </select>
-                <select
-                  aria-label="Filter venue"
-                  value={venue}
-                  onChange={(e) => setVenue(e.target.value)}
-                >
-                  <option value="all">All venues</option>
-                  <option value="kalshi">Kalshi</option>
-                  <option value="polymarket">Polymarket</option>
-                </select>
                 <span className="results">
                   {tab === "Active positions"
                     ? positions.length
@@ -1131,7 +1112,7 @@ export function App() {
                               />
                             </td>
                             <td>
-                              <Market ticker={row.ticker} sport={row.sport} venue={row.venue} market={row.market} />
+                              <Market ticker={row.ticker} sport={row.sport} market={row.market} />
                               <small className="row-time">
                                 {date(row.time)} · {modeLabel(row.mode)}
                                 {tab === "Trade history"
@@ -1322,7 +1303,7 @@ export function App() {
                 <X size={18} />
               </button>
             </div>
-            <Market ticker={selected.ticker} sport={selected.sport} venue={selected.venue} market={selected.market} />
+            <Market ticker={selected.ticker} sport={selected.sport} market={selected.market} />
             <dl>
               {Object.entries(selected)
                 .filter(([k]) => k !== "exit_token")

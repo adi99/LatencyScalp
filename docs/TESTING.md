@@ -64,8 +64,8 @@ Some scripts require valid credentials and make external API connections. Review
 
 `verify_implementation.py` checks local imports, configuration, current documentation,
 and an isolated in-memory ledger. It does not measure live feed latency or exchange fills.
-For offline feed and venue regressions, run:
+For offline feed and Kalshi order-book regressions, run:
 
 ```bash
-python -m pytest -q tests/test_pinnacle_sse_validation.py tests/matching/test_normalizer.py::TestPinnacleOddsParsing tests/test_kalshi_orderbook_sequence.py tests/polymarket_venue/test_observer.py::TestPolymarketObserver
+python -m pytest -q tests/test_pinnacle_sse_validation.py tests/matching/test_normalizer.py::TestPinnacleOddsParsing tests/test_kalshi_orderbook_sequence.py
 ```

@@ -5,9 +5,8 @@ Everything from the executor onward is the live code: order links, fill and
 order updates, positions, the ledger, exits, settlement and accounting. Only
 the exchange is simulated:
 
-- An order arrives after half the venue's configured round trip, plus a
-  Polymarket market's sports delay, and is matched against the live order book
-  as it stands then. A move during the latency, by competitors or pulled
+- An order arrives after half the configured round trip and is matched
+  against the live order book as it stands then. A move during the latency, by competitors or pulled
   depth, therefore costs the fill, as it would live.
 - Taker orders walk the levels within their limit and fill at each level's
   price; the rest is cancelled. Depth this exchange already took at a level
@@ -28,11 +27,9 @@ import itertools
 import math
 import random
 import time
-from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..utils.logger import get_logger
-from ..venues.tickers import is_polymarket_ticker
 
 logger = get_logger(__name__)
 
@@ -53,43 +50,32 @@ def _whole_cents(value: float) -> float:
 
 class PaperOrder:
     __slots__ = ("order_id", "client_order_id", "ticker", "action", "price", "size", "filled",
-                 "post_only", "status", "queue_ahead", "expires_at", "fills", "created_at", "polymarket", "round_trip_seconds",
-                 "matched", "matches", "pending_settlements", "final_status")
+                 "post_only", "status", "queue_ahead", "expires_at", "fills", "created_at", "round_trip_seconds")
 
     def __init__(self, order_id, client_order_id, ticker, action, price, size, post_only, expires_at):
         self.order_id, self.client_order_id, self.ticker = order_id, client_order_id, ticker
         self.action, self.price, self.size, self.post_only = action, float(price), float(size), post_only
         self.filled, self.status, self.queue_ahead = 0.0, "pending", 0.0
-        self.matched, self.matches, self.pending_settlements, self.final_status = 0.0, [], 0, None
         self.expires_at, self.fills, self.created_at = expires_at, [], time.time()
         self.round_trip_seconds = 0.0
-        self.polymarket = is_polymarket_ticker(ticker)
 
     @property
     def remaining(self) -> float:
-        return _whole_cents(self.size - self.matched)
+        return _whole_cents(self.size - self.filled)
 
 
 class PaperExchange:
     """Matching against live books. Results go to the registered callbacks."""
 
     def __init__(self, books, *, fee_calculator, latency_seconds: Callable[[str], float],
-                 sports_delay: Callable[[str], Optional[float]] = lambda ticker: None,
                  sleep=asyncio.sleep, clock=time.time, latency_jitter=0.0, rng=None,
-                 max_book_age_seconds=None, confirmation_seconds=2.0,
-                 confirmation_failure_probability=.01):
-        if (not math.isfinite(confirmation_seconds) or confirmation_seconds < 0
-                or not math.isfinite(confirmation_failure_probability)
-                or not 0 <= confirmation_failure_probability <= 1):
-            raise ValueError('Invalid Polymarket paper confirmation assumptions')
+                 max_book_age_seconds=None):
         self.books, self.fees = books, fee_calculator
-        self.latency_seconds, self.sports_delay = latency_seconds, sports_delay
+        self.latency_seconds = latency_seconds
         self.sleep, self.clock = sleep, clock
         self.latency_jitter = latency_jitter
         self.rng = rng or random.Random()
         self.max_book_age_seconds = max_book_age_seconds
-        self.confirmation_seconds = confirmation_seconds
-        self.confirmation_failure_probability = confirmation_failure_probability
         self.orders: Dict[str, PaperOrder] = {}
         self.fill_callbacks: List[Callable] = []
         self.order_callbacks: List[Callable] = []
@@ -162,18 +148,8 @@ class PaperExchange:
             if order.expires_at is not None:
                 self._spawn(self._expire(order))
             return None
-        delay = self.sports_delay(order.ticker) if order.polymarket else None
-        if delay:
-            order.status = "delayed"
-            self._spawn(self._match_after(order, delay))
-        else:
-            self.match_taker(order)
+        self.match_taker(order)
         return None
-
-    async def _match_after(self, order: PaperOrder, delay: float) -> None:
-        await self.sleep(delay)
-        if order.status == "delayed":
-            self.match_taker(order)
 
     def match_taker(self, order: PaperOrder) -> None:
         """Fill within the limit from the live book; cancel the rest."""
@@ -249,47 +225,21 @@ class PaperExchange:
 
     # --------------------------------------------------------------- results
     def _fill(self, order: PaperOrder, price: float, size: float, *, maker: bool) -> None:
-        order.matched = _whole_cents(order.matched + size)
         fee = self.fees.order_fee(size, price, maker, ticker=order.ticker)
         outcome_side, book_side = ("yes", "bid") if order.action == "buy" else ("no", "ask")
         msg = {
-            "trade_id": f"{order.order_id}-fill-{len(order.matches) + 1}", "order_id": order.order_id,
+            "trade_id": f"{order.order_id}-fill-{len(order.fills) + 1}", "order_id": order.order_id,
             "client_order_id": order.client_order_id, "market_ticker": order.ticker, "ticker": order.ticker,
             "outcome_side": outcome_side, "book_side": book_side, "count_fp": _amount(size),
             "is_taker": not maker, "fee_cost": f"{fee:.4f}", "yes_price_dollars": f"{price / 100:.4f}",
             "ts_ms": int(self.clock() * 1000), "paper": True,
             "paper_round_trip_ms": order.round_trip_seconds * 1000,
         }
-        order.matches.append(msg)
-        if order.polymarket and (self.confirmation_seconds > 0 or self.confirmation_failure_probability > 0):
-            msg.update(venue='polymarket', trade_status='MATCHED')
-            order.pending_settlements += 1
-            self._spawn(self._settle_fill(order, msg, size))
-            return
-        if order.polymarket:
-            msg.update(venue='polymarket', trade_status='CONFIRMED')
         order.filled = _whole_cents(order.filled + size)
         order.fills.append(msg)
         self._emit(self.fill_callbacks, {"type": "fill", "msg": msg}, order.round_trip_seconds / 2)
 
-    async def _settle_fill(self, order, msg, size):
-        await self.sleep(self.confirmation_seconds)
-        failed = self.rng.random() < self.confirmation_failure_probability
-        msg['trade_status'] = 'FAILED' if failed else 'CONFIRMED'
-        if not failed:
-            order.filled = _whole_cents(order.filled + size)
-            order.fills.append(msg)
-            self._emit(self.fill_callbacks, {'type': 'fill', 'msg': msg}, order.round_trip_seconds / 2)
-        order.pending_settlements -= 1
-        if order.final_status is not None and not order.pending_settlements:
-            self._finish(order, 'executed' if order.filled >= order.size else 'canceled')
-
     def _finish(self, order: PaperOrder, status: str) -> None:
-        if order.pending_settlements:
-            order.final_status = status
-            order.status = 'pending_settlement'
-            self._emit(self.order_callbacks, {'type': 'user_order', 'msg': self.payload(order)}, order.round_trip_seconds / 2)
-            return
         order.status = status
         self._emit(self.order_callbacks, {"type": "user_order", "msg": self.payload(order)}, order.round_trip_seconds / 2)
 
@@ -301,11 +251,8 @@ class PaperExchange:
             "outcome_side": outcome_side, "book_side": book_side,
             "yes_price_dollars": f"{order.price / 100:.4f}", "initial_count_fp": _amount(order.size),
             "fill_count_fp": _amount(order.filled), "remaining_count_fp": _amount(order.size - order.filled),
-            'pending_matched_count_fp': _amount(sum(float(m['count_fp']) for m in order.matches
-                                                    if m.get('trade_status') == 'MATCHED')),
             "ts_ms": int(self.clock() * 1000), "paper": True,
             "paper_round_trip_ms": order.round_trip_seconds * 1000,
-            **({"venue": "polymarket"} if order.polymarket else {}),
         }
 
     async def _deliver(self, callbacks, update, delay):
@@ -334,13 +281,6 @@ class PaperExchange:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
 
-    def pending_matched_exposure(self):
-        return [dict(ticker=o.ticker, action=o.action, quantity=float(m['count_fp']),
-                     notional_dollars=float(m['count_fp']) * float(m['yes_price_dollars']),
-                     matched_at=m['ts_ms'] / 1000, status='MATCHED')
-                for o in self.orders.values() for m in o.matches
-                if m.get('trade_status') == 'MATCHED']
-
 
 class PaperTradingClient:
     """The executor's client in shadow mode: paper orders, real market data.
@@ -350,10 +290,9 @@ class PaperTradingClient:
     AttributeError, so no order method of a real client is reachable.
     """
 
-    def __init__(self, real_client, exchange: PaperExchange, *, polymarket_trading=None):
+    def __init__(self, real_client, exchange: PaperExchange):
         self._real = real_client
         self.exchange = exchange
-        self._polymarket_trading = polymarket_trading
         # Hooks the executor installs, as on the real clients.
         self.order_submission_validator = None
         self.order_submission_deadline = None
@@ -364,9 +303,6 @@ class PaperTradingClient:
         self.order_queue_lock = asyncio.Lock()
         self._entries_blocked = False
         self._closing = False
-        # The executor reads the Polymarket delay budget through ``polymarket``.
-        budget = getattr(polymarket_trading, "delay_budget", None)
-        self.polymarket = SimpleNamespace(delay_budget=budget, market_index=getattr(polymarket_trading, 'market_index', None)) if budget is not None else None
 
     def __getattr__(self, name: str) -> Any:
         if name in MARKET_DATA:
@@ -420,9 +356,6 @@ class PaperTradingClient:
                   else [] if order_id else self.exchange.orders.values())
         return {"fills": [fill for order in orders for fill in order.fills]}
 
-    def pending_matched_exposure(self):
-        return self.exchange.pending_matched_exposure()
-
     async def get_positions(self, **kwargs) -> Dict[str, Any]:
         return {"market_positions": []}  # Positions live in the shadow ledger.
 
@@ -459,13 +392,6 @@ class PaperTradingClient:
             return {"error": "invalid_price_or_size", "not_submitted": True}
         if not 0 < price < 100 or size <= 0:
             return {"error": "invalid_price_or_size", "not_submitted": True}
-        polymarket = is_polymarket_ticker(ticker)
-        trading = self._polymarket_trading
-        if polymarket and trading is not None and hasattr(trading, "_check_order"):
-            from decimal import Decimal
-            problem = trading._check_order(ticker, Decimal(str(price)) / 100, Decimal(str(size)), action)
-            if problem:
-                return {"error": problem, "not_submitted": True}
         deadline = (self.order_submission_deadline(client_order_id)
                     if action == "buy" and self.order_submission_deadline is not None else None)
         tracker = self.latency_tracker
@@ -484,17 +410,8 @@ class PaperTradingClient:
         refused = self._refused(action)
         if refused:
             return refused
-        remaining = 5.0
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return {"error": "entry_expired", "not_submitted": True}
-        if polymarket and action == "buy" and self.polymarket is not None:
-            reason, budget = self.polymarket.delay_budget.check(ticker, 0, remaining, queue_complete=True)
-            if reason:
-                return {"error": reason, "not_submitted": True, "delay_budget": budget}
-            if tracker is not None:
-                tracker.stage(client_order_id, "execution_delay_budget", **budget)
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            return {"error": "entry_expired", "not_submitted": True}
 
         order = self.exchange.new_order(client_order_id, ticker, action, price, size, post_only=post_only,
                                         expires_at=float(expiration_ts) if post_only else None)
@@ -507,9 +424,6 @@ class PaperTradingClient:
         if refusal:
             self.exchange.orders.pop(order.order_id, None)
             return {"error": refusal, "not_submitted": True, "rejected": True}
-        if order.status == "delayed" and tracker is not None:
-            tracker.stage(client_order_id, "order_delayed", attempt=1,
-                          seconds_delay=self.exchange.sports_delay(ticker))
         return {"order": self.exchange.payload(order)}
 
     async def cancel_order(self, order_id: str) -> Dict[str, Any]:
@@ -541,24 +455,21 @@ class PaperBankroll:
     limits follow results as they follow the account in live trading.
     """
 
-    def __init__(self, ledger, position_manager, *, starting_balance: float, venues: Iterable[str]):
+    def __init__(self, ledger, position_manager, *, starting_balance: float):
         self.ledger, self.position_manager = ledger, position_manager
         self.starting_balance = float(starting_balance)
-        self.venues = list(venues) or ["kalshi"]
 
     async def refresh(self) -> Dict[str, Any]:
         realized = float(await self.ledger.realized_pnl_total())
         equity = max(0.0, self.starting_balance + realized)
         positions = await self.position_manager.get_all_positions(include_cost_basis=True)
-        open_cost = {venue: 0.0 for venue in self.venues}
+        open_cost = 0.0
         for position in positions:
-            venue = "polymarket" if is_polymarket_ticker(position.get("ticker")) else "kalshi"
             cost = position.get("total_cost_cents")
             if cost is None:
                 cost = float(position.get("entry_price") or 0) * float(position.get("size") or 0)
-            open_cost[venue] = open_cost.get(venue, 0.0) + float(cost) / 100
-        share = equity / len(self.venues)
-        cash = {venue: max(0.0, share - open_cost.get(venue, 0.0)) for venue in self.venues}
+            open_cost += float(cost) / 100
+        cash = {"kalshi": max(0.0, equity - open_cost)}
         self.position_manager.set_bankroll(equity)
         setter = getattr(self.position_manager, "set_venue_cash", None)
         if setter is not None:

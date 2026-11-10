@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from "react";
+import {useEffect, useState} from "react";
 import {apiFetch} from "./session";
 type Observation = {venue: string; code: string; state: string; observed_at: string; effect: string};
 type Incident = Observation & {id: number; time: string; recovery: string};
@@ -18,7 +18,7 @@ function toggle<T>(set: Set<T>, value: T) {
 }
 export const commandEffect = (state: string) => state === 'completed' ? 'Completed action' : state === 'requested' ? 'Request acknowledged; queued, not completed' : state === 'running' ? 'Action in progress; not completed' : `${human(state)}; inspect Operations before retrying`;
 export function Incidents() {
-  const [data, setData] = useState<Evidence | null>(null), [error, setError] = useState(''), [venue, setVenue] = useState('all');
+  const [data, setData] = useState<Evidence | null>(null), [error, setError] = useState('');
   const [downloadError, setDownloadError] = useState(''), [downloading, setDownloading] = useState(false);
   const [selectedEffects, setSelectedEffects] = useState<Set<string>>(new Set()),
     [selectedEvents, setSelectedEvents] = useState<Set<number>>(new Set()),
@@ -47,8 +47,8 @@ export function Incidents() {
     const count = ids ? ids.length : kind === 'incidents' ? data?.retained_events ?? 0 : staleEffects.length;
     const plural = count === 1 ? '' : 's';
     const scope = ids ? `${count} selected ${what}${plural}`
-      : kind === 'incidents' ? `all ${count} ${what}${plural}, for every venue`
-      : `all ${count} stale ${what}${plural}, for every venue`;
+      : kind === 'incidents' ? `all ${count} ${what}${plural}`
+      : `all ${count} stale ${what}${plural}`;
     const note = kind === 'incident-effects' ? ' Ongoing effects are kept.' : '';
     if (!count || !window.confirm(`Remove ${scope}? This cannot be undone.${note}`)) return;
     setRemoving(true);
@@ -81,20 +81,18 @@ export function Incidents() {
       document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch(e) {setDownloadError((e as Error).message);} finally {setDownloading(false);}
   }
-  const selected = (row: {venue: string}) => venue === 'all' || row.venue === venue || row.venue === 'engine';
   const staleEffects = (data?.current || []).filter(row => !ongoing(row));
   const selectedStale = staleEffects.filter(row => selectedEffects.has(effectKey(row)));
   return <div className="incident-view">
     <section className="product-card"><h2>Incident timeline and recovery</h2>
       <p>Related observations appear together; their order does not prove causality. Timestamps show when this dashboard service observed each transition (sampled every 5 seconds), not the exact failure time. Collection continues while the service runs, even when the page is closed.</p>
-      <label>Affected venue <select value={venue} onChange={e => setVenue(e.target.value)} aria-label="Incident venue"><option value="all">All venues</option><option value="kalshi">Kalshi + shared engine</option><option value="polymarket">Polymarket + shared engine</option></select></label>
       <button onClick={download} disabled={downloading}>{downloading ? 'Preparing diagnostics…' : 'Download redacted diagnostic bundle'}</button>
       <p>Includes structured incident logs, safe settings and revisions, and command states. Raw logs, credentials, account identifiers, balances, provider messages and file paths are excluded.</p>
       {(error || downloadError) && <p role="alert">{error || downloadError} Displayed observations may be stale.</p>}
     </section>
     <section className="product-card"><h2>Current effect</h2>
       {!data?.current.length && <p>No observations recorded yet. Recovery is unconfirmed.</p>}
-      <div className="incident-grid">{data?.current.filter(selected).map(row => <article key={effectKey(row)} className="incident-fact">
+      <div className="incident-grid">{data?.current.map(row => <article key={effectKey(row)} className="incident-fact">
         <label className="incident-select">
           <input type="checkbox" disabled={removing || ongoing(row)}
             checked={!ongoing(row) && selectedEffects.has(effectKey(row))}
@@ -119,7 +117,7 @@ export function Incidents() {
       {removeMessage['incident-effects'] && <p role="status">{removeMessage['incident-effects']}</p>}
     </section>
     <section className="product-card"><h2>Recorded transitions</h2><p>Latest 200 of {data?.retained_events ?? 0} retained transitions, newest first. Up to 10,000 retained. Service downtime is not reconstructed.</p>
-      <ol className="incident-timeline">{data?.events.filter(selected).map(row => <li key={row.id}>
+      <ol className="incident-timeline">{data?.events.map(row => <li key={row.id}>
         <label className="incident-select">
           <input type="checkbox" disabled={removing} checked={selectedEvents.has(row.id)}
             aria-label={`Select transition ${row.id}`}

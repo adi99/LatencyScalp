@@ -1,4 +1,3 @@
-import React from "react";
 import { modeLabel } from "./modes";
 import type { Snapshot } from "./types";
 
@@ -40,8 +39,8 @@ export function PnlSummary({snapshot: s, scope, onScope, fresh}: {snapshot: Snap
       </article>
       <article className="stat" aria-label="Account equity">
         <h3>Account equity</h3><strong>{money(equityInScope ? equity.value : null)}</strong>
-        <p>{equityInScope ? `${equity.mode.toUpperCase()} account · ${equity.venues === "both" ? "Kalshi + Polymarket" : equity.venues} · Venue-reported cash and holdings` : "No venue-reported account value for this scope"}</p>
-        <small>{equityInScope ? `Account snapshot: ${utc(equity.as_of)}. Reconciliation: ${equity.reconciliation_status}. Includes the whole venue account, not only bot positions.${!fresh || !s?.engine_online ? " Connection stale; last reported value." : ""}` : "Simulation bankroll and local risk equity are not account equity."}</small>
+        <p>{equityInScope ? `${equity.mode.toUpperCase()} Kalshi account · Kalshi-reported cash and holdings` : "No Kalshi-reported account value for this scope"}</p>
+        <small>{equityInScope ? `Account snapshot: ${utc(equity.as_of)}. Reconciliation: ${equity.reconciliation_status}. Includes the whole Kalshi account, not only bot positions.${!fresh || !s?.engine_online ? " Connection stale; last reported value." : ""}` : "Simulation bankroll and local risk equity are not account equity."}</small>
       </article>
     </div>
   </section>;

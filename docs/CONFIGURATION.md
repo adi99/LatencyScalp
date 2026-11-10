@@ -27,22 +27,17 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `SHADOW_PAPER_TRADING` | `true` | Shadow mode trades against a paper exchange: fills, held positions and exits on live books ([STRATEGY.md](STRATEGY.md#shadow-paper-trading)). `false` records orders without filling them |
 | `SHADOW_LEDGER_DATABASE_URL` | `sqlite+aiosqlite:///./data/ledger-shadow.db` | Shadow paper trading's own ledger. Must differ from `LEDGER_DATABASE_URL` |
 | `SHADOW_KALSHI_LATENCY_MS` | `20` | Simulated round trip for a Kalshi paper order. The default assumes a VPS in Ohio (AWS us-east-2, where Kalshi's engine reportedly runs) or Chicago; confirm it from live acknowledgement times on that VPS |
-| `SHADOW_POLYMARKET_LATENCY_MS` | `100` | Simulated round trip for a Polymarket paper order, before the market's own sports delay. The default assumes the same US VPS (about 90 ms to Polymarket's London servers); note Polymarket blocks opening positions from US addresses |
-| `SHADOW_POLYMARKET_CONFIRMATION_SECONDS` | `2` | Additional match-to-confirmation wait before paper shares become sellable; hold age still starts at match |
-| `SHADOW_POLYMARKET_FAILURE_PROBABILITY` | `0.01` | Probability a matched paper trade fails confirmation and produces no fill |
 | `EXECUTION_REVERSAL_PROBABILITY` | `0.25` | Conditional-on-fill probability of the adverse-price scenario |
 | `EXECUTION_REVERSAL_LOSS_CENTS` | `5` | Bid decline in the reversal scenario, in cents per share |
 | `EXECUTION_FAILED_EXIT_PROBABILITY` | `0.02` | Conditional-on-fill probability of losing the whole premium when liquidation fails; together with reversal probability must sum to at most 1 |
 | `CONTRACT_RULES_FILE` | `data/contract-rules.json` | Expiring source/venue payout-rule reviews; missing or changed rules block new entries. See [setup](CONTRACT_RULES.md) |
 | `VERIFIED_PRICE_MAX_AGE_SECONDS` | `1` | Maximum age of a qualifying REST or independent price observation; recent alerts and incident-only confirmation do not qualify |
-| `MAX_POLYMARKET_DUST_EXPOSURE` | `10` | Maximum dollars of potential unsellable residual premium across holdings and pending buys; `0` blocks entries that could create dust |
-| `SHADOW_POLYMARKET_SECONDS_DELAY` | `1` | Minimum sports matching delay, in seconds, that a marketable Polymarket paper order (entry or taker exit) waits, and that shadow admission and the execution-value horizon assume. A market's longer `secondsDelay` still applies. Gamma reports 0 for some games until they go live, so this keeps shadow fills and P&L from assuming an instant match. `0` uses the market's value only |
 | `INSTANCE_ROLE` | `writer` | `writer` owns the lease; `standby` is exchange-monitoring-only |
-| `SPORTS_TO_MONITOR` | `soccer,tennis,basketball,ice_hockey,american_football,baseball,rugby,volleyball` | All eight SportsMeld sports; comma-separated sports requested from Pinnodds. Only these eight are accepted: games are matched to venue markets through SportsMeld, so any other sport (MMA, boxing, esports, golf, handball, sport 10 "Other") or an unknown name is a configuration error |
+| `SPORTS_TO_MONITOR` | `soccer,tennis,basketball,ice_hockey,american_football,baseball,rugby,volleyball` | All eight SportsMeld sports; comma-separated sports requested from Pinnodds. Only these eight are accepted: games are matched to Kalshi markets through SportsMeld, so any other sport (MMA, boxing, esports, golf, handball, sport 10 "Other") or an unknown name is a configuration error |
 | `SPORTSMELD_API_KEY` | unset | SportsMeld token; required except in replay mode |
 | `SPORTSMELD_PLAN` | `bettor` | Your SportsMeld plan: `bettor`, `scout` or `custom` (also chosen with the API key in the dashboard). Every SportsMeld limit comes from the plan: Bettor 3 requests/s, 2 sources and 50 events per source; Scout 15, 5 and 500 |
 | `SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND`, `SPORTSMELD_CUSTOM_MAX_SOURCES`, `SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE` | empty | Required with the `custom` plan: the limits SportsMeld assigned to your token |
-| `SPORTSMELD_BATCH_INTERVAL_SECONDS` | `0.5` | How long newly queued events gather into one SportsMeld batch. An event SportsMeld cannot match is asked again only when a rebuild of the venue's market list changes the games it could be, or the event is rescheduled. Events whose request SportsMeld refused (400/422) are retried after 60 seconds |
+| `SPORTSMELD_BATCH_INTERVAL_SECONDS` | `0.5` | How long newly queued events gather into one SportsMeld batch. An event SportsMeld cannot match is asked again only when a rebuild of Kalshi's market list changes the games it could be, or the event is rescheduled. Events whose request SportsMeld refused (400/422) are retried after 60 seconds |
 | `KALSHI_MARKET_INDEX_REFRESH_SECONDS` | `600` | How often the Kalshi market list is rebuilt (at least 60), so games listed during the day are matched and their order books followed. Mappings whose markets are unchanged survive a rebuild |
 | `PINNACLE_MIN_LIMIT` | `0` | Minimum Pinnacle max stake (the alert's `limit`) for an entry; `0` records limits without filtering. `limit` is not in the Pinnodds field reference: check `limit_present` in the feed stats before setting this. If it is set and 20 alerts arrive without the field, the `pinnacle_limit_field_missing` alert is raised |
 | `PINNACLE_MIN_LIMIT_BY_SPORT` | unset | Per-sport overrides such as `soccer:2000,tennis:500` |
@@ -55,23 +50,12 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `MIN_PINNACLE_OVERROUND` | `0.98` | Lowest accepted sum of a book's raw implied probabilities; slightly below 1 allows rebuilt no-vig books |
 | `MAX_PINNACLE_OVERROUND` | `1.10` | Highest accepted sum; books above it are rejected as corrupt or incoherent before vig removal |
 | `MIN_EDGE_THRESHOLD` | `0.05` | Minimum edge per contract after round-trip fees for the sized order |
-| `POLYMARKET_OBSERVER_ENABLED` | `false` | Record Polymarket lag after each alert, read-only (see [POLYMARKET.md](POLYMARKET.md)) |
-| `POLYMARKET_OBSERVER_WINDOW_SECONDS` | `30` | How long each alert's Polymarket books are followed (max 300) |
-| `TRADING_VENUES` | `kalshi` | `kalshi`, `polymarket` or `both`. With both, each outcome trades on the one venue with the higher estimated net execution value, which must then clear `MIN_EDGE_THRESHOLD` and the other entry checks. Polymarket needs shadow or live mode; Polymarket-only needs no Kalshi key; SportsMeld is always required |
-| `POLYMARKET_PRIVATE_KEY` | unset | Wallet's own key for signing Polymarket orders. Live mode needs this or `POLYMARKET_SESSION_KEY` |
-| `POLYMARKET_SESSION_KEY` | unset | Session key (can trade, never withdraw); signs instead of the private key when both are set. Requires `POLYMARKET_WALLET_ADDRESS` |
-| `POLYMARKET_WALLET_ADDRESS` | unset | Wallet the bot trades for. Required with a session key (its Deposit Wallet). With the wallet private key: required for a legacy Proxy or Safe wallet (accounts created before May 4, 2026); empty means the key's own Deposit Wallet |
-| `POLYMARKET_FILL_CONFIRMATION` | `CONFIRMED` | Book Polymarket fills once on-chain trades are `CONFIRMED` (final) or `MINED` (faster) |
-| `POLYMARKET_MAX_GAME_HOURS` | `5` | Polymarket entries stop this long after the scheduled start |
-| `POLYMARKET_MIN_DAILY_VOLUME_USD` | `1000` | Minimum 24-hour Polymarket volume for entries |
 | `KALSHI_FEE_PRECISION_DOLLARS` | `0.01` | Precision Kalshi rounds each order's fee up to; `0.0001` for direct members |
 | `BREAK_EVEN_MIN_HOLD_SECONDS` | `5.0` | How long a position is held before a break-even exit is allowed |
 | `PENDING_EXIT_STALE_SECONDS` | `15.0` | Release a pending exit this old when no component still tracks its order, so exit checks resume |
 | `STALE_EXIT_BID_MAX_AGE_SECONDS` | `30.0` | Oldest stale book whose last bid stop-loss and timeout exits may still use |
 | `MAKER_EXITS_ENABLED` | `false` | Convergence and break-even exits first rest a post-only sell at the ask instead of selling at the bid (see [STRATEGY.md](STRATEGY.md#maker-exits)) |
-| `MAKER_EXIT_TIMEOUT_SECONDS` | `5` | Seconds (1–30) before a resting maker exit expires (Kalshi) or is cancelled by the bot (Polymarket); the remainder then sells at the bid |
-| `POLYMARKET_MAKER_EXITS_ENABLED` | `true` | Maker exits on Polymarket, independent of `MAKER_EXITS_ENABLED`; `false` always sells at the bid (see [POLYMARKET.md](POLYMARKET.md#trading)) |
-| `POLYMARKET_ORDER_HEARTBEATS_ENABLED` | `true` | Live only: send order heartbeats every 5 s, so the CLOB cancels all of the wallet's resting orders within 10–15 s if the bot stops |
+| `MAKER_EXIT_TIMEOUT_SECONDS` | `5` | Seconds (1–30) before a resting maker exit expires on Kalshi; the remainder then sells at the bid |
 | `PINNODDS_PLAN` | `stream` | Pinnodds plan behind the key: `stream`, `pro_sse` or `scale` (plans with the SSE drop stream). At engine start the plan is read from the key's account (`/panel/api/me`) and used instead, with a warning if this setting disagrees; this value applies only when the account cannot be read or its plan is not recognised. A plan without the SSE stream (Trial) or an expired one stops startup with an upgrade/renew message. Sets the REST budget and what it is spent on (see [SIGNAL_VERIFICATION.md](SIGNAL_VERIFICATION.md#pinnodds-upstream-health)). On `stream` it is available entirely to live sport boards: no `/health`, gap backfill, per-event snapshots or entry verification. On `pro_sse` and `scale` it covers all of them, with part of each second kept for `/health` |
 | `PINNODDS_DATA_SILENCE_SECONDS` | `180` | After this long without an odds data frame on the drop stream, `/health` is checked |
 | `PINNODDS_PLAN_DETECTION` | `true` | Read the plan from the key's account at engine start (one request, not counted against the REST budget's windows the bot tracks); `false` always uses `PINNODDS_PLAN` |
@@ -85,7 +69,7 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `URGENT_EXIT_MAX_SLIPPAGE_CENTS` | `2` | Maximum distance below the current best bid for each urgent sell attempt; zero uses the best bid only |
 | `MAX_URGENT_EXIT_EXPOSURE` | `100` | Pause all new entries when unresolved urgent-exit quantity at entry cost reaches this dollar amount, scaled by deployment allocation; the affected market is always blocked |
 | `URGENT_EXIT_ALERT_SECONDS` | `5` | Alert after an urgent exit remains unresolved for this many seconds |
-| `MAX_TOTAL_EXPOSURE` | `1000` | Not a limit you set for live trading. The bankroll and total-exposure cap are the trading accounts' equity (cash plus open positions, summed over Kalshi and Polymarket), read at startup and on every reconciliation (`RECONCILIATION_INTERVAL_SECONDS`). This value is used only until the first read and, in shadow mode, as the paper exchange's starting balance (paper equity adds the shadow ledger's realized P&L) |
+| `MAX_TOTAL_EXPOSURE` | `1000` | Not a limit you set for live trading. The bankroll and total-exposure cap are the Kalshi account's equity (cash plus open positions), read at startup and on every reconciliation (`RECONCILIATION_INTERVAL_SECONDS`). This value is used only until the first read and, in shadow mode, as the paper exchange's starting balance (paper equity adds the shadow ledger's realized P&L) |
 | `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
 | `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |
 | `KALSHI_SUBACCOUNT` | `0` | Optional dedicated subaccount (`1`–`63`). Used only together with `KALSHI_ORDER_GROUP_ID`; if either is missing, orders go to primary account 0 without a group |
@@ -102,7 +86,7 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `EVENT_CAPTURE_ENABLED` | `true` | Persist normalized inputs, calculations, decisions, clocks, config hash, and code SHA |
 | `RECONCILIATION_INTERVAL_SECONDS` | `5` | Interval between live ledger/exchange reconciliation cycles |
 | `RECONCILIATION_LAG_TIMEOUT_SECONDS` | `5` | Time to wait for Kalshi's user-data view to catch up before classifying expected lag |
-| `MIN_DAILY_VOLUME` | `10000` | Kalshi: minimum contracts traded on the market in the last 24 hours (`volume_24h_fp`). Polymarket uses `POLYMARKET_MIN_DAILY_VOLUME_USD` |
+| `MIN_DAILY_VOLUME` | `10000` | Minimum contracts traded on the Kalshi market in the last 24 hours (`volume_24h_fp`) |
 | `MARKET_VOLUME_REFRESH_SECONDS` | `300` | How often each market's rolling 24h volume is re-read from Kalshi |
 | `MIN_ORDERBOOK_DEPTH` | `50` | Minimum required depth for ordinary entries and exits |
 | `MAX_BID_ASK_SPREAD` | `0.03` | Maximum accepted spread in dollars for entries and convergence/break-even exits; stop-loss, timeout and edge-gone exits ignore it |
@@ -119,7 +103,7 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 
 ## Portfolio risk
 
-`PositionManager` passes every entry through the portfolio engine (`src/strategy/portfolio_risk.py`) while holding its reservation lock, counting filled positions and pending orders on both venues. The engine can approve, shrink or reject an entry:
+`PositionManager` passes every entry through the portfolio engine (`src/strategy/portfolio_risk.py`) while holding its reservation lock, counting filled positions and pending orders. The engine can approve, shrink or reject an entry:
 
 1. Rejects it during a loss cooldown (`consecutive_loss_cooldown`).
 2. Scales the size by a capital multiplier: the lower of a volatility factor (`VOLATILITY_TARGET` ÷ observed volatility) and a drawdown factor (1 − drawdown ÷ `MAX_PORTFOLIO_DRAWDOWN`, floored at `DRAWDOWN_FLOOR_MULTIPLIER`), never below `MIN_POSITION_SIZE_MULTIPLIER`.
@@ -145,7 +129,7 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `DEFAULT_STRATEGY_CAPITAL_BUDGET` | `500` | Gross dollars for a strategy without its own budget |
 | `STRATEGY_CAPITAL_BUDGETS_JSON` | `{"latency_scalp": 500}` | Per-strategy budgets |
 
-`MAX_CORRELATED_EXPOSURE` (above) is the sixth exposure cap. Exposure for a Polymarket entry is grouped under the game's Kalshi event when it has one, otherwise under the Pinnacle event, so the same game on both venues shares one limit.
+`MAX_CORRELATED_EXPOSURE` (above) is the sixth exposure cap.
 
 See `config.py` for the complete list, validation rules, endpoint settings, rate limits, fee assumptions, and kill-switch thresholds.
 

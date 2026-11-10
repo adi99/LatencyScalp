@@ -28,23 +28,23 @@ def test_configuration_history_is_atomic_and_excludes_sensitive_values(tmp_path)
     with pytest.raises(ValueError):
         store.save({'MIN_EDGE_THRESHOLD': .07}, first['revision'])
     assert store.public()['history'] == history
-    assert loaded_values(SimpleNamespace(MIN_EDGE_THRESHOLD=.05, POLYMARKET_PRIVATE_KEY='hidden', KALSHI_SUBACCOUNT=2)) == {'MIN_EDGE_THRESHOLD': .05}
+    assert loaded_values(SimpleNamespace(MIN_EDGE_THRESHOLD=.05, PINNODDS_API_KEY='hidden', KALSHI_SUBACCOUNT=2)) == {'MIN_EDGE_THRESHOLD': .05}
 
 
 def test_incidents_record_transitions_without_duplicates_or_false_offline_recovery(tmp_path):
     journal = Journal(tmp_path / 'ops.db')
-    status = {'trading_venues': 'polymarket', 'polymarket_feed_connected': False,
-              'book_evidence': {'polymarket': {'markets': 2, 'stale': 2}},
+    status = {'feeds': {'kalshi_connected': False},
+              'book_evidence': {'kalshi': {'markets': 2, 'stale': 2}},
               'ready': False, 'trading_mode': 'paused', 'reconciliation': {'status': 'expected_lag'}}
     journal.observe_incidents(observations(status))
     count = journal.incidents()['retained_events']
     journal.observe_incidents(observations(status))
     assert journal.incidents()['retained_events'] == count
-    status['polymarket_feed_connected'] = True
+    status['feeds']['kalshi_connected'] = True
     journal.observe_incidents(observations(status))
     latest = journal.incidents()['events'][0]
     assert latest['code'] == 'feed' and latest['recovery'] == 'Recovered'
-    assert next(r for r in journal.incidents()['current'] if r['venue'] == 'polymarket' and r['code'] == 'books')['state'] == 'blocked'
+    assert next(r for r in journal.incidents()['current'] if r['venue'] == 'kalshi' and r['code'] == 'books')['state'] == 'blocked'
     journal.observe_incidents(observations(None))
     assert not any(e['recovery'] == 'Recovered' for e in journal.incidents()['events'] if e['id'] > latest['id'])
     # Durable history survives reopening the operator journal.
@@ -69,8 +69,8 @@ def test_incident_collection_does_not_contend_with_session_audits():
 def test_diagnostic_export_excludes_free_text_and_invalid_settings():
     secret = 'sensitive-secret-path'
     bundle = diagnostic_bundle({'revision': 'a' * 32,
-        'values': {'MIN_EDGE_THRESHOLD': .06, 'POLYMARKET_PRIVATE_KEY': secret, 'KALSHI_ORDER_GROUP_ID': secret},
-        'history': [{'revision': 'b' * 32, 'changes': [{'key': 'POLYMARKET_WALLET_ADDRESS', 'after': secret}]}]},
+        'values': {'MIN_EDGE_THRESHOLD': .06, 'PINNODDS_API_KEY': secret, 'KALSHI_ORDER_GROUP_ID': secret},
+        'history': [{'revision': 'b' * 32, 'changes': [{'key': 'KALSHI_SUBACCOUNT', 'after': secret}]}]},
         {'current': [], 'events': []}, [{'id': str(uuid4()), 'action': 'pause', 'state': 'requested', 'mode': 'live',
             'message': secret, 'actor': secret, 'revision': secret, 'created_at': secret}])
     assert secret not in json.dumps(bundle)

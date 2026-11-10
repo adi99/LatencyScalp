@@ -1,26 +1,12 @@
-# Directional venue selection and execution benchmarks
+# Execution value and benchmarks
 
-For each source alert and outcome, the bot compares available Kalshi and
-Polymarket candidates and evaluates only the selected venue. A late mapping
-response cannot submit the same alert to a second venue. The in-memory selection
-cache is bounded to 5,000 alert/outcome keys; existing durable intent, duplicate
-prevention and portfolio controls remain in force. Selection is not a reservation
-or a promise of execution: if the chosen venue fails subsequent checks, the bot
-does not automatically submit the other candidate.
-
-Comparison uses each venue's feasible position size, accounting for Kelly
-sizing, available venue cash, exposure capacity, visible ask depth and the
-configured fraction of visible exit bid depth. Candidates must pass the edge,
-fee, book and liquidity checks before ranking; Polymarket's minimum order size
-also applies. Ranking uses estimated net dollars at that feasible size.
-Admission still rechecks the live state and reserves capital atomically.
-This is an experiment, not a calibrated return forecast.
-
-A rejected evaluation may retry on its already selected venue while no order
-has been admitted. Concurrent evaluations are serialized per alert/outcome.
-Once queued, or if admission raises with an uncertain outcome, the selection
-cannot retry or switch venues. This permits a delayed verification signal to
-unblock a previously rejected entry without submitting the alert on both venues.
+Every entry candidate is sized first, accounting for Kelly sizing, the Kalshi
+account's available cash, exposure capacity, visible ask depth and the
+configured fraction of visible exit bid depth. It must pass the edge, fee, book
+and liquidity checks, and its estimated net dollars at that feasible size rank
+it against other queued opportunities. Admission still rechecks the live state
+and reserves capital atomically. This is an experiment, not a calibrated return
+forecast.
 
 The taker model prices four outcomes conditional on filling:
 
@@ -41,11 +27,8 @@ boundary. Today's bid already incorporates spread, so spread is not subtracted
 again. Future liquidity is uncertain: current bid depth limits size but cannot
 guarantee an exit. Each scenario charges its own rounded entry/exit fees; failed
 liquidation retains the entry fee and assumes no exit proceeds or exit order.
-Fees use the market's fee model and taker treatment;
-missing Polymarket delay prevents admission. Polymarket's horizon includes elapsed
-processing/queue time, its rolling request/queue tail estimates and exchange
-delay. Kalshi uses elapsed processing time plus a configurable request-tail
-allowance. The estimate is repeated at actual size and before submission; a
+Fees use the market's fee model and taker treatment. The execution horizon is
+elapsed processing time plus a configurable request-tail allowance. The estimate is repeated at actual size and before submission; a
 refreshed source quote does not reset the original receipt clock when available.
 
 Defaults are deliberately explicit assumptions: fill probability 0.5,
@@ -54,26 +37,26 @@ and Kalshi request-tail allowance 1 second. Conditional-on-fill reversal risk is
 25%, with a 5-cent bid drop, and failed-liquidation risk is 2%, with the whole
 premium lost. These are configurable stress assumptions, not measured rates.
 Override `EXECUTION_*` settings in
-`.env` only after measuring fills; per-venue `KALSHI_EXECUTION_FILL_PROBABILITY` and
-`POLYMARKET_EXECUTION_FILL_PROBABILITY` allow different measured fill rates.
+`.env` only after measuring fills; `KALSHI_EXECUTION_FILL_PROBABILITY` overrides
+`EXECUTION_FILL_PROBABILITY` with a measured Kalshi fill rate.
 Do not interpret these priors as measured probabilities. Calibrate on comparable
 actual fills and rejected/unfilled submissions, separating sports, delays,
 order sizes and incident-supported versus price-verified cohorts. No online
 auto-fitting of scenario probabilities is enabled. After at least 20 completely
-closed positions with known fees on a venue, the model can only tighten its
-estimate using that venue's observed net return per share minus 1.96 standard
+closed positions with known fees, the model can only tighten its
+estimate using the observed net return per share minus 1.96 standard
 errors across positions. This broad historical cap is a conservative diagnostic,
 not a forecast for a different sport, price or execution environment. An incomplete
 exit does not discard the bound from completed positions. Negative bounds from
 smaller samples also tighten the estimate; they never raise it.
 
 Normal `production` admission additionally requires at least 20 fully closed,
-fee-accounted positions in a comparable execution cohort on that venue. Cohorts
+fee-accounted positions in a comparable execution cohort. Cohorts
 use source sport ID, source-price age (1/3/5-second boundaries), spread
 (1/2/3 cents), order quantity relative to bid depth (10/25/50%), and estimated
 execution horizon (1/3/5 seconds). Unknown inputs, mixed-cohort positions and
 incomplete histories cannot establish qualification. Actual net returns conditional
-on fills cap the configured estimate; the lower of venue and cohort bounds wins.
+on fills cap the configured estimate; the lower of the overall and cohort bounds wins.
 The cohort is checked again immediately before submission and saved with the
 position and its realized exits. This does not fit or validate the scenario
 probabilities, nor does it remove adverse selection or sampling uncertainty.
@@ -84,39 +67,37 @@ On live startup, the latest 500 exit records (the execution-quality window) from
 the preceding 24 hours are restored from the ledger. Only live records are loaded;
 records expire for cohort admission after 24 hours. Restored evidence constrains
 admission but is not republished or counted as this run's baseline evidence.
-Old records lacking cohort metadata cannot qualify a cohort. A truncated position
+Records lacking cohort metadata cannot qualify a cohort. A truncated position
 history is incomplete, not a profitable completed sample. Collect new tiny-stage
 evidence before promoting a previously unmeasured cohort to production.
 The new admission gate can reject trades that passed
 the previous full-convergence estimate.
 
 Production baseline qualification separately requires at least 20 completely
-closed positions on **each enabled venue**, positive net dollars and net dollars
+closed positions, positive net dollars and net dollars
 per share after both actual fees, and a positive lower bound as above. Partial
 sells count as one position, losses and settlement exits remain included, and
 missing fee evidence or incomplete exit histories block qualification. A positive
 gross midpoint markout alone cannot qualify a baseline. The normal approximation
 does not prove profitability under heavy tails or changing market conditions.
 Sell evidence is committed atomically with the fill and rebuilt identically for
-running and stopped-run baselines. Old baselines without it must be recaptured.
+running and stopped-run baselines.
 Capture also requires a flat portfolio and no pending orders, so profitable
 closed trades cannot conceal trapped losing positions or unconfirmed matches.
 Pause new entries, let exits and reconciliation finish, then capture the baseline.
 
-Durable fill trade records now include `verification_cohort` for both buys and
+Durable fill trade records include `verification_cohort` for both buys and
 exits. Positions accumulating entries from different cohorts become `mixed`;
 their exits must not be credited entirely to either price or incident verification.
-Older records without this field remain unknown. Aggregate daily P&L is explicitly
+Aggregate daily P&L is explicitly
 separate from this cohort attribution.
 
-The [Polymarket fee contract](https://docs.polymarket.com/trading/fees) currently
-lists sports taker rate 0.05. At that rate, buying 100 shares at $0.50 and selling
-at $0.54 costs $2.492 in combined fees, leaving $1.508 before execution shortfall
-and operating costs. Actual market parameters override category examples.
+At Kalshi's standard taker rate of 0.07, buying 100 contracts at $0.50 and selling
+at $0.54 costs $3.49 in combined fees (each order rounded up to the cent), leaving
+$0.51 before execution shortfall and operating costs. Each series' own fee
+parameters override this example.
 
-Complementary cross-venue arbitrage is not enabled. Name matching provides no
-proof of identical overtime, postponement, cancellation or settlement treatment,
-and two submitted legs are not atomic. No new maker-entry path is enabled. The
+No maker-entry path is enabled. The
 estimate assumes taker exits even when an existing maker-exit policy is used;
 maker fee savings are not credited before evidence supports fill probability,
 missed-fill cost and adverse selection.
@@ -132,7 +113,7 @@ python scripts/compare_latency.py baseline.json candidate.json --output comparis
 
 Include a `benchmark_context` object with region, machine type, source event IDs,
 UTC window, sports, strategy/config revision and operating mode. Reports preserve
-these labels, venue breakdowns, Betfair cohorts, execution-quality markouts and
+these labels, Betfair cohorts, execution-quality markouts and
 daily realized net P&L with operating mode. Daily P&L is cumulative, not a matched
 cohort return: compare differences over the same window and separately review
 ledger fills, fees and exits. Never treat paper fills as actual execution evidence.

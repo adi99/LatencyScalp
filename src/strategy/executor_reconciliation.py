@@ -298,9 +298,8 @@ class ReconciliationMixin:
     async def _market_settling(self, ticker: str) -> bool:
         """Whether ``ticker``'s market is settling, per the settlement monitor.
 
-        Between a market settling on the exchange and its payout being booked
-        (or, on Polymarket, booked but not yet redeemed), the exchange and the
-        ledger legitimately disagree about the position. An unreadable status
+        Between a market settling on the exchange and its payout being booked,
+        the exchange and the ledger legitimately disagree about the position. An unreadable status
         is not proof of settlement: the mismatch stays a divergence.
         """
         probe = self.settlement_probe
@@ -331,10 +330,9 @@ class ReconciliationMixin:
     def _update_bankroll(self, balance: Any) -> Optional[float]:
         """Set the sizing bankroll to the accounts' equity; return it in dollars.
 
-        Equity is cash plus the marked value of open positions, summed over
-        every trading venue (the routing client merges Kalshi and Polymarket).
-        Each venue's cash is recorded too, so no order spends more than the
-        venue it is sent to holds.
+        Equity is the Kalshi account's cash plus the marked value of open
+        positions. Its cash is recorded too, so no order spends more than the
+        account (and the market's exchange shard) holds.
         With order submission enabled (live) it is authoritative, even
         at zero, which stops new entries. Without it (shadow, replay) an
         unfunded account keeps MAX_TOTAL_EXPOSURE as a paper bankroll so
@@ -360,30 +358,20 @@ class ReconciliationMixin:
         cash = self._venue_cash_dollars(balance)
         if cash_setter is not None and cash is not None:
             cash_setter(cash)
-        kalshi = balance.get('venues', {}).get('kalshi', balance)
-        if 'shard_cash_dollars' in kalshi:
-            self.position_manager.set_shard_cash(kalshi['shard_cash_dollars'])
+        if 'shard_cash_dollars' in balance:
+            self.position_manager.set_shard_cash(balance['shard_cash_dollars'])
         return dollars
 
     @staticmethod
     def _venue_cash_dollars(balance: Dict[str, Any]) -> Optional[Dict[str, float]]:
-        """Cash per venue, in dollars, from a (possibly merged) balance in cents.
-
-        The routing client reports each venue under ``venues``; a single
-        Kalshi client reports only its own. None when any amount is unusable.
-        """
-        venues = balance.get("venues")
-        rows = venues if isinstance(venues, dict) else {"kalshi": balance}
-        cash = {}
-        for venue, row in rows.items():
-            try:
-                cents = Decimal(str((row or {})["balance"]))
-            except (KeyError, InvalidOperation, ValueError, TypeError):
-                return None
-            if not cents.is_finite() or cents < 0:
-                return None
-            cash[venue] = float(cents) / 100
-        return cash
+        """Kalshi cash in dollars from a balance in cents; None when unusable."""
+        try:
+            cents = Decimal(str(balance["balance"]))
+        except (KeyError, InvalidOperation, ValueError, TypeError):
+            return None
+        if not cents.is_finite() or cents < 0:
+            return None
+        return {"kalshi": float(cents) / 100}
 
     def _account_equity_summary(
         self, balance: Any, local_positions: List[Dict[str, Any]]
@@ -663,7 +651,7 @@ class ReconciliationMixin:
         self.account_balance = snapshot["balance"]
         summary['venue_bankroll'] = venue_bankroll(
             self.account_balance, self._config_value('OPERATING_MODE', 'unknown'),
-            self._config_value('TRADING_VENUES', 'kalshi'), summary['user_data_as_of'])
+            summary['user_data_as_of'])
         self._update_bankroll(self.account_balance)
         self.last_reconciliation = summary
         await self.ledger.record_reconciliation(summary, discrepancies)

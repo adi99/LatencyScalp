@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState} from "react";
+import {useEffect, useRef, useState} from "react";
 import {apiFetch} from "./session";
 
 type Target = {host: string; user: string; identity: string; known_hosts: string};
@@ -10,11 +10,11 @@ const initial: Target = {host: "", user: "root", identity: "", known_hosts: ""};
 
 export function Deployment() {
   const [data, setData] = useState<Data | null>(null), [target, setTarget] = useState(initial);
-  const [action, setAction] = useState("check"), [image, setImage] = useState(""), [venues, setVenues] = useState("kalshi");
+  const [action, setAction] = useState("check"), [image, setImage] = useState("");
   const [connections, setConnections] = useState<string[]>([]), [drain, setDrain] = useState(false);
   const [review, setReview] = useState<Review | null>(null), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [confirmed, setConfirmed] = useState(false), [stale, setStale] = useState(false);
-  const formKey = JSON.stringify({target, action, image, venues, connections, drain});
+  const formKey = JSON.stringify({target, action, image, connections, drain});
   const currentForm = useRef(formKey);
   currentForm.current = formKey;
   const reviewRequest = useRef(0);
@@ -34,7 +34,7 @@ export function Deployment() {
     load();
     return () => {controller.abort(); clearTimeout(timer);};
   }, []);
-  useEffect(() => {reviewRequest.current++; setReview(null); setConfirmed(false);}, [target, action, image, venues, connections, drain]);
+  useEffect(() => {reviewRequest.current++; setReview(null); setConfirmed(false);}, [target, action, image, connections, drain]);
   async function request(path: string, body: unknown) {
     const response = await apiFetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     if (!response.ok) throw Error(await response.text());
@@ -44,7 +44,7 @@ export function Deployment() {
     setBusy(true); setError(""); setReview(null); setConfirmed(false);
     const sequence = ++reviewRequest.current, submittedForm = formKey;
     try {
-      const next = await request("/api/deployment/review", {...target, action, image, venues, connections, drain});
+      const next = await request("/api/deployment/review", {...target, action, image, connections, drain});
       if (sequence === reviewRequest.current && submittedForm === currentForm.current) setReview(next);
     }
     catch (e) {setError((e as Error).message);}
@@ -91,9 +91,6 @@ export function Deployment() {
         {data?.releases.filter(r => r.image === image).map(r => <p key={r.image}>Migration policy: {r.migration_policy}</p>)}
       </>}
       {action === "install" && <fieldset><legend>Initial Shadow configuration</legend>
-        <label>Venues<select value={venues} onChange={e => setVenues(e.target.value)}>
-          <option value="kalshi">Kalshi</option><option value="polymarket">Polymarket</option><option value="kalshi,polymarket">Both</option>
-        </select></label>
         <p>Choose saved connections to copy through encrypted SSH. Saved strategy overrides are copied with file-backed secrets. No credentials are displayed in job history.</p>
         {Object.entries(data?.connections || {}).map(([name, saved]) => <label className="deployment-check" key={name}>
           <input type="checkbox" disabled={!saved} checked={connections.includes(name)} onChange={e => setConnections(e.target.checked ? [...connections, name] : connections.filter(n => n !== name))} />

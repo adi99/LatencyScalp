@@ -1,23 +1,18 @@
-"""Exit orders: emergency, maker, minimum size, isolation."""
+"""Exit orders: emergency, maker and isolation."""
 import asyncio
 import time
 from datetime import datetime, timedelta, timezone
-from polymarket.errors import RequestRejectedError
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from src.polymarket_venue.trading import _definitive_rejection
 from src.strategy.exit_monitor import ExitCondition, MAKER_EXIT_CANCEL_GRACE_SECONDS
 from tests.kalshi.async_client_helpers import client, _order
 from tests.strategy.exit_monitor.exit_rules_helpers import _position
-from tests.polymarket_venue.trading_helpers import _client
 from tests.storage.ledger_helpers import _executor_unsent_order_cleanup as _executor
 from tests.strategy.exit_monitor.exit_orders_helpers import (
-    PM,
     _maker_monitor,
-    _monitor_polymarket_min_order_size,
     setup,
 )
 
@@ -581,85 +576,6 @@ class TestMakerExits:
     async def test_regular_orders_still_send_post_only_false(self, client):  # noqa: F811
         await client.create_order(**_order())
         assert client.client.create_order_v2.await_args.kwargs["post_only"] is False
-
-
-def _position_polymarket_min_order_size(size, ticker=PM):
-    return {"ticker": ticker, "side": "yes", "size": size, "entry_price": 48}
-
-
-class TestPolymarketMinOrderSize:
-    """Polymarket rejects orders below the market minimum, so smaller positions are held to resolution."""
-
-    @pytest.mark.parametrize("held,size,expected", [
-        (10, 10, 10),   # whole position: unchanged
-        (10, 2, 5),     # an exit below the minimum is raised to it
-        (10, 7, 10),    # selling 7 would leave 3 (< 5): sell all 10
-        (12, 7, 7),     # leaves 5: fine
-        (5, 5, 5),      # exactly the minimum
-        (6, 2, 6),      # raised to 5 would leave 1: sell all
-        (3, 3, 0),      # below the minimum: held to resolution
-    ])
-    def test_exits_are_fitted_to_the_minimum(self, held, size, expected):
-        monitor, _ = _monitor_polymarket_min_order_size()
-        assert monitor._sellable_size(f"{PM}:yes", PM, held, size) == expected
-        assert (f"{PM}:yes" in monitor.held_to_resolution) is (expected == 0)
-
-    def test_kalshi_and_unknown_minimums_are_untouched(self):
-        monitor, _ = _monitor_polymarket_min_order_size(minimum=None)
-        assert monitor._sellable_size("PM:yes", PM, 3, 1) == 1  # no minimum known
-        assert monitor._sellable_size("KX:yes", "KXNBA-1", 1, 1) == 1  # Kalshi: any whole contract
-        monitor.market_index.metadata[PM] = {"min_order_size": "bad"}
-        assert monitor._min_sell_size(PM) == 0
-        monitor.market_index = None
-        assert monitor._min_sell_size(PM) == 0
-
-    @pytest.mark.asyncio
-    async def test_a_sub_minimum_position_is_held_without_sending_and_released_when_it_grows(self, caplog):
-        monitor, executor = _monitor_polymarket_min_order_size()
-        condition = ExitCondition(True, 47, "convergence")
-        await monitor._execute_exit(_position_polymarket_min_order_size(3), condition)
-        await monitor._execute_exit(_position_polymarket_min_order_size(3), condition)  # retried: still nothing sent, one alert
-        executor.execute_trade.assert_not_awaited()
-        assert monitor.get_statistics()["held_to_resolution"] == [f"{PM}:yes"]
-        assert sum("cannot be sold" in record.message for record in caplog.records) == 1
-
-        await monitor._execute_exit(_position_polymarket_min_order_size(8), condition)  # another entry made it sellable
-        assert executor.execute_trade.await_args.kwargs["size"] == 8
-        assert monitor.held_to_resolution == {}
-
-    @pytest.mark.asyncio
-    async def test_a_partial_exit_never_leaves_an_unsellable_remainder(self):
-        monitor, executor = _monitor_polymarket_min_order_size()
-        await monitor._execute_exit(_position_polymarket_min_order_size(10), ExitCondition(True, 47, "timeout_lot", exit_size=7))
-        assert executor.execute_trade.await_args.kwargs["size"] == 10
-
-    def test_the_clob_minimum_rejection_is_expected_not_an_account_fault(self):
-        error = RequestRejectedError("order 0xabc is invalid. Size (3) lower than the minimum: 5", status=400)
-        assert _definitive_rejection(error) == ("below_min_order_size", True)
-
-    @pytest.mark.asyncio
-    async def test_sells_below_a_known_minimum_are_refused_locally(self):
-        trading, gateway, _, _, _, errors = _client()  # catalog minimum: 5
-        gateway.place_order = AsyncMock()
-        result = await trading.create_order(PM, "yes", "sell", 3, yes_price=48)
-        assert result["not_submitted"] and result["error"].startswith("polymarket_below_min_order_size_5")
-        gateway.place_order.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_a_minimum_stated_by_the_clob_is_learned_for_restored_positions(self):
-        trading, gateway, _, _, _, errors = _client()
-        trading.market_index.register_held("PM-gone", event_ticker="PIN-1")  # restored: no minimum known
-        gateway.place_order = AsyncMock(side_effect=RequestRejectedError(
-            "order 0xabc is invalid. Size (3) lower than the minimum: 5", status=400))
-        result = await trading.create_order("PM-gone", "yes", "sell", 3, yes_price=48)
-        assert result["not_submitted"] and result["error"].startswith("polymarket_below_min_order_size")
-        assert trading.market_index.get_market_metadata("PM-gone")["min_order_size"] == 5.0
-        assert errors == [] and trading.uncertain == {}
-
-        # A message without a stated minimum, or an unindexed market, learns nothing.
-        trading._learn_min_order_size("PM-gone", RuntimeError("lower than the minimum"))
-        trading._learn_min_order_size("PM-other", RuntimeError("lower than the minimum: 7"))
-        assert trading.market_index.get_market_metadata("PM-gone")["min_order_size"] == 5.0
 
 
 def _monitor_with_pending(age_seconds, *, tracked):

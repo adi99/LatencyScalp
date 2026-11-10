@@ -4,7 +4,7 @@ import {afterEach, expect, it, vi} from "vitest";
 import {act, cleanup, fireEvent, render, screen} from "@testing-library/react";
 import {Deployment} from "../src/Deployment";
 afterEach(() => {cleanup(); vi.unstubAllGlobals();});
-const data = {jobs: [], releases: [], connections: {kalshi: true, polymarket: false}, ssh_available: true};
+const data = {jobs: [], releases: [], connections: {kalshi: true, betfair: false}, ssh_available: true};
 const reviewed = {target: {host: "server"}, action: "check", connections: []};
 
 it("requires explicit review confirmation before submitting a job", async () => {
@@ -31,7 +31,7 @@ it("invalidates review when target changes and labels missing release approval",
   expect(screen.queryByText("Confirm and run check")).toBeNull();
   fireEvent.change(screen.getByLabelText("Action"), {target: {value: "install"}});
   expect(screen.getByText(/No approved releases/)).toBeTruthy();
-  expect((screen.getByLabelText(/polymarket — not saved/) as HTMLInputElement).disabled).toBe(true);
+  expect((screen.getByLabelText(/betfair — not saved/) as HTMLInputElement).disabled).toBe(true);
 });
 
 it("discards a pending review when the form changes", async () => {

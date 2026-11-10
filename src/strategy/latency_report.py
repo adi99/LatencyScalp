@@ -2,14 +2,11 @@
 
 Primary outcomes describe LOCAL observation ordering, never causal proof that
 a venue reacted to Pinnacle. Exchange ordering is a separate, optional comparison.
-Signals on Kalshi and Polymarket are reduced together and, under ``venues``,
-separately.
 """
 
 from collections import Counter, defaultdict
 import math
 
-from src.venues.tickers import is_polymarket_ticker
 
 
 OUTCOMES = ('filled_before_gap', 'filled_after_gap', 'mixed_partial_fills',
@@ -22,7 +19,7 @@ LATENCIES = ('callback_wait', 'receipt_to_decision', 'source_to_decision', 'flus
              'dispatch_to_decision', 'decision_to_submit', 'queue_to_http',
              'attempt_to_response', 'alert_to_first_fill', 'alert_to_final_fill', 'alert_to_gap_closed',
              'alert_to_depth_pulled', 'alert_to_competing_trade', 'exchange_fill_to_receipt',
-             'fill_to_confirmation', 'sports_delay', 'submission_to_first_fill',
+             'fill_to_confirmation', 'submission_to_first_fill',
              'submission_to_terminal_resolution')
 CROSS_CLOCK = ('source_to_decision', 'dispatch_to_receipt', 'dispatch_to_decision', 'exchange_fill_to_receipt')
 CLOCK_BASIS = {
@@ -39,12 +36,9 @@ CLOCK_BASIS = {
     'dispatch_to_decision': ('Pinnodds dispatched_ms (millisecond server wall clock) -> local wall clock at '
                              'decision; includes clock offset, without the 1 s rounding of alerted'),
     'decision_to_submit': 'local monotonic: trade decision -> first order HTTP request sent',
-    'exchange_fill_to_receipt': ('exchange fill wall clock (Kalshi fill time, Polymarket match time) -> '
+    'exchange_fill_to_receipt': ('exchange fill wall clock (Kalshi fill time) -> '
                                  'local wall clock at fill message receipt; includes clock offset'),
-    'fill_to_confirmation': ('local monotonic: fill message receipt -> fill committed to the ledger; '
-                             'on Polymarket this includes waiting for on-chain confirmation'),
-    'sports_delay': ('local monotonic: Polymarket order response marked delayed -> the user stream '
-                     'reports it matched, rested or was killed; poll-observed ends are excluded'),
+    'fill_to_confirmation': 'local monotonic: fill message receipt -> fill committed to the ledger',
     'alert_to_depth_pulled': ('local monotonic: alert receipt -> original ask still quoted but offering '
                               'fewer contracts than the order; observed only until the order is sent'),
     'alert_to_competing_trade': ('local monotonic: alert receipt -> first public trade buying the same '
@@ -80,16 +74,12 @@ def wall_elapsed(start_seconds, end):
     return (finish - start) * 1000
 
 
-def venue_of(context):
-    return 'polymarket' if is_polymarket_ticker((context or {}).get('ticker')) else 'kalshi'
-
-
-VENUE_FIELDS = ('signal_count', 'incomplete_signals', 'depth_pulled_signals', 'competing_trade_signals',
+SUMMARY_FIELDS = ('signal_count', 'incomplete_signals', 'depth_pulled_signals', 'competing_trade_signals',
                 'outcomes', 'submitted_orders', 'filled_orders', 'observed_order_fill_rate', 'latency_ms',
                 'clock_skew_samples')
 
 
-def build_latency_report(signals, events, *, by_venue=True):
+def build_latency_report(signals, events):
     """Reduce idempotently; event IDs and fill IDs prevent retry/replay counts."""
     report = _reduce(signals, events)
     # Keep incident-supported entries separate: timing corroboration supplies
@@ -106,18 +96,7 @@ def build_latency_report(signals, events, *, by_venue=True):
         subset = [event for event in events if event.get('details', event).get('signal_id') in ids]
         reduced = _reduce(rows, subset)
         report['betfair_cohorts'][cohort] = {key: reduced[key] for key in (
-            *VENUE_FIELDS, 'fill_outcomes', 'observed_quantity_fill_rate', 'fair_minus_fill_cents')}
-    if by_venue:
-        groups = defaultdict(list)
-        for row in signals:
-            groups[venue_of(row.get('context', row))].append(row)
-        venues = {}
-        for venue, rows in sorted(groups.items()):
-            ids = {row['signal_id'] for row in rows}
-            subset = [event for event in events if event.get('details', event).get('signal_id') in ids]
-            reduced = _reduce(rows, subset)
-            venues[venue] = {key: reduced[key] for key in VENUE_FIELDS}
-        report['venues'] = venues
+            *SUMMARY_FIELDS, 'fill_outcomes', 'observed_quantity_fill_rate', 'fair_minus_fill_cents')}
     return report
 
 
@@ -253,11 +232,6 @@ def _reduce(signals, events):
                 add('decision_to_submit', context.get('decision_completed'), first_attempt['observed'])
                 if queue and same_clock(queue):
                     add('queue_to_http', queue['observed'], first_attempt['observed'])
-            delayed = next((r for r in order_rows if r['stage'] == 'order_delayed' and same_clock(r)), None)
-            resolved = next((r for r in order_rows if r['stage'] == 'delay_resolved' and same_clock(r)
-                             and r.get('observed_by') != 'poll'), None)
-            if delayed and resolved:
-                add('sports_delay', delayed['observed'], resolved['observed'])
             for attempt in attempts:
                 response = next((r for r in responses if r.get('attempt') == attempt.get('attempt')
                                  and r.get('clock_session_id') == attempt.get('clock_session_id')), None)

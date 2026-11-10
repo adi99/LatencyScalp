@@ -13,12 +13,9 @@ def observations(status):
     source = (status or {}).get('feeds', {}).get('pinnodds_connected')
     add('engine', 'source_feed', source if isinstance(source, bool) else None,
         'Source feed connected; price age is still checked before entry.', 'Source feed disconnected; fresh fair-value evidence unavailable.')
-    for venue in ('kalshi', 'polymarket'):
-        enabled = status and status.get('trading_venues') in (venue, 'both')
-        feed = (status.get('feeds') or {}).get(venue + '_connected') if enabled else None
-        if enabled and venue == 'polymarket':
-            feed = status.get('polymarket_feed_connected')
-        books = (status.get('book_evidence') or {}).get(venue, {}) if enabled else {}
+    for venue in ('kalshi',):
+        feed = (status.get('feeds') or {}).get(venue + '_connected') if status else None
+        books = (status.get('book_evidence') or {}).get(venue, {}) if status else {}
         add(venue, 'feed', feed if isinstance(feed, bool) else None, 'Feed connected; books and reconciliation still require verification.', 'Feed disconnected; fresh venue data unavailable.')
         add(venue, 'books', not bool(books['stale']) if books.get('markets') and 'stale' in books else None,
             'Observed books synchronized.', 'Stale or unsynchronized books; affected markets cannot admit new entries.')

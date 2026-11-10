@@ -13,7 +13,7 @@ const snapshot = {
     {mode: "live", quote_status: "Unavailable", unrealized_pnl: null},
     {mode: "shadow", quote_status: "Fresh", unrealized_pnl: "900"},
   ],
-  account_equity: {value: "999", mode: "live", venues: "both", as_of: "2026-10-18T12:00:00Z", reconciliation_status: "completed"},
+  account_equity: {value: "999", mode: "live", as_of: "2026-10-18T12:00:00Z", reconciliation_status: "completed"},
 } as unknown as Snapshot;
 it("keeps live profit separate from simulation equity and unscoped daily accounting", () => {
   const change = vi.fn();
@@ -31,7 +31,7 @@ it("labels the all-mode daily total and account timestamp, and removes stale val
   render(<PnlSummary snapshot={snapshot} scope="all" onScope={() => {}} fresh={false} />);
   expect(screen.getByText("$123.45")).toBeTruthy();
   expect(screen.getByText(/not live-only performance/)).toBeTruthy();
-  expect(screen.getByText(/LIVE account/)).toBeTruthy();
+  expect(screen.getByText(/LIVE Kalshi account/)).toBeTruthy();
   expect(screen.getByText(/2026-10-18 12:00:00 UTC/)).toBeTruthy();
   expect(within(screen.getByLabelText("Estimated unrealized P&L")).getByText("—")).toBeTruthy();
   expect(screen.getByText("0 of 3 positions have fresh quotes; 0 valued")).toBeTruthy();

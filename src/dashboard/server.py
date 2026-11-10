@@ -271,7 +271,7 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
             data = await asyncio.to_thread(reader.page, request.match_info['view'],
                 int(request.query.get('limit', 25)), int(request.query.get('offset', 0)),
                 request.query.get('search', ''), request.query.get('mode', 'all'),
-                request.query.get('venue', 'all'), hidden_uri=journal.attach_uri,
+                hidden_uri=journal.attach_uri,
                 show_hidden=request.query.get('hidden') == 'show')
             return web.json_response(data)
         except ValueError:
@@ -352,7 +352,6 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
             data.update(readiness=readiness(status), engine_online=True, engine_observed_at=time.time(), mode=status.get('operating_mode', 'unknown'),
                 process_instance=status.get('process_instance'),
                 trading_mode=status.get('trading_mode', 'unknown'), ready=bool(status.get('ready')),
-                trading_venues=status.get('trading_venues', 'kalshi'),
                 feeds={k: status.get('feeds', {}).get(k) for k in ('kalshi_connected', 'pinnodds_connected', 'pinnodds_age_seconds', 'books_synchronized')},
                 alerts=[a.get('code', 'unknown') for a in status.get('alerts', [])],
                 provider_errors=[e for e in status.get('provider_errors', []) if isinstance(e, dict)][:10],
@@ -361,7 +360,7 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
                 control = status.get('position_controls', {}).get(p['id'], {})
                 p['exit_token'] = control.get('token')
                 p['pending_exit'] = p['pending_exit'] or bool(control.get('exit_requested'))
-                p['exit_state'] = control.get('exit_state', 'Unavailable (engine update required)')
+                p['exit_state'] = control.get('exit_state', 'Unavailable (not reported by the engine)')
                 p['uncertain_orders'] = control.get('uncertain_orders')
                 p['urgent_exit_status'] = control.get('urgent_exit_status')
                 mark = status.get('position_marks', {}).get(p['id'])
@@ -384,7 +383,6 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
                 if value.is_finite() and value >= 0:
                     data['account_equity'] = {
                         'value': str(value), 'mode': status['operating_mode'],
-                        'venues': status.get('trading_venues', 'kalshi'),
                         'as_of': reconciliation.get('user_data_as_of'),
                         'reconciliation_status': reconciliation.get('status', 'unknown'),
                     }

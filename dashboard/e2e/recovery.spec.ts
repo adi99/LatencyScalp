@@ -11,8 +11,8 @@ test("settings review and incident recovery stay explicit on desktop and mobile"
   await page.screenshot({path: 'test-results/settings-review-desktop.png', fullPage: true});
   page.once('dialog', dialog => dialog.accept());
   await page.route('**/api/incidents', route => route.fulfill({json: {
-    current: [{venue: 'polymarket', code: 'books', state: 'blocked', effect: 'Stale books; new entries blocked.', observed_at: new Date().toISOString()}],
-    events: [{id: 1, venue: 'polymarket', code: 'feed', state: 'healthy', recovery: 'Recovered', effect: 'Connection restored; reconciliation still required.', time: new Date().toISOString()}], retained_events: 1,
+    current: [{venue: 'kalshi', code: 'books', state: 'blocked', effect: 'Stale books; new entries blocked.', observed_at: new Date().toISOString()}],
+    events: [{id: 1, venue: 'kalshi', code: 'feed', state: 'healthy', recovery: 'Recovered', effect: 'Connection restored; reconciliation still required.', time: new Date().toISOString()}], retained_events: 1,
     commands: [{id: 'test-command', action: 'pause', mode: 'live', state: 'requested', created_at: new Date().toISOString(), updated_at: new Date().toISOString()}],
   }}));
   await page.route('**/api/diagnostics', route => route.fulfill({json: {format: 'latencyscalp-diagnostics-v1', omitted: ['Credentials']}}));
@@ -29,18 +29,17 @@ test("settings review and incident recovery stay explicit on desktop and mobile"
   expect(state.commands).toHaveLength(0);
 });
 
-test("venue bankroll graphs and daily balances remain scoped and fit mobile", async ({page}) => {
+test("Kalshi bankroll graph and daily balances remain scoped and fit mobile", async ({page}) => {
   const state = await backend(page);
-  const points = ['kalshi', 'polymarket'].flatMap((venue, v) => ['2026-10-15', '2026-10-16', '2026-10-18'].map((day, i) => ({
-    venue, mode: 'live', day, as_of: `${day}T12:00:00Z`, cash: String(100 + v * 50 + i * 5), holdings: '20', equity: String(120 + v * 50 + i * 5),
-  })));
+  const points = ['2026-10-15', '2026-10-16', '2026-10-18'].map((day, i) => ({
+    venue: 'kalshi', mode: 'live', day, as_of: `${day}T12:00:00Z`, cash: String(100 + i * 5), holdings: '20', equity: String(120 + i * 5),
+  }));
   state.sockets[0].send(JSON.stringify({...snapshot(50), engine_online: true, mode: 'live', engine_observed_at: Date.now() / 1000,
     bankroll_history: {start: '2026-07-21', end: '2026-10-18', points}}));
   await page.getByLabel('Performance mode scope').selectOption('live');
-  const section = page.getByRole('region', {name: 'Venue bankroll history'});
+  const section = page.getByRole('region', {name: 'Kalshi bankroll history'});
   await expect(section.getByLabel('Kalshi live bankroll')).toContainText('$130.00');
-  await expect(section.getByLabel('Polymarket live bankroll')).toContainText('$180.00');
-  await expect(section.getByRole('img')).toHaveCount(2);
+  await expect(section.getByRole('img')).toHaveCount(1);
   await section.getByText('Daily balances (3 days)').first().click();
   await expect(section.getByRole('cell', {name: '2026-10-18', exact: true}).first()).toBeVisible();
   await section.screenshot({path: 'test-results/bankroll-desktop.png'});
@@ -48,7 +47,7 @@ test("venue bankroll graphs and daily balances remain scoped and fit mobile", as
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await section.screenshot({path: 'test-results/bankroll-mobile.png'});
   await page.getByLabel('Performance mode scope').selectOption('shadow');
-  await expect(section.getByText(/No venue account bankroll for shadow/)).toBeVisible();
+  await expect(section.getByText(/No Kalshi account bankroll for/)).toBeVisible();
   await expect(section.getByRole('img')).toHaveCount(0);
   expect(state.commands).toHaveLength(0);
 });
@@ -59,12 +58,12 @@ test("Overview keeps live P&L separate from all-mode accounting on desktop and m
   state.sockets[0].send(JSON.stringify({...snapshot(40), engine_online: true, mode: 'live',
     pnl_scopes: {all: result('52.50'), live: result('2.50'), shadow: result('50.00')},
     daily_pnl: '52.50', daily_accounting_count: 30, accounting_day: '2026-10-18', accounting_at: '2026-10-18T12:00:00Z',
-    account_equity: {value: '1234.56', mode: 'live', venues: 'both', as_of: '2026-10-18T12:00:00Z', reconciliation_status: 'completed'}}));
+    account_equity: {value: '1234.56', mode: 'live', as_of: '2026-10-18T12:00:00Z', reconciliation_status: 'completed'}}));
   await expect(page.getByLabel('Daily ledger P&L')).toContainText('$52.50');
   await page.getByLabel('Performance mode scope').selectOption('live');
   await expect(page.getByLabel('Realized exit P&L', {exact: true})).toContainText('$2.50');
   await expect(page.getByLabel('Daily ledger P&L')).toContainText('no mode breakdown');
-  await expect(page.getByLabel('Account equity', {exact: true})).toContainText('LIVE account');
+  await expect(page.getByLabel('Account equity', {exact: true})).toContainText('LIVE Kalshi account');
   await page.screenshot({path: 'test-results/pnl-desktop.png', fullPage: true});
   await page.setViewportSize({width: 390, height: 844});
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -75,16 +74,16 @@ test("Overview keeps live P&L separate from all-mode accounting on desktop and m
   expect(state.commands).toHaveLength(0);
 });
 
-test("opportunity evidence and cross-venue exposure remain explicit on desktop and mobile", async ({ page }) => {
+test("opportunity evidence and same-game exposure remain explicit on desktop and mobile", async ({ page }) => {
   const state = await backend(page);
   await page.route("**/api/opportunities**", route => route.fulfill({json: new URL(route.request().url()).searchParams.has('id') ? {
-    id: 'signal:s1', kind: 'signal', stages: ['Alert received', 'Market matched', 'Edge checked', 'Venue selected', 'Order queued', 'Order sent', 'Fill received', 'Position exited'].map((label, i) => ({label, time: [1, 7].includes(i) ? null : Date.now() / 1000})),
+    id: 'signal:s1', kind: 'signal', stages: ['Alert received', 'Market matched', 'Edge checked', 'Order queued', 'Order sent', 'Fill received', 'Position exited'].map((label, i) => ({label, time: [1, 6].includes(i) ? null : Date.now() / 1000})),
     source_age_ms: 620, source_age_note: 'Cross-clock measurement includes source rounding.', fair_probability: .7, decision_book: {bid: 51, ask: 52},
-    execution_values: [{expected_net_dollars: 2.4, conditional_net_dollars: 4.8}], selected_ticker: 'PM-home', alternatives: [{ticker: 'PM-home', expected_net_dollars: 2.4}, {ticker: 'KX-home', expected_net_dollars: 1.2}],
+    execution_values: [{expected_net_dollars: 2.4, conditional_net_dollars: 4.8}],
     reasons: [], orders: [{id: 'order-1', action: 'buy', status: 'filled', quantity: '10', filled_quantity: '10', price: '52'}],
     fills: [{id: 'fill-1', order_id: 'order-1', action: 'buy', time: '2026-10-17T00:00:00Z', quantity: '10', price: '52', fees: '.1', net_pnl: null}],
     timing: {alert_to_gap_closed: {p50: 2400, samples: 1}, alert_to_first_fill: {p50: 800, samples: 1}}, outcomes: [{client_order_id: 'order-1', outcome: 'filled_before_gap', fills: []}], realized_pnl: null, exit_link_note: 'No explicit signal link for exit fills.', incomplete: false,
-  } : {items: [{id: 'signal:s1', kind: 'signal', time: '2026-10-17T00:00:00Z', market: 'Home team wins', venue: 'polymarket', mode: 'live', decision: 'Tracked signal'}], has_more: false, note: 'Signals and evaluations are separate evidence.'}}));
+  } : {items: [{id: 'signal:s1', kind: 'signal', time: '2026-10-17T00:00:00Z', market: 'Home team wins', mode: 'live', decision: 'Tracked signal'}], has_more: false, note: 'Signals and evaluations are separate evidence.'}}));
   await page.getByRole('button', {name: 'Opportunities', exact: true}).click();
   await page.getByRole('button', {name: 'Inspect evidence'}).click();
   await expect(page.getByText('Market matched', {exact: true}).locator('..')).toContainText('Not recorded');
@@ -92,10 +91,10 @@ test("opportunity evidence and cross-venue exposure remain explicit on desktop a
   await expect(page.locator('#evidence-order-1')).toBeVisible();
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({path: 'test-results/opportunities-desktop.png', fullPage: true});
-  const holdings = ['kalshi', 'polymarket'].map((venue, i) => ({id: `p${i}`, ticker: i ? 'PM-home' : 'KX-home', market: 'Home team wins', venue, side: 'yes', sport: 'basketball', mode: 'live', quantity: '10', cost: '5.2', entry_price: '52', entry_fees: '.1', entry_time: '2026-10-17T00:00:00Z', target: 70, bid: i ? null : 55, unrealized_pnl: i ? null : '.1', quote_status: i ? 'Unavailable' : 'Fresh', pending_exit: !!i, game_id: 'fixture-123', game_id_source: 'pinnacle', outcome: 'home', exit_state: i ? 'Waiting for liquidity' : 'Monitoring', uncertain_orders: i}));
+  const holdings = [0, 1].map(i => ({id: `p${i}`, ticker: i ? 'KX-away' : 'KX-home', market: i ? 'Away team wins' : 'Home team wins', venue: 'kalshi', side: 'yes', sport: 'basketball', mode: 'live', quantity: '10', cost: '5.2', entry_price: '52', entry_fees: '.1', entry_time: '2026-10-17T00:00:00Z', target: 70, bid: i ? null : 55, unrealized_pnl: i ? null : '.1', quote_status: i ? 'Unavailable' : 'Fresh', pending_exit: !!i, game_id: 'fixture-123', game_id_source: 'pinnacle', outcome: 'home', exit_state: i ? 'Waiting for liquidity' : 'Monitoring', uncertain_orders: i}));
   state.sockets[0].send(JSON.stringify({...snapshot(30), engine_online: true, engine_observed_at: Date.now() / 1000,
     positions: holdings, positions_total: 2, exposure: '10.40', uncertain_order_count: 1,
-    venue_exposure: ['kalshi', 'polymarket'].map(venue => ({venue, available_cash: '80', reserved_principal: '10', open_cost: '5.2', cash_observed_at: Date.now() / 1000}))}));
+    venue_exposure: [{venue: 'kalshi', available_cash: '80', reserved_principal: '10', open_cost: '10.4', cash_observed_at: Date.now() / 1000}]}));
   await page.getByRole('button', {name: /^Active positions/}).click();
   await page.getByRole('checkbox', {name: 'Group holdings by recorded game identity'}).check();
   await expect(page.getByRole('heading', {name: 'Game fixture-123 · live'})).toBeVisible();
@@ -119,7 +118,7 @@ test("operating bar persists across pages and emergency confirmation exposes hol
     trading_mode: "paused", ready: false, positions: 2, orders: 1, revision: "a",
   }}));
   state.sockets[0].send(JSON.stringify({...snapshot(10), engine_online: true, engine_observed_at: Date.now() / 1000,
-    mode: "live", trading_mode: "paused", trading_venues: "both", exposure: "42.50"}));
+    mode: "live", trading_mode: "paused", exposure: "42.50"}));
   const bar = page.getByRole("region", {name: "Operational status"});
   await expect(bar.getByText("Paused", {exact: true})).toBeVisible();
   for (const name of ["Orders", "Trade history", "Settings", "Connections", "Operations", "Overview"]) {
@@ -164,10 +163,10 @@ async function backend(page: Page) {
       }
       result = {
         revision: "a", applied_revision: null, engine_online: false, reasons: [],
-        values: { TRADING_VENUES: "kalshi", MIN_EDGE_THRESHOLD: .05, SPORTS_TO_MONITOR: [] },
+        values: { MIN_EDGE_THRESHOLD: .05, SPORTS_TO_MONITOR: [] },
         fields: { MIN_EDGE_THRESHOLD: { label: "Minimum edge", min: 0, max: 1, percent: true } },
         choices: {}, sports: [], overrides: [], invalid_overrides: [], environment_errors: [],
-        environment_values: {}, venue_connections: {}, credentials: {}, connections: {},
+        environment_values: {}, required_connections: [], credentials: {}, connections: {},
       };
     } else if (path === "/api/operations") result = {
       supervisor_online: true, engine_online: false, commands: [], reasons: [], mode: "shadow",

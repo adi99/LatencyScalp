@@ -9,7 +9,7 @@ Settings' pause/resume go through the supervisor's command queue, like Operation
 inline results. Active positions offers individual Exit requests with confirmation and
 position identity checks. Use `scripts/start-local.ps1` to start the dashboard and supervisor;
 its first run asks in the terminal for the admin username and password. The engine runs
-in paper trading (`shadow`) or live mode; Kalshi's demo exchange is not supported.
+in paper trading (`shadow`) or live mode.
 Ledger access remains read-only; no schema migration is performed.
 
 ## Run with your ledger
@@ -56,35 +56,32 @@ just to enable the dashboard; use its normal shutdown/recovery procedure.
 
 Only localhost requests are accepted. Remote hosting and multi-user access are not
 part of this release. Use one ledger per account/environment. Mode filters offer all,
-live, paper trading, replay and unknown. Historical records without a mode, or from the
-removed Kalshi demo mode, are labelled `unknown` and never relabelled as the current
-mode; bankroll history shows live accounts only.
+live, paper trading, replay and unknown. Records without a recognised mode are labelled
+`unknown` and never relabelled as the current mode; bankroll history shows live accounts only.
 
 ## Included views
 
 - **Opportunities:** paginated, filterable signal and captured-evaluation records.
   Inspect the eight-stage progression, decision prices, source-to-receipt age,
-  modeled execution value, recorded venue alternatives, submission rejection
+  modeled execution value, submission rejection
   reasons, gap/fill timing and explicitly linked orders/fills. Missing timestamps
   remain unrecorded. Capture records without signal IDs stay separate. Exit P&L
   is attributed only through an explicit signal/order link; historical exit
   orders often lack it, so a matching ticker or nearby timestamp is insufficient.
   Signal detail rejects evidence above 5,000 rows rather than silently truncating.
-  New engine runs retain routing comparisons and execution-value assumptions in
-  their signal context; old records are not backfilled. Market matched shows when a
+  Signals retain execution-value assumptions in their context. Market matched shows when a
   pending SportsMeld match landed for that alert, or that the mapping was already cached
   before the alert arrived. Evaluations record operating mode and sport, so the mode and
-  sport filters include them; records without a ticker match only the "all" venue filter.
+  sport filters include them.
 - **Exposure:** Active positions shows available cash with observation times,
-  ledger-wide reserved buy principal and open cost by venue, shared-game gross
+  ledger-wide reserved buy principal and open cost, same-game gross
   exposure, pending exits, uncertain orders and missing fresh quotes. Optional
   grouping uses recorded game identity and keeps modes separate. Reserved principal
   excludes fees; available cash already deducts pending buys. New engine telemetry
   distinguishes maker-pending/resting, cancel-pending, partial exits and recent
-  liquidity deferrals; offline or older engine evidence remains unavailable.
-  Load new engine telemetry only through the normal safe shutdown/restart workflow.
+  liquidity deferrals; offline engine evidence remains unavailable.
 
-Every authenticated page includes a sticky operating bar with mode, venues,
+Every authenticated page includes a sticky operating bar with mode,
 engine state, the age of the last successful engine observation, and saved versus
 loaded configuration status. Dashboard connectivity, engine readiness and entry
 permission are shown separately. Missing or stale evidence never confirms that
@@ -107,10 +104,7 @@ applies to full-production live Resume, not paper trading, a tiny-stage live run
   oldest remaining lot age, and pending exits. Entry targets are recorded targets,
   not a claim that the current signal remains valid.
 - Orders: paginated recorded orders with limit, requested and filled quantities,
-  fees, raw exchange/ledger status, operating mode, venue and record details.
-- Positions, orders and trades carry a venue tag (Kalshi or Polymarket) and can be filtered
-  by venue. Polymarket rows show the outcome and game instead of the `PM-` asset ID, and
-  search matches those market names.
+  fees, raw exchange/ledger status, operating mode and record details.
 - Trade history: one row per **executed sell fill**, including partial exits.
   Rows distinguish partial exits, fully closed positions, and older exits whose
   closure state is unknown. An accepted order is not a completed trade.
@@ -126,10 +120,10 @@ applies to full-production live Resume, not paper trading, a tiny-stage live run
   Sequence checks avoid duplicate application; reconnect receives authoritative state.
   The UI flags delayed delivery. History pages refresh independently with current filters.
 
-Money is sent as decimal strings; the browser rounds only for display. New exit
+Money is sent as decimal strings; the browser rounds only for display. Exit
 records capture proportional cost and entry fees, actual exit fees, net P&L and
-closure state in the same ledger transaction as the fill. Older records without
-those fields show unavailable accounting. No retrospective P&L is fabricated.
+closure state in the same ledger transaction as the fill. Records missing those
+fields show unavailable accounting. No retrospective P&L is fabricated.
 Today's accounting can differ from the sum of today's exit rows because entry fees
 are charged when incurred, including fees on positions that remain open.
 
@@ -166,8 +160,7 @@ package-lock.json is committed for reproducible installation.
 
 Read APIs: `GET /api/snapshot`, `GET /api/orders`, `GET /api/trades`,
 `GET /api/stream` (WebSocket). History accepts `limit` (1–100), `offset`,
-`search` (literal ticker or market-name substring), `mode`, and `venue`
-(`all`, `kalshi` or `polymarket`).
+`search` (literal ticker substring) and `mode`.
 Session endpoints:
 
 | Endpoint | Purpose |
@@ -192,8 +185,8 @@ Both the dashboard and engine must use the same CONTROL_PLANE_TOKEN and port. Th
 must have CONTROL_PLANE_ENABLED=true. An offline engine does not prevent configuration
 or history access. Engine start/stop and process supervision are provided by milestone 3.
 
-- **Connections:** save Pinnodds, SportsMeld, Betfair Odds, Kalshi and Polymarket
-  credentials. Connections the chosen trading venues need are marked and
+- **Connections:** save Pinnodds, SportsMeld, Betfair Odds and Kalshi
+  credentials. Connections live trading needs are marked and
   listed first. Saved values never return from the server to the browser. Entered values
   remain in page memory after saving until navigation or refresh; testing uses the saved
   copy, so save edits before testing. The dashboard uses Windows Credential
@@ -213,15 +206,8 @@ or history access. Engine start/stop and process supervision are provided by mil
   Production uses `KALSHI_SUBACCOUNT` / `KALSHI_ORDER_GROUP_ID`. Settings shows the minimum net edge as a
   percentage (5 = 5%) and stores it as a fraction (`MIN_EDGE_THRESHOLD=0.05`).
   Group verification supports exchange shard zero, matching the engine's controls.
-  Polymarket offers two cards, and either key is enough: **Polymarket session key**
-  (recommended; needs the Deposit Wallet address it was authorized for) and **Polymarket
-  private key** (the wallet's own key, with an optional wallet address for legacy Proxy or
-  Safe wallets and optional CLOB API key, secret and passphrase). Keys and API credentials
-  go to the OS credential store; the wallet address is saved as a plain setting. See
-  [docs/POLYMARKET.md](../docs/POLYMARKET.md#signing-keys).
 - **Tests:** bounded, explicitly requested provider requests; they never place an order.
-  Kalshi reads balance, Polymarket checks region access (geoblock), authenticates the wallet,
-  reads its pUSD balance and reports close-only mode, Pinnodds reads live markets and `/panel/api/me` SSE entitlement,
+  Kalshi reads balance, Pinnodds reads live markets and `/panel/api/me` SSE entitlement,
   SportsMeld checks a sample fixture pair through the always-authenticated `/api/match-events`,
   and Betfair reads account entitlement (https://betfair-odds.com/docs). A successful test
   does not guarantee healthy live feeds. Tests use standard provider origins, not custom
@@ -230,9 +216,7 @@ or history access. Engine start/stop and process supervision are provided by mil
   be verified. It never opens a competing SSE stream (a second connection evicts the engine).
   SportsMeld HTTP 401 means invalid/expired token; 403 means inactive plan or missing
   event-matching permission, which must be resolved with SportsMeld.
-- **Sports and settings:** trading venues (Kalshi, Polymarket or both, with the connections each
-  needs), Polymarket options (lag observer, fill confirmation, maker exits, minimum 24-hour
-  volume, entry cut-off after game start), entry edge, position size, total/event/sport exposure, daily loss,
+- **Sports and settings:** sports to monitor, entry edge, position size, total/event/sport exposure, daily loss,
   exit hold/stop limits and Betfair/REST verification settings are validated and saved atomically in
   data/dashboard-settings.json. Concurrent edits from another session are rejected by
   revision checks. This file contains settings and opaque credential references, not keys.
@@ -278,8 +262,8 @@ values, per-override environment resets, and a controlled restart checklist with
 positions, orders and uncertain submissions. The settings file atomically keeps
 the last 100 configuration saves with the revision change; credential material,
 account identifiers and paths are excluded from this history. External edits to
-the environment are not revision-history events. Older engines without loaded
-setting evidence show unavailable values rather than assuming the saved revision.
+the environment are not revision-history events. Without loaded-setting evidence
+from the engine, values show as unavailable rather than assuming the saved revision.
 
 Incidents samples engine status every five seconds while the dashboard **service**
 is running, even without a browser connected. It records state transitions in the
@@ -293,13 +277,12 @@ settings when reachable, and supervised command states; raw engine logs, free-te
 provider/command errors, credentials, account identifiers, balances and file paths
 are intentionally excluded. This is an evidence bundle, not a full log archive.
 
-Venue bankroll history shows Kalshi and Polymarket cash, holdings value and their
-sum separately for live accounts. The engine persists venue balances in
+Kalshi bankroll history shows cash, holdings value and their
+sum for the live account. The engine persists account balances in
 its existing reconciliation records; no dashboard tab or external scheduled job
 is required. The graph selects the latest reported account timestamp per UTC day
 over the last 90 days. Today's point changes with reconciliation; missing days
-remain gaps. Existing records without per-venue evidence cannot be backfilled.
-Collection begins after the updated engine is loaded and reconciles accounts.
+remain gaps.
 An offline engine cannot obtain new daily balances. Balance changes include
 funding and valuation changes and must not be read as trading P&L.
 
@@ -310,8 +293,8 @@ Daily ledger P&L is the stored UTC-day aggregate. The ledger has no daily mode
 breakdown, so this card is unavailable for a single-mode selection. Missing
 accounting is never treated as zero. Open-position estimates use fresh bids and
 fees, show fresh-quote and valuation coverage, and require the engine mode to
-match the recorded holding. Account equity uses venue cash plus marked holdings
-from reconciliation, with its account timestamp, venue scope and live mode;
+match the recorded holding. Account equity uses Kalshi cash plus marked holdings
+from reconciliation, with its account timestamp and live mode;
 it includes the whole account and is never replaced by a paper sizing bankroll.
 
 Operations shows process status, durable command history and a paginated operator audit.
@@ -327,7 +310,7 @@ effects marked STALE are removed, so they do not come back on the next check. Re
 asks for the password again and cannot be undone. Queued or running commands are never
 removed, a removed command ID cannot be submitted again, and the removal is itself recorded
 in audit history.
-Analytics provides UTC date, sport, operating-mode and venue filters, recorded exit-fill performance
-(including by venue and by Pinnacle price age), skipped-entry reasons, CSV export, execution timing percentiles, competition (who traded the target ask before us)
+Analytics provides UTC date, sport and operating-mode filters, recorded exit-fill performance
+(including by Pinnacle price age), skipped-entry reasons, CSV export, execution timing percentiles, competition (who traded the target ask before us)
 and captured verification outcomes. Missing historical
 accounting or timing stays unavailable. See [OPERATIONS.md](OPERATIONS.md) for scope and limits.

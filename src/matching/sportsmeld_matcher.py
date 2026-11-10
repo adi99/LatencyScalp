@@ -1,11 +1,10 @@
 """
-Stage 3: Match Pinnacle events to venue games with the SportsMeld API.
+Stage 3: Match Pinnacle events to Kalshi games with the SportsMeld API.
 
-SportsMeld decides which venue game (Kalshi or Polymarket) a Pinnacle event
-is, and which venue outcome each Pinnacle team is. The venue's fixtures come
-from an index with ``get_fixtures(sport, game_date_et)`` and
-``market_metadata``; Kalshi's is ``KalshiMarketIndex``, Polymarket's is
-``PolymarketFixtureIndex``. It is a remote, rate-limited service, so it is
+SportsMeld decides which Kalshi game a Pinnacle event is, and which Kalshi
+outcome each Pinnacle team is. The fixtures come from an index with
+``get_fixtures(sport, game_date_et)`` and ``market_metadata``
+(``KalshiMarketIndex``). It is a remote, rate-limited service, so it is
 never called on the odds hot path:
 
 - ``lookup()`` answers from memory. An event seen for the first time is queued
@@ -76,8 +75,8 @@ class EventIdentity:
     is_three_way: bool
 
 
-# Orders queue entries across every venue's matcher, so the newest version of
-# a Pinnacle event can be told apart when several venues queued it.
+# Orders queued entries, so the newest version of a Pinnacle event can be
+# told apart when it was queued more than once.
 _QUEUE_SEQUENCE = itertools.count(1)
 
 
@@ -265,8 +264,6 @@ class SportsMeldMatcher:
         max_failure_backoff_seconds: float = 60.0,
         request_error_retry_seconds: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
-        venue_source: str = KALSHI_SOURCE,
-        venue_label: str = "Kalshi",
     ):
         """
         Args:
@@ -279,12 +276,8 @@ class SportsMeldMatcher:
             request_error_retry_seconds: How long an event whose request SportsMeld
                 refused waits before it is asked about again
             clock: Monotonic clock (injectable for tests)
-            venue_source: SportsMeld source name for the venue's fixtures
-            venue_label: Venue name used in logs
         """
         self._index = market_index
-        self._venue_source = venue_source
-        self._venue_label = venue_label
         self._client = client
         self._max_events_per_source = max_events_per_source
         self._batch_interval = batch_interval_seconds
@@ -301,16 +294,10 @@ class SportsMeldMatcher:
 
         self._task: Optional[asyncio.Task] = None
         self._wake: Optional[asyncio.Event] = None
-        # Set when a JointEventResolver runs resolution for this matcher.
-        self._driven = False
         # Called with a Pinnacle event id the moment it is resolved, so the
         # alert that found it pending can be evaluated without waiting for the
         # next one.
         self._resolution_listeners: List[Callable[[str], Any]] = []
-        # A JointEventResolver holds resolution notices until every venue has
-        # finished the same games (see ``flush_resolutions``).
-        self._defer_resolutions = False
-        self._deferred_resolutions: List[str] = []
         self._consecutive_failures = 0
         self._index_generation = 0
 
@@ -416,25 +403,6 @@ class SportsMeldMatcher:
         holder = rejection.held_by
         return holder is None or holder in self._resolved or holder in self._pending
 
-    def adopt_newer(self, newest: Dict[str, PendingEvent]) -> None:
-        """Replace queued events with newer versions another venue queued.
-
-        Venues queue a Pinnacle event independently, so one may hold an older
-        version (before a reschedule or rename). A joint request sends each
-        event once; adopting the newest version keeps that row, and each
-        venue's checks of the answer, on the same start time and names.
-        """
-        for event_id, event in list(self._pending.items()):
-            latest = newest.get(event_id)
-            if latest is not None and latest.queued_seq > event.queued_seq:
-                self._pending[event_id] = latest
-
-    def flush_resolutions(self) -> None:
-        """Send the resolution notices held while resolutions were deferred."""
-        held, self._deferred_resolutions = self._deferred_resolutions, []
-        for event_id in held:
-            self._notify_resolved(event_id)
-
     def _notify_resolved(self, event_id: str) -> None:
         for callback in list(self._resolution_listeners):
             try:
@@ -472,18 +440,9 @@ class SportsMeldMatcher:
     # Background resolution
     # ------------------------------------------------------------------
 
-    def drive_externally(self, wake: asyncio.Event) -> None:
-        """Hand resolution to a ``JointEventResolver``: new events wake it instead.
-
-        The matcher's own background task is then never started.
-        """
-        self._driven = True
-        self._wake = wake
-        self._defer_resolutions = True
-
     async def start(self) -> None:
-        """Start the background resolution task (unless a joint resolver drives it)."""
-        if self._task is not None or self._driven:
+        """Start the background resolution task."""
+        if self._task is not None:
             return
         self._wake = asyncio.Event()
         if self._pending:
@@ -645,7 +604,7 @@ class SportsMeldMatcher:
         candidates = self._candidate_groups(self._fixtures_for(sport, game_date_et, sendable))
         if not candidates:
             for event in sendable:
-                self._reject(event, f"no_{self._venue_source}_fixture")
+                self._reject(event, f"no_{KALSHI_SOURCE}_fixture")
             return None
         if not sendable:
             return None
@@ -797,10 +756,6 @@ class SportsMeldMatcher:
         key = self._names_key(matched)
         return frozenset(fixture.event_ticker for fixture in slate if self._names_key(fixture) == key)
 
-    @property
-    def venue_source(self) -> str:
-        return self._venue_source
-
     async def _match_events(
         self,
         sport: str,
@@ -828,7 +783,7 @@ class SportsMeldMatcher:
                     self.stats["event_calls"] += 1
                     response = await self._client.match_events(sport, [
                         {"name": PINNACLE_SOURCE, "events": pinnacle_chunk},
-                        {"name": self._venue_source, "events": venue_chunk},
+                        {"name": KALSHI_SOURCE, "events": venue_chunk},
                     ])
                     self.collect_pairs(response, pinnacle_chunk, venue_chunk, matches)
             return matches
@@ -864,26 +819,23 @@ class SportsMeldMatcher:
         """Add this venue's (Pinnacle id, venue id) pairs from a response to ``matches``."""
         pinnacle_ids = {row["id"] for row in pinnacle_chunk}
         venue_ids = {row["id"] for row in venue_chunk}
-        for pinnacle_id, venue_id in self._clusters(response, self._venue_source):
+        for pinnacle_id, venue_id in self._clusters(response):
             if pinnacle_id in pinnacle_ids and venue_id in venue_ids:
                 matches[pinnacle_id].add(venue_id)
 
     @staticmethod
-    def _clusters(
-        response: Dict[str, Any], venue_source: str = KALSHI_SOURCE,
-    ) -> Iterable[Tuple[str, str]]:
-        """Yield (pinnacle id, venue id) for each well-formed cluster holding both.
+    def _clusters(response: Dict[str, Any]) -> Iterable[Tuple[str, str]]:
+        """Yield (pinnacle id, Kalshi id) for each well-formed ``matched`` cluster.
 
-        ``matched`` clusters hold the game in every source; with three or more
-        sources, a game listed on only some venues comes back in ``partial``.
+        Requests send two sources, so a game found in both comes back in
+        ``matched``; ``partial`` clusters cannot hold both.
         """
-        clusters = list(response.get("matched") or []) + list(response.get("partial") or [])
-        for cluster in clusters:
+        for cluster in response.get("matched") or []:
             ids: Dict[str, List[str]] = defaultdict(list)
             for row in (cluster or {}).get("events") or []:
                 ids[str(row.get("source"))].append(str(row.get("id")))
-            if len(ids[PINNACLE_SOURCE]) == 1 and len(ids[venue_source]) == 1:
-                yield ids[PINNACLE_SOURCE][0], ids[venue_source][0]
+            if len(ids[PINNACLE_SOURCE]) == 1 and len(ids[KALSHI_SOURCE]) == 1:
+                yield ids[PINNACLE_SOURCE][0], ids[KALSHI_SOURCE][0]
 
     @staticmethod
     def _select_fixture(
@@ -988,10 +940,7 @@ class SportsMeldMatcher:
             f"(event {event_id}) → {fixture.event_ticker} "
             f"(home={home_ticker}, away={away_ticker})"
         )
-        if self._defer_resolutions:
-            self._deferred_resolutions.append(event_id)
-        else:
-            self._notify_resolved(event_id)
+        self._notify_resolved(event_id)
 
     def _reject(
         self, event: PendingEvent, reason: str, *, retry: bool = False, held_by: Optional[str] = None,
@@ -1019,11 +968,11 @@ class SportsMeldMatcher:
         self.stats["rejections"][reason] += 1
 
         message = (
-            f"No {self._venue_label} market for {event.identity.home_name} vs "
+            f"No Kalshi market for {event.identity.home_name} vs "
             f"{event.identity.away_name} (event {event_id}): {reason}"
             + (f" (held by event {held_by})" if held_by else "")
         )
-        if reason in ("no_match", f"no_{self._venue_source}_fixture", DUPLICATE_LISTING):
+        if reason in ("no_match", f"no_{KALSHI_SOURCE}_fixture", DUPLICATE_LISTING):
             logger.debug(message)
         else:
             logger.warning(message)

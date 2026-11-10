@@ -39,21 +39,16 @@ def fixture_identity(row, sport_id, now):
 
 class MarketWarmup:
     """One bounded worker; all REST calls share the source's existing allowance."""
-    def __init__(self, *, base_url, api_key, budget, sports, matchers,
-                 polymarket=None, recurring=False):
+    def __init__(self, *, base_url, api_key, budget, sports, matchers, recurring=False):
         self.boards = [PinnoddsSportBoard(base_url, api_key, budget, sport_id=sport,
                                         event_type=kind)
                        for kind in ("prematch", "live") for sport in sorted(set(sports))]
         self.matchers = matchers
-        self.polymarket = polymarket
         self.recurring = recurring
         self.task = None
         self.stats = dict(passes=0, queued=0, pending=0, timeouts=0)
 
     async def pass_once(self):
-        if self.polymarket:
-            # Do not resolve against an empty startup catalog and cache a miss.
-            await self.polymarket.catalog.ready.wait()
         identities = {}
         for board in self.boards:
             if await board.refresh():
@@ -66,12 +61,6 @@ class MarketWarmup:
                         for matcher in self.matchers:
                             matcher.warm(identity)
                         self.stats["queued"] = len(identities)
-        if self.polymarket:
-            now = datetime.now(timezone.utc)
-            for game in self.polymarket.catalog.games:
-                if now - timedelta(hours=4) <= game.start <= now + timedelta(hours=1):
-                    await self.polymarket.stream.subscribe(
-                        [outcome.asset_id for outcome in game.outcomes], game_start=game.start)
         self.stats["queued"] = len(identities)
         # Existing resolver owns the requests, including retries and identity fences.
         for _ in range(100):
@@ -81,8 +70,6 @@ class MarketWarmup:
                 break
             await asyncio.sleep(.1)
         self.stats["passes"] += 1
-        if self.polymarket:
-            self.stats["polymarket_snapshot_assets"] = len(self.polymarket.stream.books.ready)
         logger.info("Market discovery warmup: %s", self.stats)
 
     async def _bounded_pass(self):

@@ -27,12 +27,11 @@ export function Exposure({snapshot, rows, fresh, renderPositions}: {
       <p>Uncertain orders across the engine (including entries without a holding): {current ? snapshot?.uncertain_order_count ?? "Unknown" : "Unknown"}.</p>
       <p>Filtered holdings: <strong>{rows.filter(p => p.pending_exit).length}</strong> pending exits · <strong>{current ? rows.filter(p => (p.uncertain_orders || 0) > 0).length : "Unknown"}</strong> with uncertain orders{current && rows.some(p => p.uncertain_orders == null) ? " (incomplete evidence)" : ""} · <strong>{rows.filter(p => !current || p.quote_status !== "Fresh").length}</strong> without reliable fresh quotes.</p>
       <label><input type="checkbox" checked={grouped} onChange={e => setGrouped(e.target.checked)} /> Group holdings by recorded game identity</label>
-      {groups.filter(([, holdings]) => new Set(holdings.map(p => p.venue)).size > 1).map(([key, holdings]) => <p key={key}><strong>Shared game {holdings[0].game_id}</strong> · {modeLabel(holdings[0].mode)} · Combined open cost {money(holdings.reduce((sum, p) => sum + Number(p.cost), 0))} · Kalshi + Polymarket</p>)}
       <p>Same-game costs are gross exposure, not a hedge calculation. Modes stay separate. Missing game identities are never guessed.</p>
     </section>
     {grouped ? groups.map(([key, holdings]) => <section className="game-holdings" key={key}>
       <h3>{holdings[0].game_id ? `Game ${holdings[0].game_id}` : "Game identity unavailable"} · {modeLabel(holdings[0].mode)}</h3>
-      <p>Combined open cost: {money(holdings.reduce((sum, p) => sum + Number(p.cost), 0))} · {[...new Set(holdings.map(p => p.venue))].join(" + ")}</p>
+      <p>Combined open cost: {money(holdings.reduce((sum, p) => sum + Number(p.cost), 0))}</p>
       {renderPositions([...holdings].sort((a, b) => (a.outcome || a.ticker).localeCompare(b.outcome || b.ticker)))}
     </section>) : renderPositions(rows)}
   </>;

@@ -20,7 +20,7 @@ ALIASES = {
     "newcastle": "newcastle",
     "coventry city": "coventry",
     "coventry": "coventry",
-    # Polymarket's names vs Pinnacle's.
+    # More aliases used by matcher tests.
     "dallas mavericks": "mavericks",
     "houston rockets": "rockets",
     "pacific fc": "pacific",

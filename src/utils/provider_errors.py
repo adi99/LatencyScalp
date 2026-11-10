@@ -1,4 +1,4 @@
-"""Plain-language causes for Pinnodds, SportsMeld, Kalshi and Polymarket errors.
+"""Plain-language causes for Pinnodds, SportsMeld and Kalshi errors.
 
 Codes and meanings come from the providers' own references:
 
@@ -11,8 +11,6 @@ Codes and meanings come from the providers' own references:
 - Kalshi: WebSocket error codes from
   https://docs.kalshi.com/getting_started/quick_start_websockets#error-handling;
   REST failures by HTTP status.
-- Polymarket: https://docs.polymarket.com/resources/error-codes, CLOB errors
-  ``{"error": "<message>"}`` identified by their documented message.
 
 ``explain`` turns a status, code and detail into ``{provider, status, code,
 title, cause, action, docs}``: what happened, why, and what the operator can
@@ -37,8 +35,7 @@ _SECRETS = re.compile(
 def _redact(text: str) -> str:
     return _SECRETS.sub(lambda m: (m.group(1) or m.group(2) or "") + "[redacted]", text)
 
-PROVIDER_NAMES = {"pinnodds": "Pinnodds", "sportsmeld": "SportsMeld",
-                  "kalshi": "Kalshi", "polymarket": "Polymarket"}
+PROVIDER_NAMES = {"pinnodds": "Pinnodds", "sportsmeld": "SportsMeld", "kalshi": "Kalshi"}
 
 PINNODDS_DOCS = "https://pinnodds.com/docs#errors"
 SPORTSMELD_DOCS = "https://sportsmeld.arbitragex.pro/docs#rate-limits"
@@ -270,16 +267,13 @@ _KALSHI_WS_CODES = {
          "Usually passes on its own. If it repeats, check the log for sequence gaps or reconnects "
          "causing repeated resyncs."),
 }
-# 6, 16 and 17 are retired: Kalshi no longer sends them.
-KALSHI_RETIRED_WS_CODES = (6, 16, 17)
-
 # REST: Kalshi's HTTP statuses (the WebSocket page above lists only WebSocket codes).
 _KALSHI_HTTP = {
     400: ("Kalshi rejected the request", "Kalshi refused a request as invalid, for example an order "
           "price, size or market it does not accept.",
           "Usually one order; the bot skips it. If every order fails, check the market is open."),
     401: ("Kalshi authentication failed", "Kalshi did not accept the API key ID and signature. The key "
-          "may be wrong, revoked, created for Kalshi's demo exchange, or this computer's "
+          "may be wrong, revoked, or this computer's "
           "clock is off, which invalidates signed requests.",
           "Check the Kalshi key ID and private key under Connections, and sync the system clock."),
     403: ("Kalshi refused access", "The key is valid but not allowed to do this, for example trading "
@@ -312,8 +306,7 @@ def explain_kalshi(status: Optional[int], code: Optional[str] = None,
     if ws_code is not None:
         texts = _KALSHI_WS_CODES.get(ws_code, (
             f"Kalshi WebSocket error {ws_code}",
-            f"Kalshi sent WebSocket error code {ws_code}, which its error table does not list"
-            + (" (the code is retired)." if ws_code in KALSHI_RETIRED_WS_CODES else "."),
+            f"Kalshi sent WebSocket error code {ws_code}, which its error table does not list.",
             "Check the details; report it if it repeats."))
         return _entry("kalshi", status, str(ws_code), detail, texts, KALSHI_WS_DOCS)
     if status is None:
@@ -321,169 +314,6 @@ def explain_kalshi(status: Optional[int], code: Optional[str] = None,
     texts = _KALSHI_HTTP.get(status) or (_KALSHI_HTTP[500] if status >= 500 else _GENERIC)
     return _entry("kalshi", status, code, detail, texts,
                   KALSHI_RATE_DOCS if status == 429 else KALSHI_WS_DOCS)
-
-
-# --- Polymarket ---------------------------------------------------------------------------------
-# CLOB errors: https://docs.polymarket.com/resources/error-codes, {"error": "<message>"} (post-only
-# mode adds "code": "post_only_mode"). The message identifies the error, so it is matched by text.
-
-POLYMARKET_DOCS = "https://docs.polymarket.com/resources/error-codes"
-_WALLET = "Check the Polymarket wallet address and signing key under Connections."
-_FOK = ("Polymarket FOK order not filled",
-        "A fill-or-kill order could not be filled completely, so it was rejected.",
-        "Expected when liquidity moved; nothing to do.")
-_CROSSES = ("Polymarket post-only order would cross",
-            "A post-only order would have matched immediately, so it was refused.",
-            "Expected when the book moves; the bot falls back to its normal exit.")
-_DERIVE = ("Polymarket could not derive API credentials",
-           "The CLOB could not create or derive API credentials for the signing key.",
-           _WALLET + " The wallet must have been used on Polymarket at least once.")
-
-# (message fragment, code, (title, cause, action)); the first match wins.
-_POLYMARKET_MESSAGES = (
-    ("invalid l1 request headers", "invalid_l1_headers", (
-        "Polymarket wallet signature rejected",
-        "The L1 authentication headers (the wallet signature) were malformed or did not match.",
-        "Check the Polymarket private key or session key and wallet address under Connections, and "
-        "sync this computer's clock.")),
-    ("unauthorized/invalid api key", "invalid_api_key", (
-        "Polymarket API key rejected", "The CLOB API key is missing, expired or invalid.",
-        "Leave POLYMARKET_API_KEY/SECRET/PASSPHRASE empty to derive them from the signing key, or "
-        "enter all three again under Connections.")),
-    ("trading is currently disabled", "trading_disabled", (
-        "Polymarket trading paused",
-        "The exchange is temporarily paused: no orders, not even cancels, are accepted.",
-        "Exchange-wide; check polymarket.com for updates. The bot pauses Polymarket orders meanwhile.")),
-    ("cancel-only", "cancel_only", (
-        "Polymarket in cancel-only mode", "The exchange accepts cancels but no new orders.",
-        "Exchange-wide; entries pause until it lifts. Open positions are still managed.")),
-    ("post-only mode", "post_only_mode", (
-        "Polymarket in post-only mode",
-        "The exchange accepts only post-only (resting) orders and cancels; the bot's taking orders "
-        "are refused.",
-        "Exchange-wide; the bot waits for the Retry-After time before trying again.")),
-    ("address banned", "address_banned", (
-        "Polymarket wallet banned", "Polymarket has banned this wallet address from trading.",
-        "Contact Polymarket support; the bot cannot trade from this wallet.")),
-    ("closed only mode", "close_only", (
-        "Polymarket wallet in close-only mode",
-        "This wallet may only close positions; new positions are refused.",
-        "Entries stay blocked; exits still run. Check the account on polymarket.com.")),
-    ("order owner has to be the owner of the api key", "owner_mismatch", (
-        "Polymarket order owner mismatch",
-        "The order's maker address is not the address the API key belongs to.", _WALLET)),
-    ("signer address has to be the address of the api key", "signer_mismatch", (
-        "Polymarket order signer mismatch",
-        "The order was signed by a different address than the API key's.",
-        _WALLET + " A session key must be authorized for that wallet.")),
-    ("not enough balance / allowance", "insufficient_balance", (
-        "Polymarket balance or allowance too low",
-        "The wallet lacks the pUSD for the order, or the exchange has no allowance to move it.",
-        "Fund the wallet with pUSD and set the trading approvals (Polymarket docs: Set Up Trading "
-        "Approvals). The funds must cover the order plus fees.")),
-    ("breaks minimum tick size", "tick_size", (
-        "Polymarket price off the tick size",
-        "The order price is not a multiple of the market's tick size.",
-        "The bot rounds to the tick; report it if it repeats.")),
-    ("lower than the minimum", "below_min_order_size", (
-        "Polymarket order below the minimum size",
-        "The order is smaller than the market's minimum size.",
-        "The bot learns the market minimum and sizes up or skips; nothing to do.")),
-    ("duplicated", "duplicated", (
-        "Polymarket duplicate order", "The same order was submitted twice.",
-        "Reconciliation handles it; nothing to do.")),
-    ("crosses book", "crosses_book", _CROSSES),
-    ("crosses the book", "crosses_book", _CROSSES),
-    ("invalid expiration", "invalid_expiration", (
-        "Polymarket order expiry invalid", "The order's expiry time was in the past or invalid.",
-        "Usually this computer's clock is off: sync it. Report it if it repeats.")),
-    ("market is not yet ready", "market_not_ready", (
-        "Polymarket market not open yet", "The market is not yet ready to process new orders.",
-        "Wait; the bot retries on the next signal.")),
-    ("order timed out", "order_timed_out", (
-        "Polymarket order timed out",
-        "The exchange could not process the order in time, usually during a burst of orders from the "
-        "account. It was rejected before reaching the book.", "Safe to resubmit; nothing to do.")),
-    ("order match delayed", "match_delayed", (
-        "Polymarket order match delayed",
-        "The match was delayed due to market conditions (the sports delay).",
-        "Expected on live sports; the order resolves after the delay.")),
-    ("no orders found to match with fak", "fak_unmatched", (
-        "Polymarket FAK order found no match",
-        "A fill-and-kill order found nothing to match at its price, so it was killed with no fill.",
-        "Expected when the price moved first; nothing to do.")),
-    ("fok orders are", "fok_unfilled", _FOK),
-    ("be fully filled", "fok_unfilled", _FOK),
-    ("there are no matching orders", "no_matching_orders", (
-        "Polymarket found no matching orders", "The matching engine found no orders to match.",
-        "Expected when the book moved; nothing to do.")),
-    ("rounding issues", "rounding", (
-        "Polymarket rejected a rounding issue",
-        "The trade had amounts the exchange could not round cleanly.", _REPORT)),
-    ("discrepancy greater than allowed", "price_discrepancy", (
-        "Polymarket price discrepancy",
-        "The taker price differed from the worst maker order by more than allowed.",
-        "Expected in fast markets; nothing to do.")),
-    ("no orderbook exists", "no_orderbook", (
-        "Polymarket market has no order book",
-        "There is no order book for the outcome, usually because the market closed or resolved.",
-        "Nothing to do; the outcome is no longer tradable.")),
-    ("market not found", "market_not_found", (
-        "Polymarket market not found", "No market exists for that ID; it may have been removed.",
-        "Nothing to do.")),
-    ("invalid token id", "invalid_token_id", (
-        "Polymarket outcome ID invalid", "The outcome (token) ID was missing or invalid.", _REPORT)),
-    ("could not derive api key", "derive_failed", _DERIVE),
-    ("could not create api key", "derive_failed", _DERIVE),
-    ("too many requests", "rate_limited", (
-        "Polymarket rate limit reached",
-        "More requests were sent than Polymarket's rate limit allows.",
-        "The bot backs off and retries; nothing to do unless it is constant.")),
-    ("geoblock", "geoblocked", (
-        "Polymarket blocked in this region",
-        "Polymarket does not allow opening positions from this location (for example the United "
-        "States or the United Kingdom).",
-        "Polymarket entries stay blocked; trade Kalshi only. Do not use a VPN to get around it.")),
-)
-
-_POLYMARKET_HTTP = {
-    401: ("Polymarket authentication failed",
-          "The CLOB did not accept the API key or wallet signature.", _WALLET),
-    425: ("Polymarket matching engine restarting", "The matching engine is restarting (HTTP 425).",
-          "Exchange-side; the bot retries with backoff."),
-    429: ("Polymarket rate limit reached",
-          "More requests were sent than Polymarket's rate limit allows.",
-          "The bot backs off and retries; nothing to do unless it is constant."),
-    503: ("Polymarket unavailable", "The exchange is paused, cancel-only or post-only.",
-          "Exchange-wide; the bot pauses Polymarket orders until it lifts."),
-}
-
-
-# Everyday order outcomes the reference also lists: counted, not shown as problems.
-ROUTINE_CODES = {
-    "polymarket": {"fak_unmatched", "fok_unfilled", "crosses_book", "no_matching_orders",
-                   "match_delayed", "below_min_order_size", "order_timed_out", "price_discrepancy",
-                   "duplicated"},
-}
-
-
-def explain_polymarket(status: Optional[int], code: Optional[str] = None,
-                       detail: Optional[str] = None) -> Dict[str, Any]:
-    """A Polymarket CLOB failure, identified by its documented message where possible."""
-    text = (detail or "").lower()
-    for fragment, slug, texts in _POLYMARKET_MESSAGES:
-        if fragment in text or code == slug:
-            return _entry("polymarket", status, slug, detail, texts, POLYMARKET_DOCS)
-    if status is None:
-        return _entry("polymarket", None, code or "network", detail, _NETWORK, POLYMARKET_DOCS)
-    texts = _POLYMARKET_HTTP.get(status)
-    if texts is None and status >= 500:
-        texts = ("Polymarket server error", "The exchange failed while handling the request.",
-                 "Exchange-side; the bot retries. Uncertain orders are settled by reconciliation.")
-    if texts is None and 400 <= status < 500:
-        texts = ("Polymarket rejected the request", "The CLOB refused the request as invalid.",
-                 "See the details; report it if it repeats.")
-    return _entry("polymarket", status, code, detail, texts or _GENERIC, POLYMARKET_DOCS)
 
 
 def explain(provider: str, status: Optional[int], code: Optional[str] = None,
@@ -494,8 +324,6 @@ def explain(provider: str, status: Optional[int], code: Optional[str] = None,
         return explain_sportsmeld(status, detail, code)
     if provider == "kalshi":
         return explain_kalshi(status, code, detail)
-    if provider == "polymarket":
-        return explain_polymarket(status, code, detail)
     raise ValueError(f"unknown provider {provider!r}")
 
 
@@ -511,14 +339,10 @@ class ProviderErrorLog:
         self._clock = clock
         self._by_where: Dict[str, Dict[str, Any]] = {}
         self.count = 0
-        self.routine = 0  # everyday order outcomes, not shown
 
     def record(self, where: str, status: Optional[int], code: Optional[str] = None,
                detail: Optional[str] = None) -> None:
         entry = explain(self.provider, status, code, detail)
-        if entry["code"] in ROUTINE_CODES.get(self.provider, ()):
-            self.routine += 1
-            return
         entry["where"] = where
         entry["at"] = self._clock()
         self._by_where[where] = entry

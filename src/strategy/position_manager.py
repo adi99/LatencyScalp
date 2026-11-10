@@ -9,7 +9,6 @@ from ..utils.fixed_point import quantity, contract_sum
 from typing import Dict, List, Mapping, Optional, Any
 from datetime import datetime, timezone
 from ..utils.logger import get_logger
-from ..venues.tickers import is_polymarket_ticker
 
 logger = get_logger(__name__)
 
@@ -36,7 +35,6 @@ class PositionManager:
         bankroll: Optional[float] = None,
         kelly_fraction: float = 0.25,
         fee_coefficient: float = 0.07,
-        max_polymarket_dust_exposure: float = 10.0,
         max_urgent_exit_exposure: float = 100.0,
     ):
         """
@@ -49,17 +47,14 @@ class PositionManager:
                 max_total_exposure. Replaced by the accounts' equity on each
                 balance read (set_bankroll)
             kelly_fraction: Fraction of full Kelly staked (0.25: quarter Kelly)
-            fee_coefficient: Taker fee coefficient (fee = c x P x (1 - P) per
-                contract), used to keep an order and its entry fee within the
-                venue's cash; Kalshi's is the highest of the venues
+            fee_coefficient: Kalshi taker fee coefficient (fee = c x P x (1 - P)
+                per contract), used to keep an order and its entry fee within
+                the account's cash
         """
         self.max_total_exposure = max_total_exposure
         self.max_correlated_exposure = max_correlated_exposure
         self.bankroll = max_total_exposure if bankroll is None else bankroll
         self.kelly_fraction = kelly_fraction
-        if not math.isfinite(max_polymarket_dust_exposure) or max_polymarket_dust_exposure < 0:
-            raise ValueError('Invalid Polymarket dust exposure cap')
-        self.max_polymarket_dust_exposure = max_polymarket_dust_exposure
         if not math.isfinite(max_urgent_exit_exposure) or max_urgent_exit_exposure <= 0:
             raise ValueError('Invalid urgent exit exposure cap')
         self.max_urgent_exit_exposure = max_urgent_exit_exposure
@@ -168,7 +163,7 @@ class PositionManager:
 
     @staticmethod
     def _venue(ticker: Optional[str]) -> str:
-        return "polymarket" if is_polymarket_ticker(ticker) else "kalshi"
+        return "kalshi"
 
     def _venue_pending_cents_unlocked(self, venue: str) -> Decimal:
         """Principal reserved for pending buys on one venue, in cents."""
@@ -228,7 +223,7 @@ class PositionManager:
         async with self._global_lock:
             return {venue: {'available': self._venue_cash_available_unlocked(venue),
                             'observed_at': self._venue_cash_observed_at.get(venue)}
-                    for venue in {'kalshi', 'polymarket', *self._venue_cash}}
+                    for venue in {'kalshi', *self._venue_cash}}
 
     async def shard_reservations_funded(self, ticker: str) -> bool:
         """Recheck after balance refreshes and token waits, without releasing intent."""
@@ -344,7 +339,7 @@ class PositionManager:
     def set_bankroll(self, dollars: float) -> None:
         """Size against, and cap total exposure at, the accounts' equity.
 
-        Called with the venues' combined cash plus open-position value after
+        Called with the Kalshi account's cash plus open-position value after
         each balance read, so the bankroll follows deposits, withdrawals and
         P&L without being configured. Exposure includes open positions at
         cost, so equity (not cash alone) is the matching limit.
@@ -410,15 +405,6 @@ class PositionManager:
                               'size': size, 'price': price, 'risk_context': risk_context},
                 )
                 size = min(size, decision.approved_size)
-            if risk_context is not None and is_polymarket_ticker(ticker) and size > 0:
-                minimum = risk_context.get('min_order_size')
-                if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
-                        or not math.isfinite(minimum) or minimum <= 0):
-                    return 0
-                future = self._polymarket_dust_unlocked(dict(ticker=ticker, action='buy', size=size,
-                    price=price, risk_context=risk_context))
-                if future['potential_dollars'] > self.max_polymarket_dust_exposure + 1e-9:
-                    return 0
             return size
 
     async def reserve_pending_order(
@@ -501,18 +487,6 @@ class PositionManager:
                     cost = Decimal(str(price)) / 100 + fee
                     approved_size = min(approved_size, max(0, int(Decimal(str(cash)) / cost)))
                 exposure = self._exposure(approved_size, price)
-                if is_polymarket_ticker(ticker):
-                    minimum = (risk_context or {}).get('min_order_size')
-                    if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
-                            or not math.isfinite(minimum) or minimum <= 0):
-                        return 0
-                    # GTD buys target shares but may fill any smaller amount.
-                    # Reserve the FULL possible unsellable cost, not a guessed
-                    # probability. Include existing lots and pending orders.
-                    future = self._polymarket_dust_unlocked(dict(ticker=ticker, action='buy',
-                        size=approved_size, price=price, risk_context=risk_context or {}))
-                    if future['potential_dollars'] > self.max_polymarket_dust_exposure + 1e-9:
-                        return 0
                 pending_notional = sum(
                     float(order.get('exposure', 0.0))
                     for order in self.pending_orders.values()
@@ -740,18 +714,6 @@ class PositionManager:
         position['urgent_exit'] = state
         return state
 
-    def set_market_minimum(self, ticker, minimum):
-        if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
-                or not math.isfinite(minimum) or minimum <= 0):
-            return
-        for row in [*self.positions.values(), *self.pending_orders.values()]:
-            if row.get('ticker') == ticker:
-                row.setdefault('risk_context', {})['min_order_size'] = minimum
-
-    async def polymarket_dust_within_limit(self):
-        async with self._global_lock:
-            return self._polymarket_dust_unlocked()['potential_dollars'] <= self.max_polymarket_dust_exposure + 1e-9
-
     async def close_position(
         self,
         ticker: str,
@@ -770,7 +732,7 @@ class PositionManager:
             exit_price: Exit price in cents
             size: Number of contracts to close (None = close all)
             cash_received: False for settlement bookkeeping; the next balance
-                read confirms payout cash (Polymarket may still need redemption).
+                read confirms payout cash.
             exit_fee: Already-booked fee for this sell fill, used only to
                 classify its net result for the portfolio loss streak.
             
@@ -1244,42 +1206,11 @@ class PositionManager:
     async def get_portfolio_risk_snapshot(self) -> Dict[str, Any]:
         """Return an atomic multidimensional portfolio-risk snapshot."""
         async with self._global_lock:
-            dust = self._polymarket_dust_unlocked()
             if self.portfolio_risk is None:
-                return {'polymarket_dust': dust}
-            result = self.portfolio_risk.snapshot(
+                return {}
+            return self.portfolio_risk.snapshot(
                 self.positions.values(), self.pending_orders.values()
             )
-            result['polymarket_dust'] = dust
-            return result
-
-    def _polymarket_dust_unlocked(self, proposal=None):
-        potential, actual, unknown = 0.0, 0.0, 0
-        groups = {}
-        for row in [*self.positions.values(), *self.pending_orders.values(), *([proposal] if proposal else [])]:
-            if not is_polymarket_ticker(row.get('ticker')) or row.get('action') == 'sell':
-                continue
-            context = row.get('risk_context') or {}
-            size = float(row.get('size') or 0)
-            price = float(row.get('price') or row.get('entry_price') or 0) / 100
-            minimum = context.get('min_order_size')
-            group = groups.setdefault(row['ticker'], dict(size=0.0, price=0.0, minimum=0.0, unknown=False))
-            group['size'] += size
-            group['price'] = max(group['price'], price)
-            if (isinstance(minimum, bool) or not isinstance(minimum, (int, float))
-                    or not math.isfinite(minimum) or minimum <= 0):
-                # Restored holdings without metadata can all be unsellable.
-                unknown += 1
-                group['unknown'] = True
-                continue
-            group['minimum'] = max(group['minimum'], minimum)
-            if row.get('action') != 'buy' and size < minimum:
-                actual += size * price
-        for group in groups.values():
-            quantity = group['size'] if group['unknown'] else min(group['size'], max(0.0, group['minimum'] - .01))
-            potential += quantity * group['price']
-        return dict(potential_dollars=potential, actual_unsellable_dollars=actual,
-                    unknown_minimum_records=unknown, limit_dollars=self.max_polymarket_dust_exposure)
 
     async def mark_market_risk_state(
         self,

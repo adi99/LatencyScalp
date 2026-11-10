@@ -17,20 +17,6 @@ def test_book_evidence_reports_oldest_confirmation_and_missing_snapshots():
     assert result == {'markets': 3, 'stale': 2, 'oldest_confirmed_at': 88, 'max_age_seconds': 5}
 
 
-def test_book_evidence_routes_polymarket_and_keeps_venue_age_separate():
-    from src.kalshi.websocket import KalshiOrderbookManager
-    from src.polymarket_venue.market_stream import PolymarketBooks
-    from src.polymarket_venue.orderbook_view import PolymarketOrderbookView
-    from src.venues.composite import VenueOrderbookManager
-    books = PolymarketBooks(clock=lambda: 10)
-    books.apply({'event_type': 'book', 'asset_id': 'token', 'bids': [], 'asks': []})
-    manager = VenueOrderbookManager(KalshiOrderbookManager(), PolymarketOrderbookView(books))
-    evidence = book_evidence(manager, 2, now=100)
-    assert evidence['kalshi']['markets'] == 0
-    assert evidence['polymarket']['oldest_confirmed_at'] == 100
-    assert evidence['polymarket']['stale'] == 0
-
-
 @pytest.mark.asyncio
 async def test_background_watchdog_sends_without_dashboard_clients(tmp_path, monkeypatch):
     import asyncio

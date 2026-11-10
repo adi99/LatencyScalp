@@ -64,7 +64,7 @@ It asks for a username and a password of at least 12 characters locally and send
 
 Check Connections using its existing authenticated provider tests. These can consume API quota. Start Shadow paused and inspect Operations/readiness for actual book reception, Pinnodds entitlement, and reconciliation. The existing Production Resume latency check remains in force.
 
-Alternatively, `python scripts/vps.py check-connections ...` runs explicit read-only checks for the selected venues' saved connections. It reports missing credentials and Pinnodds SSE entitlement separately; it does not open a second stream or place orders. The server `check` command reports OS clock synchronization; it does not fabricate the measured offset evidence required by the live latency gate.
+Alternatively, `python scripts/vps.py check-connections ...` runs explicit read-only checks for the saved connections live trading needs. It reports missing credentials and Pinnodds SSE entitlement separately; it does not open a second stream or place orders. The server `check` command reports OS clock synchronization; it does not fabricate the measured offset evidence required by the live latency gate.
 
 ## 5. Status, updates and recovery
 
@@ -109,7 +109,7 @@ Restoration is an operator recovery procedure, not an automatic rollback: stop a
 Open **Deployment** in the desktop dashboard. Enter the server, SSH user, and absolute paths to the identity and known_hosts files **on the machine running this dashboard**. The page does not upload an SSH key or trust an unknown host. Review the displayed SHA-256 fingerprints against the provider console.
 
 1. Review and run **Check server prerequisites**. A successful check for the exact target and trust file is required within 30 minutes of maintenance.
-2. Select **Install**, an approved immutable release, Kalshi/Polymarket/both, and the saved connections to transfer. Saved strategy overrides transfer too; the local revision is shown for review. The remote secret provider is always file-backed. Initial mode is Shadow and the engine remains stopped.
+2. Select **Install**, an approved immutable release, and the saved connections to transfer. Saved strategy overrides transfer too; the local revision is shown for review. The remote secret provider is always file-backed. Initial mode is Shadow and the engine remains stopped.
 3. Review the destination, fingerprints, revision and credential selection, tick confirmation, and confirm your dashboard password. Changed settings or SSH trust invalidate the review. Reviews expire after five minutes and can only be submitted once.
 4. Follow the persistent job history. Remote phases refresh while maintenance runs. Closing the browser does not cancel the job. A dashboard restart or lost SSH response produces **unconfirmed**, never automatic success or automatic resubmission. Use **Check remote status** to inspect the controller's recorded outcome before retrying.
 5. Create the remote administrator with `python scripts/vps.py set-admin ...`, open the shown SSH tunnel, and visit `http://127.0.0.1:18080`. Tunnel and account setup commands run in your terminal. The Deployment page does not keep a tunnel process or collect the new administrator password.

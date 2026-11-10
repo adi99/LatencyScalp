@@ -1,14 +1,10 @@
 # Core dependencies
-# <16: polymarket-client requires websockets<16
 websockets>=14.0,<16
 aiohttp>=3.9.0
 python-dotenv>=1.0.0
 
 # Official Kalshi async SDK (requires Python 3.13+)
 kalshi-python-async==3.30.0
-
-# Official Polymarket SDK: order signing, CLOB trading, user stream
-polymarket-client==0.13.0
 
 # Async support
 aiofiles>=23.2.0

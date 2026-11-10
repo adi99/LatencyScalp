@@ -39,12 +39,11 @@ class TestDashboardLatencyGate:
         gate.clock = lambda: 87400
         assert 'expired' in gate.status()['reasons'][0]
 
-    @pytest.mark.parametrize('failure', ['shadow', 'samples', 'venues', 'revision', 'markout', 'clock'])
+    @pytest.mark.parametrize('failure', ['shadow', 'samples', 'revision', 'markout', 'clock'])
     def test_capture_rejects_unqualified_evidence(self, tmp_path, failure):
         gate, sample = gate_and_sample(tmp_path)
         if failure == 'shadow': sample['latency_timing']['mode'] = 'shadow'
         elif failure == 'samples': sample['latency_timing']['signal_count'] = 0
-        elif failure == 'venues': sample['latency_timing']['venues'] = {'polymarket': {}}
         elif failure == 'revision': sample['dashboard_revision'] = 'old'
         elif failure == 'markout': sample['execution_quality']['markouts_cents']['1000']['mean'] = -1
         else: gate.clock_path.unlink()
@@ -154,8 +153,7 @@ async def recorded_run(tmp_path, *, revision='rev', fills=25):
     ledger = TransactionalLedger(f'sqlite+aiosqlite:///{path.as_posix()}')
     await ledger.initialize()
     engine = ExecutionQualityEngine(mark_provider=lambda ticker, side: 55.0)
-    recorder = ExecutionSampleRecorder(ledger, run_id='run-1', mode='live', dashboard_revision=revision,
-                                       trading_venues='kalshi')
+    recorder = ExecutionSampleRecorder(ledger, run_id='run-1', mode='live', dashboard_revision=revision)
     engine.sample_sink = recorder
     await recorder.start()
     markouts = []
@@ -207,8 +205,7 @@ class TestRecordedBaseline:
         ledger, _, reader = await recorded_run(tmp_path, fills=1)
         try:
             await ledger.record_execution_samples([{'sample_id': 'gap:run-1', 'run_id': 'run-1', 'kind': 'gap',
-                                                    'details': {'mode': 'live', 'dashboard_revision': 'rev',
-                                                                'trading_venues': 'kalshi'}}])
+                                                    'details': {'mode': 'live', 'dashboard_revision': 'rev'}}])
             with pytest.raises(ValueError, match='lost execution samples'):
                 recorded_snapshot(reader)
         finally:
@@ -218,16 +215,14 @@ class TestRecordedBaseline:
     async def test_failed_or_dropped_writes_leave_a_gap_marker(self):
         ledger = AsyncMock()
         ledger.record_execution_samples.side_effect = [RuntimeError('disk full'), None, None]
-        recorder = ExecutionSampleRecorder(ledger, run_id='run', mode='live', dashboard_revision='rev',
-                                           trading_venues='kalshi', maxsize=1)
+        recorder = ExecutionSampleRecorder(ledger, run_id='run', mode='live', dashboard_revision='rev', maxsize=1)
         await recorder.start()
         recorder('ack', 'ack:1', {'latency_ms': 1})
         await asyncio.wait_for(recorder.queue.join(), 1)
         await recorder.stop()
         kinds = [sample['kind'] for call in ledger.record_execution_samples.await_args_list for sample in call.args[0]]
         assert kinds == ['ack', 'gap']  # recorded once, not again at stop
-        dropped = ExecutionSampleRecorder(AsyncMock(), run_id='run', mode='live', dashboard_revision='rev',
-                                          trading_venues='kalshi', maxsize=1)
+        dropped = ExecutionSampleRecorder(AsyncMock(), run_id='run', mode='live', dashboard_revision='rev', maxsize=1)
         dropped('ack', 'ack:1', {})
         dropped('ack', 'ack:2', {})  # queue full: no worker yet
         assert dropped.failures == 1

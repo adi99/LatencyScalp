@@ -247,11 +247,7 @@ class PortfolioRiskEngine:
                 bucket["gross"] += notional
                 bucket["net"] += signed
                 bucket["liquidity_adjusted_loss"] += adjusted
-            minimum = context.get('min_order_size')
-            dust = (str(item.get('ticker', '')).startswith('PM-') and item.get('action') != 'buy'
-                    and isinstance(minimum, (int, float)) and not isinstance(minimum, bool)
-                    and math.isfinite(minimum) and 0 < float(item.get('size') or 0) < minimum)
-            settlement += notional if context.get("settlement_pending") or dust else 0.0
+            settlement += notional if context.get("settlement_pending") else 0.0
             unresolved += notional if context.get("unresolved") else 0.0
             group_name = str(context.get("outcome_group") or f"binary:{item.get('ticker')}")
             group = outcome_groups[group_name]

@@ -15,7 +15,6 @@ from tests.factories import make_exit_monitor
 from tests.strategy.exit_monitor.exit_orders_helpers import Book, setup as _emergency_setup
 from tests.strategy.exit_monitor.exit_rules_helpers import _position as _maker_position
 from tests.strategy.exit_monitor.exit_orders_helpers import _maker_monitor
-from tests.strategy.exit_monitor.exit_orders_helpers import PM, _monitor_polymarket_min_order_size as _pm_monitor
 
 
 # --- #5: exit state kept across restarts -----------------------------------
@@ -245,44 +244,6 @@ sub-minimum remainder, and backoff for failed maker-exit cancels."""
             assert monitor.executor.execute_trade.await_args.kwargs["size"] == sent
 
     # --- #7: sales that would strand a sub-minimum remainder --------------------
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("held,bid_depth,sent", [
-        (6, 3, None),    # raised to 6, fills 3, strands 3 (< 5): wait
-        (10, 7, None),   # raised to 10, fills 7, strands 3: wait
-        (12, 7, 7),      # leaves 5: fine
-        (10, 10, 10),    # the bid takes it all
-    ])
-    async def test_profit_exit_waits_rather_than_strand_a_remainder(self, held, bid_depth, sent):
-        monitor, executor = _pm_monitor()
-        condition = ExitCondition(
-            True, 47, "convergence", exit_size=min(held, bid_depth), bid_depth=bid_depth,
-        )
-        await monitor._execute_exit({"ticker": PM, "side": "yes", "size": held, "entry_price": 40}, condition)
-        if sent is None:
-            executor.execute_trade.assert_not_awaited()
-        else:
-            assert executor.execute_trade.await_args.kwargs["size"] == sent
-
-    @pytest.mark.asyncio
-    async def test_maker_exit_ignores_bid_depth_for_the_remainder_check(self):
-        monitor, executor = _pm_monitor()
-        condition = ExitCondition(True, 49, "convergence", maker=True, bid_depth=3)
-        await monitor._execute_exit({"ticker": PM, "side": "yes", "size": 6, "entry_price": 40}, condition)
-        assert executor.execute_trade.await_args.kwargs["size"] == 6
-
-    @pytest.mark.asyncio
-    async def test_urgent_exit_still_sells_and_warns_when_a_remainder_strands(self, caplog):
-        monitor, executor = _pm_monitor()
-        monitor.orderbook_manager = _PMBook("yes", bid=40, ask=42, depth=3)
-        monitor.config = SimpleNamespace(ORDERBOOK_STALENESS_SECONDS=2)
-        position = {"ticker": PM, "side": "yes", "size": 6, "entry_price": 48}
-
-        with caplog.at_level(logging.WARNING):
-            await monitor._execute_exit(position, ExitCondition(True, 40, "stop_loss", exit_size=3))
-
-        assert executor.execute_trade.await_args.kwargs["size"] == 6
-        assert "may leave 3.0 shares below the market minimum of 5.0" in caplog.text
 
     @pytest.mark.asyncio
     async def test_failed_cancel_backs_off_doubling_up_to_the_cap(self, monkeypatch, caplog):

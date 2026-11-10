@@ -303,29 +303,22 @@ class TestOutcomeValidation:
     """Fresh devig checks and independent execution eligibility for matched outcomes."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("venue", ["kalshi", "polymarket"])
     @pytest.mark.parametrize("check,expected", [
         (.52, "devig_sensitive_edge"), (.65, None), (None, None),
         (float("nan"), "devig_sensitive_edge"),
     ])
-    async def test_submission_checks_fresh_alternate_probability(self, monkeypatch, venue, check, expected):
+    async def test_submission_checks_fresh_alternate_probability(self, monkeypatch, check, expected):
         monkeypatch.setattr(main.Config, "PINNODDS_REST_VERIFICATION_ENABLED", False)
         monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "off")
         bot = _bot()
-        ticker = "HOME" if venue == "kalshi" else "PM-home"
+        ticker = "HOME"
         bot._validate_entry_orderbook = Mock(return_value=True)
         bot._execution_value = Mock(return_value={"net_per_share": 1})
-        if venue == "kalshi":
-            bot.mapping_pipeline.process = AsyncMock(return_value={"team_assignments": {
-                "H": {"ticker": ticker, "fair_prob": .7, "check_fair_prob": check},
-            }})
-            bot.mapping_pipeline.get_fresh_fair_prob_for_ticker = (
-                MarketMappingPipeline.get_fresh_fair_prob_for_ticker.__get__(bot.mapping_pipeline))
-        else:
-            bot._ticker_pinnacle_role[ticker] = "home"
-            bot.mapping_pipeline.normalizer = SimpleNamespace(normalize=AsyncMock(return_value={
-                "fair_home_prob": .7, "check_fair_home_prob": check,
-            }))
+        bot.mapping_pipeline.process = AsyncMock(return_value={"team_assignments": {
+            "H": {"ticker": ticker, "fair_prob": .7, "check_fair_prob": check},
+        }})
+        bot.mapping_pipeline.get_fresh_fair_prob_for_ticker = (
+            MarketMappingPipeline.get_fresh_fair_prob_for_ticker.__get__(bot.mapping_pipeline))
         bot._fee_adjusted_exit_edge = Mock(wraps=bot._fee_adjusted_exit_edge)
         metadata = {"ticker": ticker, "side": "yes", "price": 45, "quantity": 7,
                     "execution_context": {"pinnacle_event_id": "event"}}
@@ -334,10 +327,7 @@ class TestOutcomeValidation:
             alternate = bot._fee_adjusted_exit_edge.call_args_list[-1]
             assert alternate.args[0] == check
             assert alternate.kwargs["size"] == 7
-        if venue == "kalshi":
-            bot.mapping_pipeline.process.assert_awaited_once()
-        else:
-            bot.mapping_pipeline.normalizer.normalize.assert_awaited_once()
+        bot.mapping_pipeline.process.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("failed_source", ["signal", "rest"])
@@ -385,7 +375,7 @@ class TestOutcomeValidation:
     async def test_unusable_outcome_does_not_suppress_healthy_outcome(self, bad, failure):
         bot = _bot()
         bot.circuit_breaker.call.return_value = _assignment()
-        bot._evaluate_routed = AsyncMock()
+        bot._evaluate_opportunity = AsyncMock()
         bot._capture_rejection = AsyncMock()
         bot._validate_entry_orderbook = Mock(return_value=True)
         if failure == "metadata":
@@ -407,8 +397,8 @@ class TestOutcomeValidation:
             bot.orderbook_manager.get_best_bid_ask.side_effect = (
                 lambda ticker, side: (40, None if ticker == bad else 45))
         await bot.handle_odds_update({"id": "event", "home": "Home", "away": "Away"})
-        bot._evaluate_routed.assert_awaited_once()
-        assert bot._evaluate_routed.await_args.args[3]["ticker"] == ("AWAY" if bad == "HOME" else "HOME")
+        bot._evaluate_opportunity.assert_awaited_once()
+        assert bot._evaluate_opportunity.await_args.kwargs["ticker"] == ("AWAY" if bad == "HOME" else "HOME")
 
 
 # Pinnodds' worked example: 1.20 / 6.50 / 13.00, about 6.4% margin.
@@ -463,21 +453,6 @@ class TestDevigRobustness:
         else:
             assert reason == "devig_sensitive_edge"
             assert calculation["devig_check_fee_adjusted_edge"] == pytest.approx(.03)
-
-    def test_polymarket_candidates_carry_the_check_value(self):
-        from tests.main.orchestration_helpers import _bot
-        bot = _bot()
-        bot.polymarket = Mock()
-        outcome = Mock()
-        outcome.name = "Home"
-        bot.polymarket.matcher.match = Mock(return_value=(Mock(outcomes={"home": outcome}), None))
-        bot.polymarket.register = AsyncMock(return_value="PM-1")
-        bot._validate_entry_orderbook = Mock(return_value=True)
-        bot.orderbook_manager.get_best_bid_ask = Mock(return_value=(50, 52))
-        bot._normalized_events = {"ev": {"fair_home_prob": .6, "check_fair_home_prob": .58}}
-        import asyncio
-        candidate = asyncio.run(bot._polymarket_candidate({"id": "ev"}, "home"))
-        assert candidate["check_fair_prob"] == .58
 
     @pytest.mark.asyncio
     async def test_kalshi_alerts_pass_the_check_value_to_evaluation(self):

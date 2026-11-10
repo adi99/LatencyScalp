@@ -1,6 +1,6 @@
 # Latency measurement
 
-For directional venue selection, round-trip execution assumptions and a matched-workload
+For round-trip execution assumptions and a matched-workload
 hosting comparison procedure, see [Execution value](EXECUTION_VALUE.md).
 
 Betfair diagnostics expose rolling p50/p95/p99 distributions over at most 1,000 samples per stage: `source_to_provider` (Betfair `ts` to provider `meta.receivedAt`), `provider_to_local` (provider timestamp to local socket receipt), `source_to_local`, and `frame_application` (validation, cache publication, and index update). The verifier separately exposes `verification_ms`, including rejected checks, plus match-cache hit/size counters. These appear under the existing Betfair status feed/verifier sections alongside rejection outcomes, reconnect reasons, connection state, and provider `buffered_max_bytes` backlog (latest and maximum).
@@ -8,8 +8,6 @@ Betfair diagnostics expose rolling p50/p95/p99 distributions over at most 1,000 
 Source/provider/local transport spans cross host clocks and include clock skew; negative samples are counted separately and excluded from percentiles. Snapshot frames have no source-publish span. Frame application and verification durations use a local monotonic performance clock. These bounded runtime windows describe recent work; compare them during busy matches with the durable incident/price cohorts and actual fill outcomes rather than interpreting socket latency alone as trading improvement.
 
 Expected latency, how each stage is measured, and how to validate latency changes before promotion.
-
-The latency tracker follows Kalshi and Polymarket alike; [Polymarket](#polymarket) below lists what differs. Before trading Polymarket, the read-only lag observer described in [POLYMARKET.md](POLYMARKET.md#running-the-observer) measures whether its lag survives the sports matching delay, without placing orders.
 
 ## Latency from Pinnacle price change to Kalshi buy result
 
@@ -76,7 +74,6 @@ Order intent and original signal context are saved with reservations. Before eac
 | `alert_to_gap_closed` | Alert receipt → Kalshi book no longer offers the edge | Local monotonic |
 | `alert_to_depth_pulled` | Alert receipt → original ask still quoted but offering fewer contracts than the order | Local monotonic |
 | `alert_to_competing_trade` | Alert receipt → first public trade buying the same contract at or below the approved entry price | Local monotonic |
-| `sports_delay` | Polymarket order response marked `delayed` → the user stream reports it matched, rested or was killed | Local monotonic |
 
 Local stages subtract monotonic clocks from the same process and are precise. Cross-clock stages subtract another host's wall clock from ours, so they include any clock offset; keep the host clock NTP-synchronized. A negative cross-clock result is counted in `clock_skew_samples` instead of being reported as latency. Pinnodds `alerted` has whole-second resolution, so `source_to_decision` can be off by up to 1 s per sample; read it as a distribution, not per alert. Fills found only by REST reconciliation have no local receipt and contribute no fill timing. `depth_pulled` is a book milestone alongside `gap_closed` and `converged`: the first time the original ask still stands but offers fewer contracts than the order, which is how market makers often withdraw before repricing. Depth at the ask is read as the opposite side's bids, as the entry guard does. Observation stops when the order is first sent, because the bot's own fills would also thin the ask, so live runs show size pulled *before* submission and shadow runs show the whole timeline. Each order in the report records `depth_pulled_before_submit` (`null` when it was never sent or evidence is incomplete), and `depth_pulled_signals` counts affected signals. It is measurement only and never changes a trading decision. `competing_trade` is the same kind of milestone from Kalshi's public [`trade` channel](https://docs.kalshi.com/websockets/public-trades), which the bot subscribes to for the markets it follows whenever latency tracking runs: the first non-block trade whose taker bought the signal's contract at or below the approved entry price, meaning someone else took the liquidity first. It is observed from the decision until the order is sent, records the trade's price, size and Kalshi `ts_ms`, and is reported as `competing_trade_signals` and each order's `competing_trade_before_submit`. It is also measurement only. `/metrics` exports the corresponding `latency_scalp_<stage>_<percentile>_ms` and sample gauges, order outcome counts, observed fill rate, and dropped/publication-failure counts. Empty distributions are `null` in JSON; exported zero gauges must be read together with their sample count. This is a bounded current-process view. Use the ledger report for evidence across restarts: Each `/odds-drop` alert also carries the millisecond stamps `flushed_ms` and `dispatched_ms` ([Pinnodds docs](https://pinnodds.com/docs)), so `dispatch_to_receipt` and `dispatch_to_decision` measure the feed path without that rounding; they have no samples for alerts without the stamps and for REST snapshot books. The stamps feed timing telemetry only: alert freshness checks still use `alerted` and `age_s`.
 
@@ -195,18 +192,6 @@ Book ages and staleness use monotonic time, so a wall-clock adjustment cannot ma
 python scripts/benchmark_orderbook.py
 ```
 
-## Polymarket
-
-Polymarket signals use the same stages, milestones and outcomes. The differences:
-
-- **Books.** Milestones (`gap_closed`, `converged`, `depth_pulled`) are evaluated on every applied `book` or `price_change` message from the [market channel](https://docs.polymarket.com/market-data/realtime-data). Each update increments the asset's version, and its millisecond `timestamp` is kept as `exchange_ts_ms`. The channel has no sequence numbers, so a book is trusted from its snapshot until the connection drops; a disconnect marks every Polymarket book unready and its signals uncertain (`book_unready_or_stream_disconnected`). A Kalshi disconnect affects only Kalshi signals, and the reverse.
-- **Competing trades.** `competing_trade` also comes from the market channel's public `last_trade_price` events: a taker `BUY` of the outcome at or below the approved entry price. A taker `SELL` buys the complement and does not count. The trade is identified by its transaction hash.
-- **Sports delay.** A marketable order Polymarket holds for the market's `secondsDelay` is recorded as `order_delayed` (with the delay) and `delay_resolved` once it matched, rested or was killed. `sports_delay` uses only ends seen on the user stream; an end found by the settlement poll is recorded with `observed_by: "poll"` and left out, since it can trail the real end by the poll interval.
-- **Fills.** A fill's receipt time is when its trade first arrived on the user stream, not when it was booked after on-chain confirmation, so `alert_to_first_fill` and the gap ordering compare the match itself. `fill_to_confirmation` therefore includes the wait for `POLYMARKET_FILL_CONFIRMATION`. `exchange_fill_to_receipt` uses Polymarket's match time. A trade found only by polling gets no receipt time.
-- **Order attempts.** A Polymarket order is sent once (no retries), so `attempt_to_response` has one sample per order.
-
-`/status` (`latency_timing.venues`) and `scripts/latency_report.py` report every venue separately as well as together; the dashboard's Analytics venue filter does the same.
-
 ## Fixed entry limits and staged latency validation
 
 Ranked entries retain their original approved limit and cannot increase their original quantity. A fresh ask above that limit rejects the candidate. A lower ask can execute at a better price under the same limit. The executor rejects a price above the original signal's cap and rechecks current signals and executable depth after token waits and retry backoff. IOC orders keep the same limit and client order ID across retries, following Kalshi's [V2 order API](https://docs.kalshi.com/api-reference/orders/create-order-v2). Fill observations use the documented [user fill stream](https://docs.kalshi.com/websockets/user-fills).
@@ -246,20 +231,19 @@ provider's clock is synchronized; negative cross-clock signal samples fail too.
 ```
 
 Calibration requires at least 20 samples for each measured stage and a positive
-mean 1-second markout. In addition, each enabled venue needs at least 20 fully
+mean 1-second markout. In addition, Kalshi needs at least 20 fully
 closed positions with known entry and exit fees, positive net P&L per share and
 a positive conservative lower bound on per-position net returns. Partial exits
 are grouped; missing fees and incomplete histories block qualification. These
 checks use actual exits, separately from gross markouts and speed measurements.
-Old baselines without net-exit evidence need to be recaptured.
 It sets each P95 budget to 1.25 times its baseline value:
 dispatch-to-decision signal age, queue-to-HTTP delay, order acknowledgement and
 cancellation acknowledgement. The sum of the entry budgets, and independently
 the cancellation budget, must fit within half the median observed
 alert-to-gap-closed lifetime. Otherwise calibration refuses the baseline.
 This headroom rule is a starting policy, not a statistical profitability claim;
-review the resulting JSON against the sport, venue, load and sample coverage.
-Do not pool unlike deployments to hide a slow venue.
+review the resulting JSON against the sport, load and sample coverage.
+Do not pool unlike deployments to hide a slow host.
 
 Promotions reject missing/insufficient/nonfinite samples, exceeded P95 limits,
 nonpositive markouts and missing/stale clock evidence. Shadow gates check signal
@@ -278,8 +262,8 @@ saves `data/latency-baseline.json` atomically. Submitted browser evidence is
 never accepted as a replacement for engine measurements.
 
 The engine must have loaded the current saved settings. The baseline is bound
-to the saved revision and effective dashboard settings, must cover the selected
-venues, and expires after 24 hours. Keep `data/clock-sync.json` updated by the
+to the saved revision and effective dashboard settings, and expires after
+24 hours. Keep `data/clock-sync.json` updated by the
 host's time monitor using the clock schema above. Both capture and every live
 Resume validate current clock evidence. Missing, expired, mismatched or
 failing evidence blocks the command on the server, including requests sent
@@ -332,7 +316,7 @@ replay throughput measures replay speed, not live arrival rate.
 `--execution-status engine-status.json` attaches an actual engine
 `execution_quality` export as comparison context. It cannot attribute realized
 fills to additional shadow signals. Promotion always remains false; collect
-matched venue books, opportunity lifetimes, counterfactual markouts and full
+matched Kalshi books, opportunity lifetimes, counterfactual markouts and full
 pipeline load, then compare against real fill/ack/cancel quality before a
 separately reviewed trading change. No live performance claim is made by tests.
 

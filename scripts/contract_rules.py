@@ -14,7 +14,7 @@ def main(argv=None):
     parser.add_argument('mode', choices=('draft', 'check'))
     parser.add_argument('--event', type=Path, required=True, help='Saved Pinnodds pipeline fixture')
     parser.add_argument('--market', type=Path, required=True, help='Saved raw venue market or indexed metadata')
-    parser.add_argument('--ticker', required=True, help='Exact Kalshi ticker or PM-asset ticker')
+    parser.add_argument('--ticker', required=True, help='Exact Kalshi ticker')
     parser.add_argument('--output', type=Path, help='New draft file; never overwritten')
     parser.add_argument('--reviews', type=Path, default=Path('data/contract-rules.json'))
     args = parser.parse_args(argv)
@@ -22,8 +22,7 @@ def main(argv=None):
     market = json.loads(args.market.read_text(encoding='utf-8'))
     market = market.get('market', market)
     if 'settlement_rules' not in market:
-        keys = ('description', 'resolutionSource', 'question', 'groupItemTitle', 'outcomes', 'conditionId', 'slug') if args.ticker.startswith('PM-') else (
-            'rules_primary', 'rules_secondary', 'title', 'yes_sub_title')
+        keys = ('rules_primary', 'rules_secondary', 'title', 'yes_sub_title')
         market['settlement_rules'] = {k: str(market.get(k) or '') for k in keys}
     document = rules_document(market)
     if document is None:

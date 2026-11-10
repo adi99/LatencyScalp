@@ -28,11 +28,6 @@ def _exchange_row(size=10, cost_cents=500):
     return {"ticker": "TEST", "side": "yes", "size": size, "total_cost_cents": cost_cents}
 
 
-class _PMBook(Book):
-    def get_depth(self, ticker, side, price):
-        return self.depth
-
-
 # --- #8: failed maker-exit cancels back off and escalate --------------------
 
 def _resting_maker(cancel_results):

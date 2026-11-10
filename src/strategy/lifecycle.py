@@ -87,7 +87,6 @@ class ExchangeLifecycle:
         # settle constantly, so they must not halt the whole strategy.
         self.blocked_markets: Dict[str, str] = {}
         self.last_exchange_status: Dict[str, Any] = {}
-        self.last_schedule: Dict[str, Any] = {}
         self.history: list[LifecycleTransition] = []
         self.reason = "process_start"
 
@@ -209,7 +208,6 @@ class ExchangeLifecycle:
 
     def record_schedule(self, value: Any, now: Optional[datetime] = None) -> bool:
         schedule = self._dict(value)
-        self.last_schedule = schedule
         payload = self._dict(schedule.get("schedule")) or schedule
         current = now or datetime.now(timezone.utc)
         if current.tzinfo is None:

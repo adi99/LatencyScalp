@@ -1665,7 +1665,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 await asyncio.sleep(delay)
                 delay = interval
                 try:
-                    self.last_retention = await retention.apply()
+                    await retention.apply()
                 except asyncio.CancelledError:
                     raise
                 except Exception:

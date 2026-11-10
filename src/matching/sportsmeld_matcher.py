@@ -18,12 +18,11 @@ wrong-direction trade.
 """
 
 import asyncio
-import itertools
 import math
 import re
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -75,19 +74,11 @@ class EventIdentity:
     is_three_way: bool
 
 
-# Orders queued entries, so the newest version of a Pinnacle event can be
-# told apart when it was queued more than once.
-_QUEUE_SEQUENCE = itertools.count(1)
-
-
 @dataclass(frozen=True)
 class PendingEvent:
     identity: EventIdentity
     sport: str
     game_date_et: str
-    # When the entry was queued; not part of equality, so a re-queue of an
-    # unchanged event is still recognised as the same event.
-    queued_seq: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -360,7 +351,6 @@ class SportsMeldMatcher:
             identity=identity,
             sport=normalized["sport"],
             game_date_et=normalized["game_date_et"],
-            queued_seq=next(_QUEUE_SEQUENCE),
         )
         self.stats["pending_returned"] += 1
         if self._wake is not None:

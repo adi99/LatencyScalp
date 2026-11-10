@@ -200,11 +200,9 @@ class KalshiAsyncClient(ShardRouting):
         self.stream_ws.on_fill(self._handle_fill_update)
         self.stream_ws.on_trade(self._handle_trade_update)
         self.stream_ws.on_market_update(self._handle_market_update)
-        self.stream_ws.on_balance_update(self._handle_balance_update)
         logger.info("Registered orderbook manager to receive WebSocket updates")
 
         # WebSocket-backed read caches.
-        self.latest_balance: Dict[str, Any] = {}
         self.orders_by_id: Dict[str, Dict[str, Any]] = {}
         self.fills: List[Dict[str, Any]] = []
         self.max_cached_fills = 5000
@@ -1316,8 +1314,6 @@ class KalshiAsyncClient(ShardRouting):
                         raise ValueError('Invalid scoped Kalshi balance')
                     cash[index] = float(cents / 100)
                 balance['shard_cash_dollars'] = cash
-            if balance and exchange_index is None:
-                self.latest_balance = balance
             return balance
         except Exception as e:
             logger.error(f"Error getting balance: {e}")
@@ -1760,13 +1756,6 @@ class KalshiAsyncClient(ShardRouting):
             except Exception as e:
                 logger.error(f"Error in market callback: {e}")
 
-    def _handle_balance_update(self, update: Dict[str, Any]):
-        """Track latest streamed balance snapshot."""
-        payload = self._ws_payload(update)
-        balance = payload.get("balance") if isinstance(payload.get("balance"), dict) else payload
-        if isinstance(balance, dict) and balance:
-            self.latest_balance = dict(balance)
-    
     async def subscribe_orders(self):
         """Subscribe to order updates."""
         if not self.stream_ws.websocket:

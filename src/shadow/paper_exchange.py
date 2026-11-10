@@ -323,9 +323,6 @@ class PaperTradingClient:
     def block_new_entries(self) -> None:
         self._entries_blocked = True
 
-    def owns_order(self, order_id: Any) -> bool:
-        return str(order_id).startswith("paper-")
-
     def restore_order_route(self, metadata: Dict[str, Any]) -> None:
         pass
 

@@ -200,7 +200,6 @@ class PinnoddsSSEClient:
 
         self.connected = False
         self.connection_lock = asyncio.Lock()
-        self.last_ping = time.time()
         self.last_message_at: Optional[float] = None
         # Last odds data frame. Keep-alive comments and control frames update
         # last_message_at only: they prove the connection, not fresh data.
@@ -348,7 +347,6 @@ class PinnoddsSSEClient:
 
                 self.connected = True
                 self.running = True
-                self.last_ping = time.time()
                 self.last_message_at = time.time()
                 self.errors.clear("stream")
                 logger.info("Connected to Pinnodds SSE stream: %s", urlparse(url).path)

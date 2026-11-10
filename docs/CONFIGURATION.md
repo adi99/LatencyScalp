@@ -26,7 +26,8 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `OPERATING_MODE` | `shadow` | `live`, `shadow`, or `replay` |
 | `SHADOW_PAPER_TRADING` | `true` | Shadow mode trades against a paper exchange: fills, held positions and exits on live books ([STRATEGY.md](STRATEGY.md#shadow-paper-trading)). `false` records orders without filling them |
 | `SHADOW_LEDGER_DATABASE_URL` | `sqlite+aiosqlite:///./data/ledger-shadow.db` | Shadow paper trading's own ledger. Must differ from `LEDGER_DATABASE_URL` |
-| `SHADOW_KALSHI_LATENCY_MS` | `20` | Simulated round trip for a Kalshi paper order. The default assumes a VPS in Ohio (AWS us-east-2, where Kalshi's engine reportedly runs) or Chicago; confirm it from live acknowledgement times on that VPS |
+| `SHADOW_KALSHI_LATENCY_MS` | `20` | Fallback round trip for a Kalshi paper order, used until a live run has recorded 20 acknowledgement latencies (see `SHADOW_LATENCY_PERCENTILE`). The default assumes a VPS in Ohio (AWS us-east-2, where Kalshi's engine reportedly runs) or Chicago; confirm it from live acknowledgement times on that VPS |
+| `SHADOW_LATENCY_PERCENTILE` | `95` | The paper round trip is this percentile of the newest live run's acknowledgement latencies, read from the live ledger (read-only) at startup. Below 20 samples `SHADOW_KALSHI_LATENCY_MS` is used instead (0 < p ≤ 100) |
 | `EXECUTION_REVERSAL_PROBABILITY` | `0.25` | Conditional-on-fill probability of the adverse-price scenario |
 | `EXECUTION_REVERSAL_LOSS_CENTS` | `5` | Bid decline in the reversal scenario, in cents per share |
 | `EXECUTION_FAILED_EXIT_PROBABILITY` | `0.02` | Conditional-on-fill probability of losing the whole premium when liquidation fails; together with reversal probability must sum to at most 1 |

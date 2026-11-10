@@ -417,9 +417,18 @@ class LatencyBot:
         # paper exchange; the real clients are used for market data only.
         self.paper_exchange = None
         self.paper_bankroll = None
+        self.paper_latency = None
         self._paper_bankroll_task = None
         if Config.PAPER_TRADING:
             from src.shadow.paper_exchange import PaperExchange, PaperTradingClient
+            from src.shadow.recorded_latency import resolve_paper_latency
+            # Fixed for the run: a percentile of the newest live run's measured
+            # acks on this machine, or the configured value without enough.
+            self.paper_latency = resolve_paper_latency(
+                configured_ms=Config.SHADOW_KALSHI_LATENCY_MS,
+                ledger_url=Config.LIVE_LEDGER_DATABASE_URL,
+                percentile=Config.SHADOW_LATENCY_PERCENTILE,
+            )
             self.paper_exchange = PaperExchange(
                 self.orderbook_manager, fee_calculator=self.fee_calculator,
                 latency_seconds=self._paper_latency_seconds,
@@ -1764,8 +1773,24 @@ class LatencyBot:
         return self.mapping_pipeline.market_index
 
     def _paper_latency_seconds(self, ticker: str) -> float:
-        """Configured round trip to Kalshi for a paper order."""
+        """Round trip to Kalshi for a paper order, resolved at startup."""
+        resolved = getattr(self, 'paper_latency', None)
+        if resolved:
+            return resolved['latency_ms']['kalshi'] / 1000
         return Config.SHADOW_KALSHI_LATENCY_MS / 1000
+
+    def _paper_trading_status(self) -> Optional[Dict[str, Any]]:
+        resolved = getattr(self, 'paper_latency', None)
+        if getattr(self, 'paper_exchange', None) is None or not resolved:
+            return None
+        return {
+            "latency_ms": dict(resolved["latency_ms"]),
+            "source": dict(resolved["source"]),
+            "percentile": resolved["percentile"],
+            "samples": dict(resolved["samples"]),
+            "recorded_run_id": resolved["recorded_run_id"],
+            "latency_jitter": Config.SHADOW_LATENCY_JITTER,
+        }
 
     def _paper_on_kalshi_book(self, update: Dict[str, Any]) -> None:
         ticker = (update.get('msg') or {}).get('market_ticker') if isinstance(update, dict) else None
@@ -3122,6 +3147,8 @@ class LatencyBot:
             "operating_mode": Config.OPERATING_MODE,
             # Which ledger this engine writes: shadow paper trading has its own.
             "ledger": "shadow" if Config.PAPER_TRADING else "live",
+            # Effective paper round trip per venue and where it came from.
+            "paper_trading": self._paper_trading_status(),
             "position_marks": self._monitoring_marks(positions),
             "instance_role": Config.INSTANCE_ROLE,
             "writer_lease": {

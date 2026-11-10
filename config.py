@@ -561,6 +561,10 @@ class Config:
     # Defaults assume a VPS in Ohio (AWS us-east-2, near Kalshi) or Chicago; measure and override.
     SHADOW_KALSHI_LATENCY_MS = float(os.getenv("SHADOW_KALSHI_LATENCY_MS", "20"))
     SHADOW_LATENCY_JITTER = float(os.getenv("SHADOW_LATENCY_JITTER", "0.35"))
+    # The paper round trip is this percentile of the newest live run's
+    # acknowledgement latencies (live ledger, read-only); below 20 samples it
+    # falls back to SHADOW_KALSHI_LATENCY_MS.
+    SHADOW_LATENCY_PERCENTILE = float(os.getenv("SHADOW_LATENCY_PERCENTILE", "95"))
     PAPER_TRADING = OPERATING_MODE == "shadow" and SHADOW_PAPER_TRADING
     LEDGER_DATABASE_URL = SHADOW_LEDGER_DATABASE_URL if PAPER_TRADING else LIVE_LEDGER_DATABASE_URL
     CONTROL_PLANE_ENABLED = os.getenv("CONTROL_PLANE_ENABLED", "false").lower() == "true"
@@ -1321,6 +1325,8 @@ class Config:
         
         if not math.isfinite(cls.SHADOW_LATENCY_JITTER) or not 0 <= cls.SHADOW_LATENCY_JITTER <= 2:
             errors.append("SHADOW_LATENCY_JITTER must be between 0 and 2")
+        if not math.isfinite(cls.SHADOW_LATENCY_PERCENTILE) or not 0 < cls.SHADOW_LATENCY_PERCENTILE <= 100:
+            errors.append("SHADOW_LATENCY_PERCENTILE must be greater than 0 and at most 100")
 
         # Devig method (must be valid)
         valid_devig_methods = ["multiplicative", "power", "additive", "shin"]

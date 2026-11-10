@@ -74,7 +74,6 @@ class DeterministicEventRecorder:
         self._writer: Optional[asyncio.Task] = None
         self.dropped_events = 0
         self.write_failures = 0
-        self.written_events = 0
         self._incomplete_recorded = False
         if enabled:
             ledger.configure_capture(capture_session_id, config_version, code_commit_sha)
@@ -140,7 +139,7 @@ class DeterministicEventRecorder:
             while len(batch) < self.batch_size and not self._queue.empty():
                 batch.append(self._queue.get_nowait())
             try:
-                self.written_events += await self.ledger.append_captured_events(batch)
+                await self.ledger.append_captured_events(batch)
             except asyncio.CancelledError:
                 raise
             except Exception:

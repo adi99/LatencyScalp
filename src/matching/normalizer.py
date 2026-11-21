@@ -24,7 +24,7 @@ import re
 import threading
 import unicodedata
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Optional, Any, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -990,7 +990,13 @@ class PinnacleNormalizer:
                 starts_utc = datetime.fromisoformat(starts.replace('Z', '+00:00'))
             else:
                 starts_utc = datetime.fromisoformat(starts)
-            
+            if starts_utc.tzinfo is None:
+                # astimezone() would read it as this machine's local time, so
+                # the game date would depend on where the bot runs. Warmup
+                # rejects these too.
+                raise ValueError("start time has no UTC offset")
+            starts_utc = starts_utc.astimezone(timezone.utc)
+
             starts_local = starts_utc.astimezone(PinnacleNormalizer._load_timezone(target_timezone))
 
             # Extract date in local timezone

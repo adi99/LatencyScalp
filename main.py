@@ -568,6 +568,9 @@ class LatencyBot:
         if Config.OPERATING_MODE != 'replay':
             # An alert that found its game pending is evaluated once SportsMeld answers.
             self.mapping_pipeline.matcher.on_resolved(self._on_match_resolved)
+            # A rejected game releases its held alert, which would otherwise be
+            # replayed if the game were matched hours later.
+            self.mapping_pipeline.matcher.on_rejected(self._on_match_rejected)
         if getattr(Config, 'DASHBOARD_REVISION', '') or os.getenv('DASHBOARD_START_PAUSED') == 'true':
             # New local-product configurations always need an explicit resume after
             # startup reconciliation. Restarting must not silently enable entries.
@@ -1016,6 +1019,10 @@ class LatencyBot:
         task = asyncio.create_task(self._evaluate_resolved_alert(odds_data))
         self._reevaluation_tasks.add(task)
         task.add_done_callback(self._reevaluation_tasks.discard)
+
+    def _on_match_rejected(self, event_id: str) -> None:
+        """SportsMeld found no usable market for a game: drop the alert held for it."""
+        self._pending_alerts.pop(str(event_id), None)
 
     async def _evaluate_resolved_alert(self, odds_data: Dict[str, Any]) -> None:
         await self.event_recorder.capture(

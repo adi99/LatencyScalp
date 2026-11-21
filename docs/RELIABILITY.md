@@ -2,107 +2,47 @@
 
 Ledger durability, reconciliation, writer fencing, replay, exchange risk controls, the control plane, shutdown and kill switches.
 
-## Kalshi subscription acknowledgements
+## Kalshi feed integrity
 
-Desired markets survive reconnects; confirmed markets and channel subscription
-IDs are updated only by replies matching an outstanding request ID. Initial
-subscriptions and market additions/removals are serialized per channel, in
-batches of at most 100 markets. Concurrent requests coalesce while an
-acknowledgement is pending. The same acknowledgement tracking covers fills,
-user orders, lifecycle events and optional public trades.
+Subscriptions are confirmed only by replies to the bot's own requests; requests are batched (up to 100 markets) and checked against a 5-second deadline, and the subscription list is re-read every 60 seconds when idle. A rejected, missing or malformed reply stops book updates and makes the bot reconnect and resubscribe, rather than guess which changes took effect.
 
-A watchdog checks acknowledgement deadlines even when no data arrives (5 seconds
-by default). Rejected, malformed or missing acknowledgements trigger a
-`list_subscriptions` request and stop publishing order-book updates while state
-is uncertain. Inventory checks also run every 60 seconds when idle. Kalshi's
-inventory reports channel/SID pairs, not market membership: after a lost
-acknowledgement the client reconnects and replays desired subscriptions rather
-than assuming which additions or removals succeeded. An unanswered inventory
-request also closes the socket so the existing reconnect loop can recover.
-Unsolicited, duplicate and prior-connection replies cannot confirm subscriptions.
+A malformed price, size, side or sequence number invalidates that book and requests a fresh snapshot. Snapshots are validated in full before replacing a book; a delta that removes more than the available depth is rejected. A book is unavailable to trading until a valid snapshot arrives. A snapshot request that fails or gets no answer within 2 seconds is retried; after three tries the stream reconnects, which resends every book.
 
-## Invalid Kalshi order-book data
+Immediate-or-cancel sells carry `reduce_only`, so Kalshi caps them at the held position even if local state is stale. Resting maker exits cannot use it and rely on local reservations.
 
-Malformed prices, quantities, sides or supplied sequence numbers invalidate the
-affected book and request a fresh snapshot. Rejected updates do not renew feed
-freshness, change stored levels, or increment the applied-update count. An
-unidentifiable market invalidates the known subscription's books; if no
-subscription can be identified, all stored books are invalidated.
-
-Snapshots are validated completely before replacing either side. Invalid rows,
-negative sizes, malformed arrays and duplicate prices reject the entire
-snapshot. Empty sides remain valid. Deltas that subtract more than the available
-depth are rejected; a delta that removes exactly the remaining depth deletes
-the level. A rejected book stays unavailable to trading until a valid snapshot
-arrives, and an invalid resync snapshot requests another replacement.
-
-## Snapshot recovery and exit protection
-
-Every book awaiting a resync snapshot is tracked until that snapshot is applied.
-A request that cannot be sent, or that Kalshi answers with an error, is retried
-after a short doubling delay; one that gets no snapshot within 2 seconds is
-sent again. After three requests the stream is closed and the reconnect loop
-resubscribes, which delivers a fresh snapshot of every book. The book stays
-unavailable for entries throughout.
-
-Immediate-or-cancel sells are sent with `reduce_only`, so Kalshi caps them at
-the held position even if local state is stale. Kalshi rejects `reduce_only` on
-any other time in force, so resting maker exits rely on local reservations.
-
-All Kalshi writes share one token bucket, served in priority order: exits,
-cancels and the order-group trigger first, then entries. Entries cannot spend
-the last 20 write tokens, which are reserved for urgent writes. A waiting entry
-passed over eight times is served next, so entries cannot starve.
+All Kalshi writes share one token bucket in priority order: exits, cancels and the order-group trigger first, then entries. Entries cannot spend the last 20 write tokens, and an entry passed over eight times is served next.
 
 ## Startup
 
-Startup initializes the Kalshi connection and market index before opening the Pinnodds feed. It also subscribes to order and fill updates, reconciles existing exchange state, restores exit monitoring, and starts the cache, statistics, selective-execution, and kill-switch tasks.
-
-Production submission requires explicit `OPERATING_MODE=live` and the existing control-plane and risk validations. A dedicated subaccount (1–63) and order group are optional as a pair: provide both to use them; if either is missing, trading uses primary account 0 without a group.
+Startup connects to Kalshi and builds the market index before opening the Pinnodds feed. It subscribes to order and fill updates, reconciles exchange state, restores exit monitoring, and starts the background tasks. `OPERATING_MODE=live` is the only switch that allows real orders, and it also requires the control plane and risk validation.
 
 ## Durable transactional ledger
 
-Every fill is committed in one database transaction. The transaction records the unique exchange fill and inbox event, all completed fill-effect checkpoints, order state, exact position cost lots, capital reservations, daily net P&L and fees, the trade record, and pending outbox work. The fill is added to the in-memory duplicate cache only after that commit succeeds. After a crash, the executor restores its caches from the database and replays any fill that was never committed.
+Every fill is committed in one database transaction together with its order state, position cost lots, reservations, daily P&L and fees, the trade record and pending follow-up work. After a crash the executor restores from the database and replays any fill that was never committed. There is no in-memory or JSON fallback; startup discards local caches, restores from SQL and verifies against Kalshi.
 
-The ledger is mandatory: there is no JSON P&L store or in-memory-only fill-processing fallback. Startup discards process-local caches, restores SQL state, and then verifies it against the exchanges. Position reconciliation accepts only the current `ticker`, signed `position_fp`, and `market_exposure_dollars` schema; legacy position fields fail closed.
+New databases get the current schema; existing ones are validated. With the bot stopped, `python scripts/migrate.py` makes an integrity-checked backup in `data/backups/` and adds missing tables. Ledgers from older versions are rejected unchanged, not converted. Do not delete a ledger to get past validation.
 
-Startup creates the current schema for a new database and validates existing databases. `python scripts/migrate.py` (with the bot stopped) creates an integrity-checked backup in `data/backups/` and adds any missing tables. Ledgers from older versions, such as ones with integer contract quantities or the older accounting schema, are not converted: they are rejected, unchanged. Do not delete a ledger to bypass validation.
-
-SQLite is the storage backend for every mode, including live. No database server is required. For a process launched outside Docker, configure:
+SQLite is used in every mode, with no database server:
 
 ```env
 LEDGER_DATABASE_URL=sqlite+aiosqlite:///./data/ledger.db
 ```
 
-Both Compose files mount `./data` at `/app/data` and use `/app/data/ledger.db`. The URL is ordinary configuration, not a database-password secret. The ledger uses WAL journaling, `synchronous=FULL`, a five-second lock timeout, and a single pooled connection per process. Short transactions serialize at the database write lock, including lease checks and duplicate-fill checks. Keep the database on a local disk, not a network share or synchronized folder.
+Both Compose files mount `./data` at `/app/data`. The ledger uses WAL journaling and `synchronous=FULL`. Keep it on a local disk, not a network share or synced folder.
 
-Create a consistent backup while the bot is running with `python scripts/backup_ledger.py`. It includes committed WAL records, checks integrity, and never overwrites an existing backup. Copy completed backups to separate storage for disk-failure protection. Preserve the whole data directory across container replacements; never discard WAL files from a running database.
-
-The crash-recovery acceptance matrix is executable with:
-
-```bash
-python -m pytest tests/storage/test_ledger.py::TestTransactionalLedger -q
-```
-
-It force-terminates a child process after every fill-transaction write boundary, reopens the database, replays the fill, and compares the recovered state with an uninterrupted commit.
+`python scripts/backup_ledger.py` makes a consistent, integrity-checked backup while the bot runs and never overwrites an existing one. Copy backups to separate storage. Keep the whole data directory across container replacements, and never discard WAL files of a running database.
 
 ## Continuous reconciliation
 
-Live mode also runs a reconciliation daemon every five seconds. Each cycle waits for Kalshi's user-data validation timestamp, then compares open orders, positions, recent fills, reservations, balance, and portfolio value with the durable ledger. Missing fills with known durable order intent are replayed idempotently. API lag is recorded separately from recoverable drift; any caught-up position/order/fill divergence or invalid account equity blocks new entries immediately while exits remain enabled. Every cycle and discrepancy is stored in the reconciliation tables for operator review.
+In live mode, reconciliation runs every `RECONCILIATION_INTERVAL_SECONDS` (5). Each cycle waits for Kalshi's user data to catch up, then compares open orders, positions, recent fills, reservations, balance and portfolio value with the ledger. Missing fills with a known order are replayed. Lag is recorded separately from real drift; a position, order or fill divergence or invalid account equity blocks new entries immediately, while exits continue. Every cycle and discrepancy is stored for review.
 
-Between balance reads, spending capacity follows actual buy costs, sale proceeds and fees, with pending buys reserved separately. Cash changes roll back with a failed fill commit. Settlement bookkeeping does not credit spendable cash: the next exchange balance read confirms the payout.
+Between balance reads, spending capacity follows actual costs, proceeds and fees, with pending buys reserved. Settlement payouts are not credited until the next balance read confirms them. The fee budget reserves estimated entry fees for unfilled parts of pending buys; exits are never blocked by it. Drawdown and the consecutive-loss count use net results after fees and are committed with fills, so a failed commit or duplicate fill cannot count a loss twice.
 
-The portfolio fee budget includes estimated entry fees on the unfilled portions of pending buys. Partial fills replace that reservation with actual fees; cancellation releases the remainder, and restored orders retain their fee reservations after restart. Exit fees still count toward actual fee spending, but exits are never blocked by the entry fee budget.
+## Single writer and replay
 
-Drawdown includes fees as soon as they are incurred. Each realized exit fill updates the consecutive-loss counter using its net result after its proportional entry fees and its exit fee. Fee debits alone do not count as separate losses. These controls are checkpointed with fills, so a failed commit or duplicate delivery cannot count a loss twice.
+A writer must take an account-scoped database lease before connecting. The lease's fencing token is carried by every persisted decision and captured event, and stale-token writes are rejected. A second writer refuses to start while the first is healthy, and a failed renewal blocks entries at once. Run one trading account on one host with one SQLite file; separate files or hosts cannot coordinate. `INSTANCE_ROLE=standby` gives a read-only process that monitors positions, orders and balance but cannot write, resume or trade.
 
-## Single writer and deterministic replay
-
-A writer must atomically acquire an account/subaccount-scoped database lease before connecting. The lease issues a monotonically increasing fencing token, and every persisted strategy decision and captured event carries that token. A healthy owner makes a second writer refuse startup. Failed renewal immediately blocks entries, and stale-token writes are rejected in the database. Run the trading account on one host, with all its instances pointing to the same local SQLite file. Separate files or hosts cannot coordinate the writer lease. Database transactions acquire the SQLite write lock before checking ownership, so concurrent writers cannot race the fencing check. Set `INSTANCE_ROLE=standby` for a read-only process that continuously monitors exchange positions, orders, and balance but cannot write state, resume entries, or submit orders.
-
-The capture stream stores normalized Pinnodds updates, Kalshi order-book snapshots/deltas, order/fill updates, strategy inputs and rejection reasons, wall and monotonic clocks, a secret-free configuration fingerprint, and the Git commit SHA. `shadow` runs the live feeds and strategy and trades against a paper exchange that matches orders on live books ([STRATEGY.md](STRATEGY.md#shadow-paper-trading)); with `SHADOW_PAPER_TRADING=false` it records deterministic orders without filling them. `replay` reads a capture in durable sequence order and advances a simulated clock through the same registered callbacks.
-
-Replay factories use `package.module:function` syntax and receive `clock=`. They return either the normal bot-like object or an event-handler mapping:
+Event capture stores normalized Pinnodds updates, Kalshi book and order/fill updates, strategy inputs and rejection reasons, clocks, a secret-free config fingerprint and the Git commit. `shadow` runs live feeds against a paper exchange ([STRATEGY.md](STRATEGY.md#shadow-paper-trading)). `replay` plays a capture in order on a simulated clock through the same callbacks:
 
 ```powershell
 $env:OPERATING_MODE = "replay"
@@ -111,7 +51,7 @@ $env:REPLAY_STRATEGY_FACTORY = "my_replay_bootstrap:build_bot"
 python main.py
 ```
 
-The standalone runner can also emit an order list and stable SHA-256 digest:
+The factory (`package.module:function`) receives `clock=` and returns a bot-like object or an event-handler mapping. The standalone runner also outputs the order list and a stable digest:
 
 ```bash
 python scripts/replay_events.py --database-url sqlite+aiosqlite:///./data/ledger.db --session-id SESSION --factory my_replay_bootstrap:build_bot --output replay-result.json
@@ -119,102 +59,57 @@ python scripts/replay_events.py --database-url sqlite+aiosqlite:///./data/ledger
 
 ## Exchange-native risk controls
 
-A dedicated Kalshi subaccount (`KALSHI_SUBACCOUNT`, 1–63) and order group (`KALSHI_ORDER_GROUP_ID`) are optional, and only used as a pair. With both set, every Kalshi order carries both identifiers. Without either, orders go to primary account 0 with no group, and the exchange-side group checks and trigger are skipped; entry blocking, local risk limits, reconciliation and explicit order cancellation still apply. With a group configured, at startup the bot verifies that the group is enabled and its rolling 15-second contract limit matches `KALSHI_ORDER_GROUP_CONTRACT_LIMIT`; reconciliation polls the group thereafter. A triggered or mismatched group permanently puts that process in exit-only mode.
+A dedicated Kalshi subaccount (`KALSHI_SUBACCOUNT`, 1–63) and order group (`KALSHI_ORDER_GROUP_ID`) are optional and used only as a pair; otherwise orders go to primary account 0 without a group, and local limits, reconciliation and cancellation still apply. With a group, startup checks that it is enabled and that its rolling 15-second contract limit matches `KALSHI_ORDER_GROUP_CONTRACT_LIMIT`, and reconciliation keeps polling it. A triggered or mismatched group puts the process in exit-only mode for good.
 
-The local hard-risk gate additionally limits open-order notional, open-order count, contracts matched per minute, and rolling turnover. Fill activity is reconstructed from the transactional ledger after restart, so restarting does not replenish these rolling allowances. These checks never prevent position-reducing sells.
+Create the group in the subaccount before live startup and use a subaccount-restricted API key where possible. Do not reset a triggered group while the old process is running: investigate, reconcile, then restart deliberately.
 
-To use a group, create it in the dedicated subaccount before live startup and configure its returned ID. Use a subaccount-restricted API key when possible. Do not reset a triggered group while the old process is running; investigate the trigger, reconcile, then restart deliberately.
+The local hard-risk gate also limits open-order notional and count, contracts per minute and rolling turnover. These are rebuilt from the ledger on restart, so restarting does not reset them, and they never block position-reducing sells.
 
 ## Control plane and observability
 
-Pinnodds `/health` evidence has four states: `unknown` before an answered check,
-`healthy`, `degraded`, and `expired` once the last answer reaches
-`PINNODDS_HEALTH_EVIDENCE_TTL_SECONDS` (30 seconds by default). Only healthy
-evidence permits queued buys and entry readiness. Failed requests and exhausted
-REST budgets never renew the evidence. Exit monitoring and reconciliation keep
-running, and a new healthy answer restores eligibility without resetting other
-risk controls. `/status` reports attempt/success Unix timestamps, monotonic
-timestamps and ages separately; expiry uses the monotonic clock.
+Pinnodds `/health` evidence is `unknown`, `healthy`, `degraded` or `expired` (after `PINNODDS_HEALTH_EVIDENCE_TTL_SECONDS`, 30 by default). Only healthy evidence allows new buys. Failed requests and an exhausted REST budget never renew it; exits and reconciliation continue regardless. The Stream plan's sparse health checks cannot keep the default 30-second evidence current, so entries pause between checks; raising the TTL accepts longer periods without verified health.
 
-The Stream plan's sparse health polling cannot maintain the default 30-second
-lease continuously. Use sufficient REST polling capacity for continuous entry
-eligibility. Increasing the TTL explicitly accepts a longer period without
-verified upstream health; stream keep-alives do not renew this lease.
-
-When enabled, the service binds to `CONTROL_PLANE_HOST:CONTROL_PLANE_PORT` and exposes:
+When enabled, the control plane listens on `CONTROL_PLANE_HOST:CONTROL_PLANE_PORT`:
 
 | Endpoint | Method | Authentication | Meaning |
 | --- | --- | --- | --- |
 | `/healthz` | GET | none | Process is alive |
-| `/readyz` | GET | none | Credentials/feeds/books/reconciliation permit entries |
-| `/metrics` | GET | none | Prometheus text exposition |
-| `/status` | GET | none | Positions, orders, risk utilization, feed age, mode, and alerts |
-| `/pause` | POST | bearer token | Reversibly stop entries and discard queued entries |
-| `/resume` | POST | bearer token | Resume only if no hard halt is active |
-| `/kill` | POST | bearer token | Trigger the Kalshi order group (if configured), cancel resting orders, and remain exit-only |
-
-Example operator command:
+| `/readyz` | GET | none | Credentials, feeds, books and reconciliation permit entries |
+| `/metrics` | GET | none | Prometheus metrics |
+| `/status` | GET | none | Positions, orders, risk use, feed age, mode and alerts |
+| `/pause` | POST | bearer token | Stop entries and discard queued entries (reversible) |
+| `/resume` | POST | bearer token | Resume, unless a hard halt is active |
+| `/kill` | POST | bearer token | Trigger the order group (if configured), cancel resting orders and stay exit-only |
 
 ```bash
-curl -X POST http://127.0.0.1:9090/kill \
-  -H "Authorization: Bearer $CONTROL_PLANE_TOKEN"
+curl -X POST http://127.0.0.1:9090/kill -H "Authorization: Bearer $CONTROL_PLANE_TOKEN"
 ```
 
-Prometheus gauges and `/status` alerts cover reconciliation drift, unmanaged positions, fill conflicts, sequence gaps, feed age, repeated API errors, rejection spikes, daily-loss utilization, pipeline/order-ack P95 and P99 latency, unresolved exit-only exposure, persistence failures, and disk space. Newly active alerts are also logged at critical level. Logs include the process `strategy_run_id` and add order/fill/event correlation fields on the corresponding execution paths. The Pinnodds alert is `pinnodds_stream_silent`: no bytes of any kind for `PINNODDS_STREAM_IDLE_SECONDS`. The age of the last usable odds update (`pinnodds_age_seconds`, the dashboard's Signal age, and `latency_scalp_feed_age_seconds`) is reported but raises no alert, because Pinnodds sends drops only when a price moves 5% or more, so it grows on a healthy stream whenever no monitored game moves. Stale upstream data raises `pinnodds_upstream_degraded`, from `/health`.
-
-`OPERATING_MODE` is the only execution switch.
+Alerts (in `/status`, as Prometheus gauges, and logged as critical when they start) cover reconciliation drift, unmanaged positions, fill conflicts, sequence gaps, feed age, repeated API errors, rejection spikes, daily-loss use, pipeline and order-ack latency, unresolved exit-only exposure, persistence failures and disk space. `pinnodds_stream_silent` means no bytes at all for `PINNODDS_STREAM_IDLE_SECONDS`. The age of the last odds update is reported but raises no alert, because Pinnodds only sends drops of 5% or more and a healthy stream can be quiet; stale upstream data raises `pinnodds_upstream_degraded`. Logs carry the run's `strategy_run_id` and order, fill and event IDs.
 
 ## Safe shutdown
 
-Ctrl+C, SIGTERM, and kill-switch shutdown block new entries and discard unsent buys. Already-submitted orders are reconciled while the Kalshi streams and exit monitor remain active. Shutdown does not flush fresh buys.
+Ctrl+C, SIGTERM and a kill-switch trip block new entries and discard unsent buys. Submitted orders are reconciled while the Kalshi streams and exit monitor keep running. If positions or uncertain orders remain, the bot stays exit-only until they are resolved; stops and timeouts can sell into partial bid depth, and missing liquidity is retried, not treated as an exit. Repeated `Shutdown incomplete` warnings need attention.
 
-If positions or uncertain orders remain, the bot stays in exit-only mode until they are resolved. Stops and timeouts can sell partial visible bid liquidity; missing liquidity is reported and retried, not treated as a successful exit. Repeated `Shutdown incomplete` warnings require operator attention.
-
-Do not force-kill the process merely because shutdown is taking longer than expected. Force-killing stops fill tracking and exit management and can leave exchange exposure unmanaged. Confirm positions and open orders directly on Kalshi if manual intervention is necessary.
-
-`TradeExecutor.stop()` and `emergency_stop()` return a risk report. Callers embedding the executor must keep the event loop, exchange stream, and exit monitor alive whenever `safe_to_disconnect` is false; `LatencyBot` implements this lifecycle.
+Do not force-kill the process because shutdown is slow: that stops fill tracking and exit management and can leave exposure unmanaged. If you must intervene, check positions and orders directly on Kalshi.
 
 ## Kill switches and circuit breakers
 
-The bot can stop admitting new positions when it detects conditions such as:
+A kill switch trips on any condition below. A trip blocks new entries, stops the Pinnodds feed and shuts the engine down; exchange tracking, fill tracking and exits keep running until positions and uncertain orders are resolved, as in a safe shutdown. Thresholds are under [other settings](CONFIGURATION.md#other-settings).
 
-- Excessive daily loss.
-- Repeated API failures.
-- Too many unmapped events.
+- Daily loss reached.
+- Repeated API errors.
+- Too many unmapped games.
 - A high stale-order-book rate.
-- Excessive mapping latency.
-- Pinnodds disconnection (longer than `DISCONNECT_GRACE_SECONDS`) or a silent stream: no bytes at all, keep-alives included, for `PINNODDS_STREAM_IDLE_SECONDS` plus `DISCONNECT_GRACE_SECONDS` (75 s by default). A stream that sends nothing for `PINNODDS_STREAM_IDLE_SECONDS` is reconnected first, so this trips only if reconnecting does not help. A quiet stream with no odds updates is not a trip; stale upstream data is caught by `/health` (entries are blocked while it reports degraded) and by the per-alert age limit.
-- Loss of position-exit management.
-- A disagreement between expected and reported fill direction.
+- High mapping latency.
+- Pinnodds disconnected longer than `DISCONNECT_GRACE_SECONDS`, or silent (no bytes at all) for `PINNODDS_STREAM_IDLE_SECONDS` plus `DISCONNECT_GRACE_SECONDS` (195 s by default). A silent stream is reconnected first, so this trips only if that doesn't help. A stream with no odds moves is not a trip; stale data is caught by `/health` and the per-alert age limit.
+- A position without exit management.
+- A fill whose direction disagrees with its order.
 
-The market-mapping pipeline also has a circuit breaker. Repeated failures temporarily stop mapping calls, after which a limited half-open recovery is attempted. If SportsMeld is unreachable, events stay queued and are retried with backoff; no event is traded until it has been matched.
+The mapping pipeline has its own circuit breaker: repeated failures pause mapping, then a limited half-open trial runs. If SportsMeld is unreachable, games stay queued and retry with backoff; nothing trades until it is matched. Doubtful matches are rejected, not traded; see the [rejection reasons](../src/matching/README.md#rejection-reasons).
 
-## Monitoring and diagnostics
+## Execution quality
 
-Runtime logs include:
+`/status` reports acknowledgement, fill and cancel latency; expected versus realized prices; slippage by market, sport and time to start; markouts 100 ms, 1 s, 5 s and 30 s after each fill; fee-estimate error; and fill probability by queue position and book depth, sampled from Kalshi's [queue-position endpoint](https://docs.kalshi.com/api-reference/orders/get-queue-positions-for-orders) while orders rest.
 
-- SportsMeld matches, rejections with their reason, and API failures.
-- Fee-adjusted edges and rejection reasons.
-- Order-book freshness and liquidity failures.
-- Queued orders, exchange acknowledgements, fills, and reconciliation.
-- Position exits and realized P&L.
-- Circuit-breaker and kill-switch transitions.
-- Periodic matching, latency, queue, and exposure statistics.
-
-Final statistics are printed after a safe shutdown. Prometheus metrics support is included in the dependency set, while trade metrics are also recorded through the local metrics tracker.
-
-### Execution quality
-
-The executor separately measures whether qualifying opportunities remain worth
-executing. `/status` exposes acknowledgement, fill, and cancellation latency
-distributions; expected and realized prices; slippage grouped by market, sport,
-and time to event start; 100 ms, 1 s, 5 s, and 30 s post-fill markouts; fee
-prediction error; and empirical fill probability grouped by queue position and
-book depth.
-
-While orders rest, the bot samples Kalshi's [queue-position endpoint](https://docs.kalshi.com/api-reference/orders/get-queue-positions-for-orders).
-The rolling `EXECUTION_QUALITY_*` thresholds (see `config.py`) automatically pause new entries when
-execution quality degrades. Position exits, fill reconciliation, and market-data
-tracking remain active. An authenticated operator resume clears the suspension;
-the engine will pause entries again if the rolling window still breaches a
-threshold.
+When a rolling `EXECUTION_QUALITY_*` limit is breached ([other settings](CONFIGURATION.md#other-settings)), new entries are suspended; exits, reconciliation and market data continue. An authenticated resume clears the suspension, and it returns if the window still breaches a limit.

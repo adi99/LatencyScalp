@@ -22,7 +22,7 @@ import math
 import re
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -53,6 +53,11 @@ MAX_NAME_LENGTH = 500
 # closer than the runner-up by at least the margin.
 DOUBLEHEADER_MAX_START_DELTA_SECONDS = 5400.0
 DOUBLEHEADER_MIN_MARGIN_SECONDS = 1800.0
+# A game with an exact Kalshi start is accepted only within this distance of
+# Pinnacle's start, even when it is the only candidate: SportsMeld's own window
+# is 12 hours, wide enough to pair a doubleheader's second game with the first
+# while the second is not listed yet.
+MAX_START_DELTA_SECONDS = DOUBLEHEADER_MAX_START_DELTA_SECONDS
 
 # SportsMeld only pairs two timestamped events starting within 12 hours of each
 # other (https://sportsmeld.arbitragex.pro/docs#best-practices). Venue games
@@ -113,10 +118,17 @@ class Rejection:
     # For a duplicate listing: the Pinnacle event that holds the venue game.
     # The rejection lasts only while that event is matched or queued.
     held_by: Optional[str] = None
+    # Monotonic time of the verdict. Verdicts are forgotten after a day, so
+    # events whose slate never changes (a league Kalshi does not list, a past
+    # date) do not accumulate for the life of the process.
+    rejected_at: float = 0.0
 
 
 DUPLICATE_LISTING = "duplicate_listing"
-VENUE_GAME_TAKEN = "venue_game_taken"
+# Two different Pinnacle games were matched to one venue game. One answer must
+# be wrong and nothing says which, so neither keeps it.
+VENUE_GAME_CONTESTED = "venue_game_contested"
+START_TIME_MISMATCH = "start_time_mismatch"
 
 
 def game_key(identity: "EventIdentity") -> Tuple[Any, ...]:
@@ -254,6 +266,7 @@ class SportsMeldMatcher:
         mapping_ttl_seconds: float = 86400.0,
         max_failure_backoff_seconds: float = 60.0,
         request_error_retry_seconds: float = 60.0,
+        rejection_ttl_seconds: float = 86400.0,
         clock: Callable[[], float] = time.monotonic,
     ):
         """
@@ -262,10 +275,13 @@ class SportsMeldMatcher:
             client: SportsMeld API client
             max_events_per_source: Plan limit on events per source per request
             batch_interval_seconds: How long new events accumulate into a batch
-            mapping_ttl_seconds: How long a resolved mapping is trusted
+            mapping_ttl_seconds: How long a resolved mapping is trusted after it
+                was last confirmed (matched, or kept by an index rebuild)
             max_failure_backoff_seconds: Longest wait between retries after API failures
             request_error_retry_seconds: How long an event whose request SportsMeld
                 refused waits before it is asked about again
+            rejection_ttl_seconds: How long any verdict is remembered; an event
+                still alerting after that is asked about once more
             clock: Monotonic clock (injectable for tests)
         """
         self._index = market_index
@@ -275,6 +291,7 @@ class SportsMeldMatcher:
         self._mapping_ttl = mapping_ttl_seconds
         self._max_failure_backoff = max_failure_backoff_seconds
         self._request_error_retry = request_error_retry_seconds
+        self._rejection_ttl = rejection_ttl_seconds
         self._clock = clock
 
         # Pinnacle event id -> state. An event id is in at most one of these.
@@ -289,8 +306,16 @@ class SportsMeldMatcher:
         # alert that found it pending can be evaluated without waiting for the
         # next one.
         self._resolution_listeners: List[Callable[[str], Any]] = []
+        # Called with a Pinnacle event id when it is rejected, so an alert held
+        # for it is released rather than replayed hours later.
+        self._rejection_listeners: List[Callable[[str], Any]] = []
         self._consecutive_failures = 0
         self._index_generation = 0
+        # Venue event ticker -> the event being finished against it. Side
+        # requests are concurrent, so a second claimant must be caught before
+        # either mapping is published, not after the first one already trades.
+        self._claims: Dict[str, PendingEvent] = {}
+        self._contested: Set[str] = set()
 
         self.stats: Dict[str, Any] = {
             "lookups": 0,
@@ -321,9 +346,17 @@ class SportsMeldMatcher:
             could not match, or (PENDING, None) for an event queued for
             resolution.
         """
+        return self._lookup(normalized, count=True)
+
+    def _lookup(self, normalized: Dict[str, Any], *, count: bool) -> Tuple[str, Optional[Resolution]]:
         identity = self._identity(normalized)
         now = self._clock()
-        self.stats["lookups"] += 1
+
+        def counted(stat: str) -> None:
+            if count:
+                self.stats[stat] += 1
+
+        counted("lookups")
 
         resolution = self._resolved.get(identity.event_id)
         if resolution is not None:
@@ -332,7 +365,7 @@ class SportsMeldMatcher:
                 and now - resolution.resolved_at < self._mapping_ttl
                 and self._still_listed(resolution)
             ):
-                self.stats["hits"] += 1
+                counted("hits")
                 return MATCHED, resolution
             # Rescheduled, roles changed, expired, or the market closed.
             del self._resolved[identity.event_id]
@@ -341,10 +374,11 @@ class SportsMeldMatcher:
         if rejection is not None:
             if rejection.identity == identity and (
                 rejection.retry_at is None or now < rejection.retry_at
-            ) and self._holder_still_holds(rejection):
-                self.stats["no_match_returned"] += 1
+            ) and now - rejection.rejected_at < self._rejection_ttl and self._holder_still_holds(rejection):
+                counted("no_match_returned")
                 return NO_MATCH, None
-            # Rescheduled, renamed, or a refused request's wait is over.
+            # Rescheduled, renamed, a refused request's wait is over, or the
+            # verdict is a day old.
             del self._no_match[identity.event_id]
 
         self._pending[identity.event_id] = PendingEvent(
@@ -352,7 +386,7 @@ class SportsMeldMatcher:
             sport=normalized["sport"],
             game_date_et=normalized["game_date_et"],
         )
-        self.stats["pending_returned"] += 1
+        counted("pending_returned")
         if self._wake is not None:
             self._wake.set()
         return PENDING, None
@@ -362,16 +396,22 @@ class SportsMeldMatcher:
 
         Alerts still call lookup(), which invalidates changed identities. A
         slower REST discovery response must not roll that identity backward.
+        Discovery is not an alert, so it is left out of the lookup and hit-rate
+        statistics.
         """
         key = str(normalized["event_id"])
         current = self._pending.get(key) or self._resolved.get(key) or self._no_match.get(key)
         if current is not None and current.identity != self._identity(normalized):
             return
-        self.lookup(normalized)
+        self._lookup(normalized, count=False)
 
     def on_resolved(self, callback: Callable[[str], Any]) -> None:
         """Register ``callback(event_id)``, called after each event is matched."""
         self._resolution_listeners.append(callback)
+
+    def on_rejected(self, callback: Callable[[str], Any]) -> None:
+        """Register ``callback(event_id)``, called after each event is rejected."""
+        self._rejection_listeners.append(callback)
 
     def is_pending(self, event_id: Any) -> bool:
         """Return True while an event is queued for SportsMeld resolution."""
@@ -394,11 +434,18 @@ class SportsMeldMatcher:
         return holder is None or holder in self._resolved or holder in self._pending
 
     def _notify_resolved(self, event_id: str) -> None:
-        for callback in list(self._resolution_listeners):
+        self._notify(self._resolution_listeners, event_id, "resolution")
+
+    def _notify_rejected(self, event_id: str) -> None:
+        self._notify(self._rejection_listeners, event_id, "rejection")
+
+    @staticmethod
+    def _notify(listeners: List[Callable[[str], Any]], event_id: str, kind: str) -> None:
+        for callback in list(listeners):
             try:
                 callback(event_id)
             except Exception:
-                logger.exception(f"SportsMeld resolution listener failed for event {event_id}")
+                logger.exception(f"SportsMeld {kind} listener failed for event {event_id}")
 
     @staticmethod
     def _identity(normalized: Dict[str, Any]) -> EventIdentity:
@@ -627,10 +674,41 @@ class SportsMeldMatcher:
         if fixture is None:
             self._reject(event, "ambiguous_doubleheader")
             return
+        if self._start_too_far(event, fixture):
+            self._reject(event, START_TIME_MISMATCH)
+            return
         if event.identity.is_three_way != (fixture.tie_ticker is not None):
             self._reject(event, "market_type_mismatch")
             return
 
+        ticker = fixture.event_ticker
+        claimant = self._claims.get(ticker)
+        if claimant is not None and claimant.identity.event_id != event.identity.event_id:
+            if game_key(claimant.identity) == game_key(event.identity):
+                self._reject(event, DUPLICATE_LISTING, held_by=claimant.identity.event_id)
+            else:
+                # The claimant is still waiting on its side requests; it sees
+                # the contest when they return and rejects itself.
+                self._contested.add(ticker)
+                self._reject(event, VENUE_GAME_CONTESTED)
+            return
+        self._claims[ticker] = event
+        try:
+            await self._finish_claimed_event(group, event, fixture)
+        finally:
+            if self._claims.get(ticker) is event:
+                del self._claims[ticker]
+                if ticker in self._contested:
+                    self._contested.discard(ticker)
+                    # Still queued (an outage or a rebuild interrupted it): it
+                    # must not win the game alone on a later pass while the
+                    # event that contested it stays rejected.
+                    if self._pending.get(event.identity.event_id) == event:
+                        self._reject(event, VENUE_GAME_CONTESTED)
+
+    async def _finish_claimed_event(
+        self, group: "PreparedGroup", event: PendingEvent, fixture: KalshiFixture,
+    ) -> None:
         try:
             sides = await self._assign_sides(event, fixture, group.sport)
         except SportsMeldRequestError as error:
@@ -642,28 +720,55 @@ class SportsMeldMatcher:
             return
         if group.index_generation != self._index_generation:
             return  # Do not publish a mapping from an obsolete fixture set.
+        if fixture.event_ticker in self._contested:
+            self._reject(event, VENUE_GAME_CONTESTED)
+            return
         if sides is None:
             self._reject(event, "side_assignment")
             return
 
         # A venue game belongs to one Pinnacle event. Another listing of the
-        # same game (matched in an earlier batch) makes this one a duplicate;
-        # a different game claiming it means one of the two answers is wrong,
-        # so the newcomer is not trusted.
+        # same game (matched in an earlier batch) makes this one a duplicate.
+        # A different game claiming it means one of the two answers is wrong,
+        # and the earlier one is no more trustworthy than this one, so both
+        # lose the game until a rebuild changes the slate or either event's
+        # identity changes.
         holder = next(
             (resolution for event_id, resolution in self._resolved.items()
              if resolution.event_ticker == fixture.event_ticker and event_id != event.identity.event_id),
             None,
         )
         if holder is not None:
-            same_game = game_key(holder.identity) == game_key(event.identity)
-            self._reject(
-                event, DUPLICATE_LISTING if same_game else VENUE_GAME_TAKEN,
-                held_by=holder.identity.event_id,
-            )
+            if game_key(holder.identity) == game_key(event.identity):
+                self._reject(event, DUPLICATE_LISTING, held_by=holder.identity.event_id)
+                return
+            self._revoke(holder, VENUE_GAME_CONTESTED)
+            self._reject(event, VENUE_GAME_CONTESTED)
             return
 
         self._accept(event, fixture, home_ticker=sides[0], away_ticker=sides[1])
+
+    @staticmethod
+    def _start_too_far(event: PendingEvent, fixture: KalshiFixture) -> bool:
+        """True when both starts are exact and further apart than any one game's."""
+        starts = event.identity.starts_utc
+        if starts is None or not SportsMeldMatcher._exact_start(fixture):
+            return False
+        return abs((fixture.start_time_utc - starts).total_seconds()) > MAX_START_DELTA_SECONDS
+
+    def _revoke(self, resolution: Resolution, reason: str) -> None:
+        """Withdraw a published mapping, recording why it may not be served."""
+        event_id = resolution.identity.event_id
+        if self._resolved.get(event_id) is resolution:
+            del self._resolved[event_id]
+        logger.warning(
+            f"Withdrawing the mapping of event {event_id} to {resolution.event_ticker}: {reason}"
+        )
+        self._reject(
+            PendingEvent(identity=resolution.identity, sport=resolution.identity.sport,
+                         game_date_et=resolution.game_date_et),
+            reason,
+        )
 
     def _fixtures_for(
         self, sport: str, game_date_et: str, events: List[PendingEvent],
@@ -910,6 +1015,8 @@ class SportsMeldMatcher:
         away_ticker: str,
     ) -> None:
         event_id = event.identity.event_id
+        if self._superseded(event):
+            return
         self._resolved[event_id] = Resolution(
             identity=event.identity,
             event_ticker=fixture.event_ticker,
@@ -943,19 +1050,24 @@ class SportsMeldMatcher:
             held_by: The Pinnacle event that holds the venue game instead
         """
         event_id = event.identity.event_id
+        if self._superseded(event):
+            return
+        now = self._clock()
         self._no_match[event_id] = Rejection(
             identity=event.identity,
             game_date_et=event.game_date_et,
             slate=frozenset(
                 fixture.event_ticker for fixture in self._slate(event.identity, event.game_date_et)
             ),
-            retry_at=self._clock() + self._request_error_retry if retry else None,
+            retry_at=now + self._request_error_retry if retry else None,
             reason=reason,
             held_by=held_by,
+            rejected_at=now,
         )
         self._discard_pending(event)
         self.stats["unmatched"] += 1
         self.stats["rejections"][reason] += 1
+        self._notify_rejected(event_id)
 
         message = (
             f"No Kalshi market for {event.identity.home_name} vs "
@@ -972,12 +1084,31 @@ class SportsMeldMatcher:
         if self._pending.get(event.identity.event_id) == event:
             del self._pending[event.identity.event_id]
 
+    def _superseded(self, event: PendingEvent) -> bool:
+        """True when a newer identity of this event was queued while it was being answered.
+
+        The answer is for the old identity (start, names, sport or market
+        type), so it is dropped: the queued identity gets its own answer on the
+        next pass, and the event is never both matched and queued.
+        """
+        current = self._pending.get(event.identity.event_id)
+        if current is None or current == event:
+            return False
+        logger.debug(
+            f"Discarding the answer for event {event.identity.event_id}: "
+            f"it changed while SportsMeld was asked"
+        )
+        return True
+
     def _prune(self) -> None:
-        """Forget mappings that can no longer be served."""
+        """Forget mappings that can no longer be served and day-old verdicts."""
         now = self._clock()
         for event_id, resolution in list(self._resolved.items()):
             if now - resolution.resolved_at >= self._mapping_ttl:
                 del self._resolved[event_id]
+        for event_id, rejection in list(self._no_match.items()):
+            if now - rejection.rejected_at >= self._rejection_ttl:
+                del self._no_match[event_id]
 
     def on_index_refreshed(self) -> None:
         """Revalidate mappings and rejections against the rebuilt venue games.
@@ -990,11 +1121,17 @@ class SportsMeldMatcher:
         flight answer for the old games and are discarded.
         """
         self._index_generation += 1
+        now = self._clock()
+        self._prune()
         for event_id, resolution in list(self._resolved.items()):
             unchanged = self._still_listed(resolution) and resolution.same_name_tickers == self._same_name_tickers(
                 resolution.identity, resolution.game_date_et, resolution.event_ticker,
             )
             if unchanged:
+                # Confirmed against Kalshi's current listings, so its TTL
+                # restarts: a game matched a day ahead by warmup is not
+                # unmapped in the middle of play.
+                self._resolved[event_id] = replace(resolution, resolved_at=now)
                 self.stats["mappings_kept_on_refresh"] += 1
             else:
                 del self._resolved[event_id]

@@ -371,6 +371,17 @@ class TestMatchingTimezone:
         with pytest.raises(RuntimeError, match="Timezone data unavailable"):
             PinnacleNormalizer._parse_timestamp_sync("2026-03-01T04:30:00Z", zone)
 
+    def test_start_without_an_offset_is_rejected_rather_than_read_as_local_time(self):
+        # astimezone() would read it in this machine's zone, so the game date
+        # would depend on where the bot runs while the matcher reads it as UTC.
+        with pytest.raises(ValueError, match="no UTC offset"):
+            PinnacleNormalizer._parse_timestamp_sync("2026-10-01T05:00:00")
+
+    def test_start_with_an_offset_is_converted_to_utc(self):
+        starts, date = PinnacleNormalizer._parse_timestamp_sync("2026-10-01T07:00:00+02:00")
+        assert starts.utcoffset().total_seconds() == 0 and starts.hour == 5
+        assert date == "2026-10-01"
+
     def test_custom_timezone_uses_its_own_calendar_date(self):
         _, date = PinnacleNormalizer._parse_timestamp_sync("2026-05-12T06:30:00Z", "America/Los_Angeles")
         assert date == "2026-05-11"

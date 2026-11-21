@@ -2,24 +2,9 @@
 
 Important settings and their defaults. `config.py` holds the complete list and validation rules. `.env.example` lists only the credentials and the settings you are expected to choose; leave everything else unset to use its default.
 
-Kalshi REST calls use `KALSHI_REST_CONNECT_TIMEOUT_SECONDS=1`,
-`KALSHI_REST_REQUEST_TIMEOUT_SECONDS=2`, and
-`KALSHI_REST_OPERATION_TIMEOUT_SECONDS=5`. They must be finite, positive, and
-ordered connect <= request <= operation. The operation budget includes token
-waits, validation and all retry backoffs; entry signals can impose an earlier
-deadline. These defaults are safeguards, not measurements. Tune them from the
-deployment's observed acknowledgement/cancellation P95/P99 and opportunity
-lifetimes, leaving headroom for normal variation. Changing a timeout does not
-replace the measured live latency gate.
+Kalshi REST timeouts are `KALSHI_REST_CONNECT_TIMEOUT_SECONDS=1`, `KALSHI_REST_REQUEST_TIMEOUT_SECONDS=2` and `KALSHI_REST_OPERATION_TIMEOUT_SECONDS=5` (connect ≤ request ≤ operation; the operation budget includes token waits and retries). They are safeguards, not measurements: tune them from observed acknowledgement and cancel P95/P99.
 
-Transient REST failures have at most three retries, starting with a jittered
-25–50 ms backoff, doubling with a 500 ms cap and bounded by the operation
-deadline. Authentication/validation failures do not retry. Order creation retries
-only explicit 429 rejections, with the same client order ID and fresh validation.
-A timeout, connection loss, 408, 409 or server error after submission is uncertain:
-the bot retains its reservation and reconciles that original ID instead of
-resending the order. A deadline reached before submission releases the unsent
-intent. Cancels and account reads remain bounded and can retry transient errors.
+Transient failures are retried up to three times with a short jittered backoff (25–50 ms, doubling to 500 ms) within the operation deadline; authentication and validation failures are not. Orders are retried only on an explicit 429, with the same client order ID. A timeout, connection loss, 408, 409 or server error after sending is uncertain: the reservation is kept and that order ID is reconciled instead of resending.
 
 | Variable | Default | Purpose |
 | --- | ---: | --- |
@@ -38,8 +23,9 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `SPORTSMELD_API_KEY` | unset | SportsMeld token; required except in replay mode |
 | `SPORTSMELD_PLAN` | `bettor` | Your SportsMeld plan: `bettor`, `scout` or `custom` (also chosen with the API key in the dashboard). Every SportsMeld limit comes from the plan: Bettor 3 requests/s, 2 sources and 50 events per source; Scout 15, 5 and 500 |
 | `SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND`, `SPORTSMELD_CUSTOM_MAX_SOURCES`, `SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE` | empty | Required with the `custom` plan: the limits SportsMeld assigned to your token |
-| `SPORTSMELD_BATCH_INTERVAL_SECONDS` | `0.5` | How long newly queued events gather into one SportsMeld batch. An event SportsMeld cannot match is asked again only when a rebuild of Kalshi's market list changes the games it could be, or the event is rescheduled. Events whose request SportsMeld refused (400/422) are retried after 60 seconds |
-| `KALSHI_MARKET_INDEX_REFRESH_SECONDS` | `600` | How often the Kalshi market list is rebuilt (at least 60), so games listed during the day are matched and their order books followed. Mappings whose markets are unchanged survive a rebuild |
+| `SPORTSMELD_BATCH_INTERVAL_SECONDS` | `0.5` | How long newly queued events gather into one SportsMeld batch. An event SportsMeld cannot match is asked again when a rebuild of Kalshi's market list changes the games it could be, when the event is rescheduled or renamed, or once the verdict is a day old. Events whose request SportsMeld refused (400/422) are retried after 60 seconds |
+| `SPORTSMELD_TIMEOUT_SECONDS` | `10` | Per-request SportsMeld timeout; a timed-out event stays queued and is retried with backoff |
+| `KALSHI_MARKET_INDEX_REFRESH_SECONDS` | `600` | How often the Kalshi market list is rebuilt (at least 60), so games listed during the day are matched and their order books followed. Mappings whose markets and look-alike games are unchanged survive a rebuild, and their 24-hour lifetime restarts |
 | `PINNACLE_MIN_LIMIT` | `0` | Minimum Pinnacle max stake (the alert's `limit`) for an entry; `0` records limits without filtering. `limit` is not in the Pinnodds field reference: check `limit_present` in the feed stats before setting this. If it is set and 20 alerts arrive without the field, the `pinnacle_limit_field_missing` alert is raised |
 | `PINNACLE_MIN_LIMIT_BY_SPORT` | unset | Per-sport overrides such as `soccer:2000,tennis:500` |
 | `PINNACLE_LIMIT_RANK_WEIGHT` | `0.2` | Selective-execution ranking bonus for the largest queued Pinnacle limit; reorders only |
@@ -57,20 +43,20 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 | `STALE_EXIT_BID_MAX_AGE_SECONDS` | `30.0` | Oldest stale book whose last bid stop-loss and timeout exits may still use |
 | `MAKER_EXITS_ENABLED` | `false` | Convergence and break-even exits first rest a post-only sell at the ask instead of selling at the bid (see [STRATEGY.md](STRATEGY.md#maker-exits)) |
 | `MAKER_EXIT_TIMEOUT_SECONDS` | `5` | Seconds (1–30) before a resting maker exit expires on Kalshi; the remainder then sells at the bid |
-| `PINNODDS_PLAN` | `stream` | Pinnodds plan behind the key: `stream`, `pro_sse` or `scale` (plans with the SSE drop stream). At engine start the plan is read from the key's account (`/panel/api/me`) and used instead, with a warning if this setting disagrees; this value applies only when the account cannot be read or its plan is not recognised. A plan without the SSE stream (Trial) or an expired one stops startup with an upgrade/renew message. Sets the REST budget and what it is spent on (see [SIGNAL_VERIFICATION.md](SIGNAL_VERIFICATION.md#pinnodds-upstream-health)). On `stream` it is available entirely to live sport boards: no `/health`, gap backfill, per-event snapshots or entry verification. On `pro_sse` and `scale` it covers all of them, with part of each second kept for `/health` |
+| `PINNODDS_PLAN` | `stream` | Pinnodds plan behind the key: `stream`, `pro_sse` or `scale` (the plans with the SSE stream). At engine start the plan is read from the account (`/panel/api/me`) and used instead, with a warning if this disagrees; this value applies only when the account can't be read. A plan without SSE (Trial) or an expired one stops startup. It sets the REST budget and what it is spent on ([SIGNAL_VERIFICATION.md](SIGNAL_VERIFICATION.md#pinnodds-upstream-health)) |
 | `PINNODDS_DATA_SILENCE_SECONDS` | `180` | After this long without an odds data frame on the drop stream, `/health` is checked |
 | `PINNODDS_PLAN_DETECTION` | `true` | Read the plan from the key's account at engine start (one request, not counted against the REST budget's windows the bot tracks); `false` always uses `PINNODDS_PLAN` |
-| `PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS` | `60` | `pro_sse` and `scale` only: how often the live volleyball board (`/kit/v1/markets?sport_id=14`) is fetched. Stream alerts file volleyball and handball together under sport 10 "Other" with no sub-sport label; an alert is treated as volleyball only when its event is on that board, and an alert for an unknown event triggers an early refresh (at most every 10 s). On `stream` the board has no schedule (see `PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS`) |
+| `PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS` | `60` | `pro_sse` and `scale` only: how often the live volleyball board is fetched. Alerts file volleyball and handball together under sport 10 "Other", so an alert counts as volleyball only when its game is on that board; an unknown game triggers an early refresh (at most every 10 s) |
 | `PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS` | `60` | `stream` only: live sport boards (the plan's only odds REST use) are fetched at startup and then only when an alert names a game they do not list, at most this often per sport |
 | `PINNODDS_CONNECT_TIMEOUT_SECONDS` | `5` | Total SSE establishment/error-body deadline; independent of the established stream read-idle timeout |
-| `PINNODDS_STREAM_IDLE_SECONDS` | `180` | Reconnect the drop stream after this long without any bytes; the kill switch stops trading if it stays silent for this plus `DISCONNECT_GRACE_SECONDS`. Pinnodds does not document stream keep-alives, so a quiet market can be this silent; the feed stats report `idle_timeout_count` and `keepalive_comments`, and the first idle reconnect with no keep-alive seen logs a warning |
+| `PINNODDS_STREAM_IDLE_SECONDS` | `180` | Reconnect the drop stream after this long without any bytes; the kill switch trips if it stays silent for this plus `DISCONNECT_GRACE_SECONDS`. Pinnodds documents no keep-alives, so a quiet market can be this silent; see `idle_timeout_count` and `keepalive_comments` in the feed stats |
 | `PINNODDS_SSE_URL` | `https://pinnodds.com/odds-drop` | Live drop stream; streams drops of 5% or more (Pinnodds default). Append `?min_drop=N` (floor 1) to change the threshold |
 | `KELLY_FRACTION` | `0.25` | Fraction of full settlement Kelly used to size entries, in (0, 1]. The bankroll is read from the accounts (see `MAX_TOTAL_EXPOSURE`) |
 | `MAX_ENTRY_TO_BID_DEPTH_RATIO` | `0.5` | Maximum combined held quantity, pending buys and new entry relative to best-bid depth |
 | `URGENT_EXIT_MAX_SLIPPAGE_CENTS` | `2` | Maximum distance below the current best bid for each urgent sell attempt; zero uses the best bid only |
 | `MAX_URGENT_EXIT_EXPOSURE` | `100` | Pause all new entries when unresolved urgent-exit quantity at entry cost reaches this dollar amount, scaled by deployment allocation; the affected market is always blocked |
 | `URGENT_EXIT_ALERT_SECONDS` | `5` | Alert after an urgent exit remains unresolved for this many seconds |
-| `MAX_TOTAL_EXPOSURE` | `1000` | Not a limit you set for live trading. The bankroll and total-exposure cap are the Kalshi account's equity (cash plus open positions), read at startup and on every reconciliation (`RECONCILIATION_INTERVAL_SECONDS`). This value is used only until the first read and, in shadow mode, as the paper exchange's starting balance (paper equity adds the shadow ledger's realized P&L) |
+| `MAX_TOTAL_EXPOSURE` | `1000` | Not a live limit: live bankroll and exposure cap are the Kalshi account's equity, read at startup and each reconciliation. Used only until the first read, and as shadow's starting paper balance |
 | `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
 | `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |
 | `KALSHI_SUBACCOUNT` | `0` | Optional dedicated subaccount (`1`–`63`). Used only together with `KALSHI_ORDER_GROUP_ID`; if either is missing, orders go to primary account 0 without a group |
@@ -132,53 +118,85 @@ intent. Cancels and account reads remain bounded and can retry transient errors.
 
 `MAX_CORRELATED_EXPOSURE` (above) is the sixth exposure cap.
 
-See `config.py` for the complete list, validation rules, endpoint settings, rate limits, fee assumptions, and kill-switch thresholds.
+See `config.py` for the complete list, validation rules and endpoint settings.
+
+## Other settings
+
+Settings you rarely need to change. Defaults are safe starting points, not measurements.
+
+**Kill-switch thresholds** (with `KILL_SWITCH_ENABLED`). A trip blocks new entries and shuts the engine down in exit-only mode; see [RELIABILITY.md](RELIABILITY.md#kill-switches-and-circuit-breakers).
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `KILL_SWITCH_CHECK_INTERVAL_SECONDS` | `1.0` | How often the conditions below are evaluated |
+| `KILL_SWITCH_WINDOW_SECONDS` | `300` | Rolling window for the unmapped-event and API-error counts |
+| `MAX_UNMAPPED_EVENTS` | `50` | Distinct alerted games with no Kalshi market within the window (`too_many_unmapped_events`). Duplicate Pinnodds listings and games still awaiting SportsMeld are not counted |
+| `MAX_API_ERRORS` | `10` | API errors within the window (`too_many_api_errors`) |
+| `MAX_ORDERBOOK_STALE_RATE` | `0.25` | Share of order-book reads found stale (`stale_orderbook_rate_high`), once `MIN_ORDERBOOK_STALE_SAMPLES` reads (default `20`) are observed |
+| `MIN_LATENCY_SAMPLES` | `10` | Pipeline-latency samples needed before the P95 is compared with `MAX_PIPELINE_LATENCY_MS` |
+| `POSITION_EXIT_MANAGEMENT_GRACE_SECONDS` | `2` | An open position without exit monitoring for this long trips `position_not_exit_managed` |
+| `FILL_MISMATCH_KILL_SWITCH` | `true` | Trip on any fill whose direction or metadata disagrees with the order it belongs to (`fill_mismatch_detected`) |
+
+**Execution quality.** With `EXECUTION_QUALITY_ENABLED` (default `true`), new entries are suspended (logged as critical) when the measured execution breaches a limit. Each limit applies only once enough samples exist.
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `EXECUTION_QUALITY_MIN_FILLS` | `20` | Fills (and acknowledgement, cancel or adverse-selection samples) needed before the limits below apply |
+| `EXECUTION_QUALITY_MAX_ACK_P95_MS` | `1000` | Highest P95 order-acknowledgement latency |
+| `EXECUTION_QUALITY_MAX_CANCEL_P95_MS` | `1500` | Highest P95 cancel latency |
+| `EXECUTION_QUALITY_MAX_MEAN_SLIPPAGE_CENTS` | `1.0` | Highest mean entry slippage |
+| `EXECUTION_QUALITY_MAX_ADVERSE_SELECTION_RATE` | `0.60` | Highest share of fills followed by an adverse price move |
+| `EXECUTION_QUALITY_MAX_MEAN_FEE_ERROR_DOLLARS` | `0.01` | Highest mean difference between estimated and Kalshi-reported fees |
+| `EXECUTION_QUALITY_MIN_FILL_PROBABILITY` | `0.20` | Lowest observed fill rate of resting orders, once `EXECUTION_QUALITY_MIN_QUEUE_SAMPLES` (default `20`) outcomes exist |
+| `EXECUTION_QUALITY_QUEUE_POLL_INTERVAL_SECONDS` | `1.0` | How often resting orders' queue outcomes are sampled |
+
+**Kalshi rate limits and fee fallbacks.** Rate limits are refreshed from the account on connect; these are the starting values. Fees normally come from each series' own fee type and multiplier; the fee values apply only to markets whose fee structure is unknown.
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `KALSHI_READ_TOKEN_LIMIT`, `KALSHI_WRITE_TOKEN_LIMIT` | `200`, `100` | Read and write tokens per second (most REST calls cost 10). WebSocket market data does not use them |
+| `KALSHI_READ_TOKEN_CAPACITY`, `KALSHI_WRITE_TOKEN_CAPACITY` | the limits | Bucket sizes, i.e. the largest burst |
+| `KALSHI_MAKER_FEE_COEFFICIENT` | `0.0175` | Fallback maker rate (a quarter of `KALSHI_FEE_COEFFICIENT`) |
+| `KALSHI_MAX_FEE`, `KALSHI_MIN_FEE` | `0.02`, `0.00` | Cap and floor per contract per side for the fallback estimate. The cap is not part of Kalshi's schedule |
+| `KALSHI_FEE_FREE_MIN_PRICE`, `KALSHI_FEE_FREE_MAX_PRICE` | `0`, `100` | Prices in cents outside which the fallback charges no fee |
+
+**Feed, ranking and exits.**
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `PINNODDS_DROP_BOOK_COHERENCE_SECONDS` | `10` | Largest gap between the two sides' source times for a moneyline rebuilt from separate drop alerts; a wider gap is treated as unsafe |
+| `PINNODDS_MAX_CONCURRENT_CALLBACKS` | `100` | Alert callbacks processed at once; further alerts wait |
+| `PINNODDS_MAX_CONCURRENT_TASKS` | `1000` | Callback tasks allowed in flight before new alerts are dropped |
+| `MAX_TRACKED_OPPORTUNITIES` | `100` | Opportunities held for selective-execution ranking |
+| `SELECTIVE_EXECUTION_FLUSH_INTERVAL_SECONDS` | `0.10` | Fallback interval of the ranking loop; a finished odds update wakes it immediately |
+| `MIN_SPREAD_LEVELS` | `3` | Minimum price levels in a Kalshi book for the liquidity filter |
+| `MIN_HOLD_TIME_SECONDS` | `2.0` | Hold before discretionary small-profit exits are allowed; convergence and edge-gone exits do not wait for it. `MAX_HOLD_TIME_SECONDS` must exceed it |
+
+**Reconciliation, circuit breaker and operations.**
+
+| Variable | Default | Purpose |
+| --- | ---: | --- |
+| `RECONCILIATION_LAG_POLL_SECONDS` | `0.25` | Poll interval while waiting out `RECONCILIATION_LAG_TIMEOUT_SECONDS` |
+| `RECONCILIATION_MAX_FAILURES` | `3` | Consecutive failed reconciliations before the state is reported unsafe |
+| `RECONCILIATION_FILL_LIMIT` | `1000` | Fills read from Kalshi per reconciliation |
+| `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `10` | Mapping-pipeline failures within `CIRCUIT_BREAKER_WINDOW_SECONDS` (default `300`) that open the breaker |
+| `CIRCUIT_BREAKER_TIMEOUT_SECONDS` | `120` | Time open before a half-open trial |
+| `CIRCUIT_BREAKER_SUCCESS_THRESHOLD` | `3` | Successful trials that close it again |
+| `WRITER_LEASE_KEY` | derived | Scope of the writer lease. By default a hash of the Kalshi URL, key ID and subaccount, so two engines on one account cannot both trade |
+| `MIN_DISK_FREE_BYTES` | `1073741824` (1 GiB) | Free disk below which `disk_space_exhaustion` is raised |
+| `LOG_LEVEL` | `INFO` | Diagnostic log level |
+| `LOG_FILE` | `./logs/bot.log` | Diagnostic log file |
 
 ## Entry submission concurrency
 
-`ENTRY_SUBMISSION_CONCURRENCY` defaults to `2` and accepts only `1` or `2`.
-It limits concurrent entry processing across distinct markets, independently
-of `MAX_CONCURRENT_ORDERS` (outstanding reserved orders). Entries for the same
-market are serialized; exits have a dedicated worker. Batch mode uses one entry
-slot. Use `1` for a latency baseline; compare burst queue delay, rate limiting,
-and uncertain execution outcomes before retaining `2` in live operation.
+`ENTRY_SUBMISSION_CONCURRENCY` (default `2`, only `1` or `2`) limits entries processed at once across different markets, separately from `MAX_CONCURRENT_ORDERS`. Entries for one market are serialized and exits have their own worker. Use `1` for a latency baseline, and compare queue delay, rate limiting and uncertain outcomes before keeping `2` live ([LATENCY.md](LATENCY.md#entry-concurrency-and-ranking)).
 
 ## Diagnostic logging
 
-`LOG_QUEUE_CAPACITY=4096` bounds the shared background console/file logging
-queue. Producers never wait for a sink; overflow is dropped and counted.
-`LOG_SAMPLE_BURST=10` permits the first ten INFO/DEBUG messages per call site in
-each `LOG_SAMPLE_WINDOW_SECONDS=1` window. Warnings and errors bypass sampling,
-but still obey the queue bound. Sampling keys are capped at 2,048. Positive
-values are required. `/status.diagnostic_logging` and
-`latency_scalp_logging_*` metrics expose sampled, overflow, enqueued, emitted,
-sink-error and shutdown-drop counts, queue depth, capacity and listener state.
-These best-effort diagnostic logs never replace transactional trading records.
+Console and file logs go through a background queue of `LOG_QUEUE_CAPACITY` (4096) messages; overflow is dropped and counted, never waited on. INFO and DEBUG are sampled to `LOG_SAMPLE_BURST` (10) messages per call site per `LOG_SAMPLE_WINDOW_SECONDS` (1); warnings and errors are not sampled. Counts are in `/status.diagnostic_logging` and the `latency_scalp_logging_*` metrics. Trading records are in the ledger, never only in these logs.
 
 ## Kalshi exchange shards
 
-Orders use the authoritative `exchange_index` from market metadata. Unknown
-or malformed routing rejects submission instead of assuming shard 0. The
-index is saved with the order intent and capital reservation before queueing;
-cancellation recovers it from saved orders or an authoritative order read.
-Portfolio reads remain aggregated across shards.
+Orders are routed by each market's `exchange_index` from Kalshi's metadata; unknown routing rejects the order rather than assuming shard 0. Fund the shard (and subaccount) you trade before signals arrive: the bot never transfers funds, entries cannot use another shard's cash, and a new shard's balance must be read before it can be traded. Each shard has its own order write budget, including the urgent-exit reserve.
 
-Fund the required exchange shard and configured subaccount before trading.
-The bot does not transfer funds automatically. Balance breakdown amounts are
-dollars; the aggregate balance is cents. Restricted keys without a breakdown
-use explicitly scoped balance reads for discovered shards. Entries cannot use
-another shard's cash, and missing funding evidence prevents admission.
-These funding checks apply to live submissions; paper mode retains its
-synthetic bankroll behavior.
-
-`KALSHI_ORDER_GROUP_ID` remains a single configured group. Its server-reported
-shard must match each entry; markets on other shards are rejected rather than
-submitted without the configured protection. Configure a group on the shard
-you intend to trade. The kill switch targets that group's actual shard. Exits
-omit the entry group so a triggered group cannot prevent reducing inventory.
-
-Single order creates/cancels use independent write budgets per nonzero shard,
-including the urgent-exit token reserve. Other writes retain the unscoped
-budget. Rate-limit diagnostics include `shard_writes`; cash diagnostics include
-`kalshi:<exchange_index>` buckets. After metadata discovers a new shard, its
-balance must be observed before entries there can be admitted.
+`KALSHI_ORDER_GROUP_ID` is one group, and its shard must match each entry's; markets on other shards are rejected rather than traded without that protection. Exits leave the group off so a triggered group cannot block reducing a position.

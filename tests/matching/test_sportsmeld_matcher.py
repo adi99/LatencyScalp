@@ -15,7 +15,8 @@ from src.matching.sportsmeld_matcher import (
     PENDING,
     sanitize_name,
     DUPLICATE_LISTING,
-    VENUE_GAME_TAKEN,
+    START_TIME_MISMATCH,
+    VENUE_GAME_CONTESTED,
 )
 from tests.sportsmeld_fakes import FakeSportsMeld, build_index, epl_game, mlb_game
 from tests.main.orchestration_helpers import _bot
@@ -230,6 +231,35 @@ class TestSportsmeldMatcher:
             state, _ = await resolve(matcher, event)
             assert state == NO_MATCH
             assert matcher.get_stats()["rejections"] == {"ambiguous_doubleheader": 1}
+
+        @pytest.mark.asyncio
+        async def test_only_listed_game_is_rejected_when_it_starts_hours_from_pinnacle(self):
+            # Kalshi has listed only the 13:05 ET game of a doubleheader so far.
+            matcher, _, _, _ = make_matcher({"KXMLBGAME": mlb_game(self.EARLY, "BOS", "NYY", ("Boston", "New York Y"))})
+
+            state, _ = await resolve(matcher, self._event(21))          # 17:05 ET: the second game
+            assert state == NO_MATCH
+            assert matcher.get_stats()["rejections"] == {START_TIME_MISMATCH: 1}
+
+            # The first game still gets its market.
+            state, early = await resolve(matcher, normalized("2", home="New York Yankees", away="Boston Red Sox",
+                                                             starts=datetime(2026, 9, 30, 17, 5, tzinfo=timezone.utc)))
+            assert state == MATCHED and early.event_ticker == self.EARLY
+
+        @pytest.mark.asyncio
+        async def test_only_listed_game_within_the_start_limit_is_matched(self):
+            matcher, _, _, _ = make_matcher({"KXMLBGAME": mlb_game(self.EARLY, "BOS", "NYY", ("Boston", "New York Y"))})
+            event = normalized(home="New York Yankees", away="Boston Red Sox",
+                               starts=datetime(2026, 9, 30, 18, 25, tzinfo=timezone.utc))  # 85 minutes late
+            state, resolution = await resolve(matcher, event)
+            assert state == MATCHED and resolution.event_ticker == self.EARLY
+
+        @pytest.mark.asyncio
+        async def test_only_listed_game_with_an_estimated_start_is_not_time_checked(self):
+            matcher, _, _, _ = make_matcher({"KXMLBGAME": mlb_game("KXMLBGAME-26SEP30BOSNYY", "BOS", "NYY",
+                                                                    ("Boston", "New York Y"))})
+            state, _ = await resolve(matcher, self._event(21))
+            assert state == MATCHED
 
         @pytest.mark.asyncio
         async def test_estimated_kalshi_start_times_are_never_trusted_to_split_games(self):
@@ -467,7 +497,7 @@ class TestSportsmeldMatcher:
             assert matcher.lookup(event)[0] == PENDING
 
         @pytest.mark.asyncio
-        async def test_rejected_event_is_never_retried_by_time(self):
+        async def test_rejected_event_is_not_retried_within_a_day(self):
             matcher, client, _, clock = make_matcher()
             event = normalized(home="Boston Red Sox", away="New York Yankees")
             await resolve(matcher, event)
@@ -476,10 +506,103 @@ class TestSportsmeldMatcher:
             assert matcher.lookup(event)[0] == NO_MATCH
             assert matcher.get_stats()["no_match_returned"] == 2  # including resolve()'s own lookup
 
-            clock.advance(7 * 24 * 3600)
+            clock.advance(23 * 3600)
             await matcher.resolve_pending_once()
             assert matcher.lookup(event)[0] == NO_MATCH
             assert len(client.event_calls) == calls
+
+        @pytest.mark.asyncio
+        async def test_day_old_rejections_are_forgotten_even_if_never_looked_up(self):
+            # A league Kalshi does not list: the slate stays empty, so no rebuild clears it.
+            matcher, client, _, clock = make_matcher()
+            for i in range(50):
+                matcher.lookup(normalized(f"x{i}", date="2026-10-05"))
+            await matcher.resolve_pending_once()
+            assert matcher.get_stats()["unmatched_events"] == 50
+
+            clock.advance(24 * 3600)
+            matcher.on_index_refreshed()
+            assert matcher.get_stats()["unmatched_events"] == 0
+
+            # One still alerting is asked about once more.
+            assert matcher.lookup(normalized("x0", date="2026-10-05"))[0] == PENDING
+
+        @pytest.mark.asyncio
+        async def test_mapping_kept_by_a_rebuild_restarts_its_ttl(self):
+            # Warmup can match a game a day before it starts; it must not expire mid-game.
+            matcher, client, _, clock = make_matcher(mapping_ttl_seconds=100)
+            await resolve(matcher)
+            calls = len(client.event_calls)
+
+            clock.advance(90)
+            matcher.on_index_refreshed()
+            clock.advance(90)
+
+            assert matcher.lookup(normalized())[0] == MATCHED
+            assert len(client.event_calls) == calls
+            clock.advance(11)
+            assert matcher.lookup(normalized())[0] == PENDING
+
+        @pytest.mark.asyncio
+        async def test_an_answer_for_an_identity_replaced_meanwhile_is_dropped(self):
+            matcher, client, _, _ = make_matcher()
+            published = []
+            matcher.on_resolved(published.append)
+            moved = normalized(starts=STARTS + timedelta(minutes=10))
+            answer = client.match_events
+
+            async def rescheduled_meanwhile(sport, sources):
+                matcher.lookup(moved)
+                return await answer(sport, sources)
+
+            client.match_events = rescheduled_meanwhile
+            matcher.lookup(normalized())
+            await matcher.resolve_pending_once()
+
+            # The old start's answer was not stored or announced; the new one is still queued.
+            assert published == []
+            assert matcher.get_stats()["mapped_events"] == 0
+            assert matcher.is_pending("1")
+            client.match_events = answer
+            await matcher.resolve_pending_once()
+            assert matcher.lookup(moved)[0] == MATCHED and published == ["1"]
+
+        @pytest.mark.asyncio
+        async def test_a_rejection_for_an_identity_replaced_meanwhile_is_dropped(self):
+            matcher, client, _, _ = make_matcher()
+            renamed = normalized(home="Boston Red Sox", away="New York Yankees")
+            answer = client.match_events
+
+            async def renamed_meanwhile(sport, sources):
+                matcher.lookup(normalized())
+                return await answer(sport, sources)
+
+            client.match_events = renamed_meanwhile
+            matcher.lookup(renamed)
+            await matcher.resolve_pending_once()
+
+            assert matcher.get_stats()["unmatched_events"] == 0
+            assert matcher.is_pending("1")
+
+        @pytest.mark.asyncio
+        async def test_warmup_is_not_counted_as_lookups(self):
+            matcher, _, _, _ = make_matcher()
+            matcher.warm(normalized())
+            await matcher.resolve_pending_once()
+            matcher.warm(normalized())
+            stats = matcher.get_stats()
+            assert (stats["lookups"], stats["hits"], stats["pending_returned"]) == (0, 0, 0)
+
+            assert matcher.lookup(normalized())[0] == MATCHED
+            assert matcher.get_stats()["hit_rate"] == "100.00%"
+
+        @pytest.mark.asyncio
+        async def test_rejections_are_announced(self):
+            matcher, _, _, _ = make_matcher()
+            rejected = []
+            matcher.on_rejected(rejected.append)
+            await resolve(matcher, normalized(home="Boston Red Sox", away="New York Yankees"))
+            assert rejected == ["1"]
 
         @pytest.mark.asyncio
         async def test_rejected_event_stays_rejected_across_a_rebuild_that_lists_nothing_new(self):
@@ -820,7 +943,7 @@ and across requests both copies would map to the same venue game."""
         assert matcher.lookup(COPY)[0] == NO_MATCH and matcher.duplicate_of("9") == "1"
 
     @pytest.mark.asyncio
-    async def test_a_different_game_claiming_a_taken_venue_game_is_not_trusted(self):
+    async def test_a_different_game_claiming_a_taken_venue_game_withdraws_both(self):
         matcher, client, _, _ = make_matcher()
         matcher.lookup(FIRST)
         await matcher.resolve_pending_once()
@@ -830,10 +953,66 @@ and across requests both copies would map to the same venue game."""
         matcher.lookup(other)
         await matcher.resolve_pending_once()
 
+        # One of the two answers is wrong, and the earlier one is no more trustworthy.
         assert matcher.lookup(other)[0] == NO_MATCH
-        assert matcher.get_stats()["rejections"] == {VENUE_GAME_TAKEN: 1}
-        assert matcher.duplicate_of("5") is None  # a conflict, not a duplicate
-        assert matcher.lookup(FIRST)[0] == MATCHED
+        assert matcher.lookup(FIRST)[0] == NO_MATCH
+        assert matcher.get_stats()["rejections"] == {VENUE_GAME_CONTESTED: 2}
+        assert matcher.duplicate_of("5") is None and matcher.duplicate_of("1") is None
+
+        # Asking again cannot hand the game back to whichever answers first.
+        calls = len(client.event_calls)
+        await matcher.resolve_pending_once()
+        assert matcher.lookup(FIRST)[0] == matcher.lookup(other)[0] == NO_MATCH
+        assert len(client.event_calls) == calls
+
+    @pytest.mark.asyncio
+    async def test_two_games_claiming_one_venue_game_in_one_batch_are_both_rejected(self):
+        matcher, _, _, _ = make_matcher()
+        published = []
+        matcher.on_resolved(published.append)
+        other = normalized("5", starts=STARTS + timedelta(minutes=30))
+        matcher.lookup(FIRST)
+        matcher.lookup(other)
+
+        await matcher.resolve_pending_once()
+
+        # Neither was published, not even briefly while the other's side requests ran.
+        assert published == []
+        assert matcher.lookup(FIRST)[0] == matcher.lookup(other)[0] == NO_MATCH
+        assert matcher.get_stats()["rejections"] == {VENUE_GAME_CONTESTED: 2}
+
+    @pytest.mark.asyncio
+    async def test_a_contested_claimant_interrupted_by_an_outage_stays_rejected(self):
+        matcher, client, _, _ = make_matcher()
+        other = normalized("5", starts=STARTS + timedelta(minutes=30))
+        matcher.lookup(FIRST)
+        matcher.lookup(other)
+        client.name_error = SportsMeldError("SportsMeld unavailable")
+
+        await matcher.resolve_pending_once()
+        client.name_error = None
+        await matcher.resolve_pending_once()
+
+        assert matcher.lookup(FIRST)[0] == matcher.lookup(other)[0] == NO_MATCH
+        assert matcher.get_stats()["rejections"] == {VENUE_GAME_CONTESTED: 2}
+
+    @pytest.mark.asyncio
+    async def test_a_contest_is_settled_once_a_rebuild_lists_the_missing_game(self):
+        late = "KXMLBGAME-26SEP302300CHCSD"
+        matcher, _, index, _ = make_matcher()
+        other = normalized("5", starts=STARTS + timedelta(minutes=60))
+        matcher.lookup(FIRST)
+        matcher.lookup(other)
+        await matcher.resolve_pending_once()
+
+        rebuild(index, {"KXMLBGAME": mlb_game() + mlb_game(late)})
+        matcher.on_index_refreshed()
+        for event in (FIRST, other):
+            assert matcher.lookup(event)[0] == PENDING
+        await matcher.resolve_pending_once()
+
+        assert matcher.lookup(FIRST)[1].event_ticker == CHC_SD
+        assert matcher.lookup(other)[1].event_ticker == late
 
     @pytest.mark.asyncio
     async def test_the_copy_takes_over_once_the_holder_loses_its_mapping(self):
@@ -1010,11 +1189,11 @@ class TestMatchingRefreshAndRejections:
         assert matcher.lookup(normalized())[0] == MATCHED
 
     @pytest.mark.asyncio
-    async def test_a_wrong_answer_is_still_final_and_not_retried_by_time(self):
+    async def test_a_wrong_answer_is_not_retried_like_a_refused_request(self):
         matcher, client, _, clock = make_matcher()
         client.ambiguous_names = {"San Diego"}
         assert (await resolve(matcher))[0] == NO_MATCH
-        clock.advance(24 * 3600)
+        clock.advance(23 * 3600)
         assert matcher.lookup(normalized())[0] == NO_MATCH
 
     @pytest.mark.asyncio
@@ -1185,6 +1364,14 @@ class TestMatchResolutionReevaluation:
         assert not bot._pending_alerts and not bot._reevaluation_tasks
         capture = bot.event_recorder.capture.await_args
         assert capture.args[0] == "match_resolved_reevaluation" and capture.kwargs["payload"]["event_id"] == "e1"
+
+    def test_a_rejected_game_releases_its_pending_alert(self):
+        bot = _engine()
+        bot._remember_pending_alert(ALERT)
+        bot._remember_pending_alert({"id": "e2"})
+        bot._on_match_rejected("e1")
+        bot._on_match_rejected("unknown")
+        assert list(bot._pending_alerts) == ["e2"]
 
     def test_answers_with_nothing_pending_or_after_shutdown_do_nothing(self):
         bot = _engine()

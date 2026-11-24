@@ -63,7 +63,7 @@ export function Deployment() {
   return <div className="deployment-view">
     <section className="product-card"><h2>VPS deployment</h2>
       <p>Deploy to an existing Ubuntu 24.04 server over SSH. The dashboard remains private through an SSH tunnel.
-        Installation starts services in Shadow with the engine stopped. Start trading separately in Operations.</p>
+        Installation starts services in Shadow with the engine stopped. Start trading separately from Home.</p>
       <p>First verify the server fingerprint with your VPS provider and add it to your local known_hosts file.
         SSH must work without a password prompt and the SSH user needs non-interactive sudo.</p>
       {stale && <p role="alert">History refresh failed. Displayed job states may be stale.</p>}

@@ -387,7 +387,11 @@ function Connection({
   );
 }
 
-export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?: (dirty: boolean) => void }) {
+export function Product({ page, onDirtyChange, engineControls = true }: {
+  page: string; onDirtyChange?: (dirty: boolean) => void;
+  // The dashboard shell shows Pause and Resume on Home instead.
+  engineControls?: boolean;
+}) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [values, setValues] = useState<Settings["values"]>({});
   // Overrides to drop on save, so those settings follow .env again.
@@ -529,7 +533,7 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
     } catch (e) {
       setControlMessage(
         (e as Error).message +
-          " Retry uses the same command ID; check Operations before another action.",
+          " Retry uses the same command ID; check Setup → Activity log before another action.",
       );
     } finally {
       setBusy(false);
@@ -537,7 +541,7 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
   }
   return (
     <div className="product">
-      <section className="product-card">
+      {engineControls && <section className="product-card">
         <div className="product-card-heading">
           <h2>Engine controls</h2>
           <span className="badge">
@@ -579,7 +583,7 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
         )}
         {!settings.engine_online && (
           <p>
-            Engine offline. Open Operations to start it, or run the local
+            Engine offline. Start it from Home, or run the local
             launcher. Pause and Resume require a running engine.
           </p>
         )}
@@ -591,7 +595,7 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
         {!!settings.reasons.length && (
           <p>Readiness: {settings.reasons.map(title).join(", ")}</p>
         )}
-      </section>
+      </section>}
       <div className="notice">
         {pending
           ? "Saved configuration is pending engine restart, or the engine is offline. Resume requires the saved revision to be loaded."
@@ -768,7 +772,7 @@ export function Product({ page, onDirtyChange }: { page: string; onDirtyChange?:
               If either is missing, the bot uses primary account 0 without an order group.
               Primary-account reconciliation
               and emergency cancellation cover that account's positions and resting orders.
-              Then start Production in Operations. Starts remain paused
+              Then start Production from Home. Starts remain paused
               until Resume passes readiness checks.
             </p>
             <label>

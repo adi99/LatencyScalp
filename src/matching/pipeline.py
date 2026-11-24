@@ -25,9 +25,10 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Optional, TYPE_CHECKING
 
+from src.matching.esports_matcher import TeamAliases
 from src.matching.market_index import KalshiMarketIndex
 from src.matching.normalizer import PinnacleNormalizer
-from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
+from src.matching.sports import PINNODDS_SPORTS
 from src.matching.sportsmeld_client import DEFAULT_BASE_URL, SportsMeldClient
 from src.matching.sportsmeld_matcher import Resolution, SportsMeldMatcher
 from src.matching.ticker_utils import extract_ticker_suffix
@@ -72,6 +73,9 @@ class PipelineConfig:
     # How often the market index is rebuilt, so games Kalshi lists during the
     # day are matched and their order books followed
     index_refresh_seconds: float = 600.0
+
+    # Operator JSON of esports team names that are the same team; None for none
+    esports_team_aliases_file: Optional[str] = None
 
 
 class MarketMappingPipeline:
@@ -125,7 +129,7 @@ class MarketMappingPipeline:
             devig_method=self.config.devig_method,
             devig_method_three_way=self.config.devig_method_three_way,
             devig_check_method_three_way=self.config.devig_check_method_three_way,
-            sport_mappings=dict(PINNODDS_SPORTSMELD_SPORTS),
+            sport_mappings=dict(PINNODDS_SPORTS),
             min_overround=self.config.min_overround,
             max_overround=self.config.max_overround,
         )
@@ -143,6 +147,7 @@ class MarketMappingPipeline:
             max_events_per_source=self.config.sportsmeld_max_events_per_source,
             batch_interval_seconds=self.config.sportsmeld_batch_interval_seconds,
             mapping_ttl_seconds=self.config.mapping_ttl_hours * 3600,
+            esports_aliases=TeamAliases(self.config.esports_team_aliases_file),
         )
 
         # State tracking

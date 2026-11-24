@@ -42,7 +42,7 @@ engine is not affected.
 The supervisor keeps the managed engine's error output in `data/engine-stderr.log`, and the
 previous run's in `data/engine-stderr.previous.log`. When the engine dies before writing its
 startup report, for example on an import error or missing dependency, the Start command fails
-and Operations shows the end of that output with known secrets redacted. The redaction covers
+and Home shows the end of that output with known secrets redacted. The redaction covers
 environment-variable credentials and recognized credential patterns, so check the file before
 sharing it.
 

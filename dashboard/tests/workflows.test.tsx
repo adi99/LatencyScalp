@@ -61,7 +61,7 @@ beforeEach(() => {
     throw Error("Unexpected URL " + url);
   }));
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); });
 
 it('shows the remaining urgent exit, duration and blocking reason', async () => {
   render(<App />);
@@ -191,6 +191,7 @@ describe("history polling", () => {
     render(<App />);
     await flush();
     act(() => Socket.latest.onopen?.());
+    fireEvent.click(screen.getByRole("button", { name: "Trades", exact: true }));
     fireEvent.click(screen.getByRole("button", { name: "Orders", exact: true }));
     await tick(200);
     for (let sequence = 2; sequence < 6; sequence++) {
@@ -203,7 +204,7 @@ describe("history polling", () => {
     expect(document.body.textContent).toContain("73");
     await tick(2000);
     expect(calls).toHaveLength(2);
-    fireEvent.click(screen.getByRole("button", { name: "Trade history", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "History", exact: true }));
     expect(calls[1].signal.aborted).toBe(true);
     await tick(200);
     expect(calls).toHaveLength(3);
@@ -217,20 +218,20 @@ describe("unsaved settings navigation", () => {
   async function edit() {
     render(<App />);
     await flush();
-    fireEvent.click(screen.getByRole("button", { name: "Settings", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Setup", exact: true }));
     await flush();
     fireEvent.change(screen.getByLabelText(/Minimum edge/), { target: { value: "9" } });
   }
   it("keeps the draft on cancel and discards it only after confirmation", async () => {
     await edit();
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    fireEvent.click(screen.getByRole("button", { name: "Overview", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Home", exact: true }));
     expect(confirm).toHaveBeenCalledOnce();
     expect((screen.getByLabelText(/Minimum edge/) as HTMLInputElement).value).toBe("9");
     confirm.mockReturnValue(true);
-    fireEvent.click(screen.getByRole("button", { name: "Overview", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Home", exact: true }));
     expect(screen.queryByLabelText(/Minimum edge/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Settings", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Setup", exact: true }));
     await flush();
     expect((screen.getByLabelText(/Minimum edge/) as HTMLInputElement).value).toBe("5");
   });
@@ -239,7 +240,7 @@ describe("unsaved settings navigation", () => {
     const confirm = vi.spyOn(window, "confirm");
     fireEvent.click(screen.getByRole("button", { name: "Save for next restart" }));
     await flush();
-    fireEvent.click(screen.getByRole("button", { name: "Overview", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Home", exact: true }));
     expect(confirm).not.toHaveBeenCalled();
     expect(screen.queryByLabelText(/Minimum edge/)).toBeNull();
     expect(settings.values.MIN_EDGE_THRESHOLD).toBe(.09);
@@ -272,5 +273,104 @@ describe("settings engine controls", () => {
     expect(controls).toHaveLength(2);
     expect(controls[1].id).toBe(controls[0].id);
     expect(screen.queryByRole("button", { name: /^Retry pause/ })).toBeNull();
+  });
+});
+
+describe("four-section navigation", () => {
+  it("shows four sections, with the engine controls and positions on Home", async () => {
+    render(<App />);
+    await flush();
+    for (const name of ["Home", "Trades", "Analytics", "Setup"]) expect(screen.getByRole("button", { name, exact: true })).toBeTruthy();
+    for (const name of ["Overview", "Operations", "Active positions", "Opportunities"]) expect(screen.queryByRole("button", { name, exact: true })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start engine paused" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Active positions" })).toBeTruthy();
+    // Command history moved to Setup → Activity log.
+    expect(screen.queryByRole("heading", { name: "Command history" })).toBeNull();
+  });
+  it("groups positions, orders, history and signals under Trades", async () => {
+    render(<App />);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Trades", exact: true }));
+    const views = screen.getByRole("group", { name: "Trades views" });
+    expect([...views.querySelectorAll("button")].map(b => b.textContent?.replace(/\d+|—/g, ""))).toEqual(["Positions", "Orders", "History", "Signals"]);
+    expect(screen.getByRole("button", { name: "Positions", exact: true }).getAttribute("aria-pressed")).toBe("true");
+  });
+  it("keeps Setup to configuration, shows the activity log, and Deployment only after opting in", async () => {
+    render(<App />);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Setup", exact: true }));
+    await flush();
+    expect(screen.getByLabelText(/Minimum edge/)).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Engine controls" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Deployment", exact: true })).toBeNull();
+    fireEvent.click(screen.getByLabelText("I use a VPS"));
+    expect(screen.getByRole("button", { name: "Deployment", exact: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Activity log", exact: true }));
+    await flush();
+    expect(screen.getByRole("heading", { name: "Command history" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Audit history" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start engine paused" })).toBeNull();
+  });
+});
+
+describe("latency baseline capture", () => {
+  function withBaseline(operations: Record<string, unknown>, answer: unknown) {
+    const original = vi.mocked(fetch).getMockImplementation()!;
+    const captures: any[] = [];
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/latency-baseline") {
+        captures.push(JSON.parse(String(init?.body)));
+        return json(answer);
+      }
+      if (url === "/api/operations") return json({
+        supervisor_online: true, commands: [], reasons: [], latency_gate: latencyGate, ...operations,
+      });
+      return original(url, init);
+    }));
+    return captures;
+  }
+  const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
+
+  it("captures from the running live engine and reports the saved baseline", async () => {
+    latencyGate = { ready: false, reasons: ["No measured baseline"] };
+    const captures = withBaseline({ engine_online: true, mode: "live", trading_mode: "paused" }, { ready: true, reasons: [] });
+    render(<Operations section="controls" />);
+    await flush();
+    expect(screen.getByText("No measured baseline")).toBeTruthy();
+    expect(button("Capture from last recorded run").disabled).toBe(true);
+    fireEvent.click(button("Capture measured baseline"));
+    await flush();
+    expect(captures).toEqual([{ source: "engine" }]);
+    expect(screen.getByText(/Measured latency baseline saved/)).toBeTruthy();
+  });
+
+  it("captures from the last recorded run while the engine is stopped, and shows why it failed", async () => {
+    latencyGate = { ready: false, reasons: ["No measured baseline"] };
+    const captures = withBaseline({ engine_online: false, mode: "live" },
+      { ready: false, reasons: ["Only 3 closed positions; 20 are required"] });
+    render(<Operations section="controls" />);
+    await flush();
+    expect(button("Capture measured baseline").disabled).toBe(true);
+    fireEvent.click(button("Capture from last recorded run"));
+    await flush();
+    expect(captures).toEqual([{ source: "recorded" }]);
+    expect(screen.getByText(/Baseline not saved: Only 3 closed positions; 20 are required/)).toBeTruthy();
+  });
+
+  it("cannot capture from a paper-trading engine", async () => {
+    withBaseline({ engine_online: true, mode: "shadow", trading_mode: "paused" }, { ready: true, reasons: [] });
+    render(<Operations section="controls" />);
+    await flush();
+    expect(button("Capture measured baseline").disabled).toBe(true);
+    expect(button("Capture from last recorded run").disabled).toBe(true);
+  });
+
+  it("shows the ready baseline's run", async () => {
+    latencyGate = { ready: true, reasons: [], baseline_run_id: "run-42", captured_at: 1790000000 } as any;
+    withBaseline({ engine_online: false, mode: "live" }, {});
+    render(<Operations section="controls" />);
+    await flush();
+    expect(screen.getByRole("heading", { name: "Live latency gate: Ready" })).toBeTruthy();
+    expect(screen.getByText(/Baseline from run run-42, captured/)).toBeTruthy();
   });
 });

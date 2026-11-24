@@ -114,7 +114,7 @@ Each P95 budget is 1.25 times its baseline: dispatch-to-decision, queue-to-HTTP,
 
 ### Dashboard baseline workflow
 
-Operations shows the **Production Resume latency gate** and what blocks it.
+Home shows the **Live latency gate**, what blocks it, and the two capture buttons.
 
 - **Capture measured baseline**, with a qualifying live engine running: the supervisor reads `/status` itself, requires at least 20 signals and fill samples with reconciled orders, calibrates and saves `data/latency-baseline.json`. Evidence submitted from the browser is never accepted.
 - **Capture from last recorded run**, after the engine stopped: the same, from the ledger's recorded `execution_samples` and latency observations for the newest run (512 signals, `EXECUTION_QUALITY_WINDOW_SIZE` samples). A run that lost any sample never qualifies.

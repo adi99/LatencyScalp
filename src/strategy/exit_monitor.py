@@ -109,6 +109,8 @@ class PositionExitMonitor:
         self.maker_cancel_requested: set = set()
         self._maker_cancel_tasks: Dict[str, asyncio.Task] = {}
         self.operator_exit_positions = set()
+        # Monotonic time each position's book was first seen with no bid.
+        self._empty_bid_since: Dict[str, float] = {}
         self.emergency_requested = False
         # (position_key, client_order_id) pairs already warned about.
         self._stale_pending_exit_warned: set = set()
@@ -426,6 +428,7 @@ class PositionExitMonitor:
                 self._forget_maker_cancel(pending[0] if isinstance(pending, tuple) else pending)
             self.maker_exit_orders.pop(key, None)
             self.operator_exit_positions.discard(key)
+            self._empty_bid_since.pop(key, None)
         logger.debug(f"Unregistered position: {ticker}")
 
     def clear_pending_exit(
@@ -1188,20 +1191,32 @@ class PositionExitMonitor:
     ) -> Optional[str]:
         """Describe a breached stop when the book has no executable bid, else None.
 
-        A ready book with no bid at all has nobody to sell to, which breaches
-        any stop. A bid the exit validation rejected (stale, or crossed) still
-        shows how far the market has fallen. A book that is not ready says
-        nothing about the price.
+        A ready book with no bid at all has nobody to sell to. In-play market
+        makers routinely pull their bids for a moment around a score, so an
+        empty bid side breaches the stop only once it has stayed empty for
+        EMPTY_BID_STOP_GRACE_SECONDS. Waiting costs nothing: there is no bid
+        to sell into meanwhile, and a breach latches a full-size urgent exit
+        that a returning bid cannot undo. A bid the exit validation rejected
+        (stale, or crossed) still shows how far the market has fallen. A book
+        that is not ready says nothing about the price.
         """
         ticker, side = position['ticker'], position['side']
+        key = self._position_key(ticker, side)
         try:
             if not self.orderbook_manager.is_ready(ticker):
+                self._empty_bid_since.pop(key, None)
                 return None
             bid, _ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
         except Exception:
             return None
         if bid is None or (not isinstance(bid, bool) and isinstance(bid, (int, float)) and bid <= 0):
-            return "no bid in the book"
+            now = time.monotonic()
+            since = self._empty_bid_since.setdefault(key, now)
+            empty_for = now - since
+            if empty_for < getattr(self.config, 'EMPTY_BID_STOP_GRACE_SECONDS', 2.0):
+                return None
+            return f"no bid in the book for {empty_for:.1f}s"
+        self._empty_bid_since.pop(key, None)
         if isinstance(bid, bool) or not isinstance(bid, (int, float)) or not bid < 100:
             return None
         stop_reference = self._stop_loss_reference(entry_price, target_info)

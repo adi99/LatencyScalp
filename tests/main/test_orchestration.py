@@ -709,6 +709,13 @@ class TestMainOrchestration:
         bot.opportunity_execution_task = bot.cache_cleanup_task = bot.stats_logging_task = bot.kill_switch_task = None
         await bot.shutdown()
 
+        # Statistics are best effort: a failure while logging them must not
+        # leave the ledger connection open.
+        bot.ledger.close.reset_mock()
+        bot.pinnodds_feed.get_stats.side_effect = KeyError("total_events")
+        await bot.shutdown()
+        bot.ledger.close.assert_awaited_once()
+
     def test_main_entrypoint_replay_and_live_paths(self, monkeypatch, capsys):
         import sys
         import types

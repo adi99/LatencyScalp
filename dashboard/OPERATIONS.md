@@ -4,7 +4,7 @@ Milestones 3 and 4 add an independent supervisor, durable command history, safe
 shutdown and emergency-exit workflows, local packaging, CSV exports and historical
 analytics. The trading engine is never started by opening the dashboard.
 
-Operations shows the last managed engine's shutdown reason, exit code and stop time.
+Home shows the last managed engine's shutdown reason, exit code and stop time.
 Expand Error details for a redacted traceback. Startup validation failures and errors
 caught by the engine are retained in `data/engine-process.json`, including failures
 that occur after the Start command has completed. A process that disappears without
@@ -54,7 +54,7 @@ failed trading process. Engine crashes require inspection and an explicit start.
 
 1. Configure Connections and Settings. Other advanced engine settings remain in
    `.env` (copy `.env.example` if needed). Credentials never go into the release ZIP.
-2. Open Operations and select paper trading (the engine's `shadow` mode) or live. Paper trading is selected initially. A live start opens a confirmation dialog that names
+2. On Home, select paper trading (the engine's `shadow` mode) or live. Paper trading is selected initially. A live start opens a confirmation dialog that names
    every real-money account; only **Start production** sends the request (the supervisor still rejects a
    live start without its `START LIVE` confirmation field, which the dialog supplies).
    All starts use a writer instance with entries paused.
@@ -256,7 +256,7 @@ resolved transitions persist in `data/critical-alerts.json` before sending.
 Delivery retries every poll; the receiver must deduplicate the payload `id`
 (also `Idempotency-Key`). Redirects are rejected. Payloads contain alert codes
 and observation times, not account details or provider error bodies.
-Operations shows configuration, queued events and delivery errors. No endpoint
+Home shows configuration, queued events and delivery errors. No endpoint
 is configured by default. Retain the outbox when restoring this installation.
 If the entire host or supervisor is down, it cannot send: an external host-level
 watchdog is still required. Configure the OS to restart the supervisor at boot.

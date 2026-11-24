@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import pytest
 
 from src.storage.bankroll import venue_bankroll
-from src.dashboard.bankroll import daily_bankroll
+from src.dashboard.bankroll import BankrollHistory
 
 
 def test_venue_bankroll_keeps_cash_holdings_and_modes_separate():
@@ -38,7 +38,7 @@ def test_daily_bankroll_latest_utc_observation_survives_reopen_without_backfill(
         db.execute("INSERT INTO reconciliation_runs(started_at, summary) VALUES('2026-10-18T11:00:00Z', '{}')")
     with sqlite3.connect(path) as db:
         db.row_factory = sqlite3.Row
-        history = daily_bankroll(db, datetime(2026, 10, 18, 23, tzinfo=timezone.utc))
+        history = BankrollHistory(chunk_rows=None).read(db, datetime(2026, 10, 18, 23, tzinfo=timezone.utc))
     live = [p for p in history['points'] if p['mode'] == 'live' and p['venue'] == 'kalshi']
     assert [(p['day'], p['equity']) for p in live] == [('2026-10-15', '110'), ('2026-10-18', '120')]
     assert len(history['points']) == 2

@@ -103,3 +103,14 @@ async def test_mixed_position_never_credits_exit_to_last_entry_cohort():
             risk_context={'betfair_odds_verification': {'verified': True, 'verification_kind': kind}})
     position = await manager.get_position('TEST', side='yes')
     assert verification_cohort(position['risk_context']) == 'mixed'
+
+
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize("bid", [None, 0, 52, 60, True, float("nan")])
+def test_bot_execution_value_rejects_a_missing_or_unusable_bid(bid):
+    # The bid is re-read after awaits; a vanished bid is a rejection, not a TypeError.
+    from types import SimpleNamespace
+    from main import LatencyBot
+    assert LatencyBot._execution_value(SimpleNamespace(), 'TEST', .65, 52, bid, 10, {}) is None

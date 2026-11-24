@@ -9,7 +9,7 @@ from typing import List, Optional
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 from src.utils.secrets import SecretResolutionError, SecretResolver
-from src.matching.sports import DEFAULT_SPORTS_TO_MONITOR, PINNODDS_SPORTSMELD_SPORTS
+from src.matching.sports import DEFAULT_SPORTS_TO_MONITOR, PINNODDS_SPORTS
 from src.matching.sportsmeld_plans import (
     DEFAULT_PLAN as DEFAULT_SPORTSMELD_PLAN, PLANS as SPORTSMELD_PLANS,
     plan_summary as sportsmeld_plan_summary, resolve_plan as resolve_sportsmeld_plan,
@@ -378,7 +378,10 @@ class Config:
     # Stop-loss and timeout exits may fall back to the last known bid of a
     # stale book only while it is at most this old.
     STALE_EXIT_BID_MAX_AGE_SECONDS = float(os.getenv("STALE_EXIT_BID_MAX_AGE_SECONDS", "30.0"))
-    
+    # An empty bid side on a live book breaches the stop-loss only after it has
+    # stayed empty this long, so a momentary quote pull does not latch a sale.
+    EMPTY_BID_STOP_GRACE_SECONDS = float(os.getenv("EMPTY_BID_STOP_GRACE_SECONDS", "2.0"))
+
     # Exit Conditions
     # Target: Exit when Kalshi price converges to within X cents of Pinnacle fair value
     CONVERGENCE_THRESHOLD_CENTS = int(os.getenv("CONVERGENCE_THRESHOLD_CENTS", "2"))  # Exit when within 2 cents of target
@@ -445,6 +448,9 @@ class Config:
     EXECUTION_REVERSAL_LOSS_CENTS = float(os.getenv('EXECUTION_REVERSAL_LOSS_CENTS', '5'))
     EXECUTION_FAILED_EXIT_PROBABILITY = float(os.getenv('EXECUTION_FAILED_EXIT_PROBABILITY', '0.02'))
     CONTRACT_RULES_FILE = os.getenv('CONTRACT_RULES_FILE', 'data/contract-rules.json')
+    # Groups of esports team names that are the same team on Pinnacle and
+    # Kalshi; esports names otherwise have to be equal to match.
+    ESPORTS_TEAM_ALIASES_FILE = os.getenv('ESPORTS_TEAM_ALIASES_FILE', 'data/esports-team-aliases.json')
     VERIFIED_PRICE_MAX_AGE_SECONDS = float(os.getenv('VERIFIED_PRICE_MAX_AGE_SECONDS', '1'))
     
     # Risk Management
@@ -702,13 +708,13 @@ class Config:
 
     @classmethod
     def _sportsmeld_sport_errors(cls) -> List[str]:
-        """Every monitored sport must be one SportsMeld can match to a venue market.
+        """Every monitored sport must be one a matcher can map to a venue market.
 
-        Games are matched to Kalshi markets only through SportsMeld, so
-        a sport it does not cover (MMA, boxing, esports, golf, handball, the
-        mixed sport 10 "Other") could never be traded.
+        Games are matched to Kalshi markets through SportsMeld, or for esports
+        locally, so any other sport (MMA, boxing, golf, handball, the mixed
+        sport 10 "Other") could never be traded.
         """
-        supported = ", ".join(PINNODDS_SPORTSMELD_SPORTS.values())
+        supported = ", ".join(PINNODDS_SPORTS.values())
         unknown, unsupported = [], []
         for sport in cls.SPORTS_TO_MONITOR:
             if not str(sport).strip():
@@ -718,14 +724,14 @@ class Config:
             except ValueError:
                 unknown.append(str(sport).strip())
                 continue
-            if sport_id not in PINNODDS_SPORTSMELD_SPORTS:
+            if sport_id not in PINNODDS_SPORTS:
                 unsupported.append(str(sport).strip())
         errors = []
         if unknown:
             errors.append(f"SPORTS_TO_MONITOR has unknown sport(s) {', '.join(unknown)}; "
                           f"use one of: {supported}")
         if unsupported:
-            errors.append(f"SPORTS_TO_MONITOR has sport(s) SportsMeld cannot match ({', '.join(unsupported)}); "
+            errors.append(f"SPORTS_TO_MONITOR has sport(s) that cannot be matched to Kalshi ({', '.join(unsupported)}); "
                           f"supported: {supported}")
         return errors
 
@@ -999,6 +1005,11 @@ class Config:
             errors.append(
                 "STALE_EXIT_BID_MAX_AGE_SECONDS must be finite and positive, "
                 f"got {cls.STALE_EXIT_BID_MAX_AGE_SECONDS}"
+            )
+        if not 0 <= cls.EMPTY_BID_STOP_GRACE_SECONDS < float("inf"):
+            errors.append(
+                "EMPTY_BID_STOP_GRACE_SECONDS must be finite and non-negative, "
+                f"got {cls.EMPTY_BID_STOP_GRACE_SECONDS}"
             )
         if cls.BREAK_EVEN_MIN_HOLD_SECONDS < 0:
             errors.append(

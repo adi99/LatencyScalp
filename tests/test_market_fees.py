@@ -51,6 +51,10 @@ def test_event_override_takes_precedence_over_series():
     assert MarketFee.resolve(
         series, {"fee_type_override": "flat", "fee_multiplier_override": None}
     ) == MarketFee("flat", 1.0)
+    # A multiplier override alone keeps the series fee type.
+    assert MarketFee.resolve(
+        series, {"fee_type_override": None, "fee_multiplier_override": 2}
+    ) == MarketFee("quadratic", 2.0)
 
 
 def test_sdk_enum_fee_types_are_normalized():
@@ -189,6 +193,7 @@ async def test_client_collects_event_overrides_across_pages():
         ], "cursor": "next"},
         {"events": [
             {"event_ticker": "E3", "fee_type_override": "quadratic", "fee_multiplier_override": 0.5},
+            {"event_ticker": "E4", "fee_type_override": None, "fee_multiplier_override": 2},
         ]},
     ]
     get_events = AsyncMock(side_effect=pages)
@@ -199,5 +204,6 @@ async def test_client_collects_event_overrides_across_pages():
     assert overrides == {
         "E1": {"fee_type_override": "flat", "fee_multiplier_override": 1},
         "E3": {"fee_type_override": "quadratic", "fee_multiplier_override": 0.5},
+        "E4": {"fee_type_override": None, "fee_multiplier_override": 2},
     }
     assert get_events.await_args_list[1].kwargs["cursor"] == "next"

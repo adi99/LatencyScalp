@@ -31,7 +31,7 @@ async def _executor(action='buy', side='yes'):
     e.fill_mismatch_callbacks = []
     e.metrics_tracker = SimpleNamespace(
         open_trades={}, record_trade_entry=AsyncMock(),
-        record_partial_exit=AsyncMock(), record_trade_exit=AsyncMock(),
+        record_partial_exit=AsyncMock(),
     )
     monitor = PositionExitMonitor(e.position_manager, None, e, None)
     if action == 'sell':

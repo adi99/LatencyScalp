@@ -236,11 +236,11 @@ class TestMatchingAndPricing:
     def test_negative_min_edge_tolerates_a_book_still_catching_up(self):
         board = {"live": {"E": _event("New York Yankees", "Boston Red Sox", _two_way())}}
         # betfair-odds 0.6209 vs ask 62 + 1c spread: edge -0.0091, slightly behind Kalshi.
-        assert _verify(_verifier(board, min_edge=0.0), ask=62, bid=61).contradicts
+        assert _verify(_verifier(board, min_edge=0.0), ask=62, bid=61).reason == 'betfair_odds_disagrees'
         lenient = _verify(_verifier(board, min_edge=-0.02), ask=59, bid=58)
         assert lenient.verified and lenient.betfair_odds_edge == pytest.approx(-0.0127, abs=1e-3)
         # A clear disagreement remains blocked after fees.
-        assert _verify(_verifier(board, min_edge=-0.02), ask=65, bid=63).contradicts
+        assert _verify(_verifier(board, min_edge=-0.02), ask=65, bid=63).reason == 'betfair_odds_disagrees'
 
     @pytest.mark.parametrize("rate", [0, .02, .05])
     @pytest.mark.parametrize("three_way", [False, True])
@@ -267,7 +267,7 @@ class TestMatchingAndPricing:
         assert result.betfair_odds_gross_edge > 0
         assert result.kalshi_round_trip_fee_per_contract == pytest.approx(.04)
         assert result.betfair_odds_edge < 0
-        assert result.contradicts
+        assert result.reason == 'betfair_odds_disagrees'
 
     @pytest.mark.parametrize("size", [1, 100])
     def test_market_fee_calculator_matches_pinnacle_entry_math(self, size):

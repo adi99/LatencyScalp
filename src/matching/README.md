@@ -1,6 +1,6 @@
 # Market Matching Module
 
-This module maps Pinnacle/Pinnodds odds events to Kalshi sports markets. Deciding which Kalshi game an event is, and which Kalshi outcome each team is, is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API.
+This module maps Pinnacle/Pinnodds odds events to Kalshi sports markets. Deciding which Kalshi game an event is, and which Kalshi outcome each team is, is delegated to [SportsMeld](https://sportsmeld.arbitragex.pro/docs), a hosted entity-resolution API, except for esports, which SportsMeld does not support and is answered locally ([below](#esports)).
 
 Pinnacle and Kalshi describe the same game differently:
 
@@ -109,9 +109,10 @@ src/matching/
 |-- market_index.py          # Kalshi market index and head-to-head fixtures
 |-- normalizer.py            # Pinnodds event normalization and vig removal
 |-- sportsmeld_matcher.py    # Background resolution and validation
+|-- esports_matcher.py       # Local answers for esports, which SportsMeld lacks; team aliases
 |-- sportsmeld_client.py     # SportsMeld HTTP client (rate limit, retries)
 |-- sportsmeld_plans.py      # SportsMeld plans and their API limits
-|-- sports.py                # Pinnodds/Kalshi -> SportsMeld sport vocabulary
+|-- sports.py                # Pinnodds/Kalshi sport vocabulary, esports titles
 |-- ticker_utils.py          # Kalshi event ticker date/time parsing
 `-- README.md                # This file
 ```
@@ -161,11 +162,22 @@ Three-way events add a `"TIE"` entry with `pinnacle_role` `"draw"`.
 
 ## Supported markets
 
-Only game-winner series are matched; see `HEAD_TO_HEAD_SERIES` in `sports.py`. Spread, total, prop, and futures series are indexed for metadata but never become fixtures, because a Pinnacle moneyline cannot price them. Pinnodds sports SportsMeld does not support (MMA, boxing, golf, esports) are filtered by the normalizer. To add a Kalshi series, add it to `SUPPORTED_SERIES` in `market_index.py` and to `HEAD_TO_HEAD_SERIES` in `sports.py`.
+Only game-winner series are matched; see `HEAD_TO_HEAD_SERIES` in `sports.py`. Spread, total, prop, and futures series are indexed for metadata but never become fixtures, because a Pinnacle moneyline cannot price them. MMA, boxing and golf are filtered by the normalizer. To add a Kalshi series, add it to `_HEAD_TO_HEAD_SERIES_BY_SPORT` in `sports.py`; the market index fetches every series listed there.
 
 All eight SportsMeld sports are enabled by default: soccer, tennis, basketball, ice hockey, American football, baseball, rugby, and volleyball. Volleyball uses Pinnodds ID 14 and Kalshi `KXVOLLEYBALLMATCH` / `KXNCAAWVMATCH`. SSE drops using combined ID 10 are accepted as volleyball only when their `sport` or `sport_name` explicitly says Volleyball; handball and unlabelled Other events remain filtered. IDs 14 and 15 cannot be used to subscribe to Pinnodds' separate raw WebSocket service; this bot consumes SSE.
 
 On the Pinnodds `stream` plan volleyball is not monitored; see `PINNODDS_VOLLEYBALL_BOARD_REFRESH_SECONDS` in [CONFIGURATION.md](../../docs/CONFIGURATION.md).
+
+## Esports
+
+Opt in with `esports` in `SPORTS_TO_MONITOR`. Pinnodds files every esports title under sport 11, so `sports.matching_sport()` reads the title from the league name ("CS2 - …", "Dota 2 - …", "League of Legends - …", "Valorant - …") and each title is its own sport (`esports_cs2`, `esports_dota2`, `esports_lol`, `esports_valorant`), with Kalshi series `KXCS2GAME`, `KXDOTA2GAME`, `KXLOLGAME` and `KXVALORANTGAME`. An event without a recognised title is filtered. The SSE client carries the league name on every pipeline message, without making it part of the game's identity.
+
+`SportsMeldMatcher` sends these sports to `EsportsResolver` instead of SportsMeld, at the only two calls SportsMeld answers (`_match_events` and `_assign_sides`), so batching, caching, the start-time limit, contested games, duplicate listings, rejection reasons and rebuilds behave exactly as above. No network call is made.
+
+- **Event match.** A candidate game matches when both teams' names match its two outcomes. A single candidate with an exact start more than 90 minutes from Pinnacle's is skipped, since the same teams often play again days later. More than one match is `ambiguous_event`, none is `no_match`.
+- **Names.** `team_key()` ignores case, accents, punctuation, spacing and the words in `GENERIC_WORDS` (esports, gaming, team, club, the). Nothing else is ignored and nothing is fuzzy: "MOUZ NXT", "NAVI Junior", "RED Canids Academy" and "ex-INOX Division" are different teams from "MOUZ", "NAVI", "RED Canids" and "INOX Division". In each title's games, a trailing title word from `sports.ESPORTS_TITLE_TAGS` is also ignored, because Kalshi appends one to some names ("DENDELE CS"); a one-word name keeps it.
+- **Aliases.** `ESPORTS_TEAM_ALIASES_FILE` (default `data/esports-team-aliases.json`) lists groups of names for the same team, for abbreviations and renames: `{"version": 1, "teams": [["Natus Vincere", "NAVI"]]}`. It is re-read when it changes. A name in two groups, a group with one name, or a malformed file makes the whole file ignored and logged as an error. The matcher's background task checks it every `ALIAS_CHECK_SECONDS` (5); when the loaded aliases change (`TeamAliases.generation`), `check_alias_changes()` drops every esports mapping and rejection and discards answers in flight, so each event is matched again with the new names on its next alert.
+- **Stats and logs.** `get_stats()["esports"]` counts `event_checks`, `name_mismatches` and `start_mismatches`. Teams found only in a game too far from Pinnacle's start are rejected as `start_time_mismatch`; any other esports `no_match` is logged at INFO and, for a game Kalshi lists, usually needs an alias.
 
 ## Configuration
 

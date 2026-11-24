@@ -123,3 +123,42 @@ def _drain_diagnostic_logging():
     yield
     from src.utils.logger import drain_logging
     drain_logging(timeout=2.0)
+
+
+import functools  # noqa: E402
+import inspect  # noqa: E402
+
+import pytest_asyncio  # noqa: E402
+
+
+@pytest_asyncio.fixture
+async def _close_test_ledgers(monkeypatch):
+    """Dispose every ledger engine an async test created and left open.
+
+    Helpers build in-memory ledgers that tests rarely close. Their aiosqlite
+    worker threads then outlived the test's event loop and raised "Event loop
+    is closed" during garbage collection, attributed to an unrelated test.
+    """
+    from src.storage.ledger import TransactionalLedger
+
+    created = []
+    original = TransactionalLedger.__init__
+
+    @functools.wraps(original)
+    def tracking(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(TransactionalLedger, "__init__", tracking)
+    yield
+    for ledger in created:
+        try:
+            await ledger.close()  # disposing an already closed engine is a no-op
+        except Exception:
+            pass
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if inspect.iscoroutinefunction(getattr(item, "function", None)):
+            item.fixturenames.append("_close_test_ledgers")

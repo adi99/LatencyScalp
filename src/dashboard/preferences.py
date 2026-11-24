@@ -4,7 +4,7 @@ import math
 import os
 import uuid
 from pathlib import Path
-from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
+from src.matching.sports import DEFAULT_SPORTS_TO_MONITOR, PINNODDS_SPORTS
 from src.matching.sportsmeld_plans import (
     CUSTOM as SPORTSMELD_CUSTOM, DEFAULT_PLAN as DEFAULT_SPORTSMELD_PLAN,
     PLAN_CHOICES as SPORTSMELD_PLAN_CHOICES, describe_plans as describe_sportsmeld_plans,
@@ -14,7 +14,7 @@ from src.matching.sportsmeld_plans import (
 ROOT = Path(__file__).resolve().parents[2]
 PATH = ROOT / 'data' / 'dashboard-settings.json'
 SERVICE = 'latencyscalp-dashboard'
-SPORTS = list(PINNODDS_SPORTSMELD_SPORTS.values())
+SPORTS = list(PINNODDS_SPORTS.values())
 
 # Custom plan limits, each mapped to its SportsMeldPlan field.
 SPORTSMELD_CUSTOM_FIELDS = {
@@ -320,7 +320,7 @@ class Preferences:
             if defaults[name] not in spec[2]:
                 defaults[name] = spec[1]
                 environment_errors.append(name)
-        defaults['SPORTS_TO_MONITOR'] = os.getenv('SPORTS_TO_MONITOR', ','.join(SPORTS)).split(',')
+        defaults['SPORTS_TO_MONITOR'] = os.getenv('SPORTS_TO_MONITOR', DEFAULT_SPORTS_TO_MONITOR).split(',')
         defaults['KALSHI_ORDER_GROUP_ID'] = os.getenv('KALSHI_ORDER_GROUP_ID', '')
         defaults['SPORTSMELD_PLAN'] = os.getenv('SPORTSMELD_PLAN', DEFAULT_SPORTSMELD_PLAN).strip().lower()
         if defaults['SPORTSMELD_PLAN'] not in SPORTSMELD_PLAN_CHOICES:

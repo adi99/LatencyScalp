@@ -2,7 +2,7 @@
 
 Install LatencyScalp on an existing VPS over SSH, with protected credential files, offline backups, guarded updates and rollback, and an approved-release pipeline. Creating the server is up to you. Images are Linux amd64 for an x86_64 Ubuntu 24.04 VPS with systemd, Python 3, SSH, root or passwordless sudo, and at least 5 GiB free disk; size CPU and RAM after measuring your market subscriptions.
 
-The installer never starts the trading engine or resumes entries: only the dashboard and supervisor start, and you start Shadow, paused, from Operations. Stop any desktop engine on the same Kalshi account before starting the VPS engine, because separate SQLite ledgers cannot coordinate writers across machines. Your Pinnodds plan must include SSE. A successful deployment does not prove feed access, reconciliation, latency evidence or trading readiness.
+The installer never starts the trading engine or resumes entries: only the dashboard and supervisor start, and you start Shadow, paused, from Home. Stop any desktop engine on the same Kalshi account before starting the VPS engine, because separate SQLite ledgers cannot coordinate writers across machines. Your Pinnodds plan must include SSE. A successful deployment does not prove feed access, reconciliation, latency evidence or trading readiness.
 
 ## 1. Build and publish an image
 
@@ -87,7 +87,7 @@ Restoring is a manual recovery: stop all writers, keep the current data, check t
 
 ## 7. Deployment page
 
-The desktop dashboard's **Deployment** page does the same through the UI. Enter the server, SSH user and absolute paths to the identity and `known_hosts` files on the machine running the dashboard; nothing is uploaded or trusted automatically. Compare the shown fingerprints with the provider console.
+The desktop dashboard's **Setup → Deployment** page (tick **I use a VPS**) does the same through the UI. Enter the server, SSH user and absolute paths to the identity and `known_hosts` files on the machine running the dashboard; nothing is uploaded or trusted automatically. Compare the shown fingerprints with the provider console.
 
 1. Run **Check server prerequisites**. Maintenance needs a successful check of the same target and trust file within 30 minutes.
 2. Choose **Install**, an approved release and the saved connections to transfer. Saved strategy overrides go too. The VPS uses file-backed secrets, starts in Shadow and leaves the engine stopped.
@@ -95,7 +95,7 @@ The desktop dashboard's **Deployment** page does the same through the UI. Enter 
 4. Follow the job history. Closing the browser doesn't cancel a job. A dashboard restart or lost response shows **unconfirmed**, never success or a resubmission; use **Check remote status** before retrying.
 5. Run `set-admin` and the tunnel from your terminal as in section 4.
 
-The page also offers update, backup, rollback and read-only connection checks. Remote exposure is shown as unmeasured, so check the remote Operations page before choosing a controlled shutdown. History (latest 100 jobs, in `deployment-jobs.db`) keeps only structured facts, never raw output, credentials or account IDs. Every remote job needs your password and is recorded in the audit journal.
+The page also offers update, backup, rollback and read-only connection checks. Remote exposure is shown as unmeasured, so check the remote dashboard's Home before choosing a controlled shutdown. History (latest 100 jobs, in `deployment-jobs.db`) keeps only structured facts, never raw output, credentials or account IDs. Every remote job needs your password and is recorded in the audit journal.
 
 ## 8. Approved release pipeline
 

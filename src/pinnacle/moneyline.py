@@ -7,7 +7,9 @@ Three-way evidence always takes precedence over that compatibility rule.
 import math
 
 
-NO_DRAW_MATCH_WINNER_SPORTS = frozenset({2, 14})  # Pinnodds tennis, volleyball
+# Pinnodds tennis, esports, volleyball. A priced draw (a best-of-two esports
+# match) still makes the game three-way, which no Kalshi esports market is.
+NO_DRAW_MATCH_WINNER_SPORTS = frozenset({2, 11, 14})
 
 
 class SnapshotValidationError(ValueError):

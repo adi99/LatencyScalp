@@ -237,7 +237,7 @@ class PinnoddsHealthMonitor:
 
     @property
     def degraded(self) -> bool:
-        """Compatibility entry gate: unknown and expired evidence also block buys."""
+        """Entry gate: anything but current healthy evidence, including unknown or expired, blocks buys."""
         return self.state != "healthy"
 
     @property

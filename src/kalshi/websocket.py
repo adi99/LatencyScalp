@@ -19,7 +19,6 @@ Channels:
 - Private (require authentication):
   * orderbook_delta: Incremental orderbook updates
   * fill: Order fill notifications
-  * market_positions: Position updates
   * user_orders: Order status updates
   
 - Public (market data, still require authenticated session):
@@ -211,7 +210,6 @@ class KalshiWebSocket:
         self.order_callbacks = []
         self.fill_callbacks = []
         self.market_callbacks = []
-        self.balance_callbacks = []
         self.disconnect_callbacks = []
         self.sequence_ack_callbacks = []
         self.snapshot_rejected_callbacks = []
@@ -252,10 +250,6 @@ class KalshiWebSocket:
         """Register callback for market updates."""
         self.market_callbacks.append(callback)
     
-    def on_balance_update(self, callback: Callable[[Dict[str, Any]], None]):
-        """Register callback for balance updates."""
-        self.balance_callbacks.append(callback)
-
     def on_sequence_ack(self, callback: Callable[[Dict[str, Any]], None]):
         """Register a callback for command acknowledgements that carry a seq."""
         self.sequence_ack_callbacks.append(callback)
@@ -513,10 +507,6 @@ class KalshiWebSocket:
         elif msg_type == 'ticker':
             # Ticker update (public market data)
             await self._dispatch_callbacks(self.market_callbacks, data)
-        
-        elif msg_type == 'market_positions':
-            # Position update (private channel)
-            await self._dispatch_callbacks(self.balance_callbacks, data)
         
         elif msg_type == 'pong':
             # Pong response (websockets library handles ping/pong automatically)

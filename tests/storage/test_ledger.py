@@ -1,7 +1,6 @@
 """TransactionalLedger: admission, fills, recovery and SQLite storage."""
 import asyncio
 import errno
-import json
 import sqlite3
 import subprocess
 import sys
@@ -16,7 +15,6 @@ import pytest
 from sqlalchemy import func, select, event, insert, Integer, MetaData
 
 from config import Config, _resolve_ledger_url
-from scripts.paper_mcp_diagnostic import paper_drills, payload
 from src.kalshi.websocket import KalshiOrderbookManager
 from src.storage import DatabaseLeaderLease, LeaseUnavailable
 from src.storage.ledger import (
@@ -890,24 +888,7 @@ class TestRecoveryDrills:
             await ledger.close()
 
 
-class TestMcpPaperDiagnostic:
-    def test_mcp_json_payload_accepts_provider_truncation_trailer(self):
-        result = {'content': [{'type': 'text', 'text': '{"drops":[]}\nshowing 25 of 82'}]}
-        assert payload(result) == {'drops': []}
-        with pytest.raises(RuntimeError):
-            payload({'isError': True})
-
-    @pytest.mark.asyncio
-    async def test_paper_execution_drills_close_without_bookkeeping_warnings(self, tmp_path, caplog, capsys):
-        report = await paper_drills(tmp_path)
-        assert report['passed']
-        assert [s['held_after'] for s in report['steps']] == [10, 4, 4, 0]
-        assert report['completed_metric_slices'] == 3
-        assert report['metrics_net_dollars'] == pytest.approx(float(report['realized_net_dollars']))
-        assert 'not found in open trades' not in capsys.readouterr().out
-        assert 'unknown client_order_id' not in caplog.text
-        assert json.loads((tmp_path / 'paper-metrics.json').read_text())['open_trades'] == {}
-
+class TestLedgerRuntime:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('reported_fill_count', [0, 1])
     async def test_terminal_stream_finishes_before_http_response(self, reported_fill_count, caplog):

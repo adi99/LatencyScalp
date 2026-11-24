@@ -28,7 +28,12 @@ async def test_stop_stays_required_after_price_recovery():
 @pytest.mark.asyncio
 async def test_missing_bid_latches_stop_before_liquidity_returns():
     monitor, position, book, _ = setup()
+    monitor.config.EMPTY_BID_STOP_GRACE_SECONDS = 2.0
     book.bid = None
+    # A momentary quote pull is not yet a breach.
+    assert not (await monitor._check_exit_conditions(position)).should_exit
+    assert not position.get('urgent_exit')
+    monitor._empty_bid_since['TEST:yes'] -= 2.5  # the bid side stayed empty
     condition = await monitor._check_exit_conditions(position)
     assert not condition.should_exit
     assert position['urgent_exit']['reason'] == 'stop_loss'

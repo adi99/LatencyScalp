@@ -61,7 +61,9 @@ function toggle<T>(set: Set<T>, value: T) {
   return next;
 }
 
-export function Operations() {
+// "controls" is the engine card on Home; "history" is Setup's activity log.
+export function Operations({ section = "all" }: { section?: "all" | "controls" | "history" }) {
+  const showControls = section !== "history", showHistory = section !== "controls";
   const [restart, setRestart] = useState<RestartEvidence>();
   const [status, setStatus] = useState<Status | null>(null),
     [audit, setAudit] = useState<Audit[]>([]);
@@ -172,7 +174,7 @@ export function Operations() {
       setMessage(
         command.state === "sent_to_engine"
           ? command.message
-          : `Command ${command.id}: ${human(command.state)}. Follow its status below.`,
+          : `Command ${command.id}: ${human(command.state)}. Follow its status in ${showHistory ? "Command history below" : "Setup → Activity log"}.`,
       );
       setRetry(null);
       await load();
@@ -181,6 +183,31 @@ export function Operations() {
         (e as Error).message +
           " Retry uses the same command ID; an interrupted request may still be running.",
       );
+    } finally {
+      setBusy(false);
+    }
+  }
+  // The supervisor measures and saves the baseline itself; nothing from the
+  // browser is accepted as evidence, and no order is placed.
+  async function captureBaseline(source: "engine" | "recorded") {
+    setBusy(true);
+    setMessage(source === "engine"
+      ? "Capturing the running engine's measurements…"
+      : "Rebuilding the baseline from the last recorded live run…");
+    try {
+      const response = await apiFetch("/api/latency-baseline", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source }),
+      });
+      if (!response.ok) throw Error((await response.text()) || "The baseline was not captured.");
+      const result = await response.json();
+      setMessage(result.ready
+        ? "Measured latency baseline saved. Full-production Resume is allowed while it stays valid."
+        : `Baseline not saved: ${(result.reasons || []).join("; ") || "no reason was given"}.`);
+      await load();
+    } catch (e) {
+      setMessage((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -264,7 +291,7 @@ export function Operations() {
     ...(retry ? ["Resolve the interrupted request using Retry or Inspect before another action."] : []),
     ...(!status?.supervisor_online ? ["The supervisor is unavailable. Restore the local supervisor before starting an engine."] : []),
     ...(status?.engine_online ? ["An engine is already running. The mode selector applies to the next start; it does not switch the running engine."] : []),
-    ...(active ? ["A supervised command is still queued or running. Check Command history."] : []),
+    ...(active ? ["A supervised command is still queued or running. Check Setup → Activity log."] : []),
   ];
   const engineControlsReason = busy ? "A request is in progress."
     : retry ? "Resolve the interrupted request first."
@@ -281,7 +308,9 @@ export function Operations() {
     && status.deployment_stage !== "tiny_production";
   return (
     <div className="product">
-      <RestartChecklist evidence={restart} />
+      {showControls && <>
+      {/* On Home the checklist would repeat Setup → Settings, where restarts are prepared. */}
+      {section === "all" && <RestartChecklist evidence={restart} />}
       <section className="product-card">
         <div className="product-card-heading">
           <h2>Trading service</h2>
@@ -319,7 +348,7 @@ export function Operations() {
           ["failed", "stopped"].includes(status.process.state) && (
           <div className="notice warning" role="status">
             <strong>{status.process.state === "failed" ? "Engine failed" : "Engine stopped"}</strong>
-            <p>{status.process.shutdown_reason || status.process.startup_errors?.join("; ") || "No shutdown reason was recorded by this engine version."}</p>
+            <p>{status.process.shutdown_reason || status.process.startup_errors?.join("; ") || "No shutdown reason was recorded."}</p>
             <p>Exit code: {status.process.exit_code ?? "Unknown"}
               {status.process.ended_at && ` · ${stamp(status.process.ended_at)}`}</p>
             {status.process.error_details && (
@@ -356,7 +385,7 @@ export function Operations() {
         </div>
         <p className="product-help">
           {mode === "live" && status?.latency_gate && !status.latency_gate.ready &&
-            " No valid latency baseline: live starts at the tiny stage (PRODUCTION_ALLOCATION_FRACTION, 1% by default) so it can collect one. Capture it below, then restart for full production."}
+            " No valid latency baseline: live starts at the tiny stage (PRODUCTION_ALLOCATION_FRACTION, 1% by default) so it can collect one. Capture it under Live latency gate below, then restart for full production."}
         </p>
         {!!startBlockers.length && <section className="notice warning" aria-label="Why Start is disabled">
           <strong>Start engine paused is unavailable</strong>
@@ -423,6 +452,53 @@ export function Operations() {
           </div>
         )}
         {message && <p role="status">{message}</p>}
+        <section className="latency-gate" aria-label="Live latency gate">
+          <h3>
+            Live latency gate:{" "}
+            {!status?.latency_gate ? "Unknown" : status.latency_gate.ready ? "Ready" : "Blocked"}
+          </h3>
+          <p>
+            {!status?.latency_gate
+              ? "The supervisor has not reported latency readiness."
+              : status.latency_gate.ready
+                ? `Baseline from run ${status.latency_gate.baseline_run_id ?? "unknown"}` +
+                  (status.latency_gate.captured_at
+                    ? `, captured ${new Date(status.latency_gate.captured_at * 1000).toLocaleString()}.`
+                    : ".")
+                : status.latency_gate.reasons.join("; ")}
+          </p>
+          <div className="product-actions">
+            <button
+              disabled={busy || !!retry || !status?.engine_online || status?.mode !== "live"}
+              title={status?.engine_online && status.mode === "live"
+                ? "Measure the running live engine"
+                : "Needs a running live engine (a tiny-stage live run counts)"}
+              onClick={() => captureBaseline("engine")}
+            >
+              Capture measured baseline
+            </button>
+            <button
+              disabled={busy || !!retry || !status?.supervisor_online || !!status?.engine_online}
+              title={status?.engine_online
+                ? "Stop the engine first, or capture from the running engine"
+                : "Rebuild the baseline from the newest recorded live run"}
+              onClick={() => captureBaseline("recorded")}
+            >
+              Capture from last recorded run
+            </button>
+          </div>
+          <details className="fine-print">
+            <summary>What a baseline needs</summary>
+            <small>
+              Full-production live Resume needs a baseline measured on this machine: at least 20
+              signals and 20 fill samples with reconciled orders, 20 fully closed positions with
+              positive net results after both fees, and current clock evidence in
+              data/clock-sync.json. Paper trading cannot qualify; collect it from a tiny-stage live
+              run. It is tied to the saved settings and expires after 24 hours. Paper trading and
+              tiny-stage Resume never need it.
+            </small>
+          </details>
+        </section>
       </section>
       {confirmLive && (
         <div
@@ -469,6 +545,8 @@ export function Operations() {
           </section>
         </div>
       )}
+      </>}
+      {showHistory && <>
       <section className="product-card">
         <h2>Command history</h2>
         <p>
@@ -634,6 +712,7 @@ export function Operations() {
           </button>
         </div>
       </section>
+      </>}
     </div>
   );
 }

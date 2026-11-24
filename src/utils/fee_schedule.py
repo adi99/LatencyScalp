@@ -46,10 +46,12 @@ class MarketFee:
         """Combine a series' fee with an event override, if one is set."""
         fee_type = (series or {}).get("fee_type")
         multiplier = (series or {}).get("fee_multiplier")
+        # Each override applies on its own: an event may change only the
+        # multiplier and keep the series' fee type, or only the type.
         if event and event.get("fee_type_override"):
             fee_type = event["fee_type_override"]
-            if event.get("fee_multiplier_override") is not None:
-                multiplier = event["fee_multiplier_override"]
+        if event and event.get("fee_multiplier_override") is not None:
+            multiplier = event["fee_multiplier_override"]
         fee_type = getattr(fee_type, "value", fee_type)  # SDK enums
         if not isinstance(fee_type, str) or not fee_type:
             return None

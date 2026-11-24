@@ -393,6 +393,7 @@ breached stop without an executable bid is reported as an urgent exit."""
     ])
     async def test_breached_stop_without_executable_bid_is_reported_urgent(self, bid, ask, breached, detail):
         monitor, position, book, _index = _emergency_setup("yes", "stop_loss", size=8, depth=100)
+        monitor.config.EMPTY_BID_STOP_GRACE_SECONDS = 0
         book.bid, book.ask = bid, ask
 
         condition = await monitor._check_exit_conditions(position)
@@ -403,6 +404,55 @@ breached stop without an executable bid is reported as an urgent exit."""
             assert condition.details.startswith(f"stop_loss: {detail}")
         else:
             assert condition.reason == "fresh_orderbook_failed"
+
+    @pytest.mark.asyncio
+    async def test_momentary_empty_bid_does_not_latch_a_stop(self):
+        # Market makers pull their bids for a moment, then quote again above the stop.
+        monitor, position, book, _index = _emergency_setup("yes", "stop_loss", size=8, depth=100)
+        monitor.config.EMPTY_BID_STOP_GRACE_SECONDS = 2.0
+        book.bid, book.ask = None, 50
+
+        condition = await monitor._check_exit_conditions(position)
+
+        assert condition.reason == "fresh_orderbook_failed"
+        assert not position.get("urgent_exit")
+
+        book.bid, book.ask = 48, 50
+        condition = await monitor._check_exit_conditions(position)
+
+        assert not condition.should_exit
+        assert not position.get("urgent_exit")
+        assert "TEST:yes" not in monitor._empty_bid_since
+
+    @pytest.mark.asyncio
+    async def test_bid_empty_past_the_grace_breaches_the_stop(self):
+        monitor, position, book, _index = _emergency_setup("yes", "stop_loss", size=8, depth=100)
+        monitor.config.EMPTY_BID_STOP_GRACE_SECONDS = 2.0
+        book.bid, book.ask = None, 50
+        await monitor._check_exit_conditions(position)
+        monitor._empty_bid_since["TEST:yes"] -= 2.5  # still empty 2.5s later
+
+        condition = await monitor._check_exit_conditions(position)
+
+        assert condition.reason == "exit_liquidity_unavailable"
+        assert condition.details.startswith("stop_loss: no bid in the book for 2.")
+        assert position["urgent_exit"]["reason"] == "stop_loss"
+
+    @pytest.mark.asyncio
+    async def test_returning_bid_restarts_the_empty_bid_grace(self):
+        monitor, position, book, _index = _emergency_setup("yes", "stop_loss", size=8, depth=100)
+        monitor.config.EMPTY_BID_STOP_GRACE_SECONDS = 2.0
+        book.bid, book.ask = None, 50
+        await monitor._check_exit_conditions(position)
+        monitor._empty_bid_since["TEST:yes"] -= 1.5
+        book.bid, book.ask = 48, 50
+        await monitor._check_exit_conditions(position)
+        book.bid, book.ask = None, 50
+
+        condition = await monitor._check_exit_conditions(position)
+
+        assert condition.reason == "fresh_orderbook_failed"
+        assert not position.get("urgent_exit")
 
     @pytest.mark.asyncio
     async def test_stale_bid_past_the_stop_without_an_ask_is_reported_urgent(self):
@@ -427,6 +477,7 @@ breached stop without an executable bid is reported as an urgent exit."""
     @pytest.mark.asyncio
     async def test_monitoring_loop_warns_and_sends_nothing_while_the_bid_is_gone(self, caplog):
         monitor, _position, book, _index = _emergency_setup("yes", "stop_loss", size=8, depth=100)
+        monitor.config.EMPTY_BID_STOP_GRACE_SECONDS = 0
         book.bid, book.ask = None, 50
         monitor.running = True
 

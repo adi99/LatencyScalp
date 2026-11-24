@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from src.utils.logger import get_logger
 from src.utils.vig_removal import VigRemover
-from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
+from src.matching.sports import ESPORTS, PINNODDS_SPORTS, matching_sport
 from src.pinnacle.sports import canonical_sport_id
 
 logger = get_logger(__name__)
@@ -104,7 +104,7 @@ class PinnacleNormalizer:
             filter_live_events: If True, filter out live events (liveStatus=1)
                                Default False for latency arbitrage (need live odds)
             sport_mappings: Pinnodds sport_id -> SportsMeld sport name.
-                           If None, uses PINNODDS_SPORTSMELD_SPORTS. Events of a
+                           If None, uses PINNODDS_SPORTS. Events of a
                            sport that is not listed are filtered out.
             min_overround: Lowest accepted sum of raw implied probabilities.
                           Slightly below 1 tolerates no-vig books rebuilt
@@ -140,7 +140,7 @@ class PinnacleNormalizer:
         self.sport_mappings = (
             dict(sport_mappings)
             if sport_mappings is not None
-            else dict(PINNODDS_SPORTSMELD_SPORTS)
+            else dict(PINNODDS_SPORTS)
         )
 
         # Thread-safe statistics using thread-local counters + periodic batch updates
@@ -580,8 +580,20 @@ class PinnacleNormalizer:
                     logger.debug(f"Filtered live event {event_id}")
                 return None
             
-            # Step 2: Map sport_id to a SportsMeld sport
+            # Step 2: Map sport_id to the sport it is matched under. Esports
+            # titles share one sport id, so the league name picks the title.
             series = self.sport_mappings.get(sport_id)
+            if series == ESPORTS:
+                series = matching_sport(series, pinnacle_message)
+                if not series:
+                    await self._increment_stat("unsupported_sport")
+                    await self._increment_filtering_metric("unsupported_esports_title")
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(
+                            f"Filtered esports event {event_id}: league "
+                            f"{pinnacle_message.get('league')!r} is not a supported title"
+                        )
+                    return None
             if not series:
                 # Parallel: increment stat + log unknown sport + track in metrics
                 await asyncio.gather(
@@ -631,7 +643,8 @@ class PinnacleNormalizer:
                 "home_odds": odds_result["home_odds"],
                 "away_odds": odds_result["away_odds"],
                 "is_three_way_market": odds_result["is_three_way_market"],
-                "game_number": game_number
+                "game_number": game_number,
+                "league": pinnacle_message.get("league"),
             }
             
             # Add draw fields for 3-way markets

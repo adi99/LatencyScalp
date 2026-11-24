@@ -6,7 +6,7 @@ import copy
 from dataclasses import dataclass
 from decimal import Decimal
 from ..utils.fixed_point import quantity, contract_sum
-from typing import Dict, List, Mapping, Optional, Any
+from typing import Callable, Dict, List, Mapping, Optional, Any
 from datetime import datetime, timezone
 from ..utils.logger import get_logger
 
@@ -59,6 +59,10 @@ class PositionManager:
             raise ValueError('Invalid urgent exit exposure cap')
         self.max_urgent_exit_exposure = max_urgent_exit_exposure
         self.fee_coefficient = fee_coefficient
+        # Exact entry fee in dollars of one order: (ticker, price cents, size).
+        # Set by the bot to the market-aware FeeCalculator; without it the
+        # cash cap estimates fees with ``fee_coefficient``.
+        self.order_fee: Optional[Callable[[str, int, int], float]] = None
         # Cash at the last balance read and the cumulative local cash flow at
         # that point. Flows use actual fill proceeds/costs and fees, not basis.
         # Empty until balances are read: no cash cap applies.
@@ -328,14 +332,44 @@ class PositionManager:
         venue_cash = self._venue_cash_available_unlocked(self._cash_bucket(ticker))
         if venue_cash is not None:
             # The order and its entry fee are paid from this venue's cash.
-            p = price / 100
-            size = min(size, self._whole(venue_cash / (p + self.fee_coefficient * p * (1 - p))))
+            size = self._cash_affordable_size(ticker, price, size, venue_cash)
         if requested_size is not None:
             size = min(size, requested_size)
 
         exposure_limited_size = int(available_capital / cost_per_contract)
         return max(0, min(size, exposure_limited_size))
     
+    def _cash_affordable_size(self, ticker: str, price: int, size: int, cash: float) -> int:
+        """Largest size up to ``size`` whose cost plus entry fee fits in ``cash``.
+
+        With ``order_fee`` the fee is the market's own, rounded up per order
+        as Kalshi charges it, so a fee multiplier above 1 or rounding on a
+        small order cannot push the order past the cash. Without it the fee
+        is estimated, unrounded, from ``fee_coefficient``.
+        """
+        cash_dec = Decimal(str(cash))
+        if size <= 0 or not cash_dec.is_finite() or cash_dec <= 0:
+            return 0
+        if self.order_fee is None:
+            p = price / 100
+            return min(size, self._whole(float(cash_dec) / (p + self.fee_coefficient * p * (1 - p))))
+
+        def fits(count: int) -> bool:
+            fee = Decimal(str(self.order_fee(ticker, price, count)))
+            return Decimal(price) * count / 100 + fee <= cash_dec
+
+        if fits(size):
+            return size
+        # Cost rises with size, so binary-search the largest affordable size.
+        low, high = 0, size
+        while low < high:
+            mid = (low + high + 1) // 2
+            if fits(mid):
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
     def set_bankroll(self, dollars: float) -> None:
         """Size against, and cap total exposure at, the accounts' equity.
 
@@ -481,11 +515,15 @@ class PositionManager:
                 )
                 if self.enforce_shard_cash and ticker in self.market_shards:
                     cash = self._venue_cash_available_unlocked(self._cash_bucket(ticker))
-                    fee = Decimal(str((risk_context or {}).get('estimated_fee_per_contract', 0)))
-                    if not fee.is_finite() or fee < 0:
-                        return 0
-                    cost = Decimal(str(price)) / 100 + fee
-                    approved_size = min(approved_size, max(0, int(Decimal(str(cash)) / cost)))
+                    if self.order_fee is not None:
+                        approved_size = (0 if cash is None else
+                                         self._cash_affordable_size(ticker, price, approved_size, cash))
+                    else:
+                        fee = Decimal(str((risk_context or {}).get('estimated_fee_per_contract', 0)))
+                        if not fee.is_finite() or fee < 0:
+                            return 0
+                        cost = Decimal(str(price)) / 100 + fee
+                        approved_size = min(approved_size, max(0, int(Decimal(str(cash)) / cost)))
                 exposure = self._exposure(approved_size, price)
                 pending_notional = sum(
                     float(order.get('exposure', 0.0))

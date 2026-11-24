@@ -11,7 +11,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock3,
-  History,
   LayoutDashboard,
   ListOrdered,
   KeyRound,
@@ -38,6 +37,7 @@ import { PnlSummary, scopeLabel } from "./PnlSummary";
 import { Bankroll } from "./Bankroll";
 import { Incidents } from "./Incidents";
 import { Deployment } from "./Deployment";
+import { ColumnChart, PnlKey } from "./Charts";
 const cash = (v: unknown) =>
   v == null
     ? "—"
@@ -64,6 +64,33 @@ const date = (v: string | null) =>
       })
     : "—";
 const human = (s: string) => String(s ?? "Unknown").replaceAll("_", " ");
+// Four sections, each holding one or more of the original pages (their keys
+// are unchanged, so links such as "Open Settings" keep working).
+const SECTIONS = [
+  { name: "Home", icon: LayoutDashboard, views: [["Overview", "Overview"]] },
+  { name: "Trades", icon: ListOrdered, views: [
+    ["Active positions", "Positions"], ["Orders", "Orders"], ["Trade history", "History"], ["Opportunities", "Signals"],
+  ] },
+  { name: "Analytics", icon: BarChart3, views: [["Analytics", "Performance"], ["Incidents", "Incidents"]] },
+  { name: "Setup", icon: ShieldCheck, views: [
+    ["Settings", "Settings"], ["Connections", "Connections"], ["Activity log", "Activity log"], ["Deployment", "Deployment"],
+  ] },
+] as const;
+type Section = (typeof SECTIONS)[number];
+// Readiness links name a section; it opens on that section's first view.
+const PAGE_ALIASES: Record<string, string> = {
+  Home: "Overview", Trades: "Active positions", Setup: "Settings",
+};
+const sectionOf = (page: string): Section =>
+  SECTIONS.find((section) => section.views.some(([key]) => key === page)) ?? SECTIONS[0];
+const VPS_KEY = "latencyscalp.showDeployment";
+function storedShowVps() {
+  try {
+    return localStorage.getItem(VPS_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 function Badge({
   children,
   tone = "neutral",
@@ -151,10 +178,10 @@ function Health({ label, good }: { label: string; good: boolean }) {
   );
 }
 function ExitChart({ trades }: { trades: Trade[] }) {
+  // Oldest on the left, whatever order the snapshot lists them in.
   const rows = trades
     .filter((t) => t.net_pnl != null)
-    .slice(0, 20)
-    .reverse();
+    .sort((a, b) => (a.time ? Date.parse(a.time) : 0) - (b.time ? Date.parse(b.time) : 0));
   if (!rows.length)
     return (
       <Empty
@@ -162,49 +189,21 @@ function ExitChart({ trades }: { trades: Trade[] }) {
         text="Results appear when exit cost and fee accounting is available."
       />
     );
-  const max = Math.max(1, ...rows.map((t) => Math.abs(Number(t.net_pnl))));
   return (
-    <div className="chart">
-      <div className="chart-labels">
-        <span>{cash(max)}</span>
-        <span>$0</span>
-        <span>{cash(-max)}</span>
-      </div>
-      <svg
-        viewBox="0 0 720 180"
-        role="img"
-        aria-label="Net profit or loss per recent exit fill"
-      >
-        {[10, 90, 170].map((y) => (
-          <line
-            key={y}
-            x1="0"
-            y1={y}
-            x2="720"
-            y2={y}
-            className={y === 90 ? "baseline" : "gridline"}
-          />
-        ))}
-        {rows.map((r, i) => {
-          const h = (Math.abs(Number(r.net_pnl)) / max) * 72,
-            w = 720 / rows.length;
-          return (
-            <rect
-              key={r.id}
-              x={i * w + 6}
-              y={Number(r.net_pnl) >= 0 ? 90 - h : 90}
-              width={Math.max(2, w - 12)}
-              height={Math.max(1, h)}
-              rx="3"
-              className={Number(r.net_pnl) >= 0 ? "bar-up" : "bar-down"}
-            >
-              <title>
-                {r.market || r.ticker}: {cash(r.net_pnl)}
-              </title>
-            </rect>
-          );
-        })}
-      </svg>
+    <div className="exit-chart">
+      <PnlKey />
+      <ColumnChart
+        height={190}
+        label="Net profit or loss per recent exit fill, oldest first"
+        data={rows.map((r) => ({
+          key: r.id,
+          label: r.time
+            ? new Date(r.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+            : "—",
+          value: Number(r.net_pnl),
+          detail: `${r.market || r.ticker} · ${human(r.reason)}`,
+        }))}
+      />
     </div>
   );
 }
@@ -301,7 +300,7 @@ function Positions({
                       !canExit
                         ? "A connected production engine is required"
                         : !p.exit_token
-                          ? "Update the engine to enable position exits"
+                          ? "The engine has not reported this position as exitable"
                           : p.pending_exit
                             ? "An exit is already being managed"
                             : "Request exit at available bid depth"
@@ -364,8 +363,19 @@ export function App() {
   const canLeaveSettings = () => !settingsDirty.current || window.confirm(
     "Discard unsaved settings and leave this screen?",
   );
-  const navigate = (next: string) => {
+  const [showVps, setShowVpsState] = useState(storedShowVps);
+  const setShowVps = (value: boolean) => {
+    setShowVpsState(value);
+    try {
+      localStorage.setItem(VPS_KEY, value ? "1" : "0");
+    } catch {
+      // A per-browser convenience only; the page works without it.
+    }
+  };
+  const navigate = (requested: string) => {
+    const next = PAGE_ALIASES[requested] ?? requested;
     if (next === tab || !canLeaveSettings()) return;
+    if (next === "Deployment") setShowVps(true);
     setTab(next);
     setSearch("");
     setMode("all");
@@ -657,32 +667,11 @@ export function App() {
         .includes(search.toLowerCase()),
   );
   const overviewPositions = (s?.positions || []).filter(p => overviewMode === "all" || p.mode === overviewMode);
-  const nav = [
-    ["Overview", LayoutDashboard],
-    ["Active positions", Activity],
-    ["Orders", ListOrdered],
-    ["Trade history", History],
-    ["Connections", LockKeyhole],
-    ["Settings", ShieldCheck],
-    ["Operations", Activity],
-    ["Analytics", BarChart3],
-    ["Opportunities", Radio],
-    ["Incidents", ShieldCheck],
-    ["Deployment", ShieldCheck],
-  ] as const;
-  const titles: Record<string, string> = {
-    Overview: "Your trading desk, at a glance.",
-    Operations: "Service supervision and an auditable record of every command.",
-    Analytics: "Recorded performance, timing and verification evidence.",
-    Opportunities: "Follow recorded signals from source alert to fills and exits.",
-    Incidents: "Observed problems, their current effect and recovery evidence.",
-    Deployment: "Private VPS access, reviewed releases and persistent deployment jobs.",
-    Connections: "Secure credentials for your local engine.",
-    Settings: "Sports, strategy and engine controls.",
-    "Active positions": "Every open position. One clear view.",
-    Orders: "From submission to confirmed execution.",
-    "Trade history": "The record behind every realized result.",
-  };
+  const section = sectionOf(tab);
+  const views = section.views.filter(([key]) => key !== "Deployment" || showVps || tab === "Deployment");
+  const viewLabel = views.find(([key]) => key === tab)?.[1] ?? tab;
+  const canExit = !!s?.engine_online && s?.mode === "live" && connection === "Live";
+  const readinessIssues = (s?.readiness || []).some((row) => row.state !== "healthy");
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -692,39 +681,24 @@ export function App() {
           </span>
           Latency<span>Scalp</span>
         </a>
-        <div className="workspace">
-          <span className="workspace-icon">L</span>
-          <div>
-            <strong>Local workspace</strong>
-            <small>Single trading engine</small>
-          </div>
-          <ShieldCheck size={15} />
-        </div>
-        <span className="nav-label">MONITOR</span>
         <nav>
-          {nav.map(([label, Icon]) => (
+          {SECTIONS.map(({ name, icon: Icon, views: [[first]] }) => (
             <button
-              title={label}
-              key={label}
-              className={tab === label ? "active" : ""}
-              onClick={() => navigate(label)}
+              title={name}
+              key={name}
+              className={section.name === name ? "active" : ""}
+              aria-current={section.name === name ? "page" : undefined}
+              onClick={() => navigate(first)}
             >
               <Icon size={18} />
-              {label}
-              {label === "Active positions" && (
-                <span className="nav-count">{s?.positions_total ?? "—"}</span>
+              {name}
+              {name === "Trades" && !!s?.positions_total && (
+                <span className="nav-count" aria-hidden="true">{s.positions_total}</span>
               )}
             </button>
           ))}
         </nav>
         <div className="sidebar-bottom">
-          <div className="readonly">
-            <ShieldCheck size={17} />
-            <div>
-              <strong>Local controls</strong>
-              <p>Trading stays with your engine.</p>
-            </div>
-          </div>
           <button onClick={() => setChangingPassword(true)}>
             <KeyRound size={16} />
             Change password
@@ -760,8 +734,13 @@ export function App() {
       <main>
         <header className="topbar">
           <div className="breadcrumb">
-            Workspace <span>/</span>
-            <strong>{tab}</strong>
+            {section.name}
+            {views.length > 1 && (
+              <>
+                {" "}
+                <span>/</span> <strong>{viewLabel}</strong>
+              </>
+            )}
           </div>
           <div className="top-actions">
             <span className={`connection ${fresh ? "connected" : ""}`}>
@@ -789,12 +768,40 @@ export function App() {
           )}
           {s?.error && <div className="notice warning">{s.error}</div>}
           <div className="page-heading">
-            <div>
-              <span className="eyebrow">EXECUTION INTELLIGENCE</span>
-              <h1>{tab}</h1>
-              <p>{titles[tab]}</p>
+            <div className="page-title">
+              <h1>{section.name}</h1>
+              {views.length > 1 && (
+                <div className="subnav" role="group" aria-label={`${section.name} views`}>
+                  {views.map(([key, label]) => (
+                    <button
+                      key={key}
+                      className={tab === key ? "active" : ""}
+                      aria-pressed={tab === key}
+                      onClick={() => navigate(key)}
+                    >
+                      {label}
+                      {key === "Active positions" && !!s?.positions_total && (
+                        <span className="view-count" aria-hidden="true">{s.positions_total}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div className="heading-actions">
+              {section.name === "Setup" && (
+                <label className="record-toggle" title="Show the VPS deployment page">
+                  <input
+                    type="checkbox"
+                    checked={showVps}
+                    onChange={(e) => {
+                      setShowVps(e.target.checked);
+                      if (!e.target.checked && tab === "Deployment") navigate("Settings");
+                    }}
+                  />
+                  I use a VPS
+                </label>
+              )}
               {s?.engine_online && (
                 <Badge tone="neutral">KALSHI</Badge>
               )}
@@ -816,17 +823,24 @@ export function App() {
             <Incidents />
           ) : tab === "Opportunities" ? (
             <Opportunities />
-          ) : tab === "Operations" ? (
-            <Operations />
+          ) : tab === "Activity log" ? (
+            <Operations section="history" />
           ) : tab === "Analytics" ? (
             <Analytics />
           ) : ["Connections", "Settings"].includes(tab) ? (
-            <Product key={tab} page={tab} onDirtyChange={onSettingsDirty} />
+            // Pause and Resume live on Home; Setup only changes configuration.
+            <Product key={tab} page={tab} onDirtyChange={onSettingsDirty} engineControls={false} />
           ) : tab === "Overview" ? (
             <>
+              {!!s?.alerts?.length && (
+                <div className="notice warning">
+                  {s.alerts.map(human).join(" · ")}
+                </div>
+              )}
+              <ProviderErrors errors={s?.provider_errors} />
               <PnlSummary snapshot={s} scope={overviewMode} onScope={setOverviewMode} fresh={fresh} />
-              <Bankroll snapshot={s} scope={overviewMode} />
-              <div className="stats-grid">
+              <Operations section="controls" />
+              <div className="stats-grid compact-stats">
                 <Stat
                   label="Capital deployed"
                   icon={<Wallet size={18} />}
@@ -851,12 +865,8 @@ export function App() {
                   </div>
                   <ExitChart trades={s?.pnl_scopes?.[overviewMode]?.recent_exits || []} />
                   <div className="chart-foot">
-                    <span>
-                      <i className="legend-dot" />
-                      Realized exit P&L
-                    </span>
                     <small>
-                      Partial exits included · missing cost basis excluded
+                      Partial exits included · missing cost basis excluded · every fill in Trades → History
                     </small>
                   </div>
                 </section>
@@ -921,20 +931,23 @@ export function App() {
                     <ArrowUpRight size={15} />
                   </button>
                 </div>
+                {exitMessage && !exitRequest && (
+                  <div className="notice" role="status">
+                    {exitMessage}
+                  </div>
+                )}
                 <Positions
                   rows={overviewPositions.slice(0, 5)}
                   evidenceFresh={fresh && !!s?.engine_online}
                   select={setSelected}
                   now={now}
+                  exit={openExit}
+                  canExit={canExit}
                 />
               </section>
-              {!!s?.alerts?.length && (
-                <div className="notice warning">
-                  {s.alerts.map(human).join(" · ")}
-                </div>
-              )}
-              <ProviderErrors errors={s?.provider_errors} />
-              <Readiness rows={s?.readiness} onNavigate={navigate} />
+              <Bankroll snapshot={s} scope={overviewMode} />
+              {/* Shown here only when a check needs attention; the status bar always offers it. */}
+              {readinessIssues && <Readiness rows={s?.readiness} onNavigate={navigate} />}
             </>
           ) : (
             <section className="panel list-panel">
@@ -987,11 +1000,7 @@ export function App() {
                     select={setSelected}
                     now={now}
                     exit={openExit}
-                    canExit={
-                      !!s?.engine_online &&
-                      s?.mode === "live" &&
-                      connection === "Live"
-                    }
+                    canExit={canExit}
                   />} />
                 </>
               ) : null}

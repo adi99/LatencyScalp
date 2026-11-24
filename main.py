@@ -29,7 +29,7 @@ from src.pinnacle.sport_board import PinnoddsSportBoard, VOLLEYBALL_SPORT_ID, bo
 from src.pinnacle.sports import resolve_pinnodds_sports
 from src.pinnacle.sse import PinnoddsSSEClient
 from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier, VerificationResult, covers_sport
-from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
+from src.matching.sports import PINNODDS_SPORTS
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
 from src.matching.market_index import StaleCloseTimeError
 from src.strategy.position_manager import PositionManager
@@ -243,7 +243,7 @@ class LatencyBot:
             # betfair-odds has no data for these sports, so their event
             # structure keeps coming from Pinnodds REST snapshots.
             rest_snapshot_sport_ids=[] if boards_only else [
-                sport_id for sport_id in PINNODDS_SPORTSMELD_SPORTS if not covers_sport(sport_id)
+                sport_id for sport_id in PINNODDS_SPORTS if not covers_sport(sport_id)
             ],
             rest_budget=self.pinnodds_rest_budget,
             backfill_enabled=not boards_only,
@@ -309,6 +309,7 @@ class LatencyBot:
             sportsmeld_batch_interval_seconds=Config.SPORTSMELD_BATCH_INTERVAL_SECONDS,
             index_refresh_seconds=Config.KALSHI_MARKET_INDEX_REFRESH_SECONDS,
             volume_refresh_seconds=Config.MARKET_VOLUME_REFRESH_SECONDS,
+            esports_team_aliases_file=Config.ESPORTS_TEAM_ALIASES_FILE,
         )
         self.mapping_pipeline = MarketMappingPipeline(
             kalshi_client=self.kalshi_client,
@@ -404,6 +405,10 @@ class LatencyBot:
             fee_precision=Config.KALSHI_FEE_PRECISION_DOLLARS,
             fee_lookup=self.market_index.get_market_fee,
         )
+        # Keep orders within shard cash at the market's own, rounded entry fee.
+        fee_calculator = self.fee_calculator
+        self.position_manager.order_fee = (
+            lambda ticker, price, size: fee_calculator.order_fee(size, price, ticker=ticker))
         self.orderbook_guard = OrderbookGuard(
             max_age_seconds=Config.ORDERBOOK_STALENESS_SECONDS,
             max_spread_dollars=Config.MAX_BID_ASK_SPREAD,
@@ -796,7 +801,7 @@ class LatencyBot:
         await self._evaluate_alert(odds_data)
 
     async def _evaluate_alert(self, odds_data: Dict[str, Any]):
-        sport = PINNODDS_SPORTSMELD_SPORTS.get((odds_data or {}).get('sport_id'), 'Unknown')
+        sport = PINNODDS_SPORTS.get((odds_data or {}).get('sport_id'), 'Unknown')
         token = _EVALUATION_SPORT.set(sport)
         try:
             await self._evaluate_alert_markets(odds_data)
@@ -1783,21 +1788,14 @@ class LatencyBot:
         """Round trip to Kalshi for a paper order, resolved at startup."""
         resolved = getattr(self, 'paper_latency', None)
         if resolved:
-            return resolved['latency_ms']['kalshi'] / 1000
+            return resolved['latency_ms'] / 1000
         return Config.SHADOW_KALSHI_LATENCY_MS / 1000
 
     def _paper_trading_status(self) -> Optional[Dict[str, Any]]:
         resolved = getattr(self, 'paper_latency', None)
         if getattr(self, 'paper_exchange', None) is None or not resolved:
             return None
-        return {
-            "latency_ms": dict(resolved["latency_ms"]),
-            "source": dict(resolved["source"]),
-            "percentile": resolved["percentile"],
-            "samples": dict(resolved["samples"]),
-            "recorded_run_id": resolved["recorded_run_id"],
-            "latency_jitter": Config.SHADOW_LATENCY_JITTER,
-        }
+        return {**resolved, "latency_jitter": Config.SHADOW_LATENCY_JITTER}
 
     def _paper_on_kalshi_book(self, update: Dict[str, Any]) -> None:
         ticker = (update.get('msg') or {}).get('market_ticker') if isinstance(update, dict) else None
@@ -1930,6 +1928,11 @@ class LatencyBot:
 
     def _execution_value(self, ticker, fair, ask, bid, size, odds_data):
         from src.strategy.execution_value import estimate
+        # The bid is read after awaits, so the book may have lost it since
+        # sizing; with nothing to exit into there is no execution value.
+        if (isinstance(bid, bool) or not isinstance(bid, (int, float)) or not math.isfinite(bid)
+                or isinstance(ask, bool) or not isinstance(ask, (int, float)) or not 0 < bid < ask):
+            return None
         elapsed = 0.0
         stamp = (odds_data or {}).get('alert_received_monotonic_ns')
         if isinstance(stamp, int):
@@ -2343,7 +2346,7 @@ class LatencyBot:
         if recorder is not None:
             payload = {"stage": stage, "ticker": ticker,
                        "operating_mode": Config.OPERATING_MODE,
-                       "sport": PINNODDS_SPORTSMELD_SPORTS.get(pinnacle_event.get('sport_id'), 'Unknown'),
+                       "sport": PINNODDS_SPORTS.get(pinnacle_event.get('sport_id'), 'Unknown'),
                        "mode": Config.BETFAIR_ODDS_VERIFICATION_MODE,
                        "verified": result.verified, **result.as_dict()}
             await recorder.capture("betfair_odds_verification", source="betfair_odds",
@@ -3469,6 +3472,16 @@ class LatencyBot:
             if writer_lease:
                 await writer_lease.stop()
         
+        # Statistics are best effort; the ledger must close even if they fail.
+        try:
+            await self._log_final_statistics()
+        except Exception:
+            logger.exception("Could not log final statistics")
+        finally:
+            await self.ledger.close()
+
+    async def _log_final_statistics(self) -> None:
+        """Log run totals at shutdown."""
         # Print final statistics
         stats = await self.position_manager.get_statistics()
         exit_stats = self.exit_monitor.get_statistics()
@@ -3568,7 +3581,6 @@ class LatencyBot:
         if circuit_stats.last_failure_time:
             logger.info(f"Last Failure: {circuit_stats.last_failure_time.strftime('%Y-%m-%d %H:%M:%S')}")
         logger.info("=" * 60)
-        await self.ledger.close()
 
 
 def main():

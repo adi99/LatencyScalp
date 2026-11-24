@@ -17,7 +17,7 @@ import uuid
 from functools import wraps
 
 from src.pinnacle.limits import pinnacle_stake_limit
-from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
+from src.matching.sports import PINNODDS_SPORTS
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -79,7 +79,7 @@ def alert_context(odds: dict) -> dict:
     return {
         'alert_id': odds.get('alert_id') or str(uuid.uuid4()),
         'event_id': str(odds.get('event_id') or odds.get('id') or ''),
-        'sport': PINNODDS_SPORTSMELD_SPORTS.get(odds.get('sport_id'), 'Unknown'),
+        'sport': PINNODDS_SPORTS.get(odds.get('sport_id'), 'Unknown'),
         'odds_version': hashlib.sha256(json.dumps({
             'moneyline': odds.get('moneyline'),
             'source_updated_at': odds.get('source_updated_at'),

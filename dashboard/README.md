@@ -297,7 +297,7 @@ match the recorded holding. Account equity uses Kalshi cash plus marked holdings
 from reconciliation, with its account timestamp and live mode;
 it includes the whole account and is never replaced by a paper sizing bankroll.
 
-Operations shows process status, durable command history and a paginated operator audit.
+Home shows process status and the engine controls; Setup → Activity log shows durable command history and a paginated operator audit.
 It starts the engine in paper trading or live mode. A live start without a valid measured
 latency baseline runs at the `tiny_production` stage to collect one; Resume for full
 production needs the baseline. Live starts and emergency exits ask for the password again.

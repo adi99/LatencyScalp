@@ -40,8 +40,8 @@ def check_imports():
     
     try:
         from src.matching.normalizer import PinnacleNormalizer
-        from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
-        print(f"  ✅ normalizer.py ({len(PINNODDS_SPORTSMELD_SPORTS)} sport IDs)")
+        from src.matching.sports import PINNODDS_SPORTS
+        print(f"  ✅ normalizer.py ({len(PINNODDS_SPORTS)} sport IDs)")
     except Exception as e:
         print(f"  ❌ normalizer.py: {e}")
         return False
@@ -131,7 +131,6 @@ def check_files():
         "src/matching/sportsmeld_client.py",
         "src/matching/sportsmeld_matcher.py",
         "src/storage/ledger.py",
-        "scripts/check_sports_expansion.py",
         "tests/storage/test_ledger.py",
     ]
     
@@ -281,10 +280,9 @@ def main():
         print("Your implementation and transactional ledger are ready for testing!")
         print()
         print("Next steps:")
-        print("1. Run: python scripts/check_sports_expansion.py")
-        print("2. Review test output")
-        print("3. Confirm LEDGER_DATABASE_URL points to durable storage")
-        print("4. Select shadow mode explicitly in the dashboard before starting the engine")
+        print("1. Run: python -m pytest")
+        print("2. Confirm LEDGER_DATABASE_URL points to durable storage")
+        print("3. Select paper trading in the dashboard before starting the engine")
         print()
         return 0
     else:

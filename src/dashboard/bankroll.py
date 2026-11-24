@@ -111,8 +111,3 @@ class BankrollHistory:
             return {'start': start, 'end': end, 'points': points,
                     # False while older runs are still being read.
                     'complete': self.after_id >= top}
-
-
-def daily_bankroll(db, now=None):
-    """The whole window in one read."""
-    return BankrollHistory(chunk_rows=None).read(db, now)

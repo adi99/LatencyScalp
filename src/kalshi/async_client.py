@@ -783,7 +783,10 @@ class KalshiAsyncClient(ShardRouting):
             )
             payload = self._ws_payload(response)
             for event in self._extract_list_payload(payload, "events", "event"):
-                if event.get("event_ticker") and event.get("fee_type_override"):
+                # Either override can be set alone; keep the event for both.
+                if event.get("event_ticker") and (
+                        event.get("fee_type_override")
+                        or event.get("fee_multiplier_override") is not None):
                     overrides[event["event_ticker"]] = {
                         "fee_type_override": event.get("fee_type_override"),
                         "fee_multiplier_override": event.get("fee_multiplier_override"),

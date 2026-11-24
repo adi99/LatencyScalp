@@ -83,13 +83,13 @@ export function OperationalStatus({snapshot, connected, navigate}: {
   if (!configKnown) rows.unshift({code: "configuration", state: "unknown", detail: "Saved and loaded revisions could not be compared.",
     action: "Open Settings to inspect saved and loaded revisions; restore engine status if unavailable.", evidence_at: null, observed_at: received / 1000});
   if (!snapshot?.readiness?.length) rows.push({code: "engine", state: "unknown", detail: "No detailed readiness evidence received.",
-    action: "Inspect Operations and wait for current engine readiness evidence.", evidence_at: null, observed_at: received / 1000});
+    action: "Check Home and wait for current engine readiness evidence.", evidence_at: null, observed_at: received / 1000});
   if (mismatch) add("configuration", `Saved settings are not loaded; Resume requires a matching revision. Running revision: ${revisionName(settings?.applied_revision)}. Saved revision: ${revisionName(settings?.revision)}. Setting-by-setting changes are unavailable. The running strategy retains its loaded settings.`,
     "Resolve open exposure, then use a controlled shutdown and restart to load saved settings. Review Settings before restarting.");
   if (settings?.invalid_overrides?.length) add("configuration_invalid", `Invalid settings: ${settings.invalid_overrides.join(", ")}`, "Replace or reset invalid overrides in Settings before starting.");
   if (fresh && status?.latency_gate && !status.latency_gate.ready) add("latency_gate", `Full-production live Resume blocked: ${status.latency_gate.reasons.join("; ")}`,
-    "Open Operations to review the measured baseline and clock evidence. Paper trading and tiny-stage live runs do not require this gate.");
-  if (!engineFresh) add("engine_evidence", "Current engine state is unavailable or stale. A dashboard connection does not confirm engine health.", "Inspect Operations and restore engine status before relying on displayed state. Do not assume the engine stopped.");
+    "Open Home to review the measured baseline and clock evidence. Paper trading and tiny-stage live runs do not require this gate.");
+  if (!engineFresh) add("engine_evidence", "Current engine state is unavailable or stale. A dashboard connection does not confirm engine health.", "Check Home and restore engine status before relying on displayed state. Do not assume the engine stopped.");
   for (const error of snapshot?.provider_errors || []) add(`provider_${error.provider}_${error.code}`, `${error.provider}: ${error.title}. ${error.cause}`, error.action);
   const blockers = rows.filter(row => row.state !== "healthy").length;
   async function send(action: string, previous = retry) {
@@ -99,9 +99,9 @@ export function OperationalStatus({snapshot, connected, navigate}: {
       const response = await apiFetch("/api/commands", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(request)});
       if (!response.ok) throw Error(await response.text());
       const result = await response.json();
-      setMessage(result.state === "sent_to_engine" ? result.message : `Command ${result.id}: ${result.state}. Check Operations for completion; acknowledgement does not confirm fills.`);
+      setMessage(result.state === "sent_to_engine" ? result.message : `Command ${result.id}: ${result.state}. Check Setup → Activity log for completion; acknowledgement does not confirm fills.`);
       setRetry(null);
-    } catch (error) { setMessage(`${(error as Error).message} Outcome uncertain. Retry the same command ID or inspect Operations.`); }
+    } catch (error) { setMessage(`${(error as Error).message} Outcome uncertain. Retry the same command ID or inspect Setup → Activity log.`); }
     finally { setBusy(false); }
   }
   return <section className="operational-shell" aria-label="Operational status">
@@ -121,7 +121,7 @@ export function OperationalStatus({snapshot, connected, navigate}: {
       <span>Dashboard: {connected ? "connected" : "delayed / disconnected"} · Engine readiness: {engineFresh ? snapshot?.ready ? "checks passed" : "checks blocked" : "unknown"} · Entries: {state === "Trading" ? "enabled; per-order checks apply" : state === "Paused" || state === "Draining" ? "paused / blocked" : "not confirmed"}</span>
       <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "Hide readiness" : `Review readiness (${blockers})`}</button>
     </div>
-    {message && <p role="status">{message} {retry && <button disabled={busy} onClick={() => void send(retry.action)}>Retry same command</button>} <button onClick={() => navigate("Operations")}>Open Operations</button></p>}
+    {message && <p role="status">{message} {retry && <button disabled={busy} onClick={() => void send(retry.action)}>Retry same command</button>} <button onClick={() => navigate("Home")}>Open Home</button></p>}
     {expanded && <div className="operational-readiness"><Readiness rows={rows} onNavigate={navigate} /></div>}
     <dialog ref={dialog} className="emergency-dialog" aria-labelledby="emergency-title" onCancel={() => setConfirm(false)}>
       <h2 id="emergency-title">Emergency exit all positions and shut down</h2>

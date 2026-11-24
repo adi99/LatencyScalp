@@ -22,11 +22,6 @@ from ..utils.logger import get_logger
 logger = get_logger(__name__)
 
 MIN_SAMPLES = 20
-# Runs whose acknowledgement times reflect a real exchange round trip.
-RECORDED_MODES = ("live", "demo")
-# Kalshi is the only venue. Samples from retired venues (Polymarket's ``PM-``
-# tickers, in ledgers from older versions) are not Kalshi round trips.
-RETIRED_PREFIXES = ("PM-",)
 
 
 def _ledger_path(ledger_url: str) -> Path:
@@ -49,11 +44,10 @@ def recorded_ack_samples(ledger_url: str) -> Tuple[Optional[str], List[float]]:
         db.execute("PRAGMA query_only=ON")
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_samples'").fetchone() is None:
             return None, []
-        modes = ",".join("?" for _ in RECORDED_MODES)
+        # Only live acknowledgements are real Kalshi round trips.
         latest = db.execute(
             "SELECT run_id FROM execution_samples WHERE kind='ack' "
-            f"AND json_extract(details, '$.mode') IN ({modes}) ORDER BY sequence DESC LIMIT 1",
-            RECORDED_MODES).fetchone()
+            "AND json_extract(details, '$.mode') = 'live' ORDER BY sequence DESC LIMIT 1").fetchone()
         if latest is None:
             return None, []
         run_id = latest[0]
@@ -65,24 +59,22 @@ def recorded_ack_samples(ledger_url: str) -> Tuple[Optional[str], List[float]]:
     for (raw,) in rows:
         try:
             details = json.loads(raw) if isinstance(raw, str) else raw
-            ticker = str(details.get("ticker") or "")
             value = float(details["latency_ms"])
         except (TypeError, ValueError, KeyError, AttributeError):
             continue
-        if ticker.startswith(RETIRED_PREFIXES) or not math.isfinite(value) or value < 0:
-            continue
-        samples.append(value)
+        if math.isfinite(value) and value >= 0:
+            samples.append(value)
     return run_id, samples
 
 
 def resolve_paper_latency(*, configured_ms: float, ledger_url: str, percentile: float,
                           min_samples: int = MIN_SAMPLES) -> Dict[str, Any]:
-    """Effective paper round trip per venue, and where each value came from."""
+    """Effective paper round trip to Kalshi, and where it came from."""
     result: Dict[str, Any] = {
-        "latency_ms": {"kalshi": float(configured_ms)},
-        "source": {"kalshi": "configured"},
+        "latency_ms": float(configured_ms),
+        "source": "configured",
         "percentile": float(percentile),
-        "samples": {"kalshi": 0},
+        "samples": 0,
         "recorded_run_id": None,
     }
     try:
@@ -91,15 +83,15 @@ def resolve_paper_latency(*, configured_ms: float, ledger_url: str, percentile: 
         logger.warning("Could not read recorded ack latencies from the live ledger (%s); "
                        "paper Kalshi round trip uses configured %.1f ms", exc, configured_ms)
         return result
-    result["samples"]["kalshi"] = len(samples)
+    result["samples"] = len(samples)
     result["recorded_run_id"] = run_id
     if len(samples) < min_samples:
         logger.warning("Paper Kalshi round trip: %.1f ms (configured; recorded run %s has %d ack samples, "
                        "fewer than %d)", configured_ms, run_id or "none", len(samples), min_samples)
         return result
     value = _percentile(samples, percentile / 100.0)
-    result["latency_ms"]["kalshi"] = value
-    result["source"]["kalshi"] = "recorded"
+    result["latency_ms"] = value
+    result["source"] = "recorded"
     logger.info("Paper Kalshi round trip: %.1f ms (recorded p%g of %d ack samples from run %s)",
                 value, percentile, len(samples), run_id)
     return result

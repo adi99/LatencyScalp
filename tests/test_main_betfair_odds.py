@@ -141,9 +141,9 @@ async def test_run_starts_and_shutdown_closes_the_betfair_odds_feed(monkeypatch)
 
 
 def test_only_an_active_contradiction_counts():
-    assert REJECTED.contradicts
-    assert not VERIFIED.contradicts
-    assert not any(result.contradicts for result in NO_DATA)
+    assert REJECTED.reason == 'betfair_odds_disagrees'
+    assert VERIFIED.reason != 'betfair_odds_disagrees'
+    assert not any(result.reason == 'betfair_odds_disagrees' for result in NO_DATA)
 
 
 @pytest.mark.asyncio

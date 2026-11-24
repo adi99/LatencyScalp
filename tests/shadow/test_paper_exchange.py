@@ -12,7 +12,7 @@ from src.shadow.paper_exchange import PaperExchange, PaperTradingClient
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.position_manager import PositionManager
 from src.utils.liquidity_filter import FeeCalculator
-from tests.shadow.paper_exchange_helpers import Book, KX, client, exchange
+from tests.shadow.paper_exchange_helpers import Book, KX, client, exchange, executor_drill
 
 
 async def buy(paper_client, ticker=KX, price=53, size=12, **kwargs):
@@ -315,6 +315,22 @@ class TestPaperExchange:
         assert response["order"]["fill_count_fp"] == "2.00"
         assert sum(float(fill["count_fp"]) for fill in fills) == 2
         await paper.close()
+
+class TestExecutorPaperDrill:
+    @pytest.mark.asyncio
+    async def test_stop_loss_exits_close_through_thin_and_empty_books_without_bookkeeping_warnings(
+            self, tmp_path, caplog, capsys):
+        import json
+        report = await executor_drill(tmp_path)
+        # Entry; partial exit into thin bids; nothing on an empty book; the rest at a recovered bid.
+        assert [step['held_after'] for step in report['steps']] == [10, 4, 4, 0]
+        assert [step['urgent_remaining'] for step in report['steps'][1:3]] == [4, 4]
+        assert report['completed_metric_slices'] == 3
+        assert report['metrics_net_dollars'] == pytest.approx(float(report['realized_net_dollars']))
+        assert 'not found in open trades' not in capsys.readouterr().out
+        assert 'unknown client_order_id' not in caplog.text
+        assert json.loads((tmp_path / 'paper-metrics.json').read_text())['open_trades'] == {}
+
 
 class TestExecutionRiskAssumptions:
     @pytest.mark.parametrize('field,value', [

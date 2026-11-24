@@ -104,24 +104,19 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 
 ### What you can do
 
-| Tab | Purpose |
+| Section | Purpose |
 | --- | --- |
-| **Overview** | Today's net P&L, open cost, estimated unrealized P&L, recent exits, and engine and feed health. Updates live every 2 seconds. A **Provider problems** panel lists current Pinnodds, SportsMeld and Kalshi errors with the HTTP status or error code, the cause from each provider's error reference, and what to do. Routine order outcomes (an unmatched fill-and-kill order, a post-only order that would cross) are not shown. |
-| **Active positions** | Contracts held, entry price, current bid, target and lot age, with a confirmed per-position **Exit** button. |
-| **Orders** | Every recorded order with limit, requested and filled size, fees, status and mode; searchable and paginated. **Remove selected** / **Remove all** hide orders from this list only; **Show hidden** restores them. |
-| **Trade history** | One row per executed sell fill, including partial exits, positions booked at market resolution, and their realized P&L. Trades can be hidden and restored the same way. Hidden records stay in the trading ledger and still count in P&L, Analytics and loss limits. |
-| **Connections** | Save and test Pinnodds, SportsMeld, Betfair and Kalshi credentials. Connections live trading needs are marked and listed first. Keys go to the OS keychain and are never sent back to the browser; Kalshi PEM keys can be uploaded or pasted. Tests never place orders. A failed Pinnodds, SportsMeld or Kalshi test shows the provider's error code, its cause and the fix. |
-| **Settings** | Sports to monitor, minimum edge, position and exposure limits, daily loss, hold time, stop loss, and verification modes. Only values you change are saved; everything else follows `.env`, and each saved value can be reset to `.env`. |
-| **Operations** | Start the engine in paper trading (the engine's `shadow` mode) or live mode (live asks for confirmation and names every real-money account; without a valid latency baseline it starts at the tiny stage to collect one), then pause, resume, safe shutdown or emergency exit. Shows command and audit history and crash details from the last run. Either history can be cleared with **Remove selected** or **Remove all** after re-entering the password; queued or running commands are kept, and the removal itself is recorded in audit history. |
-| **Analytics** | Performance by date, sport, mode and Pinnacle price age, skipped-entry reasons, CSV export, execution-timing percentiles, competition (how often someone else bought the target ask before our order, and how that affects fills) and verification outcomes. |
-| **Deployment** | Install an approved release on an existing VPS over SSH, check remote status and connections, update, back up, or roll back. Installation starts the dashboard and supervisor with the trading engine stopped. |
+| **Home** | Today's P&L, account equity and bankroll; the engine controls: start in paper trading (the engine's `shadow` mode) or live (live asks for confirmation and names every real-money account; without a valid latency baseline it starts at the tiny stage to collect one), pause, resume, safe shutdown and emergency exit; the **Live latency gate**, with **Capture measured baseline** and **Capture from last recorded run**; recent exits, engine and feed health, and open positions with a confirmed **Exit** button. **Provider problems** and readiness checks appear only when something needs attention. Crash details from the last run are shown here. Updates live every 2 seconds. |
+| **Trades** | **Positions**: contracts held, entry price, bid, target and lot age. **Orders**: every recorded order with limit, size, fees, status and mode. **History**: one row per executed sell fill, including partial exits and positions booked at resolution, with realized P&L. **Signals**: a recorded signal from alert to fills and exits. Orders and history are searchable; **Remove selected** / **Remove all** hide records from the list only (they stay in the ledger, P&L, Analytics and loss limits), and **Show hidden** restores them. |
+| **Analytics** | **Performance**: charts of cumulative and daily realized P&L, P&L by Pinnacle price age and by sport, and skipped entries by reason, each with its table, plus CSV export, with execution timing, competition and verification under **Advanced**. **Incidents**: problems, their effect and recovery. |
+| **Setup** | **Settings**: sports, minimum edge, limits, daily loss, hold time, stop loss and verification modes; only changed values are saved and each can be reset to `.env`. **Connections**: save and test Pinnodds, SportsMeld, Betfair and Kalshi credentials (stored in the OS keychain, never sent back to the browser; tests never place orders). **Activity log**: command and audit history, which can be cleared after re-entering the password (queued or running commands are kept). **Deployment** (shown after ticking **I use a VPS**): install, update, back up or roll back a VPS over SSH. |
 
 **Things to know**
 
 - Saved settings and credentials apply on the next engine start. The engine then starts with entries paused and needs an explicit **Resume** once feeds, books and reconciliation are ready.
 - **Pause** stops new entries; exits and reconciliation keep running.
 - **Safe shutdown** resolves open orders and positions before stopping. **Emergency exit** sells at available bids first; it cannot guarantee fills.
-- If the engine crashes on startup, Operations shows the end of `data/engine-stderr.log`. The supervisor's own output is in `data/supervisor.log`.
+- If the engine crashes on startup, Home shows the end of `data/engine-stderr.log`. The supervisor's own output is in `data/supervisor.log`.
 
 See [dashboard/README.md](dashboard/README.md) for setup, accounting rules and APIs, and [dashboard/OPERATIONS.md](dashboard/OPERATIONS.md) for the release package, command guarantees and backups.
 
@@ -135,11 +130,11 @@ The dashboard's **Deployment** page installs LatencyScalp on an existing VPS ove
 - **Local dashboard:** Complete the [Windows quick start](#quick-start-windows) above and install the OpenSSH client, including `ssh-keygen`. SSH authentication must work without a password prompt.
 - **SSH trust:** Verify the server's host-key fingerprint through the provider console or another trusted channel, then add the verified key to `known_hosts`. Have absolute paths to your private key and `known_hosts` on the machine running the local dashboard.
 - **Approved release:** Run the **VPS approved release** workflow on committed `main`, download its verified `releases.json`, inspect the source commit and image digest, and place it at `data/releases.json` on the local dashboard host. Alternatively, set `VPS_RELEASE_CATALOG` to its absolute path. The release selector stays empty until a manifest is installed. The image must be publicly pullable, or Docker on the VPS must already have a registry pull credential. See the [release setup instructions](docs/VPS.md#8-approved-release-pipeline).
-- **Connections:** Optionally save provider and Kalshi credentials in the local **Connections** tab for transfer during installation. Credentials present only in `.env` are not automatically exported. You can also enter them directly in the VPS dashboard afterwards.
+- **Connections:** Optionally save provider and Kalshi credentials in the local **Setup → Connections** page for transfer during installation. Credentials present only in `.env` are not automatically exported. You can also enter them directly in the VPS dashboard afterwards.
 
 ### Install from the dashboard
 
-1. Open **Deployment** and enter the server hostname or IPv4 address, SSH user, private-key path and `known_hosts` path.
+1. Open **Setup → Deployment** (tick **I use a VPS** first) and enter the server hostname or IPv4 address, SSH user, private-key path and `known_hosts` path.
 2. Select **Check server prerequisites**, click **Review check**, review the fingerprint, tick confirmation and run the check. Installation requires a successful check for the same target and trust file within the last 30 minutes.
 3. Select **Install**, choose an approved release, and select any saved connections to transfer. Saved strategy overrides are copied too.
 4. Click **Review install**, verify the destination and credential selection, tick confirmation, then click **Confirm and run install**. Re-enter your local dashboard password when prompted.
@@ -162,7 +157,7 @@ $sshArgs = @(
 
 `set-admin` prompts locally for a username and a password of at least 12 characters; only the password hash is transferred. Your local dashboard account is not copied. Keep the tunnel terminal open and visit [http://127.0.0.1:18080](http://127.0.0.1:18080), then sign in with the VPS account. The application ports remain bound to loopback on the VPS.
 
-Test the saved connections, then use **Operations** to start Shadow with entries paused. Inspect feeds, books and reconciliation before explicitly resuming. Stop any desktop engine using the same exchange accounts before starting the VPS engine: separate local ledgers do not coordinate across machines. Live trading requires its own confirmation and readiness checks.
+Test the saved connections, then use **Home** to start Shadow with entries paused. Inspect feeds, books and reconciliation before explicitly resuming. Stop any desktop engine using the same exchange accounts before starting the VPS engine: separate local ledgers do not coordinate across machines. Live trading requires its own confirmation and readiness checks.
 
 The Deployment page also supports updates, backups and compatible rollback. Maintenance never automatically resumes trading. Closing the page does not cancel a remote job; after an interruption or an **unconfirmed** result, use **Check remote status / recover uncertain result** before retrying. Status can reconcile interrupted updates and clear abandoned maintenance markers when safe. See [docs/VPS.md](docs/VPS.md) for recovery, credential handling, backups and the CLI equivalents.
 
@@ -236,7 +231,7 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | `MAKER_EXITS_ENABLED` | `false` | Rest a post-only sell at the ask for convergence and break-even exits before falling back to the bid |
 | `MAX_PINNACLE_OVERROUND` | `1.10` | Reject Pinnacle books whose implied probabilities sum higher |
 | `BETFAIR_ODDS_VERIFICATION_MODE` | `observe` with a key | `off`, `observe` or `enforce` Betfair cross-checks |
-| `SPORTS_TO_MONITOR` | all eight | Soccer, tennis, basketball, ice hockey, American football, baseball, rugby, volleyball |
+| `SPORTS_TO_MONITOR` | all eight | Soccer, tennis, basketball, ice hockey, American football, baseball, rugby, volleyball; add `esports` for CS2, Dota 2, League of Legends and Valorant ([docs/STRATEGY.md](docs/STRATEGY.md#esports)) |
 
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md) lists the important settings and `config.py` has the complete list and validation rules. `.env.example` is a short template: anything it leaves out uses the built-in default.
 

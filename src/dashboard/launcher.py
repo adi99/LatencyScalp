@@ -36,7 +36,7 @@ def main():
             output.close()  # The child holds its own handle.
     print(f'Open http://127.0.0.1:8080 and sign in as "{account.username}".')
     print('Forgot the password? Run: python -m src.dashboard.admin reset')
-    print('The trading engine starts only from Operations.')
+    print('The trading engine starts only from Home in the dashboard.')
     from .server import main as dashboard
     dashboard()
 

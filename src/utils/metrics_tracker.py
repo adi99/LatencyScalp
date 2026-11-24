@@ -156,40 +156,6 @@ class MetricsTracker:
         self.pending_writes += 1
         await self._maybe_write()
     
-    async def record_trade_exit(
-        self,
-        trade_id: str,
-        exit_price: int,
-        fees_paid: float,
-        close_reason: str = 'manual'
-    ):
-        """Record a trade exit and calculate P&L (async)."""
-        if trade_id not in self.open_trades:
-            print(f"Warning: Trade {trade_id} not found in open trades")
-            return
-        
-        metrics = self.open_trades.pop(trade_id)
-        
-        # Calculate P&L in the traded contract's own price space. Buying either
-        # YES or NO profits when that contract's exit price is above entry.
-        price_diff = exit_price - metrics.entry_price
-        
-        # P&L in dollars (prices are in cents)
-        gross_pnl = (price_diff / 100.0) * metrics.quantity
-        net_pnl = gross_pnl - fees_paid
-        
-        # Update metrics
-        metrics.exit_price = exit_price
-        metrics.fees_paid = fees_paid
-        metrics.pnl = net_pnl
-        metrics.duration_seconds = time.time() - metrics.timestamp
-        metrics.win = net_pnl > 0
-        metrics.close_reason = close_reason
-        
-        self.trades.append(metrics)
-        self.pending_writes += 1
-        await self._maybe_write()
-    
     async def record_partial_exit(
         self,
         trade_id: str,

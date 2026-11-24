@@ -27,7 +27,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from src.utils.logger import get_logger
+from .esports_matcher import EsportsResolver, TeamAliases
 from .market_index import KalshiFixture
+from .sports import LOCALLY_MATCHED_SPORTS
 from .sportsmeld_client import (
     SportsMeldAuthError,
     SportsMeldClient,
@@ -58,6 +60,8 @@ DOUBLEHEADER_MIN_MARGIN_SECONDS = 1800.0
 # is 12 hours, wide enough to pair a doubleheader's second game with the first
 # while the second is not listed yet.
 MAX_START_DELTA_SECONDS = DOUBLEHEADER_MAX_START_DELTA_SECONDS
+# How often the esports alias file is checked for edits while nothing is queued.
+ALIAS_CHECK_SECONDS = 5.0
 
 # SportsMeld only pairs two timestamped events starting within 12 hours of each
 # other (https://sportsmeld.arbitragex.pro/docs#best-practices). Venue games
@@ -267,6 +271,7 @@ class SportsMeldMatcher:
         max_failure_backoff_seconds: float = 60.0,
         request_error_retry_seconds: float = 60.0,
         rejection_ttl_seconds: float = 86400.0,
+        esports_aliases: Optional[TeamAliases] = None,
         clock: Callable[[], float] = time.monotonic,
     ):
         """
@@ -282,6 +287,8 @@ class SportsMeldMatcher:
                 refused waits before it is asked about again
             rejection_ttl_seconds: How long any verdict is remembered; an event
                 still alerting after that is asked about once more
+            esports_aliases: Operator team-name aliases for the sports matched
+                locally instead of through SportsMeld (esports)
             clock: Monotonic clock (injectable for tests)
         """
         self._index = market_index
@@ -293,6 +300,11 @@ class SportsMeldMatcher:
         self._request_error_retry = request_error_retry_seconds
         self._rejection_ttl = rejection_ttl_seconds
         self._clock = clock
+        # SportsMeld does not support these sports; they are answered locally
+        # with the same questions, so every other rule here applies to them.
+        self._local = EsportsResolver(esports_aliases, max_start_delta_seconds=MAX_START_DELTA_SECONDS)
+        # Alias generation the cached esports verdicts were made with.
+        self._alias_generation = self._local.aliases.refresh()
 
         # Pinnacle event id -> state. An event id is in at most one of these.
         self._resolved: Dict[str, Resolution] = {}
@@ -497,9 +509,42 @@ class SportsMeldMatcher:
         except asyncio.CancelledError:
             pass
 
+    def check_alias_changes(self) -> bool:
+        """Forget esports verdicts made with aliases that have since changed.
+
+        A mapping found through a wrong alias would otherwise be confirmed by
+        every index rebuild, and a rejection would outlive the alias that
+        fixes it, so an edit only took effect after a restart. Answers still
+        in flight were computed with the old names and are discarded too.
+
+        Returns:
+            True when the aliases changed
+        """
+        generation = self._local.aliases.refresh()
+        if generation == self._alias_generation:
+            return False
+        self._alias_generation = generation
+        dropped = 0
+        for store in (self._resolved, self._no_match):
+            for event_id, verdict in list(store.items()):
+                if verdict.identity.sport in LOCALLY_MATCHED_SPORTS:
+                    del store[event_id]
+                    dropped += 1
+        self._index_generation += 1
+        logger.warning(
+            f"Esports team aliases changed; {dropped} esports mappings and rejections "
+            f"will be matched again on their next alert"
+        )
+        return True
+
     async def _run(self) -> None:
         while True:
-            await self._wake.wait()
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=ALIAS_CHECK_SECONDS)
+            except asyncio.TimeoutError:
+                self._check_aliases_safely()
+                continue
+            self._check_aliases_safely()
             # Let a burst of new events accumulate into one batch.
             await asyncio.sleep(self._batch_interval)
             self._wake.clear()
@@ -515,6 +560,12 @@ class SportsMeldMatcher:
                 if self._consecutive_failures:
                     await asyncio.sleep(self._failure_backoff())
                 self._wake.set()
+
+    def _check_aliases_safely(self) -> None:
+        try:
+            self.check_alias_changes()
+        except Exception:
+            logger.exception("Could not check esports team aliases for changes")
 
     def _failure_backoff(self) -> float:
         # Apply the cap before exponentiation, even after a prolonged outage.
@@ -664,7 +715,12 @@ class SportsMeldMatcher:
     ) -> None:
         matched = matches.get(event.identity.event_id, set())
         if not matched:
-            self._reject(event, "no_match")
+            # The local matcher knows when the names matched but only a game
+            # at another time did; that is not a name problem.
+            if event.sport in LOCALLY_MATCHED_SPORTS and self._local.start_mismatched(event.identity.event_id):
+                self._reject(event, START_TIME_MISMATCH)
+            else:
+                self._reject(event, "no_match")
             return
         if len(matched) > 1:
             self._reject(event, "ambiguous_event")
@@ -868,6 +924,8 @@ class SportsMeldMatcher:
         Returns:
             Pinnacle event id -> representative event tickers it was matched to
         """
+        if sport in LOCALLY_MATCHED_SPORTS:
+            return self._local.match_events(events, candidates)
         pinnacle_rows = pinnacle_rows_for(events)
         venue_rows = self.venue_rows(candidates)
 
@@ -975,6 +1033,9 @@ class SportsMeldMatcher:
         Returns:
             (home ticker, away ticker), or None when either side is unclear
         """
+        if sport in LOCALLY_MATCHED_SPORTS:
+            sides = self._local.sides(event, fixture)
+            return None if sides is None else (fixture.outcomes[sides[0]][1], fixture.outcomes[sides[1]][1])
         names = [sanitize_name(name) for name in fixture.outcome_names]
         # /api/match takes one reference per request, so the two teams are
         # two requests; they are independent and sent together.
@@ -1074,7 +1135,10 @@ class SportsMeldMatcher:
             f"{event.identity.away_name} (event {event_id}): {reason}"
             + (f" (held by event {held_by})" if held_by else "")
         )
-        if reason in ("no_match", f"no_{KALSHI_SOURCE}_fixture", DUPLICATE_LISTING):
+        if reason == "no_match" and event.sport in LOCALLY_MATCHED_SPORTS:
+            # Locally matched names may need an alias: tell the operator.
+            logger.info(message + "; if Kalshi lists this game, add the two names to ESPORTS_TEAM_ALIASES_FILE")
+        elif reason in ("no_match", f"no_{KALSHI_SOURCE}_fixture", DUPLICATE_LISTING):
             logger.debug(message)
         else:
             logger.warning(message)
@@ -1150,6 +1214,7 @@ class SportsMeldMatcher:
         stats["mapped_events"] = len(self._resolved)
         stats["unmatched_events"] = len(self._no_match)
         stats["consecutive_failures"] = self._consecutive_failures
+        stats["esports"] = self._local.get_stats()
         answered = self.stats["hits"] + self.stats["no_match_returned"]
         stats["hit_rate"] = (
             f"{answered / self.stats['lookups'] * 100:.2f}%"

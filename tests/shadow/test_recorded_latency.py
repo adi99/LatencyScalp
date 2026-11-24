@@ -41,14 +41,12 @@ def test_recorded_acks_give_the_percentile_of_the_newest_live_run(tmp_path):
     _ledger(path, _acks("old", [500.0] * 30)
             + _acks("new", [float(ms) for ms in range(1, 101)])
             + [("new", "cancel", {"ticker": "KX-GAME", "latency_ms": 9000.0, "mode": "live"})]
-            # Polymarket samples from an older version are not Kalshi round trips.
-            + _acks("new", [9000.0] * 5, ticker="PM-GAME")
             # Shadow runs measure the simulation, not the network.
             + _acks("shadow-run", [1.0] * 40, mode="shadow"))
     resolved = _resolve(path)
-    assert resolved["latency_ms"] == {"kalshi": 95.0} and resolved["source"] == {"kalshi": "recorded"}
-    assert resolved["samples"] == {"kalshi": 100} and resolved["recorded_run_id"] == "new"
-    assert _resolve(path, percentile=50)["latency_ms"]["kalshi"] == 50.0
+    assert resolved["latency_ms"] == 95.0 and resolved["source"] == "recorded"
+    assert resolved["samples"] == 100 and resolved["recorded_run_id"] == "new"
+    assert _resolve(path, percentile=50)["latency_ms"] == 50.0
     # Deterministic: the same ledger always gives the same round trip.
     assert _resolve(path) == resolved
 
@@ -57,16 +55,16 @@ def test_too_few_samples_fall_back_to_the_configured_latency(tmp_path):
     path = tmp_path / "ledger.db"
     _ledger(path, _acks("run", [80.0] * 19))
     resolved = _resolve(path)
-    assert resolved["latency_ms"] == {"kalshi": 20.0} and resolved["source"] == {"kalshi": "configured"}
-    assert resolved["samples"] == {"kalshi": 19} and resolved["recorded_run_id"] == "run"
+    assert resolved["latency_ms"] == 20.0 and resolved["source"] == "configured"
+    assert resolved["samples"] == 19 and resolved["recorded_run_id"] == "run"
     _ledger(tmp_path / "enough.db", _acks("run", [80.0] * 20))
-    assert _resolve(tmp_path / "enough.db")["source"] == {"kalshi": "recorded"}
+    assert _resolve(tmp_path / "enough.db")["source"] == "recorded"
 
 
 def test_a_missing_live_ledger_is_never_created(tmp_path):
     path = tmp_path / "missing" / "ledger.db"
     resolved = _resolve(path)
-    assert resolved["source"] == {"kalshi": "configured"} and resolved["latency_ms"] == {"kalshi": 20.0}
+    assert resolved["source"] == "configured" and resolved["latency_ms"] == 20.0
     assert not path.exists() and not path.parent.exists()
 
 
@@ -90,7 +88,7 @@ def test_the_live_ledger_is_opened_read_only(tmp_path, monkeypatch):
 def test_a_ledger_without_samples_falls_back(tmp_path):
     path = tmp_path / "ledger.db"
     sqlite3.connect(path).close()
-    assert _resolve(path)["source"] == {"kalshi": "configured"}
+    assert _resolve(path)["source"] == "configured"
 
 
 @pytest.mark.asyncio
@@ -118,10 +116,10 @@ async def test_cancels_wait_for_the_cancelled_orders_venue_latency():
 def test_status_reports_effective_latency_and_source():
     from main import LatencyBot
     bot = SimpleNamespace(paper_exchange=object(), paper_latency={
-        "latency_ms": {"kalshi": 31.5}, "source": {"kalshi": "recorded"},
-        "percentile": 95.0, "samples": {"kalshi": 240}, "recorded_run_id": "run-7"})
+        "latency_ms": 31.5, "source": "recorded",
+        "percentile": 95.0, "samples": 240, "recorded_run_id": "run-7"})
     status = LatencyBot._paper_trading_status(bot)
-    assert status["latency_ms"] == {"kalshi": 31.5} and status["source"] == {"kalshi": "recorded"}
-    assert status["samples"] == {"kalshi": 240} and status["recorded_run_id"] == "run-7"
+    assert status["latency_ms"] == 31.5 and status["source"] == "recorded"
+    assert status["samples"] == 240 and status["recorded_run_id"] == "run-7"
     assert LatencyBot._paper_latency_seconds(bot, "KX-GAME") == pytest.approx(0.0315)
     assert LatencyBot._paper_trading_status(SimpleNamespace(paper_exchange=None, paper_latency=None)) is None

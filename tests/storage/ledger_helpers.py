@@ -42,6 +42,8 @@ async def rows(ledger, table):
 
 async def setup():
     e, monitor, first = await _executor()
+    if getattr(e, 'ledger', None) is not None:
+        await e.ledger.close()  # replaced below; do not leak its engine
     e.ledger = TransactionalLedger('sqlite+aiosqlite:///:memory:')
     await e.ledger.initialize()
     e.metrics_tracker = MetricsTracker('.aggregate-test-unused.json')

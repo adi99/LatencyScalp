@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { BarList, ChartTable, ColumnChart, LineChart, PnlKey, type Datum } from "./Charts";
 import { modeLabel } from "./modes";
 import { apiFetch } from "./session";
 type Totals = {
@@ -93,6 +94,9 @@ const money = (value: string | null) =>
         currency: "USD",
       }).format(Number(value));
 const human = (value: string) => value.replaceAll("_", " ");
+// "2026-10-18" -> "Oct 18", read as the UTC day it is.
+const shortDate = (day: string) =>
+  new Date(`${day}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 const percent = (value: number | null) =>
   value == null ? "—" : (value * 100).toFixed(1) + "%";
 const ms = (value: number | null) =>
@@ -304,10 +308,37 @@ export function Analytics() {
       setBusy(false);
     }
   }
-  const max = Math.max(
-    1,
-    ...(report?.daily || []).map((d) => Math.abs(Number(d.net_pnl))),
-  );
+  const daily: Datum[] = (report?.daily || [])
+    .filter((d) => d.net_pnl !== null)
+    .map((d) => ({
+      key: d.date, label: shortDate(d.date), value: Number(d.net_pnl),
+      detail: `${d.accounted_fills} of ${d.exit_fills} exit fills accounted`,
+    }));
+  let running = 0;
+  const cumulative: Datum[] = daily.map((d) => ({ ...d, value: (running += d.value) }));
+  const byAge: Datum[] = (report?.by_reference_age || [])
+    .filter((r) => r.net_pnl !== null)
+    .map((r) => ({ key: r.bucket, label: r.bucket, value: Number(r.net_pnl), detail: `${r.exit_fills} exit fills` }));
+  const bySport: Datum[] = (report?.by_sport || [])
+    .filter((r) => r.net_pnl !== null)
+    .map((r) => ({
+      key: r.sport + r.mode, label: `${human(r.sport)} · ${modeLabel(r.mode)}`, value: Number(r.net_pnl),
+      detail: `${r.exit_fills} exit fills, ${percent(r.win_rate)} positive`,
+    }))
+    .sort((a, b) => b.value - a.value);
+  const skipRows: Datum[] = [...(report?.skips || [])]
+    .sort((a, b) => b.count - a.count)
+    .map((r) => ({
+      key: r.stage + r.reason, value: r.count,
+      label: `${human(r.reason)} (${r.stage === "submission" ? "before sending" : "evaluation"})`,
+    }));
+  // Eight reasons stay readable; the long tail folds into one row.
+  const skipChart = skipRows.length > 9
+    ? [...skipRows.slice(0, 8), {
+        key: "other", label: `Other (${skipRows.length - 8} reasons)`,
+        value: skipRows.slice(8).reduce((sum, r) => sum + r.value, 0),
+      }]
+    : skipRows;
   return (
     <div className="product">
       <form
@@ -366,6 +397,7 @@ export function Analytics() {
                 "baseball",
                 "rugby",
                 "volleyball",
+                "esports",
                 "unknown",
               ].map((s) => (
                 <option value={s} key={s}>
@@ -425,44 +457,28 @@ export function Analytics() {
               <small>Excluded from P&L and positive-fill rate</small>
             </section>
           </div>
-          <section className="product-card">
-            <h2>Daily realized exits</h2>
-            <p>
-              Daily sums of known exit P&L. Missing accounting is excluded; mode
-              groups remain separate below.
-            </p>
-            {report.daily.some((d) => d.net_pnl !== null) ? (
-              <svg
-                className="analytics-chart"
-                viewBox="0 0 800 180"
-                role="img"
-                aria-label="Daily net profit or loss from recorded exit fills"
-              >
-                <line x1="0" x2="800" y1="90" y2="90" stroke="#cad8cf" />
-                {report.daily.map((d, i) => {
-                  const w = 800 / report.daily.length,
-                    h = (Math.abs(Number(d.net_pnl)) / max) * 75;
-                  return d.net_pnl === null ? null : (
-                    <rect
-                      key={d.date}
-                      x={i * w + 2}
-                      width={Math.max(1, w - 4)}
-                      y={Number(d.net_pnl) >= 0 ? 90 - h : 90}
-                      height={Math.max(1, h)}
-                      fill={Number(d.net_pnl) >= 0 ? "#32765c" : "#b7645a"}
-                    >
-                      <title>
-                        {d.date}: {money(d.net_pnl)} ({d.accounted_fills}/
-                        {d.exit_fills} accounted)
-                      </title>
-                    </rect>
-                  );
-                })}
-              </svg>
-            ) : (
+          {daily.length ? (
+            <div className="viz-pair">
+              <section className="product-card">
+                <h2>Cumulative realized P&L</h2>
+                <p>Running total of known exit P&L over the selected dates, by UTC day.</p>
+                <LineChart data={cumulative} label="Cumulative realized profit or loss by day" />
+                <ChartTable data={cumulative} columns={["Day (UTC)", "Running total"]} />
+              </section>
+              <section className="product-card">
+                <h2>Daily realized P&L</h2>
+                <p>Known exit P&L per UTC day. Missing accounting is excluded.</p>
+                <PnlKey />
+                <ColumnChart data={daily} label="Daily realized profit or loss" />
+                <ChartTable data={daily} columns={["Day (UTC)", "Net P&L"]} />
+              </section>
+            </div>
+          ) : (
+            <section className="product-card">
+              <h2>Daily realized P&L</h2>
               <p>No accounted exits match these filters.</p>
-            )}
-          </section>
+            </section>
+          )}
           {!!report.by_reference_age?.length && (
             <section className="product-card">
               <h2>Performance by Pinnacle price age</h2>
@@ -473,6 +489,7 @@ export function Analytics() {
                 PINNODDS_ENTRY_MAX_AGE_SECONDS to the age where results turn.
                 Entries from before this was recorded are Unknown.
               </p>
+              {!!byAge.length && <><PnlKey /><BarList data={byAge} label="Known net profit or loss by Pinnacle price age" /></>}
               <div className="table-wrap">
                 <table>
                   <thead>
@@ -515,6 +532,8 @@ export function Analytics() {
               event capture is enabled.
             </p>
             {report.skips?.length ? (
+              <>
+              <BarList data={skipChart} single label="Skipped entries by reason" format={(n) => n.toLocaleString()} />
               <div className="table-wrap">
                 <table>
                   <thead>
@@ -535,12 +554,14 @@ export function Analytics() {
                   </tbody>
                 </table>
               </div>
+              </>
             ) : (
               <p>No skipped entries match these filters.</p>
             )}
           </section>
           <section className="product-card">
             <h2>Performance by sport</h2>
+            {!!bySport.length && <><PnlKey /><BarList data={bySport} label="Known net profit or loss by sport and mode" /></>}
             <div className="table-wrap">
               <table>
                 <thead>
@@ -578,6 +599,8 @@ export function Analytics() {
               </table>
             </div>
           </section>
+          <details className="advanced-section">
+            <summary>Advanced: execution latency, competition and verification</summary>
           <section className="product-card">
             <h2>Execution latency</h2>
             <p>
@@ -713,6 +736,7 @@ export function Analytics() {
               </p>
             )}
           </section>
+          </details>
           <p className="product-help">
             Snapshot generated {new Date(report.generated_at).toLocaleString()}.
             Export uses the applied filters.

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.dashboard.bankroll import daily_bankroll
+from src.dashboard.bankroll import BankrollHistory
 from src.storage.ledger import TransactionalLedger
 from src.storage.retention import LedgerRetention
 
@@ -52,7 +52,7 @@ def kept_runs(path):
 def bankroll(path):
     with closing(sqlite3.connect(path)) as db:
         db.row_factory = sqlite3.Row
-        return daily_bankroll(db, NOW)['points']
+        return BankrollHistory(chunk_rows=None).read(db, NOW)['points']
 
 
 def events(path, specs):

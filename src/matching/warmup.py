@@ -3,7 +3,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 
 from src.matching.normalizer import PinnacleNormalizer
-from src.matching.sports import PINNODDS_SPORTSMELD_SPORTS
+from src.matching.sports import PINNODDS_SPORTS, matching_sport
 from src.pinnacle.sport_board import PinnoddsSportBoard
 from src.utils.logger import get_logger
 
@@ -20,8 +20,9 @@ def fixture_identity(row, sport_id, now):
             or not str(event_id).strip() or not isinstance(home, str) or not home.strip()
             or not isinstance(away, str) or not away.strip() or home == away):
         return None
-    count = PinnoddsSportBoard._event_outcome_count(row)
-    sport = PINNODDS_SPORTSMELD_SPORTS.get(sport_id)
+    count = PinnoddsSportBoard._event_outcome_count(row, sport_id=sport_id)
+    # Esports rows are matched under their title, read from the league name.
+    sport = matching_sport(PINNODDS_SPORTS.get(sport_id), row)
     try:
         raw = row.get("starts", row.get("start_ts"))
         start = datetime.fromisoformat(raw.replace("Z", "+00:00"))

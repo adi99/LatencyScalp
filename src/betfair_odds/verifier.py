@@ -94,15 +94,6 @@ class VerificationResult:
     def incident_supported(self) -> bool:
         return self.verified and self.verification_kind == "incident"
 
-    @property
-    def contradicts(self) -> bool:
-        """betfair-odds priced the same outcome and shows no edge over Kalshi.
-
-        This classifies disagreement for reporting. Enforce mode requires
-        verified=True and also blocks missing or unusable data.
-        """
-        return self.reason == "betfair_odds_disagrees"
-
     def as_dict(self) -> Dict[str, Any]:
         return {**{key: value for key, value in asdict(self).items() if value is not None},
                 "price_verified": self.price_verified, "incident_supported": self.incident_supported}

@@ -15,10 +15,10 @@ export function settingValue(key: string, value: unknown, fields: Fields) {
 export function RestartChecklist({evidence}: {evidence?: RestartEvidence}) {
   return <section className="product-card" aria-label="Restart checklist"><h2>Controlled restart checklist</h2>
     <p>Current engine evidence: {evidence?.trading_mode || 'unknown'}. Counts are observations, not permission to restart.</p>
-    <ul><li>Pause new entries in Operations; wait for the command to complete.</li>
+    <ul><li>Pause new entries on Home; wait for the command to complete.</li>
       <li>Open positions: <strong>{evidence?.positions ?? 'Unknown'}</strong>. Review exposure and pending exits. Recovered positions use the new exit settings.</li>
       <li>Open orders: <strong>{evidence?.orders ?? 'Unknown'}</strong>. Uncertain orders: <strong>{evidence?.uncertain_orders ?? 'Unknown'}</strong>. Resolve uncertain submissions through reconciliation before restarting.</li>
-      <li>Use the controlled shutdown in Operations. Wait for completed shutdown and a stopped process; acknowledgement alone is insufficient.</li>
+      <li>Use Safe shutdown on Home. Wait for completed shutdown and a stopped process; acknowledgement alone is insufficient.</li>
       <li>Start with the saved revision, paused. Check loaded values, feeds, books and reconciliation before Resume.</li>
     </ul></section>;
 }

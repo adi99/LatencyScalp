@@ -9,7 +9,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from src.dashboard.bankroll import BankrollHistory, daily_bankroll
+from src.dashboard.bankroll import BankrollHistory
 from src.dashboard.operations import Journal
 from src.dashboard.preferences import Preferences
 from src.dashboard.queries import LedgerReader, ActiveLedgerReader
@@ -301,7 +301,7 @@ def exit_fill(db, number, at, pnl, mode='live'):
 
 def read(reader, history):
     with closing(reader.connect()) as db:
-        return history.read(db, NOW), daily_bankroll(db, NOW)
+        return history.read(db, NOW), BankrollHistory(chunk_rows=None).read(db, NOW)
 
 
 class TestDashboardIncrementalReads:

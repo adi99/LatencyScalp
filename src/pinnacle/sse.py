@@ -265,8 +265,8 @@ class PinnoddsSSEClient:
         """The Pinnodds SSE URL, without the API key.
 
         The key goes in the ``x-api-key`` header (``_headers``), so it never
-        appears in a URL, a proxy log or an error message. A ``key`` or legacy
-        ``token`` already in ``PINNODDS_SSE_URL`` is kept as configured.
+        appears in a URL, a proxy log or an error message. Other query
+        parameters in ``PINNODDS_SSE_URL``, such as ``min_drop``, are kept.
         """
         parsed = urlparse(self.sse_url)
         scheme = "https" if parsed.scheme in {"ws", "wss"} else parsed.scheme
@@ -982,7 +982,7 @@ class PinnoddsSSEClient:
                 if previous is None or self._raw_identity_changed(previous, data, sport_id):
                     self._event_books[event_id] = {"moneyline": {}, "outcome_updated_at": {},
                         "sport_id": sport_id, "home": data.get("home"), "away": data.get("away"),
-                        "starts": identity["starts"], "outcome_count": count}
+                        "starts": identity["starts"], "outcome_count": count, **self._league(data)}
                 else:
                     previous["outcome_count"] = max(count, previous.get("outcome_count") or count)
 
@@ -1085,6 +1085,7 @@ class PinnoddsSSEClient:
 
         return {
             **self._game_identity(data),
+            **self._league(data),
             "id": str(event_id),
             "event_id": str(event_id),
             "sport_id": sport_id,
@@ -1183,6 +1184,7 @@ class PinnoddsSSEClient:
                 "sport_id": sport_id,
                 "home": drop.get("home") or book.get("home"),
                 "away": drop.get("away") or book.get("away"),
+                **self._league(drop, book),
                 "starts": self._format_starts(
                     self._first_present(drop, "starts", "start_ts", "start_time")
                 )
@@ -1287,7 +1289,7 @@ class PinnoddsSSEClient:
             "received_at": book.get("received_at", book.get("updated_at")),
         }
         for field in ("pinnodds_drop", "pinnodds_nvp_side", "pinnodds_nvp_probability", "pinnodds_event_type",
-                      "alert_id", "alert_received_monotonic_ns"):
+                      "alert_id", "alert_received_monotonic_ns", "league"):
             if field in book:
                 message[field] = deepcopy(book[field])
         if book.get("outcome_count") is not None:
@@ -1358,7 +1360,7 @@ class PinnoddsSSEClient:
             if nvp is None or side not in {"home", "away", "draw"}:
                 return None
             return {
-                **self._game_identity(drop), "id": event_id, "event_id": event_id,
+                **self._game_identity(drop), **self._league(drop), "id": event_id, "event_id": event_id,
                 "sport_id": sport_id, "home": str(drop.get("home") or ""),
                 "away": str(drop.get("away") or ""),
                 "starts": self._format_starts(self._first_present(drop, "starts", "start_ts", "start_time")),
@@ -1407,6 +1409,7 @@ class PinnoddsSSEClient:
 
         return {
             **self._game_identity(drop),
+            **self._league(drop, previous),
             "id": event_id,
             "event_id": event_id,
             "sport_id": sport_id,
@@ -1804,6 +1807,20 @@ class PinnoddsSSEClient:
         return (type(period) is int and period == 0) or (
             isinstance(period, str) and period.strip() == "0"
         )
+
+    @staticmethod
+    def _league(*sources: Optional[Dict[str, Any]]) -> Dict[str, str]:
+        """The first non-empty league name among the sources, as a field; empty when unknown.
+
+        It is carried for its own sake, not as game identity: an esports
+        game's title is read from it, and a message without one must not
+        look like a changed game.
+        """
+        for source in sources:
+            league = (source or {}).get("league")
+            if isinstance(league, str) and league.strip():
+                return {"league": league}
+        return {}
 
     @classmethod
     def _game_identity(cls, data: Dict[str, Any]) -> Dict[str, Any]:

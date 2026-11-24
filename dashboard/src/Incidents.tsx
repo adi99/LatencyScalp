@@ -137,7 +137,7 @@ export function Incidents() {
       {removeMessage.incidents && <p role="status">{removeMessage.incidents}</p>}
     </section>
     <section className="product-card"><h2>Requests versus completed actions</h2>
-      <p>Acknowledgement means the request was received. Only a completed command confirms its action finished; it does not certify that trading readiness has recovered. Direct emergency requests outside supervisor history require checking engine state in Operations.</p>
+      <p>Acknowledgement means the request was received. Only a completed command confirms its action finished; it does not certify that trading readiness has recovered. Direct emergency requests outside supervisor history require checking engine state on Home.</p>
       {!data?.commands.length && <p>No supervised commands recorded.</p>}
       {data?.commands.map(c => <article key={c.id} className="incident-fact"><strong>{human(c.action)} · {c.mode.toUpperCase()} · {commandEffect(c.state)}</strong><p>Requested {c.created_at} · Last state change {c.updated_at}</p><small>Command {c.id}</small></article>)}
     </section>

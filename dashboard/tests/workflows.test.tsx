@@ -287,12 +287,12 @@ describe("four-section navigation", () => {
     // Command history moved to Setup → Activity log.
     expect(screen.queryByRole("heading", { name: "Command history" })).toBeNull();
   });
-  it("groups positions, orders, history and signals under Trades", async () => {
+  it("groups positions, live edge, orders, history and signals under Trades", async () => {
     render(<App />);
     await flush();
     fireEvent.click(screen.getByRole("button", { name: "Trades", exact: true }));
     const views = screen.getByRole("group", { name: "Trades views" });
-    expect([...views.querySelectorAll("button")].map(b => b.textContent?.replace(/\d+|—/g, ""))).toEqual(["Positions", "Orders", "History", "Signals"]);
+    expect([...views.querySelectorAll("button")].map(b => b.textContent?.replace(/\d+|—/g, ""))).toEqual(["Positions", "Live edge", "Orders", "History", "Signals"]);
     expect(screen.getByRole("button", { name: "Positions", exact: true }).getAttribute("aria-pressed")).toBe("true");
   });
   it("keeps Setup to configuration, shows the activity log, and Deployment only after opting in", async () => {

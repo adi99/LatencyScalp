@@ -3,7 +3,7 @@ from collections import deque
 from contextlib import closing
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import threading
@@ -245,6 +245,23 @@ class LedgerReader:
                 'quantity': money(row['quantity']), 'filled_quantity': money(row['filled_quantity']),
                 'fees': money(row['fees']), 'status': row['status']}
 
+    @staticmethod
+    def _realized_history(db, days=90):
+        """Cumulative net realized P&L at the end of each accounting day, for the last ``days`` days.
+
+        The running total starts from the ledger's first day, so a window that
+        opens later still begins at the true cumulative figure.
+        """
+        rows = db.execute('SELECT accounting_day, net_realized_pnl FROM daily_accounting ORDER BY accounting_day').fetchall()
+        start = (datetime.now(timezone.utc).date() - timedelta(days=days - 1)).isoformat()
+        total, points = Decimal(0), []
+        for row in rows:
+            total += Decimal(str(row['net_realized_pnl']))
+            day = str(row['accounting_day'])[:10]
+            if day >= start:
+                points.append({'day': day, 'net_realized_pnl': money(row['net_realized_pnl']), 'cumulative': money(total)})
+        return points
+
     def _pnl_scopes(self, db):
         return self.exits.read(db, self._item)
 
@@ -277,6 +294,7 @@ class LedgerReader:
                                'available_cash': None, 'cash_observed_at': None}]
             return {'ledger_available': True, 'positions': positions, 'positions_total': count,
                 'bankroll_history': self.bankroll.read(db),
+                'realized_history': self._realized_history(db),
                 'pnl_scopes': self._pnl_scopes(db),
                 'daily_accounting_count': accounting['trade_count'] if accounting else None,
                 'venue_exposure': venue_exposure,

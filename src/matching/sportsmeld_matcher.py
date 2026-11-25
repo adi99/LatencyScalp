@@ -1206,6 +1206,40 @@ class SportsMeldMatcher:
             if slate != rejection.slate:
                 del self._no_match[event_id]
 
+    # Rejections an operator can fix with an esports team alias.
+    REVIEWABLE_REASONS = ("no_match", "side_assignment", START_TIME_MISMATCH)
+
+    def review_rejections(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Recent esports rejections with the Kalshi games each was compared with.
+
+        For the dashboard's match review, where the operator can pair names
+        with an alias. Only locally matched sports qualify: SportsMeld's own
+        answers cannot be changed here. Newest first; no I/O.
+        """
+        rows = []
+        for rejection in sorted(self._no_match.values(), key=lambda r: r.rejected_at, reverse=True):
+            identity = rejection.identity
+            if identity.sport not in LOCALLY_MATCHED_SPORTS or rejection.reason not in self.REVIEWABLE_REASONS:
+                continue
+            candidates = []
+            for fixture in self._slate(identity, rejection.game_date_et)[:10]:
+                candidates.append({
+                    "event_ticker": fixture.event_ticker,
+                    "outcomes": list(fixture.outcome_names),
+                    "start_time_utc": fixture.start_time_utc.isoformat() if fixture.start_time_utc else None,
+                    "start_time_exact": bool(fixture.start_time_exact),
+                })
+            rows.append({
+                "event_id": identity.event_id, "sport": identity.sport,
+                "home": identity.home_name, "away": identity.away_name,
+                "starts_utc": identity.starts_utc.isoformat() if identity.starts_utc else None,
+                "game_date_et": rejection.game_date_et, "reason": rejection.reason,
+                "candidates": candidates,
+            })
+            if len(rows) >= limit:
+                break
+        return rows
+
     def get_stats(self) -> Dict[str, Any]:
         """Return counters and queue sizes for monitoring."""
         stats = dict(self.stats)

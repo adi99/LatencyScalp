@@ -206,6 +206,42 @@ class TestDashboard:
                     assert data['account_equity'] == {'value': '123.45', 'mode': mode,
                         'as_of': '2026-10-18T12:00:00Z', 'reconciliation_status': 'completed'}
 
+    @pytest.mark.asyncio
+    async def test_live_edges_are_passed_through_shape_checked_and_bounded(self, reader):
+        from aiohttp import web
+        row = {'ticker': 'KXNBAGAME-HOME', 'team': 'Home', 'sport': 'basketball', 'fair_cents': 65,
+               'bid_cents': 51, 'ask_cents': 52, 'net_edge_cents': 8.63, 'status': 'entry',
+               'evaluated_at': 1.0, 'secret': 'never forwarded'}
+        markets = [row] * 400 + ['not a row', {'ticker': None}]
+
+        async def status(request):
+            return web.json_response({'operating_mode': 'shadow', 'live_edges': {
+                'markets': markets, 'min_edge_cents': 5, 'max_spread_cents': 3, 'max_reference_age_seconds': 5}})
+        engine = web.Application()
+        engine.router.add_get('/status', status)
+        async with TestServer(engine) as control:
+            app = create_app(reader, admin_store('test-token'), control_url=str(control.make_url('')).rstrip('/'))
+            async with TestClient(TestServer(app)) as client:
+                await login(client, 'test-token')
+                edges = (await (await client.get('/api/snapshot')).json())['live_edges']
+        assert len(edges['markets']) == 300 and edges['min_edge_cents'] == 5
+        assert edges['markets'][0]['net_edge_cents'] == 8.63 and 'secret' not in edges['markets'][0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('report', [None, 'nonsense', {'markets': 'nonsense'}])
+    async def test_a_missing_or_malformed_live_edge_report_is_null(self, reader, report):
+        from aiohttp import web
+
+        async def status(request):
+            return web.json_response({'operating_mode': 'shadow', **({'live_edges': report} if report else {})})
+        engine = web.Application()
+        engine.router.add_get('/status', status)
+        async with TestServer(engine) as control:
+            app = create_app(reader, admin_store('test-token'), control_url=str(control.make_url('')).rstrip('/'))
+            async with TestClient(TestServer(app)) as client:
+                await login(client, 'test-token')
+                assert (await (await client.get('/api/snapshot')).json())['live_edges'] is None
+
 
 async def _ledger(path):
     ledger = TransactionalLedger(f"sqlite+aiosqlite:///{path.as_posix()}")

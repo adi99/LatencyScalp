@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { modeLabel } from "./modes";
 import { apiFetch } from "./session";
+import { SignalTimeline, type Timeline } from "./SignalTimeline";
 type Item = {id: string; kind: string; time: string; market: string; mode: string; decision: string; reason?: string};
 type Fill = {id: string; order_id: string; action: string; time: string; quantity: string; price: string; fees: string; net_pnl: string | null; position_closed?: boolean};
 type Detail = {id: string; ticker?: string; kind: string; stages: {label: string; time: number | string | null; note?: string | null}[];
@@ -10,7 +11,7 @@ type Detail = {id: string; ticker?: string; kind: string; stages: {label: string
   orders: {id: string; action: string; status: string; quantity: string; filled_quantity: string; price: string}[];
   fills: Fill[]; timing: Record<string, {p50: number | null; samples: number}> | null;
   outcomes: {client_order_id: string; outcome: string; fills: {fill_id: string; local_outcome: string}[]}[];
-  incomplete: boolean; realized_pnl: string | null; exit_link_note: string};
+  incomplete: boolean; realized_pnl: string | null; exit_link_note: string; timeline?: Timeline | null};
 const stamp = (value: number | string | null) => value == null ? "Not recorded" : new Date(typeof value === "number" ? value * 1000 : value).toLocaleString();
 const dollars = (value: number | string | null | undefined) => value == null ? "Unavailable" : `$${Number(value).toFixed(2)}`;
 const millis = (value: number | null | undefined) => value == null ? "Unavailable" : `${value.toFixed(1)} ms`;
@@ -67,6 +68,11 @@ export function Opportunities() {
       {!detail && !detailError && <p>Loading signal details…</p>}
       {detail && <>
         <ol className="signal-stages">{detail.stages.map(stage => <li key={stage.label} className={stage.time == null ? "missing-stage" : "recorded-stage"}><strong>{stage.label}</strong><span>{stage.time == null && stage.note ? stage.note : stamp(stage.time)}</span></li>)}</ol>
+        {detail.kind === "signal" && <>
+          <h3>Timeline</h3>
+          <p>Pinnacle's move, the bot's stages and Kalshi's best bid and ask on one axis (logarithmic: early milliseconds stay readable). If the ask rose to fair value before the order was sent, the race was lost; if it never moved, the edge was never there.</p>
+          <SignalTimeline timeline={detail.timeline} />
+        </>}
         {detail.incomplete && <p className="notice warning">Timing evidence is incomplete. Fill ordering may be uncertain.</p>}
         <div className="evidence-grid">
           <div><h3>Source age at receipt</h3><p>{millis(detail.source_age_ms)}</p><small>{detail.source_age_note}</small></div>

@@ -82,3 +82,7 @@ jobs:
           python -m scripts.release_manifest --image "$digest" --commit "$RELEASE_COMMIT" --output releases.json
           gh release create "$tag" releases.json --target "$RELEASE_COMMIT" --title "$tag" \
             --notes 'Tested Linux amd64 VPS image. Dashboard starts with engine stopped. See releases.json for immutable digest and migration policy. Rollback is subject to runtime schema checks.'
+          # The one-click installs (deploy/docker-compose.yml) follow this tag; it
+          # moves only after the release above is published from a tested image.
+          docker tag latencyscalp-release "$image:stable"
+          docker push "$image:stable"

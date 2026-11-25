@@ -175,6 +175,8 @@ class LatencyTracker:
                 event['telemetry_incomplete'] |= self.report_incomplete
                 if self.ledger is not None:
                     await self.ledger.record_latency(event, context)
+                if event.get('stage') == 'book_quote':
+                    continue  # dashboard illustration only: no log line, no replay capture
                 logger.info('Latency observation: %s', event)
                 if self.recorder is not None:
                     # Capture uses publication time for replay ordering; actual
@@ -206,6 +208,30 @@ class LatencyTracker:
             if signal_id in self.signals:
                 self.signals[signal_id]['telemetry_incomplete'] = True
         return event
+
+    MAX_QUOTE_EVENTS = 64
+
+    def _publish_quote(self, signal_id, state, bid, ask, book_event):
+        """Persist a changed best bid/ask so the dashboard can draw the signal's book path.
+
+        Illustrative only: quotes bypass the bounded event window, so they can
+        never truncate the timing report, and a full queue drops them without
+        marking the signal's timing evidence incomplete.
+        """
+        if state.get('last_quote') == (bid, ask) or state.get('quotes_published', 0) >= self.MAX_QUOTE_EVENTS:
+            return
+        state['last_quote'] = (bid, ask)
+        state['quotes_published'] = state.get('quotes_published', 0) + 1
+        event = {'event_id': str(uuid.uuid4()), 'signal_id': signal_id, 'stage': 'book_quote',
+                 'clock_session_id': self.clock_session_id, 'observed': timestamp(),
+                 'boundary': deepcopy(book_event.get('boundary')) or timestamp(),
+                 'bid': bid, 'ask': ask, 'baseline': bool(book_event.get('baseline')),
+                 # The publisher expects every event to carry this flag.
+                 'telemetry_incomplete': False}
+        try:
+            self.queue.put_nowait((event, deepcopy(self.contexts.get(signal_id))))
+        except asyncio.QueueFull:
+            self.dropped_quotes = getattr(self, 'dropped_quotes', 0) + 1
 
     @observational
     def event_for_context(self, context, client_order_id, stage, **details):
@@ -535,6 +561,7 @@ class LatencyTracker:
         size, fair = context['intended_quantity'], context['fair_probability']
         spread = ask - bid
         state['book_updates'].append({'bid': bid, 'ask': ask, **deepcopy(book_event)})
+        self._publish_quote(signal_id, state, bid, ask, book_event)
         raw_edge = fair - ask / 100 - spread / 100
         exit_price = min(99, max(1, round((fair * 100) - spread)))
         fee_args = dict(edge=raw_edge, price=ask, size=size, side=context['side'],

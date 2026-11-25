@@ -50,9 +50,10 @@ test("Kalshi bankroll graph and daily balances remain scoped and fit mobile", as
   await page.setViewportSize({width: 390, height: 844});
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await section.screenshot({path: 'test-results/bankroll-mobile.png'});
+  // Paper trading never shows the funded account's balances; it gets its own equity panel.
   await page.getByLabel('Performance mode scope').selectOption('shadow');
-  await expect(section.getByText(/No Kalshi account bankroll for/)).toBeVisible();
-  await expect(section.getByRole('img')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Paper equity' })).toBeVisible();
+  await expect(section).toHaveCount(0);
   expect(state.commands).toHaveLength(0);
 });
 
@@ -269,4 +270,224 @@ test("charts render with axes and readouts and fit desktop and mobile", async ({
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: "test-results/charts-analytics-mobile.png", fullPage: true });
+});
+
+test("Live edge lists markets by net edge and fits mobile", async ({ page }) => {
+  const state = await backend(page);
+  const market = (ticker: string, team: string, sport: string, net: number | null, status: string, over = {}) => ({
+    ticker, title: `${team} game`, team, sport, fair_cents: 65, bid_cents: 51, ask_cents: 52, spread_cents: 1, gap_cents: 13,
+    net_edge_cents: net, to_threshold_cents: net == null ? null : 5 - net, pinnacle_age_seconds: 2, book_age_seconds: 0.4,
+    status, last_decision: "rejected", last_reason: "edge_below_threshold", evaluated_at: Date.now() / 1000, ...over,
+  });
+  state.sockets[0].send(JSON.stringify({ ...snapshot(60), engine_online: true, engine_observed_at: Date.now() / 1000,
+    live_edges: { min_edge_cents: 5, max_spread_cents: 3, max_reference_age_seconds: 5, markets: [
+      market("KXNBAGAME-A", "Southern Utah", "basketball", 8.63, "entry", { last_decision: "candidate", last_reason: null }),
+      market("KXCS2GAME-B", "DENDELE", "esports_cs2", 3.5, "near"),
+      market("KXKHLGAME-C", "Dynamo Moscow", "ice_hockey", -30.6, "wide", { bid_cents: 59, ask_cents: 86, spread_cents: 27 }),
+      market("KXATPCHALLENGERMATCH-D", "Wilson Leite", "tennis", null, "no_quote",
+        { bid_cents: null, ask_cents: null, spread_cents: null, gap_cents: null }),
+    ] } }));
+  await page.getByRole("button", { name: "Trades", exact: true }).click();
+  await page.getByRole("button", { name: "Live edge", exact: true }).click();
+  const section = page.getByRole("region", { name: "Live edge" });
+  await expect(section.getByRole("row").nth(1)).toContainText("Southern Utah");
+  await expect(section.getByRole("row").nth(1)).toContainText("Entry edge");
+  await expect(section.getByText("Spread too wide: 1")).toBeVisible();
+  await page.screenshot({ path: "test-results/live-edge-desktop.png", fullPage: true });
+  await section.getByLabel(/Entry and near only/).check();
+  await expect(section.getByRole("row")).toHaveCount(3);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: "test-results/live-edge-mobile.png", fullPage: true });
+  expect(state.commands).toHaveLength(0);
+});
+
+test("Markout curves chart entries and split them by price age and sport", async ({ page }) => {
+  await backend(page);
+  const curve = (fills: number, means: number[], adverse: number) => ({ fills, horizons: [100, 1000, 5000, 30000].map((h, i) => ({
+    horizon_ms: h, samples: fills, mean_cents: means[i], median_cents: means[i], adverse_share: adverse,
+    mean_after_entry_fee_cents: means[i] - 1.7 })) });
+  const totals = { exit_fills: 0, accounted_fills: 0, missing_accounting: 0, net_pnl: null, exit_fees: "0", win_rate: null };
+  await page.route("**/api/analytics?**", route => route.fulfill({ json: {
+    summary: totals, generated_at: new Date().toISOString(), latency: null, competition: null, verification: null,
+    daily: [], by_sport: [], by_reference_age: [], skips: [],
+    markouts: { horizons_ms: [100, 1000, 5000, 30000], entries: curve(84, [0.4, 2.3, 3.1, 1.6], 0.28),
+      exits: curve(80, [0.1, 0.5, 0.3, -0.4], 0.4),
+      by_sport: [{ sport: "basketball", ...curve(40, [0.6, 3.0, 4.1, 2.2], 0.2) }, { sport: "ice_hockey", ...curve(16, [-0.4, -1.1, -1.9, -2.6], 0.7) },
+        { sport: "tennis", ...curve(28, [0.5, 2.6, 3.0, 2.1], 0.25) }],
+      by_reference_age: [{ bucket: "Under 1 s", ...curve(38, [0.7, 3.2, 4.0, 2.4], 0.18) }, { bucket: "1–2.5 s", ...curve(30, [0.3, 2.0, 2.9, 1.5], 0.3) },
+        { bucket: "2.5–5 s", ...curve(16, [-0.2, -0.6, -1.4, -2.0], 0.62) }],
+      unclassified_samples: 0 },
+  } }));
+  await page.getByRole("button", { name: "Analytics", exact: true }).click();
+  const section = page.getByRole("region", { name: "Markouts after fills" });
+  await expect(section).toContainText("After 1 s: mean +2.3¢ over 84 entry fills, 28% adverse");
+  await expect(section.getByRole("img", { name: "Mean entry markout by horizon" })).toBeVisible();
+  await expect(section.getByRole("table", { name: "Price age" }).getByRole("row")).toHaveCount(4);
+  await section.screenshot({ path: "test-results/markouts-desktop.png" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await section.screenshot({ path: "test-results/markouts-mobile.png" });
+});
+
+test("Opportunity funnel opens reasons and near misses", async ({ page }) => {
+  await backend(page);
+  const totals = { exit_fills: 0, accounted_fills: 0, missing_accounting: 0, net_pnl: null, exit_fees: "0", win_rate: null };
+  const step = (key: string, label: string, passed: number, reasons: [string, number][]) =>
+    ({ key, label, passed, stopped: reasons.reduce((n, [, c]) => n + c, 0), reasons: reasons.map(([reason, count]) => ({ reason, count })) });
+  await page.route("**/api/analytics?**", route => route.fulfill({ json: {
+    summary: totals, generated_at: new Date().toISOString(), latency: null, competition: null, verification: null,
+    daily: [], by_sport: [], by_reference_age: [], skips: [], markouts: null,
+    funnel: { evaluated: 4812, near_miss_cents: 2, near_miss_count: 312, steps: [
+      step("market_data", "Market data available", 4690, [["orderbook_snapshot_missing", 98], ["market_not_in_index", 24]]),
+      step("edge", "Net edge clears the minimum", 214, [["edge_below_threshold", 4401], ["devig_sensitive_edge", 75]]),
+      step("signal", "Signal and contract checks", 121, [["stale_pinnacle_reference", 61], ["contract_rules_unverified", 32]]),
+      step("verification", "Current price verified", 88, [["current_price_unverified", 33]]),
+      step("sizing", "Sized against liquidity and value", 41, [["no_executable_liquidity", 29], ["execution_value_insufficient", 18]]),
+      step("other", "Other checks", 41, []),
+      step("scoring", "Ranked for execution", 35, [["score_below_threshold", 6]]),
+      step("submission", "Passed the final check before sending", 27, [["stale_pinnacle_signal", 8]])],
+      outcomes: { orders_sent: 27, orders_filled: 19, exit_fills: 31, profitable_exit_fills: 18 },
+      near_misses: [{ time: new Date().toISOString(), ticker: "KXNBAGAME-A", team: "Southern Utah", sport: "basketball",
+        fair_cents: 34.6, bid_cents: 29, ask_cents: 30, net_edge_cents: 3.4, minimum_edge_cents: 5 }] },
+  } }));
+  await page.getByRole("button", { name: "Analytics", exact: true }).click();
+  const section = page.getByRole("region", { name: "Opportunity funnel" });
+  await expect(section).toContainText("Most are lost at net edge clears the minimum (4,476 of 4,812)");
+  await section.getByRole("button", { name: /Net edge clears the minimum/ }).click();
+  await expect(section.getByRole("table", { name: "Near misses" })).toContainText("Southern Utah");
+  await section.screenshot({ path: "test-results/funnel-desktop.png" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await section.screenshot({ path: "test-results/funnel-mobile.png" });
+});
+
+test("Signal detail draws the timeline with Kalshi quotes", async ({ page }) => {
+  await backend(page);
+  const t0 = Date.now() / 1000 - 60;
+  await page.route("**/api/opportunities?**", route => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get("id")) return route.fulfill({ json: {
+      id: "signal:s1", kind: "signal", ticker: "KXNBAGAME-A", source_age_ms: 180, source_age_note: "Cross-clock",
+      fair_probability: 0.65, decision_book: { bid: 50, ask: 52 }, execution_values: [], reasons: [], orders: [], fills: [],
+      timing: null, outcomes: [], incomplete: false, realized_pnl: null, exit_link_note: "",
+      stages: [{ label: "Alert received", time: t0 + 0.18 }],
+      timeline: { fair_cents: 65, entry_price_cents: 52, start: t0, end: t0 + 21,
+        stages: [{ label: "Pinnacle moved", time: t0, cross_clock: true }, { label: "Alert received", time: t0 + 0.18 },
+          { label: "Edge checked", time: t0 + 0.186 }, { label: "Order sent", time: t0 + 0.24 },
+          { label: "Bought 10 at 52¢", time: t0 + 0.41 }, { label: "Position exited", time: t0 + 21 }],
+        quotes: [{ time: t0 + 0.18, bid: 50, ask: 52 }, { time: t0 + 0.9, bid: 54, ask: 56 }, { time: t0 + 2.4, bid: 58, ask: 60 },
+          { time: t0 + 6, bid: 62, ask: 63 }, { time: t0 + 18, bid: 63, ask: 64 }],
+        markers: [{ label: "Someone else traded", time: t0 + 0.35, price: 52 }, { label: "Kalshi converged", time: t0 + 6, price: 63 }] },
+    } });
+    return route.fulfill({ json: { items: [{ id: "signal:s1", kind: "signal", time: new Date(t0 * 1000).toISOString(),
+      market: "KXNBAGAME-A", mode: "shadow", decision: "Tracked signal" }], has_more: false, note: "" } });
+  });
+  await page.getByRole("button", { name: "Trades", exact: true }).click();
+  await page.getByRole("button", { name: "Signals", exact: true }).click();
+  await page.getByRole("button", { name: "Inspect evidence" }).click();
+  const evidence = page.getByRole("region", { name: "Opportunity evidence" });
+  await expect(evidence.getByRole("table", { name: "Signal events" })).toContainText("+240 ms");
+  await evidence.locator(".signal-timeline").screenshot({ path: "test-results/timeline-desktop.png" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await evidence.locator(".signal-timeline").screenshot({ path: "test-results/timeline-mobile.png" });
+});
+
+test("Match review pairs names and Alerts show runbooks, on desktop and mobile", async ({ page }) => {
+  await backend(page);
+  await page.route("**/api/match-review", route => route.fulfill({ json: {
+    engine_online: true, error: null, path: "C:/bot/data/esports-team-aliases.json", engine_path: "data/esports-team-aliases.json",
+    groups: [["Natus Vincere", "NAVI"]],
+    rejections: [
+      { event_id: "7", sport: "esports_cs2", home: "Ninjas In Pyjamas", away: "Liquid", starts_utc: "2026-11-25T10:30:00Z",
+        game_date_et: "2026-11-25", reason: "no_match", candidates: [
+          { event_ticker: "KXCS2GAME-26NOV250530TLNIP", outcomes: ["Liquid", "NIP"], start_time_utc: "2026-11-25T10:30:00Z", start_time_exact: true },
+          { event_ticker: "KXCS2GAME-26NOV250530CWGOSH", outcomes: ["GOSH", "Chinggis Warriors"], start_time_utc: "2026-11-25T10:30:00Z", start_time_exact: true }] },
+      { event_id: "8", sport: "esports_dota2", home: "OG", away: "Aurora", starts_utc: "2026-11-24T17:30:00Z",
+        game_date_et: "2026-11-24", reason: "start_time_mismatch", candidates: [
+          { event_ticker: "KXDOTA2GAME-26NOV241200AUROG", outcomes: ["OG", "Aurora"], start_time_utc: "2026-11-24T12:00:00Z", start_time_exact: true }] }],
+  } }));
+  await page.getByRole("button", { name: "Setup", exact: true }).click();
+  await page.getByRole("button", { name: "Match review", exact: true }).click();
+  const review = page.getByRole("region", { name: "Esports match review" });
+  await review.getByRole("button", { name: /Same match: pair names/ }).first().click();
+  await review.getByLabel("Kalshi name for Ninjas In Pyjamas").selectOption("1");
+  await expect(review.getByText("Saves: Ninjas In Pyjamas = NIP")).toBeVisible();
+  await page.screenshot({ path: "test-results/match-review-desktop.png", fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  const item = (code: string, title: string, severity: string, active = false, delay = 0) =>
+    ({ code, title, severity, runbook: "Free space on the data volume now: delete old backups or logs.", deliver: true, delay_seconds: delay, active, known: true });
+  await page.route("**/api/alerts", route => route.fulfill({ json: {
+    pending: 0, channels: { webhook: false, telegram: true, ntfy: true }, delivery: { configured: false, pending: 0, error: null, channel_errors: {} },
+    recommended: {}, alerts: [item("disk_space_exhaustion", "Disk space is running out", "urgent", true),
+      item("engine_unreachable", "The trading engine is not responding", "urgent"),
+      item("pipeline_latency", "The bot is processing alerts slowly", "warning", false, 300),
+      item("portfolio_loss_cooldown", "Cooling down after consecutive losses", "info", false, 900)] } }));
+  await page.getByRole("button", { name: "Alerts", exact: true }).click();
+  await expect(page.getByRole("region", { name: "Active alerts" })).toContainText("What to do: Free space");
+  await page.screenshot({ path: "test-results/alerts-desktop.png", fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: "test-results/alerts-mobile.png", fullPage: true });
+});
+
+test("Home shows pipeline health in data-flow order and the paper equity curve", async ({ page }) => {
+  const state = await backend(page);
+  const stage = (key: string, label: string, status: string, rate: number | null, unit: string, errors: number, errorsLabel: string,
+                 ms: number | null, msLabel: string, note: string | null = null) =>
+    ({ key, label, status, rate: { value: rate, unit }, errors: { value: errors, label: errorsLabel }, latency: { value_ms: ms, label: msLabel }, note });
+  const day = (i: number) => new Date(Date.now() - (13 - i) * 86400000).toISOString().slice(0, 10);
+  let total = 0;
+  const realized = [3.2, -1.1, 4.4, 0.8, -2.5, 5.1, 1.9, -0.7, 3.3, 2.2, -1.4, 4.0, 1.5, 0.6].map((pnl, i) => {
+    total += pnl;
+    return { day: day(i), net_realized_pnl: pnl.toFixed(2), cumulative: total.toFixed(2) };
+  });
+  state.sockets[0].send(JSON.stringify({ ...snapshot(70), engine_online: true, engine_observed_at: Date.now() / 1000,
+    ledger: "shadow", trading_mode: "active", ready: true, paper_account: { starting_balance: 1000 }, realized_history: realized,
+    health_row: [
+      stage("pinnodds", "Pinnodds odds stream", "ok", 38, "alerts/min", 0, "dropped (1 min)", 1400, "since last alert"),
+      stage("matching", "Matching and pricing", "ok", 41, "lookups/min", 0, "SportsMeld failures (1 min)", 6.2, "alert → decision p95", "3 games waiting for a match"),
+      stage("kalshi", "Kalshi order books", "warn", 2210, "updates/min", 2, "sequence gaps (1 min)", 3.4, "message wait p95", "Book updates were missed or are queuing"),
+      stage("orders", "Orders", "ok", 1, "sent (1 min)", 0, "rejected (1 min)", 84, "acknowledgement p95")] }));
+  const health = page.getByRole("region", { name: "Pipeline health" });
+  await expect(health.getByText("Kalshi order books: degraded")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Paper equity" })).toContainText("Starting balance $1,000.00");
+  await health.screenshot({ path: "test-results/health-row-desktop.png" });
+  await page.getByRole("region", { name: "Paper equity" }).screenshot({ path: "test-results/paper-equity-desktop.png" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await health.screenshot({ path: "test-results/health-row-mobile.png" });
+});
+
+test("A fresh hosted install asks for the setup code and signs in", async ({ page }) => {
+  let created: unknown = null;
+  await page.route("**/api/**", async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/session/setup" && route.request().method() === "GET")
+      return route.fulfill({ json: { setup_required: true } });
+    if (url.pathname === "/api/session/setup") {
+      created = route.request().postDataJSON();
+      return route.fulfill({ json: { authenticated: true, key: "k", username: "owner" } });
+    }
+    if (url.pathname === "/api/snapshot" && !created) return route.fulfill({ status: 401, body: "" });
+    return route.fulfill({ json: {} });
+  });
+  await page.goto("/");
+  const form = page.getByRole("form", { name: "Create admin login" });
+  await expect(form).toBeVisible();
+  await page.screenshot({ path: "test-results/first-run-setup-desktop.png" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: "test-results/first-run-setup-mobile.png", fullPage: true });
+  await page.getByLabel("Setup code").fill("ABCD-EFGH-JKLM-NPQR");
+  await page.getByLabel("Username").fill("owner");
+  await page.getByLabel(/^Password \(/).fill("a long hosted password");
+  await page.getByLabel("Password again").fill("a long hosted password");
+  await page.getByRole("button", { name: /Create admin login/ }).click();
+  await expect(form).toBeHidden();
+  expect(created).toEqual({ code: "ABCD-EFGH-JKLM-NPQR", username: "owner", password: "a long hosted password" });
 });

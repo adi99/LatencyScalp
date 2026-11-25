@@ -9,6 +9,7 @@ import hashlib
 import json
 import threading
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 
 WINDOW_DAYS = 90
 # Runs read per refresh while catching up, about half a second of work. Later
@@ -49,6 +50,7 @@ class BankrollHistory:
         self._reset()
 
     def _reset(self):
+        self._flows = {}  # (venue, mode, previous as_of, as_of) -> trading cash in that interval
         self.after_id = None
         self.cursor_mark = None  # digest of the run at after_id
         self.best = {}  # (day, venue) -> (observed, id, point)
@@ -108,6 +110,58 @@ class BankrollHistory:
             points = [dict(json.loads(point), day=day)
                       for (day, _venue), (_observed, _id, point) in sorted(self.best.items())
                       if day <= end]
+            self._annotate_flows(db, points)
             return {'start': start, 'end': end, 'points': points,
                     # False while older runs are still being read.
                     'complete': self.after_id >= top}
+
+    def _annotate_flows(self, db, points):
+        """Mark cash changes the ledger's fills do not explain: deposits and withdrawals.
+
+        Between two balance observations, Kalshi cash changes only through
+        fills (buys, sells, fees and settlements, which are booked as fills)
+        and transfers in or out. Whatever the recorded fills do not explain is
+        reported as ``external_flow``; ``flow`` marks the material ones (at
+        least $1 and 0.5% of equity), so a fill landing near an observation's
+        timestamp does not look like a transfer. Trading on the same account
+        outside this bot also shows up here.
+        """
+        seen = set()
+        for previous, point in zip(points, points[1:]):
+            if (previous['venue'], previous['mode']) != (point['venue'], point['mode']):
+                continue
+            key = (point['venue'], point['mode'], previous.get('as_of'), point.get('as_of'))
+            seen.add(key)
+            if key not in self._flows:
+                self._flows[key] = trading_cash(db, previous.get('as_of'), point.get('as_of'))
+            traded = self._flows[key]
+            try:
+                change = Decimal(point['cash']) - Decimal(previous['cash'])
+                equity = Decimal(point['equity'])
+            except (KeyError, InvalidOperation, TypeError):
+                continue
+            if traded is None:
+                continue
+            external = change - traded
+            point.update(trading_cash=str(traded), external_flow=str(external),
+                         flow=abs(external) >= max(Decimal(1), equity * Decimal('0.005')))
+        for key in set(self._flows) - seen:
+            del self._flows[key]
+
+
+def trading_cash(db, start, end):
+    """Cash the ledger's fills moved between two times: sale proceeds less purchase costs and fees."""
+    if not start or not end:
+        return None
+    try:
+        rows = db.execute(
+            "SELECT action, sum(CAST(size AS REAL) * CAST(price_cents AS REAL)) / 100, sum(CAST(fee AS REAL)) "
+            "FROM fills WHERE julianday(processed_at) > julianday(?) AND julianday(processed_at) <= julianday(?) "
+            "GROUP BY action", (start, end)).fetchall()
+    except Exception:
+        return None
+    total = Decimal(0)
+    for action, notional, fees in rows:
+        notional, fees = Decimal(str(notional or 0)), Decimal(str(fees or 0))
+        total += (notional if action == 'sell' else -notional) - fees
+    return total.quantize(Decimal('0.0001'))

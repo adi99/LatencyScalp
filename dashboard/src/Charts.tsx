@@ -4,7 +4,8 @@
 // Profit is blue and loss is red: a diverging pair, not the status colours.
 import { useEffect, useRef, useState } from "react";
 
-export type Datum = { key: string; label: string; value: number; detail?: string };
+// gap: do not join this point to the previous one (missing days stay visible as breaks).
+export type Datum = { key: string; label: string; value: number; detail?: string; gap?: boolean };
 type Readout = { x: number; y: number; title: string; value: string; detail?: string };
 
 const PLOT = { left: 52, right: 12, top: 14, bottom: 30 };
@@ -25,6 +26,19 @@ export function niceTicks(min: number, max: number, count = 4): number[] {
   const ticks = [];
   for (let t = Math.floor(low / step) * step; t <= Math.ceil(high / step) * step + step / 2; t += step) {
     ticks.push(Math.round(t / step) * step);
+  }
+  return ticks;
+}
+
+/** Clean ticks spanning [min, max] without forcing zero in, for levels such as account equity. */
+export function rangeTicks(min: number, max: number, count = 4): number[] {
+  const pad = (max - min) * 0.1 || Math.abs(max) * 0.01 || 1;
+  const low = min - pad, high = max + pad;
+  const raw = (high - low) / count, magnitude = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * magnitude).find((s) => s >= raw) ?? raw;
+  const ticks = [];
+  for (let t = Math.floor(low / step) * step; t <= Math.ceil(high / step) * step + step / 2; t += step) {
+    ticks.push(Number((Math.round(t / step) * step).toFixed(10)));
   }
   return ticks;
 }
@@ -65,8 +79,9 @@ function Tooltip({ readout }: { readout: Readout | null }) {
 }
 
 /** Columns over an ordered axis (days, exits), on one baseline at zero. */
-export function ColumnChart({ data, label, height = 200, format = usd }: {
+export function ColumnChart({ data, label, height = 200, format = usd, axisFormat = compactUsd }: {
   data: Datum[]; label: string; height?: number; format?: (value: number) => string;
+  axisFormat?: (value: number) => string;
 }) {
   const [ref, width] = useWidth();
   const [active, setActive] = useState<number | null>(null);
@@ -91,7 +106,7 @@ export function ColumnChart({ data, label, height = 200, format = usd }: {
         {ticks.map((tick) => (
           <g key={tick}>
             <line className={tick === 0 ? "viz-baseline" : "viz-grid"} x1={PLOT.left} x2={width - PLOT.right} y1={y(tick)} y2={y(tick)} />
-            <text className="viz-axis" x={PLOT.left - 8} y={y(tick) + 4} textAnchor="end">{compactUsd(tick)}</text>
+            <text className="viz-axis" x={PLOT.left - 8} y={y(tick) + 4} textAnchor="end">{axisFormat(tick)}</text>
           </g>
         ))}
         {data.map((d, i) => {
@@ -120,20 +135,26 @@ export function ColumnChart({ data, label, height = 200, format = usd }: {
 }
 
 /** A single series over time with a crosshair readout; zero stays on the axis. */
-export function LineChart({ data, label, height = 200, format = usd }: {
+export function LineChart({ data, label, height = 200, format = usd, markers = [], zero = true }: {
   data: Datum[]; label: string; height?: number; format?: (value: number) => string;
+  // false: scale to the data's range (a level such as equity), not from zero.
+  zero?: boolean;
+  // Points to flag (e.g. deposits), drawn as triangles on the line.
+  markers?: { index: number; label: string; tone?: "up" | "down" }[];
 }) {
   const [ref, width] = useWidth();
   const [active, setActive] = useState<number | null>(null);
   const values = data.length ? data.map((d) => d.value) : [0];
-  const ticks = niceTicks(Math.min(...values), Math.max(...values));
+  const ticks = (zero ? niceTicks : rangeTicks)(Math.min(...values), Math.max(...values));
   const low = ticks[0], high = ticks[ticks.length - 1];
+  const floor = zero ? 0 : low;
   // Room on the right for the end label.
   const plotWidth = Math.max(40, width - PLOT.left - PLOT.right - 60), plotHeight = height - PLOT.top - PLOT.bottom;
   const x = (i: number) => PLOT.left + (data.length < 2 ? plotWidth / 2 : (i / (data.length - 1)) * plotWidth);
   const y = (value: number) => PLOT.top + ((high - value) / (high - low || 1)) * plotHeight;
-  const line = data.map((d, i) => `${i ? "L" : "M"}${x(i)},${y(d.value)}`).join("");
-  const area = data.length ? `${line}L${x(data.length - 1)},${y(0)}L${x(0)},${y(0)}Z` : "";
+  const line = data.map((d, i) => `${i && !d.gap ? "L" : "M"}${x(i)},${y(d.value)}`).join("");
+  // A shaded area would bridge gaps, so it is drawn only for an unbroken series.
+  const area = data.length && !data.some((d) => d.gap) ? `${line}L${x(data.length - 1)},${y(floor)}L${x(0)},${y(floor)}Z` : "";
   const last = data.length - 1;
   const every = Math.max(1, Math.ceil(data.length / Math.max(2, Math.floor(plotWidth / 90))));
   const nearest = (clientX: number, left: number) =>
@@ -163,6 +184,14 @@ export function LineChart({ data, label, height = 200, format = usd }: {
         ))}
         <path className="viz-area" d={area} />
         <path className="viz-line" d={line} />
+        {markers.filter((m) => m.index >= 0 && m.index <= last).map((m) => (
+          <path key={`marker-${m.index}`} className={`viz-marker ${m.tone === "down" ? "viz-marker-down" : "viz-marker-up"}`}
+            d={m.tone === "down"
+              ? `M${x(m.index) - 6},${y(data[m.index].value) - 16} h12 l-6,9 Z`
+              : `M${x(m.index) - 6},${y(data[m.index].value) - 7} h12 l-6,-9 Z`}>
+            <title>{m.label}</title>
+          </path>
+        ))}
         {active != null && <line className="viz-crosshair" x1={x(active)} x2={x(active)} y1={PLOT.top} y2={PLOT.top + plotHeight} />}
         {data.length > 0 && (
           <>

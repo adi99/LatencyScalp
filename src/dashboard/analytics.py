@@ -209,12 +209,218 @@ def competition(signals, events, reduced, recent_limit=20):
     }
 
 
+MARKOUT_HORIZONS_MS = (100, 1000, 5000, 30000)
+MARKOUT_LIMIT = 200000
+
+
+def _markout_stats(values, after_fee):
+    """Mean, median and adverse share of one group's markouts at one horizon, in cents."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    median = ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+    fees = [v for v in after_fee if v is not None]
+    return {'samples': len(values), 'mean_cents': round(sum(values) / len(values), 3),
+            'median_cents': round(median, 3),
+            'adverse_share': round(sum(1 for v in values if v < 0) / len(values), 4),
+            'mean_after_entry_fee_cents': round(sum(fees) / len(fees), 3) if fees else None}
+
+
+def markouts(db, f, tables):
+    """Markout curves: the Kalshi mid's move after each fill, in the fill's favour, by horizon.
+
+    One sample per fill and horizon, recorded by the engine's execution-quality
+    monitor and persisted as ``execution_samples`` of kind ``markout``. Entry
+    (buy) fills are split by sport and by the age of the Pinnacle price behind
+    them; exit (sell) fills get one overall curve. Samples recorded before the
+    engine stored the fill's side are counted as unclassified, never guessed.
+    Returns None when the ledger has no samples table.
+    """
+    if 'execution_samples' not in tables:
+        return None
+    conditions = ["kind = 'markout'", 'julianday(observed_at) >= julianday(?)', 'julianday(observed_at) < julianday(?)']
+    args = [f['start'], (date.fromisoformat(f['end']) + timedelta(days=1)).isoformat()]
+    if f['mode'] != 'all':
+        conditions.append(mode_sql("json_extract(details,'$.mode')") + ' = ?')
+        args.append(f['mode'])
+    if f['sport']:
+        conditions.append("lower(coalesce(json_extract(details,'$.sport'), 'Unknown')) = ?")
+        args.append(f['sport'])
+    rows = db.execute(f"SELECT details FROM execution_samples WHERE {' AND '.join(conditions)} LIMIT ?",
+                      [*args, MARKOUT_LIMIT + 1]).fetchall()
+    if len(rows) > MARKOUT_LIMIT:
+        return {'note': 'More than 200,000 markout samples match. Narrow the date range or filters.'}
+    groups = defaultdict(lambda: defaultdict(lambda: ([], [])))
+    fills = defaultdict(set)
+    unclassified = 0
+    for row in rows:
+        d = obj(row['details'])
+        horizon, value = d.get('horizon_ms'), d.get('markout_cents')
+        if horizon not in MARKOUT_HORIZONS_MS or isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        action = d.get('action')
+        if action not in ('buy', 'sell'):
+            unclassified += 1
+            continue
+        after = d.get('after_entry_fee_cents')
+        after = after if isinstance(after, (int, float)) and not isinstance(after, bool) else None
+        keys = [('exits', 'All')] if action == 'sell' else [
+            ('entries', 'All'), ('sport', str(d.get('sport') or 'Unknown')),
+            ('reference_age', reference_age_bucket(d.get('reference_age_seconds')))]
+        for key in keys:
+            values, fees = groups[key][horizon]
+            values.append(float(value))
+            fees.append(after)
+            if d.get('fill_id') is not None:
+                fills[key].add(d['fill_id'])
+
+    def curve(key):
+        horizons = groups.get(key)
+        if not horizons:
+            return None
+        return {'fills': len(fills[key]) or max(len(v[0]) for v in horizons.values()),
+                'horizons': [{'horizon_ms': h, **(_markout_stats(*horizons[h]) or {'samples': 0})}
+                             for h in MARKOUT_HORIZONS_MS]}
+
+    sports = sorted(name for kind, name in groups if kind == 'sport')
+    ages = [b for b in REFERENCE_AGE_ORDER if ('reference_age', b) in groups]
+    return {
+        'horizons_ms': list(MARKOUT_HORIZONS_MS),
+        'entries': curve(('entries', 'All')),
+        'exits': curve(('exits', 'All')),
+        'by_sport': [{'sport': name, **curve(('sport', name))} for name in sports],
+        'by_reference_age': [{'bucket': name, **curve(('reference_age', name))} for name in ages],
+        'unclassified_samples': unclassified,
+    }
+
+
+# Where each recorded rejection reason stops a market evaluation, in pipeline order.
+# Every evaluation records exactly one outcome: a rejection, or "candidate" when the
+# edge passes (later steps then record their own rejection, or the entry is queued).
+FUNNEL_STEPS = (
+    ('market_data', 'Market data available', {'market_not_in_index', 'unsupported_fee_type', 'orderbook_snapshot_missing'}, ()),
+    ('edge', 'Net edge clears the minimum', {'edge_below_threshold', 'devig_sensitive_edge'}, ()),
+    ('signal', 'Signal and contract checks', {'yes_only_entries', 'stale_pinnacle_reference', 'pinnacle_limit_missing',
+                                              'pinnacle_limit_below_minimum', 'pinnacle_nvp_unmoved'},
+     ('contract_rules_', 'urgent_')),
+    ('verification', 'Current price verified', {'current_price_unverified', 'verified_price_edge_gone',
+                                                'no_betfair_odds_event', 'ambiguous_event', 'stale_feed', 'stale_quote',
+                                                'suspended', 'no_comparable_market', 'runner_not_found',
+                                                'runner_order_mismatch', 'incomplete_book', 'invalid_liquidity',
+                                                'thin_book', 'wide_book', 'no_kalshi_quote', 'betfair_odds_disagrees'}, ()),
+    ('sizing', 'Sized against liquidity and value', {'exchange_shard_unresolved', 'position_sizing_zero',
+                                                     'no_executable_liquidity', 'edge_below_threshold_at_size',
+                                                     'orderbook_validation_failed', 'execution_value_insufficient'},
+     ('Liquidity check failed', 'Fee check failed')),
+    ('scoring', 'Ranked for execution', {'score_below_threshold', 'opportunity_scoring_failed'}, ()),
+)
+NEAR_MISS_CENTS = 2.0
+
+
+def funnel_step(reason):
+    """The funnel step a rejection reason belongs to; 'other' for reasons not listed."""
+    reason = reason or ''
+    for key, _label, names, prefixes in FUNNEL_STEPS:
+        if reason in names or reason.startswith(prefixes):
+            return key
+    return 'other'
+
+
+def funnel(db, f, tables):
+    """How many market evaluations survive each step, and why the rest stopped.
+
+    Needs event capture (``captured_events`` strategy evaluations). Submission-time
+    rejections come from ``strategy_decisions``; orders, fills and exits from the
+    order and fill records. Evaluations are per market and alert; orders, fills
+    and exits are counted in their own units, so later steps are not a strict
+    subset of earlier ones. Returns None without evaluation records.
+    """
+    if 'captured_events' not in tables:
+        return None
+    where, args = clause(f, 'wall_time', "json_extract(normalized,'$.operating_mode')", "json_extract(normalized,'$.sport')")
+    rows = db.execute(f"SELECT json_extract(normalized,'$.decision'), json_extract(normalized,'$.reason'), count(*) "
+                      f"FROM captured_events WHERE event_type='strategy_evaluation' AND {where} GROUP BY 1, 2", args).fetchall()
+    if not rows:
+        return None
+    rejected = defaultdict(lambda: defaultdict(int))
+    candidates = 0
+    for decision, reason, count in rows:
+        if decision == 'candidate':
+            candidates += count
+        elif decision == 'rejected':
+            rejected[funnel_step(reason)][reason or 'unknown'] += count
+    submission = defaultdict(int)
+    if 'strategy_decisions' in tables:
+        where, args = clause(f, 'created_at', "json_extract(details,'$.operating_mode')", "json_extract(details,'$.sport')")
+        for reason, count in db.execute(f"SELECT reason, count(*) FROM strategy_decisions WHERE decision='rejected' "
+                                        f"AND json_extract(details,'$.stage')='submission' AND {where} GROUP BY reason", args):
+            submission[reason or 'unknown'] += count
+
+    def reasons(counts):
+        return [{'reason': r, 'count': c} for r, c in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
+
+    first_steps = sum(rejected[key][r] for key in ('market_data', 'edge') for r in rejected[key])
+    evaluated = candidates + first_steps
+    steps, remaining = [], evaluated
+    labels = [(key, label) for key, label, _names, _prefixes in FUNNEL_STEPS]
+    labels.insert(5, ('other', 'Other checks'))
+    for key, label in labels:
+        counts = rejected.get(key, {})
+        lost = sum(counts.values())
+        if key == 'edge':
+            remaining = candidates  # exact: the edge step records every evaluation that got this far
+        else:
+            remaining = max(0, remaining - lost)
+        steps.append({'key': key, 'label': label, 'passed': remaining, 'stopped': lost, 'reasons': reasons(counts)})
+    lost = sum(submission.values())
+    steps.append({'key': 'submission', 'label': 'Passed the final check before sending', 'passed': max(0, remaining - lost),
+                  'stopped': lost, 'reasons': reasons(submission)})
+
+    outcomes = {'orders_sent': None, 'orders_filled': None, 'exit_fills': None, 'profitable_exit_fills': None}
+    if 'orders' in tables:
+        where, args = clause(f, 'updated_at', "json_extract(details,'$.operating_mode')",
+                             "json_extract(details,'$.execution_context.sport')")
+        sent, filled = db.execute(f"SELECT count(*), sum(CASE WHEN CAST(filled_quantity AS REAL) > 0 THEN 1 ELSE 0 END) "
+                                  f"FROM orders WHERE action='buy' AND {where}", args).fetchone()
+        outcomes.update(orders_sent=sent or 0, orders_filled=filled or 0)
+    # Exit P&L is allocated per fill, so profit is counted per accounted exit fill.
+    accounted = [row for row in exits(db, f) if row['net_pnl'] is not None]
+    if accounted:
+        outcomes.update(exit_fills=len(accounted),
+                        profitable_exit_fills=sum(1 for r in accounted if Decimal(str(r['net_pnl'])) > 0))
+
+    near = []
+    where, args = clause(f, 'wall_time', "json_extract(normalized,'$.operating_mode')", "json_extract(normalized,'$.sport')")
+    near_rows = db.execute(f"""SELECT wall_time, normalized FROM captured_events WHERE event_type='strategy_evaluation'
+        AND json_extract(normalized,'$.decision')='rejected' AND json_extract(normalized,'$.reason')='edge_below_threshold'
+        AND json_extract(normalized,'$.yes_fee_adjusted_edge') >= json_extract(normalized,'$.minimum_edge') - ?
+        AND {where} ORDER BY wall_time DESC LIMIT 1001""", [NEAR_MISS_CENTS / 100, *args]).fetchall()
+    for row in near_rows[:20]:
+        data = obj(row['normalized'])
+        near.append({'time': iso(row['wall_time']), 'ticker': data.get('ticker'), 'team': data.get('team_name'),
+                     'sport': data.get('sport'), 'fair_cents': _cents(data.get('fair_probability_yes')),
+                     'bid_cents': data.get('kalshi_yes_bid_cents'), 'ask_cents': data.get('kalshi_yes_ask_cents'),
+                     'net_edge_cents': _cents(data.get('yes_fee_adjusted_edge')),
+                     'minimum_edge_cents': _cents(data.get('minimum_edge'))})
+    return {'evaluated': evaluated, 'steps': steps, 'outcomes': outcomes,
+            'near_miss_cents': NEAR_MISS_CENTS, 'near_miss_count': len(near_rows) if len(near_rows) <= 1000 else '1000+',
+            'near_misses': near}
+
+
+def _cents(probability):
+    if isinstance(probability, bool) or not isinstance(probability, (int, float)):
+        return None
+    return round(probability * 100, 2)
+
+
 def report(reader, f):
     with closing(reader.connect()) as db:
         result = summarize(exits(db, f))
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         result.update(filters=f, generated_at=datetime.now(timezone.utc).isoformat(), latency=None,
-                      verification=None, competition=None, skips=skips(db, f, tables))
+                      verification=None, competition=None, skips=skips(db, f, tables),
+                      markouts=markouts(db, f, tables), funnel=funnel(db, f, tables))
         if {'latency_signals', 'latency_observations'} <= tables:
             where, args = clause(f, 'created_at', "json_extract(context,'$.mode')", "json_extract(context,'$.sport')")
             signals = db.execute(f'SELECT * FROM latency_signals WHERE {where} ORDER BY created_at DESC LIMIT 1001', args).fetchall()

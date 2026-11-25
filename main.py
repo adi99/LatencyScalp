@@ -490,6 +490,9 @@ class LatencyBot:
             recurring=not boards_only,
         ) if Config.OPERATING_MODE != "replay" else None
         self.nvp_tracker = NvpMoveTracker()
+        # Latest fair value and decision per evaluated market, for the dashboard's Live edge view.
+        from src.strategy.live_edges import LiveEdgeBoard
+        self.live_edges = LiveEdgeBoard()
         self.latency_tracker = (
             LatencyTracker(
                 self.orderbook_manager, self.fee_calculator,
@@ -1673,6 +1676,12 @@ class LatencyBot:
     async def _capture_strategy_evaluation(
         self, calculations: Dict[str, Any], decision: str, reason: str | None,
     ) -> None:
+        board = getattr(self, 'live_edges', None)
+        if board is not None:
+            try:
+                board.observe(calculations, decision, reason, _EVALUATION_SPORT.get())
+            except Exception:
+                logger.debug('Could not record a live edge', exc_info=True)
         recorder = self.event_recorder
         if recorder is None:
             return
@@ -1682,6 +1691,98 @@ class LatencyBot:
         await recorder.capture(
             "strategy_evaluation", source="strategy", payload=recorded, normalized=recorded,
         )
+
+    def _health_row(self, *, now, stream_age, pinnodds_connected, kalshi_connected, books_synchronized,
+                    gap_count, dispatch, recent_rejections, auth_error_count):
+        """Rate, errors and latency for each pipeline stage (see src/strategy/health_row.py)."""
+        from src.strategy import health_row
+        window = getattr(self, '_health_rates', None)
+        if window is None:
+            window = self._health_rates = health_row.RateWindow()
+
+        def p95(samples):
+            return self._nearest_percentile(samples, 0.95) if samples else None
+
+        try:
+            feed = self.pinnodds_feed
+            matcher = getattr(getattr(self, 'mapping_pipeline', None), 'matcher', None)
+            matcher_stats = matcher.get_stats() if matcher is not None and hasattr(matcher, 'get_stats') else {}
+            health = self.pinnodds_health.status() if getattr(self, 'pinnodds_health', None) is not None else None
+            applied = getattr(self.orderbook_manager, 'applied_updates', None)
+            sent = getattr(self.executor, 'order_submission_times', None) or ()
+            return health_row.build(
+                window,
+                pinnodds={'total_events': getattr(feed, 'total_events_count', None),
+                          'dropped_events': getattr(feed, 'dropped_events_count', None),
+                          'connected': pinnodds_connected,
+                          'age_seconds': stream_age,
+                          'silent': stream_age is not None and stream_age > Config.PINNODDS_STREAM_IDLE_SECONDS,
+                          'degraded': bool(health and health.get('degraded'))},
+                matching={'lookups': matcher_stats.get('lookups'), 'api_failures': matcher_stats.get('api_failures'),
+                          'consecutive_failures': matcher_stats.get('consecutive_failures'),
+                          'pending': matcher_stats.get('pending'),
+                          'decision_p95_ms': p95(self._pipeline_latencies)},
+                books={'updates': sum(applied.values()) if isinstance(applied, dict) else None,
+                       'sequence_gaps': gap_count, 'connected': kalshi_connected,
+                       'synchronized': books_synchronized, 'dispatch_p95_ms': dispatch.get('delay_p95_ms')},
+                orders={'sent_last_minute': sum(1 for t in sent if now - t <= 60),
+                        'rejected_last_minute': recent_rejections,
+                        'ack_p95_ms': p95(self.executor.order_ack_latencies_ms),
+                        'auth_errors': auth_error_count >= Config.MAX_API_ERRORS,
+                        'entries_allowed': self.executor.trading_mode() == 'active'},
+                latency_limit_ms=Config.MAX_PIPELINE_LATENCY_MS,
+            )
+        except Exception:
+            logger.warning('Could not build the health row', exc_info=True)
+            return []
+
+    def _match_review_status(self) -> Dict[str, Any]:
+        """Esports rejections an alias could fix, with their candidate Kalshi games."""
+        matcher = getattr(getattr(self, 'mapping_pipeline', None), 'matcher', None)
+        review = getattr(matcher, 'review_rejections', None)
+        rejections = []
+        if callable(review):
+            try:
+                rejections = review()
+            except Exception:
+                logger.warning('Could not list matching rejections', exc_info=True)
+        return {"rejections": rejections if isinstance(rejections, list) else [],
+                "alias_file": Config.ESPORTS_TEAM_ALIASES_FILE}
+
+    def _live_edges_status(self) -> Dict[str, Any]:
+        """Recently evaluated markets priced against their current books, for the dashboard."""
+        board = getattr(self, 'live_edges', None)
+        thresholds = {
+            "min_edge_cents": round(Config.MIN_EDGE_THRESHOLD * 100, 2),
+            "max_spread_cents": round(Config.MAX_BID_ASK_SPREAD * 100, 2),
+            "max_reference_age_seconds": Config.entry_reference_max_age(),
+        }
+        if board is None:
+            return {"markets": [], **thresholds}
+        books = self.orderbook_manager
+
+        def quote(ticker):
+            bid, ask = books.get_best_bid_ask(ticker, 'yes')
+            return bid, ask, books.get_age_seconds(ticker) if books.is_ready(ticker) else None
+
+        def edge(fair, ask, bid, ticker):
+            return self._fee_adjusted_exit_edge(fair, ask, bid, 'yes', ticker=ticker)[2]
+
+        def title(ticker):
+            metadata = self.market_index.get_market_metadata(ticker) or {}
+            return metadata.get('title')
+
+        try:
+            markets = board.snapshot(
+                quote=quote, edge=edge, title=title,
+                min_edge=Config.MIN_EDGE_THRESHOLD,
+                max_spread_cents=Config.MAX_BID_ASK_SPREAD * 100,
+                max_reference_age_seconds=Config.entry_reference_max_age(),
+            )
+        except Exception:
+            logger.warning('Could not price live edges', exc_info=True)
+            markets = []
+        return {"markets": markets, **thresholds}
 
     async def _capture_rejection(self, reason: str, **details: Any) -> None:
         await self._capture_strategy_evaluation(details, "rejected", reason)
@@ -2964,6 +3065,11 @@ class LatencyBot:
         dispatch_stats = getattr(getattr(self.kalshi_client, "stream_ws", None), "dispatch_stats", None)
         dispatch = dispatch_stats.snapshot() if dispatch_stats is not None else {}
 
+        health_row = self._health_row(
+            now=now, stream_age=stream_age, pinnodds_connected=pinnodds_connected, kalshi_connected=kalshi_connected,
+            books_synchronized=books_synchronized, gap_count=gap_count, dispatch=dispatch,
+            recent_rejections=recent_rejections, auth_error_count=auth_error_count)
+
         alerts = []
         def alert(condition: bool, code: str, details: Any) -> None:
             if condition:
@@ -3159,7 +3265,13 @@ class LatencyBot:
             "ledger": "shadow" if Config.PAPER_TRADING else "live",
             # Effective paper round trip per venue and where it came from.
             "paper_trading": self._paper_trading_status(),
+            # The paper bankroll's starting balance, for the dashboard's paper equity curve.
+            "paper_account": ({"starting_balance": self.paper_bankroll.starting_balance}
+                              if getattr(self, 'paper_bankroll', None) is not None else None),
             "position_marks": self._monitoring_marks(positions),
+            "live_edges": self._live_edges_status(),
+            "health_row": health_row,
+            "match_review": self._match_review_status(),
             "instance_role": Config.INSTANCE_ROLE,
             "writer_lease": {
                 "required": self.writer_lease is not None,

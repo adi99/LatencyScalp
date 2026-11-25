@@ -17,7 +17,10 @@ it('shows the Kalshi balance with dated coverage and gaps instead of connecting 
   expect(within(kalshi).getByText('$120.00', {selector: 'strong'})).toBeTruthy();
   expect(within(kalshi).getByText(/2 of 90 days recorded/)).toBeTruthy();
   expect(within(kalshi).getByText(/Engine offline/)).toBeTruthy();
-  expect(within(kalshi).getByRole('img').querySelectorAll('line')).toHaveLength(2); // axes only: 3-day gap
+  // A 3-day gap: the two days are not joined (two separate subpaths, no shaded area).
+  const chart = within(kalshi).getByRole('img');
+  expect(chart.querySelector('.viz-line')?.getAttribute('d')?.match(/M/g)).toHaveLength(2);
+  expect(chart.querySelector('.viz-area')?.getAttribute('d')).toBe('');
   expect(screen.queryByLabelText('Kalshi demo bankroll')).toBeNull();
   expect(screen.queryByText(/Loading earlier account evidence/)).toBeNull();
 });
@@ -27,6 +30,8 @@ it('says when older days are still being read', () => {
 });
 it('does not present account balances as a paper trading bankroll', () => {
   render(<Bankroll scope="shadow" snapshot={{bankroll_history: {start: '', end: '', points}} as Snapshot} />);
-  expect(screen.getByText(/No Kalshi account bankroll for Paper trading/)).toBeTruthy();
+  const paper = screen.getByRole('region', {name: 'Paper equity'});
+  expect(paper.textContent).toContain('No realized paper trades yet');
+  expect(paper.textContent).not.toContain('$120.00');
   expect(screen.queryByRole('img')).toBeNull();
 });

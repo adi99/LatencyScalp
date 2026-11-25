@@ -106,10 +106,10 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 
 | Section | Purpose |
 | --- | --- |
-| **Home** | Today's P&L, account equity and bankroll; the engine controls: start in paper trading (the engine's `shadow` mode) or live (live asks for confirmation and names every real-money account; without a valid latency baseline it starts at the tiny stage to collect one), pause, resume, safe shutdown and emergency exit; the **Live latency gate**, with **Capture measured baseline** and **Capture from last recorded run**; recent exits, engine and feed health, and open positions with a confirmed **Exit** button. **Provider problems** and readiness checks appear only when something needs attention. Crash details from the last run are shown here. Updates live every 2 seconds. |
-| **Trades** | **Positions**: contracts held, entry price, bid, target and lot age. **Orders**: every recorded order with limit, size, fees, status and mode. **History**: one row per executed sell fill, including partial exits and positions booked at resolution, with realized P&L. **Signals**: a recorded signal from alert to fills and exits. Orders and history are searchable; **Remove selected** / **Remove all** hide records from the list only (they stay in the ledger, P&L, Analytics and loss limits), and **Show hidden** restores them. |
-| **Analytics** | **Performance**: charts of cumulative and daily realized P&L, P&L by Pinnacle price age and by sport, and skipped entries by reason, each with its table, plus CSV export, with execution timing, competition and verification under **Advanced**. **Incidents**: problems, their effect and recovery. |
-| **Setup** | **Settings**: sports, minimum edge, limits, daily loss, hold time, stop loss and verification modes; only changed values are saved and each can be reset to `.env`. **Connections**: save and test Pinnodds, SportsMeld, Betfair and Kalshi credentials (stored in the OS keychain, never sent back to the browser; tests never place orders). **Activity log**: command and audit history, which can be cleared after re-entering the password (queued or running commands are kept). **Deployment** (shown after ticking **I use a VPS**): install, update, back up or roll back a VPS over SSH. |
+| **Home** | Today's P&L, account equity and bankroll; the engine controls: start in paper trading (the engine's `shadow` mode) or live (live asks for confirmation and names every real-money account; without a valid latency baseline it starts at the tiny stage to collect one), pause, resume, safe shutdown and emergency exit; the **Live latency gate**, with **Capture measured baseline** and **Capture from last recorded run**; recent exits, a **Pipeline health** row (rate, errors and latency for the Pinnodds stream, matching, Kalshi books and orders), an equity curve (live: Kalshi equity with deposits and withdrawals marked; paper: starting balance plus realized and unrealized P&L), and open positions with a confirmed **Exit** button. **Provider problems** and readiness checks appear only when something needs attention. Crash details from the last run are shown here. Updates live every 2 seconds. |
+| **Trades** | **Positions**: contracts held, entry price, bid, target and lot age. **Live edge**: every market evaluated in the last hour, its latest Pinnacle fair value priced against the current Kalshi book with the bot's spread and fee model: gap, net edge, distance to the entry threshold, price and book age, and a status (entry, near, far, spread too wide, stale price, no quote); read-only. **Orders**: every recorded order with limit, size, fees, status and mode. **History**: one row per executed sell fill, including partial exits and positions booked at resolution, with realized P&L. **Signals**: a recorded signal from alert to fills and exits, with a timeline of Pinnacle's move, the bot's stages and Kalshi's bid/ask on one axis. Orders and history are searchable; **Remove selected** / **Remove all** hide records from the list only (they stay in the ledger, P&L, Analytics and loss limits), and **Show hidden** restores them. |
+| **Analytics** | **Performance**: charts of cumulative and daily realized P&L, P&L by Pinnacle price age and by sport, markouts after entry fills (the Kalshi mid's move at 100 ms, 1 s, 5 s and 30 s, by price age and sport), an opportunity funnel (how many evaluations survive each check, with reasons and near misses), and skipped entries by reason, each with its table, plus CSV export, with execution timing, competition and verification under **Advanced**. **Incidents**: problems, their effect and recovery. |
+| **Setup** | **Settings**: sports, minimum edge, limits, daily loss, hold time, stop loss and verification modes; only changed values are saved and each can be reset to `.env`. **Connections**: save and test Pinnodds, SportsMeld, Betfair and Kalshi credentials, and Telegram or ntfy for alerts (stored in the OS keychain, never sent back to the browser; tests never place orders, alert tests send a test message). **Alerts**: every alert with its severity and what to do, and per-alert rules (send or mute, at once or only after it lasts a few minutes). **Match review**: esports games that could not be matched, next to the Kalshi games they were compared with; pair the team names to save an alias, which the engine applies within seconds. **Activity log**: command and audit history, which can be cleared after re-entering the password (queued or running commands are kept). **Deployment** (shown after ticking **I use a VPS**): install, update, back up or roll back a VPS over SSH. |
 
 **Things to know**
 
@@ -120,7 +120,41 @@ To run the dashboard by itself, use the virtual environment's Python: `.\.venv\S
 
 See [dashboard/README.md](dashboard/README.md) for setup, accounting rules and APIs, and [dashboard/OPERATIONS.md](dashboard/OPERATIONS.md) for the release package, command guarantees and backups.
 
-## One-click VPS installation
+## One-click hosting
+
+Run the bot on a server near Kalshi and use the dashboard from any browser over HTTPS.
+
+<!-- Affiliate tracking: replace the four links below with your affiliate links once approved
+     (keep Hostinger's compose_url parameter). See docs/HOSTED.md. -->
+[![Deploy on Hostinger](https://img.shields.io/badge/Deploy%20on-Hostinger-673DE6?style=for-the-badge)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml)
+[![Deploy on Vultr (Chicago)](https://img.shields.io/badge/Deploy%20on-Vultr%20Chicago-007BFC?style=for-the-badge)](https://www.vultr.com/)
+[![Deploy on Liquid Web (Michigan)](https://img.shields.io/badge/Deploy%20on-Liquid%20Web%20Michigan-0B5FFF?style=for-the-badge)](https://www.liquidweb.com/vps-hosting/)
+[![Deploy on hosting.com](https://img.shields.io/badge/Deploy%20on-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/)
+
+| | Hostinger | Vultr | Liquid Web | hosting.com |
+| --- | --- | --- | --- | --- |
+| Best for | Easiest start, paper trading | Low latency, live trading | Low latency, live trading | Paper trading |
+| Location | Boston (farther from Kalshi) | **Chicago** | **Lansing, Michigan** | Ashburn, VA or Buffalo, NY |
+| Install | The button opens Hostinger's Docker VPS with this bot preloaded | Deploy in Chicago with the [startup script](deploy/vultr/startup.sh) | Paste [one line](#paste-one-line-install) after buying the server | Paste [one line](#paste-one-line-install) after buying the server |
+| Find your address and setup code | Docker Manager → latencyscalp → Logs | Your server → **View Console** | Printed by the install | Printed by the install |
+
+### Paste-one-line install
+
+Liquid Web and hosting.com have no way to run an install script for you, so it takes one paste. Buy a **self-managed** Linux VPS (x86_64, 2 vCPU / 4 GB or more, **no control panel**) with Ubuntu 24.04, Debian 12 or AlmaLinux 9. Then open SSH or the provider's browser console as root and run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/install.sh | sudo bash
+```
+
+It takes a few minutes and ends by printing your dashboard address and setup code. The same command works on any other plain Linux VPS. Read [the installer](deploy/install.sh) first if you prefer: it installs Docker, opens ports 80 and 443, and starts [deploy/docker-compose.yml](deploy/docker-compose.yml).
+
+**First visit.** Open the `https://…sslip.io` address shown with your setup code (or your own domain, if you set `PUBLIC_HOSTNAME`), enter the code, and create your admin login. The code works once. Then save your Pinnodds, SportsMeld and Kalshi keys in **Setup → Connections** and start paper trading, paused, from **Home**. The trading engine never starts by itself.
+
+Step-by-step instructions, security notes and updating are in [docs/HOSTED.md](docs/HOSTED.md).
+
+> **Affiliate disclosure:** the hosting links above may be affiliate links. If you sign up through them, the maintainer may earn a commission at no extra cost to you. The choice of providers is based on location, one-click installation and price.
+
+## Self-managed VPS installation (advanced)
 
 The dashboard's **Deployment** page installs LatencyScalp on an existing VPS over SSH. After the initial server, SSH and release setup, review and confirm the installation in the dashboard. Creating the VPS, setting its dashboard password and opening the SSH tunnel are separate steps.
 
@@ -283,6 +317,7 @@ CI runs the full suite on every push and pull request to `main`. It requires at 
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common problems |
 | [dashboard/README.md](dashboard/README.md), [dashboard/OPERATIONS.md](dashboard/OPERATIONS.md) | Dashboard setup, APIs and operations |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | Production deployment |
+| [docs/HOSTED.md](docs/HOSTED.md) | Hosted installs (Hostinger, Vultr, Liquid Web, hosting.com, any VPS), first visit, security and updates |
 | [docs/VPS.md](docs/VPS.md) | VPS install, SSH tunnel, admin account setup, updates and backups |
 | [src/matching/README.md](src/matching/README.md) | Matching pipeline design |
 

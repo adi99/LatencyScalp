@@ -1,6 +1,8 @@
 """Bounded, read-only opportunity evidence. Never join trades by time proximity."""
 from contextlib import closing
+from datetime import datetime, timezone
 from decimal import Decimal
+import math
 
 from .analytics import clause
 from .queries import obj, iso, recorded_mode, money
@@ -49,6 +51,67 @@ def bounded(rows):
     if len(rows) > LIMIT:
         raise ValueError('Evidence exceeds 5,000 records. Use the offline ledger tools; no partial result was returned.')
     return rows
+
+
+def epoch(value):
+    """Seconds since the epoch from a float wall time or an ISO timestamp; None when unusable."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) and value > 0 else None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+
+
+# Book milestones the latency tracker records, as timeline markers.
+MILESTONES = {'gap_closed': 'Edge gone on Kalshi', 'converged': 'Kalshi converged',
+              'depth_pulled': 'Ask depth pulled', 'competing_trade': 'Someone else traded'}
+
+
+def build_timeline(context, events, stage_times, source, fills):
+    """One time axis for a signal: Pinnacle's move, the bot's stages, Kalshi's quotes and milestones.
+
+    Pinnacle's source time is on Pinnacle's clock; everything else is this
+    machine's wall clock, so the first gap includes clock offset.
+    """
+    stages = []
+    pinnacle = epoch(source)
+    if pinnacle is not None:
+        stages.append({'label': 'Pinnacle moved', 'time': pinnacle, 'cross_clock': True})
+    stages += [{'label': label, 'time': epoch(at)} for label, at in stage_times
+               if label != 'Market matched' and epoch(at) is not None]
+    for fill in fills:
+        if fill['action'] == 'buy' and epoch(fill['time']) is not None:
+            stages.append({'label': f"Bought {fill['quantity']} at {fill['price']}¢", 'time': epoch(fill['time'])})
+    quotes = []
+    # The book when the alert arrived and when the decision was made, if recorded.
+    receipt, decision = context.get('receipt_book') or {}, context.get('decision_book') or {}
+    for book, observed in ((receipt, receipt.get('observed')), (decision, context.get('decision_completed'))):
+        when = epoch((observed or {}).get('wall_time'))
+        bid, ask = book.get('bid'), book.get('ask')
+        if when is not None and isinstance(bid, (int, float)) and isinstance(ask, (int, float)):
+            quotes.append({'time': when, 'bid': bid, 'ask': ask})
+    markers = []
+    for event in events:
+        when = epoch(((event.get('boundary') or event.get('observed')) or {}).get('wall_time'))
+        if when is None:
+            continue
+        if event.get('stage') == 'book_quote' and isinstance(event.get('bid'), (int, float)):
+            quotes.append({'time': when, 'bid': event['bid'], 'ask': event.get('ask')})
+        elif event.get('stage') in MILESTONES:
+            markers.append({'label': MILESTONES[event['stage']], 'time': when,
+                            'price': event.get('price_cents', event.get('ask'))})
+    quotes = sorted({(q['time'], q['bid'], q['ask']): q for q in quotes}.values(), key=lambda q: q['time'])
+    times = [row['time'] for row in stages + quotes + markers]
+    fair = context.get('fair_probability', context.get('fair_prob'))
+    return {'stages': sorted(stages, key=lambda s: s['time']), 'quotes': quotes[:200],
+            'markers': sorted(markers, key=lambda m: m['time']),
+            'fair_cents': round(float(fair) * 100, 2) if isinstance(fair, (int, float)) and not isinstance(fair, bool) else None,
+            'entry_price_cents': context.get('approved_entry_price_cents'),
+            'start': min(times) if times else None, 'end': max(times) if times else None}
 
 
 def detail(reader, identity):
@@ -112,6 +175,7 @@ def detail(reader, identity):
         if source is None:
             source = context.get('source_updated_at')
         age = wall_elapsed(source, context.get('received')) if kind == 'signal' else None
+        timeline = build_timeline(context, events, stage_times, source, fills) if kind == 'signal' else None
         sell_fills = [f for f in fills if f['action'] == 'sell']
         known = [f for f in sell_fills if f['net_pnl'] is not None]
         ticker = context.get('ticker')
@@ -123,6 +187,7 @@ def detail(reader, identity):
                 'decision_book': context.get('decision_book') or {'bid': context.get('kalshi_yes_bid_cents'), 'ask': context.get('kalshi_yes_ask_cents')},
                 'execution_values': values or ([{k: context['execution_value'].get(k) for k in ('expected_net_dollars', 'conditional_net_dollars', 'net_per_share', 'calibration')}] if context.get('execution_value') else []),
                 'reasons': list(dict.fromkeys(rejected)), 'orders': orders, 'fills': fills,
+                'timeline': timeline,
                 'timing': reduced['latency_ms'] if reduced else None, 'outcomes': reduced['orders'] if reduced else [],
                 'incomplete': bool(reduced and reduced['incomplete_signals']),
                 'realized_pnl': str(sum((Decimal(str(f['net_pnl'])) for f in known), Decimal(0))) if known and len(known) == len(sell_fills) else None,

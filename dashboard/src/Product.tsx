@@ -57,6 +57,8 @@ const CONNECTION_NAMES: Record<string, string> = {
   sportsmeld: "SportsMeld",
   betfair: "Betfair",
   kalshi_production: "Kalshi production",
+  telegram: "Telegram alerts",
+  ntfy: "ntfy alerts",
 };
 const FIELD_LABELS: Record<string, string> = {
   SPORTSMELD_API_KEY: "API key",
@@ -64,6 +66,10 @@ const FIELD_LABELS: Record<string, string> = {
   SPORTSMELD_CUSTOM_REQUESTS_PER_SECOND: "Requests per second",
   SPORTSMELD_CUSTOM_MAX_SOURCES: "Sources per request",
   SPORTSMELD_CUSTOM_MAX_EVENTS_PER_SOURCE: "Events per source",
+  TELEGRAM_BOT_TOKEN: "Bot token (from @BotFather)",
+  TELEGRAM_CHAT_ID: "Chat ID (message the bot first)",
+  NTFY_TOPIC_URL: "Topic URL (https://ntfy.sh/your-secret-topic)",
+  NTFY_TOKEN: "Access token (protected topics only)",
 };
 const groupName = (group: string[]) =>
   group.map((c) => CONNECTION_NAMES[c] || c).join(" or ");

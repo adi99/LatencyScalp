@@ -49,11 +49,17 @@ CONNECTIONS = {
     'sportsmeld': ['SPORTSMELD_API_KEY', 'SPORTSMELD_PLAN'],
     'betfair': ['BETFAIR_ODDS_API_KEY'],
     'kalshi_production': ['KALSHI_PROD_API_KEY_ID', 'KALSHI_PROD_PRIVATE_KEY'],
+    # Alert channels: read by the supervisor, never loaded into the engine.
+    'telegram': ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'],
+    'ntfy': ['NTFY_TOPIC_URL'],
 }
+ALERT_CONNECTIONS = ('telegram', 'ntfy')
 # Fields a connection may also carry; an empty value is left out.
 OPTIONAL_CONNECTION_FIELDS = {
     # Required (all three) only with the Custom plan.
     'sportsmeld': list(SPORTSMELD_CUSTOM_FIELDS),
+    # Only for protected ntfy topics.
+    'ntfy': ['NTFY_TOKEN'],
 }
 # Not secret: saved as a setting (the engine reads it from the environment),
 # never in the credential store.
@@ -230,6 +236,9 @@ class Preferences:
         if any(not isinstance(v, str) or len(v) > 4096 or '\n' in v or '\r' in v for v in values.values()):
             raise ValueError('Credential fields must be single-line values')
         values = {k: v.strip() for k, v in values.items()}
+        if 'NTFY_TOPIC_URL' in values:
+            from .alerts import https_url
+            https_url(values['NTFY_TOPIC_URL'], 'The ntfy topic URL')
         if any(not values[k] for k in expected):
             raise ValueError('Credential fields must be nonempty single-line values')
         # Settings fields keep an explicit empty value (clears the setting).
@@ -350,7 +359,7 @@ def load_startup_preferences():
             credentials = {}
             # Only connections this version defines; a stored one it no
             # longer uses is never loaded.
-            for name in data['credentials'].keys() & CONNECTIONS.keys():
+            for name in (data['credentials'].keys() & CONNECTIONS.keys()) - set(ALERT_CONNECTIONS):
                 credentials.update(store.credential(name, data=data) or {})
             break
         except RuntimeError:

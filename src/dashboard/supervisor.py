@@ -30,8 +30,16 @@ class Supervisor:
         self.child = None
         self.child_instance = None
         self.child_stage = None
+        from .alert_catalog import AlertRules
         self.alerts = WebhookAlerts(root / 'data' / 'critical-alerts.json',
-                                    os.getenv('ALERT_WEBHOOK_URL', ''), os.getenv('ALERT_WEBHOOK_TOKEN', ''))
+                                    os.getenv('ALERT_WEBHOOK_URL', ''), os.getenv('ALERT_WEBHOOK_TOKEN', ''),
+                                    rules=AlertRules(root / 'data' / 'alert-rules.json'),
+                                    credentials=self.alert_credentials)
+
+    def alert_credentials(self):
+        """Telegram and ntfy connections saved in Setup → Connections (None when absent)."""
+        from .preferences import ALERT_CONNECTIONS
+        return {name: self.preferences.credential(name) for name in ALERT_CONNECTIONS}
 
     @property
     def stderr_path(self):
@@ -89,7 +97,7 @@ class Supervisor:
         occupied = engine is not None or await asyncio.to_thread(port_open)
         return {'supervisor_online': True, 'release_version': os.getenv('RELEASE_VERSION', 'development'), 'latency_gate': await asyncio.to_thread(self.latency_gate.status),
                 'alert_delivery': {'configured': bool(self.alerts.url), 'pending': len(self.alerts.state['pending']),
-                                   'error': self.alerts.last_error},
+                                   'error': self.alerts.last_error, 'channel_errors': dict(self.alerts.channel_errors)},
                 'process': process, 'engine_online': engine is not None,
                 # Stage of the engine this supervisor launched; None when it cannot tell.
                 'deployment_stage': (self.child_stage if self.child_instance is not None

@@ -61,6 +61,18 @@ live, paper trading, replay and unknown. Records without a recognised mode are l
 
 ## Included views
 
+- **Live edge:** every market the strategy evaluated in the last hour (up to 300), from the
+  engine's `/status` `live_edges` report (`src/strategy/live_edges.py`). Each evaluation records
+  the market's Pinnacle fair value and decision; every status request prices that fair value
+  against the current Kalshi book with the bot's own exit-adjusted, fee-adjusted edge, so the gap
+  moves between alerts while the fair value changes only on a Pinnacle alert. Rows show fair value,
+  bid/ask, spread, gap (fair − ask), net edge, the distance to `MIN_EDGE_THRESHOLD`, Pinnacle price
+  age and book age, sorted by net edge. Status: **entry** (clears the minimum on a fresh price and a
+  spread within `MAX_BID_ASK_SPREAD`), **near** (within 2¢), **far**, **spread too wide**, **stale
+  price** (older than the entry age limit) or **no quote**. It shows what the pricing model sees,
+  not a promise of an order: entries also need verification, contract rules, liquidity, sizing and
+  risk checks. Read-only, with sport, search and "entry and near only" filters. The dashboard
+  forwards only the listed fields, at most 300 rows; an engine without the report shows a notice.
 - **Opportunities:** paginated, filterable signal and captured-evaluation records.
   Inspect the eight-stage progression, decision prices, source-to-receipt age,
   modeled execution value, submission rejection
@@ -285,6 +297,30 @@ over the last 90 days. Today's point changes with reconciliation; missing days
 remain gaps.
 An offline engine cannot obtain new daily balances. Balance changes include
 funding and valuation changes and must not be read as trading P&L.
+
+The **Kalshi equity** curve plots that daily equity (cash plus Kalshi's holdings value, so
+unrealized P&L is included), scaled to its range, with missing days left as breaks. Between two
+observations Kalshi cash moves only through fills (buys, sales, fees and settlements, which are
+booked as fills) and transfers, so the dashboard subtracts the cash the ledger's fills moved in
+that interval; a remainder of at least $1 and 0.5% of equity is marked with a triangle (up:
+deposit, down: withdrawal) and listed under **Cash transfers**. Trading on the same account
+outside this bot also appears there. Fills are dated by when the ledger recorded them, so a fill
+right at an observation can shift a small amount between days; the threshold keeps that from
+looking like a transfer.
+
+In paper trading the panel is **Paper equity** instead: the engine's paper starting balance
+(`MAX_TOTAL_EXPOSURE`, reported while it runs) plus the paper ledger's cumulative realized P&L at
+the end of each accounting day, and a final "Now" point adding unrealized P&L on open positions at
+fresh bids (left out while any position lacks one). Without a running engine the curve shows
+realized P&L from zero. The funded account's balances are never shown as paper equity.
+
+**Pipeline health** on Home has one card per stage in data-flow order (Pinnodds odds stream →
+matching and pricing → Kalshi order books → orders), each with rate, errors and latency (RED), a
+status (healthy, degraded, down, idle) and a note on what is wrong. Rates are per minute from
+counters the engine samples on each status read, so they show "Measuring…" for the first ten
+seconds; errors count the last minute. Latency is the age of the last Pinnodds message, the
+alert-to-decision p95, Kalshi's message wait p95 and order acknowledgement p95. The engine state,
+readiness and ledger availability sit in its header; it replaces the earlier engine-health card.
 
 Overview has a separate performance mode selector covering its P&L cards, recent
 exit chart and holdings. Realized exit P&L sums recorded exit accounting over all

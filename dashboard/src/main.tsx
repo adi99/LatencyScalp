@@ -32,6 +32,11 @@ import { ProviderErrors } from "./ProviderErrors";
 import { Readiness } from "./Readiness";
 import { OperationalStatus } from "./OperationalStatus";
 import { Opportunities } from "./Opportunities";
+import { LiveEdge } from "./LiveEdge";
+import { HealthRow } from "./HealthRow";
+import { FirstRunSetup } from "./FirstRunSetup";
+import { MatchReview } from "./MatchReview";
+import { Alerts } from "./Alerts";
 import { Exposure } from "./Exposure";
 import { PnlSummary, scopeLabel } from "./PnlSummary";
 import { Bankroll } from "./Bankroll";
@@ -69,11 +74,12 @@ const human = (s: string) => String(s ?? "Unknown").replaceAll("_", " ");
 const SECTIONS = [
   { name: "Home", icon: LayoutDashboard, views: [["Overview", "Overview"]] },
   { name: "Trades", icon: ListOrdered, views: [
-    ["Active positions", "Positions"], ["Orders", "Orders"], ["Trade history", "History"], ["Opportunities", "Signals"],
+    ["Active positions", "Positions"], ["Live edge", "Live edge"], ["Orders", "Orders"], ["Trade history", "History"], ["Opportunities", "Signals"],
   ] },
   { name: "Analytics", icon: BarChart3, views: [["Analytics", "Performance"], ["Incidents", "Incidents"]] },
   { name: "Setup", icon: ShieldCheck, views: [
-    ["Settings", "Settings"], ["Connections", "Connections"], ["Activity log", "Activity log"], ["Deployment", "Deployment"],
+    ["Settings", "Settings"], ["Connections", "Connections"], ["Alerts", "Alerts"], ["Match review", "Match review"],
+    ["Activity log", "Activity log"], ["Deployment", "Deployment"],
   ] },
 ] as const;
 type Section = (typeof SECTIONS)[number];
@@ -331,6 +337,7 @@ function Positions({
 }
 export function App() {
   const [auth, setAuth] = useState(false),
+    [setupRequired, setSetupRequired] = useState(false),
     [checking, setChecking] = useState(true),
     [username, setUsername] = useState(""),
     [password, setPassword] = useState(""),
@@ -473,7 +480,11 @@ export function App() {
         if (r.ok) {
           receive(await r.json());
           setAuth(true);
+          return;
         }
+        // Hosted installs create the first admin login here; local ones answer 404.
+        const setup = await apiFetch("/api/session/setup");
+        if (setup.ok) setSetupRequired(!!(await setup.json()).setup_required);
       })
       .catch(() => {})
       .finally(() => setChecking(false));
@@ -603,6 +614,13 @@ export function App() {
       setError((e as Error).message);
     }
   }
+  if (!auth && setupRequired)
+    return <FirstRunSetup onDone={(key) => {
+      setSessionKey(key);
+      seq.current = 0;
+      setSetupRequired(false);
+      setAuth(true);
+    }} />;
   if (!auth)
     return (
       <div className="login-shell">
@@ -823,6 +841,12 @@ export function App() {
             <Incidents />
           ) : tab === "Opportunities" ? (
             <Opportunities />
+          ) : tab === "Match review" ? (
+            <MatchReview />
+          ) : tab === "Alerts" ? (
+            <Alerts />
+          ) : tab === "Live edge" ? (
+            <LiveEdge snapshot={s} fresh={fresh} />
           ) : tab === "Activity log" ? (
             <Operations section="history" />
           ) : tab === "Analytics" ? (
@@ -834,7 +858,8 @@ export function App() {
             <>
               {!!s?.alerts?.length && (
                 <div className="notice warning">
-                  {s.alerts.map(human).join(" · ")}
+                  {s.alerts.map(human).join(" · ")}{" "}
+                  <button className="link-button" onClick={() => navigate("Alerts")}>What to do</button>
                 </div>
               )}
               <ProviderErrors errors={s?.provider_errors} />
@@ -854,7 +879,8 @@ export function App() {
                   sub={scopeLabel(overviewMode)}
                 />
               </div>
-              <div className="overview-middle">
+              <HealthRow snapshot={s} fresh={fresh} />
+              <div className="overview-middle single">
                 <section className="panel performance">
                   <div className="panel-heading">
                     <div>
@@ -868,52 +894,6 @@ export function App() {
                     <small>
                       Partial exits included · missing cost basis excluded · every fill in Trades → History
                     </small>
-                  </div>
-                </section>
-                <section className="panel engine">
-                  <div className="panel-heading">
-                    <h2>Engine health</h2>
-                    <Radio size={17} />
-                  </div>
-                  <div className="engine-state">
-                    <span className={`pulse ${s?.engine_online ? "on" : ""}`} />
-                    <div>
-                      <strong>
-                        {s?.engine_online
-                          ? human(s.trading_mode)
-                          : "Engine offline"}
-                      </strong>
-                      <small>
-                        {s?.ready
-                          ? "Ready for entries"
-                          : "Not ready for entries"}
-                      </small>
-                    </div>
-                  </div>
-                  <Health
-                    label="Kalshi exchange"
-                    good={s?.feeds?.kalshi_connected === true}
-                  />
-                  <Health
-                    label="Pinnodds signal feed"
-                    good={s?.feeds?.pinnodds_connected === true}
-                  />
-                  <Health
-                    label="Order books"
-                    good={s?.feeds?.books_synchronized === true}
-                  />
-                  <Health
-                    label="Trading ledger"
-                    good={s?.ledger_available === true}
-                  />
-                  <div className="engine-note">
-                    <Clock3 size={14} />
-                    Signal age
-                    <strong>
-                      {s?.feeds?.pinnodds_age_seconds == null
-                        ? "—"
-                        : `${Number(s.feeds.pinnodds_age_seconds).toFixed(1)}s`}
-                    </strong>
                   </div>
                 </section>
               </div>

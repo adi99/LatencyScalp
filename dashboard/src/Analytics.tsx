@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { BarList, ChartTable, ColumnChart, LineChart, PnlKey, type Datum } from "./Charts";
 import { modeLabel } from "./modes";
 import { apiFetch } from "./session";
+import { Markouts, type MarkoutReport } from "./Markouts";
+import { Funnel, type FunnelReport } from "./Funnel";
 type Totals = {
   exit_fills: number;
   accounted_fills: number;
@@ -53,6 +55,8 @@ type Report = {
   by_sport: (Totals & { sport: string; mode: string })[];
   daily: (Totals & { date: string })[];
   by_reference_age?: (Totals & { bucket: string })[];
+  markouts?: MarkoutReport | null;
+  funnel?: FunnelReport | null;
   skips?: { stage: string; reason: string; count: number }[];
   generated_at: string;
   latency_note?: string;
@@ -522,6 +526,8 @@ export function Analytics() {
               </div>
             </section>
           )}
+          <Funnel report={report.funnel} />
+          <Markouts report={report.markouts} />
           <section className="product-card">
             <h2>Skipped entries</h2>
             <p>

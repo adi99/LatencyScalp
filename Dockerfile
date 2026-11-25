@@ -23,8 +23,9 @@ COPY --from=dashboard-build --chown=latencyscalp:latencyscalp /build/dist ./dash
 ARG RELEASE_VERSION=development
 ENV RELEASE_VERSION=$RELEASE_VERSION
 LABEL org.opencontainers.image.version=$RELEASE_VERSION
-RUN mkdir -p /app/logs /app/data \
-    && chown -R latencyscalp:latencyscalp /app/logs /app/data
+# /app/hosted is shared with the HTTPS proxy in one-click hosted installs (deploy/docker-compose.yml).
+RUN mkdir -p /app/logs /app/data /app/hosted \
+    && chown -R latencyscalp:latencyscalp /app/logs /app/data /app/hosted
 
 USER latencyscalp
 

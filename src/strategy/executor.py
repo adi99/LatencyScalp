@@ -226,6 +226,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         from collections import deque
         self.order_ack_latencies_ms = deque(maxlen=1000)
         self.order_rejection_times = deque(maxlen=1000)
+        # When orders were sent, for the dashboard's per-minute order rate.
+        self.order_submission_times = deque(maxlen=1000)
         self.hard_risk = HardRiskController(HardRiskLimits(
             max_open_order_notional=Decimal(str(self._config_value("EFFECTIVE_MAX_OPEN_ORDER_NOTIONAL", 500))),
             max_open_order_count=int(self._config_value("EFFECTIVE_MAX_OPEN_ORDER_COUNT", 10)),
@@ -1458,6 +1460,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 book_depth = None
                 if manager is not None and hasattr(manager, "get_depth"):
                     book_depth = manager.get_depth(ticker, side, price)
+                submissions = getattr(self, 'order_submission_times', None)
+                if submissions is not None:
+                    submissions.append(time.time())
                 self._quality_engine().record_submission(
                     client_order_id,
                     ticker=ticker,
@@ -1468,6 +1473,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                     sport=context.get("sport"),
                     start_time=context.get("start_time"),
                     book_depth=book_depth,
+                    reference_age_seconds=context.get("pinnacle_reference_age_seconds"),
                 )
             # Place order on Kalshi via async SDK with UUID4 client_order_id
             # Uses V2 API with bid/ask sides

@@ -1,6 +1,7 @@
 """Authenticated dashboard operations; exchange order submission is not exposed."""
 import asyncio
 import time
+from pathlib import Path
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from .preferences import (
     CONNECTIONS, DEFAULT_SPORTSMELD_PLAN, SPORTSMELD_CUSTOM_FIELDS, Preferences, sportsmeld_plan_limits,
@@ -86,6 +87,21 @@ def sportsmeld_plan_check(values, reported_limit):
 
 async def probe(name, values):
     """Use fixed service origins and read-only requests; never follow redirects with secrets."""
+    if name in ('telegram', 'ntfy'):
+        # An alert channel is tested by sending a real test message.
+        from .alerts import send_ntfy, send_telegram
+        text = 'LatencyScalp test alert: this channel will receive operational alerts.'
+        try:
+            if name == 'telegram':
+                await send_telegram(values, text)
+            else:
+                await send_ntfy(values, text, title='LatencyScalp test alert')
+        except (RuntimeError, ValueError, ClientError, OSError, asyncio.TimeoutError) as error:
+            reason = str(error) if isinstance(error, (RuntimeError, ValueError)) else 'the service could not be reached'
+            hint = (' Check the bot token, and that the chat ID is a chat that has messaged the bot.'
+                    if name == 'telegram' else ' Check the topic URL and access token.')
+            return {'ok': False, 'message': f'Test message not delivered: {reason}.{hint}'}
+        return {'ok': True, 'message': 'Test message sent. Check that it arrived.'}
     async with ClientSession(timeout=ClientTimeout(total=10)) as client:
         if name.startswith('kalshi_'):
             from src.kalshi.auth import KalshiAuth
@@ -172,7 +188,7 @@ async def probe(name, values):
             response.release()
 
 
-def register_product(app, *, control_url, control_token, preferences=None):
+def register_product(app, *, control_url, control_token, preferences=None, supervisor_url=None, root=None):
     store = preferences or Preferences()
     lock = asyncio.Lock()
     last_probe = {}
@@ -228,7 +244,9 @@ def register_product(app, *, control_url, control_token, preferences=None):
     async def credential(request):
         data = await body(request)
         name = request.match_info['name']
-        message = 'Saved securely. Applies after engine restart.'
+        from .preferences import ALERT_CONNECTIONS
+        message = ('Saved securely. Alerts use it from the next delivery; use Test to send a test message.'
+                   if name in ALERT_CONNECTIONS else 'Saved securely. Applies after engine restart.')
         async with lock:
             try:
                 preferred = (await asyncio.to_thread(store.public))['values']
@@ -307,6 +325,103 @@ def register_product(app, *, control_url, control_token, preferences=None):
             raise web.HTTPBadRequest(text='Invalid position exit request') from None
         return web.json_response(await engine('/exit_position', 'POST', data))
 
+    from . import match_review
+    from .alert_catalog import CATALOG, SEVERITIES, AlertRules, describe, recommended
+    root = Path(root) if root else Path(__file__).resolve().parents[2]
+    alias_file = match_review.alias_path(root)
+    alert_rules = AlertRules(root / 'data' / 'alert-rules.json')
+
+    async def alerts(request):
+        """The alert catalog with each code's rule, which alerts are active, and where they are delivered."""
+        import json, os
+        rules = await asyncio.to_thread(alert_rules.all)
+        try:
+            state = json.loads(await asyncio.to_thread((root / 'data' / 'critical-alerts.json').read_text, encoding='utf8'))
+        except (OSError, ValueError):
+            state = {}
+        active = set(state.get('active') or [])
+        async def engine_alerts_now():
+            try:
+                return {a.get('code') for a in (await engine()).get('alerts', []) if isinstance(a, dict)}
+            except web.HTTPException:
+                return set()
+
+        async def delivery_now():
+            if not (supervisor_url and control_token):
+                return None
+            try:
+                async with ClientSession(timeout=ClientTimeout(total=3)) as client:
+                    async with client.get(supervisor_url + '/status', headers={'Authorization': 'Bearer ' + control_token}) as response:
+                        return (await response.json()).get('alert_delivery') if response.status == 200 else None
+            except (ClientError, OSError, asyncio.TimeoutError, ValueError):
+                return None
+
+        # Concurrently: each can take seconds when the engine is offline.
+        engine_alerts, delivery = await asyncio.gather(engine_alerts_now(), delivery_now())
+        saved = (await asyncio.to_thread(store.public))['credentials']
+        codes = sorted(set(CATALOG) | set(rules) | active | engine_alerts, key=lambda c: (SEVERITIES.index(describe(c)[1]), c))
+        items = []
+        for code in codes:
+            title, severity, runbook = describe(code)
+            rule = rules.get(code, {'deliver': True, 'delay_seconds': 0})
+            items.append({'code': code, 'title': title, 'severity': severity, 'runbook': runbook,
+                          'deliver': rule['deliver'], 'delay_seconds': rule['delay_seconds'],
+                          'active': code in active or code in engine_alerts, 'known': code in CATALOG})
+        return web.json_response({
+            'alerts': items, 'recommended': recommended(), 'pending': len(state.get('pending') or []),
+            'channels': {'webhook': bool(os.getenv('ALERT_WEBHOOK_URL')), 'telegram': bool(saved.get('telegram')),
+                         'ntfy': bool(saved.get('ntfy'))},
+            'delivery': delivery})
+
+    async def save_alert_rules(request):
+        data = await body(request)
+        try:
+            rules = await asyncio.to_thread(alert_rules.save, data.get('rules'))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from None
+        except OSError:
+            raise web.HTTPServiceUnavailable(text='Could not save alert rules') from None
+        return web.json_response({'rules': rules, 'message': 'Saved. The supervisor applies them on its next check (within 10 seconds).'})
+
+    app.router.add_get('/api/alerts', alerts)
+    app.router.add_put('/api/alerts/rules', save_alert_rules)
+
+    async def review(request):
+        """Esports rejections from the running engine, and the alias groups on disk."""
+        try:
+            status = await engine()
+            report = status.get('match_review') if isinstance(status.get('match_review'), dict) else {}
+            rejections, online = report.get('rejections') or [], True
+            engine_path = report.get('alias_file')
+        except web.HTTPException:
+            rejections, online, engine_path = [], False, None
+        try:
+            groups, error = await asyncio.to_thread(match_review.read_groups, alias_file), None
+        except ValueError as exc:
+            groups, error = [], str(exc)
+        return web.json_response({'engine_online': online, 'rejections': rejections[:100], 'groups': groups,
+                                  'error': error, 'path': str(alias_file), 'engine_path': engine_path})
+
+    async def alias_change(request, change):
+        data = await body(request)
+        async with lock:
+            try:
+                groups = await asyncio.to_thread(change, alias_file, data.get('names') or data.get('group'))
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc)) from None
+            except OSError:
+                raise web.HTTPServiceUnavailable(text='Could not write the alias file') from None
+        return web.json_response({'groups': groups, 'message': 'Saved. The engine re-matches esports games within seconds.'})
+
+    async def add_alias(request):
+        return await alias_change(request, match_review.add_alias)
+
+    async def remove_alias(request):
+        return await alias_change(request, match_review.remove_alias)
+
+    app.router.add_get('/api/match-review', review)
+    app.router.add_post('/api/esports-aliases', add_alias)
+    app.router.add_delete('/api/esports-aliases', remove_alias)
     app.router.add_get('/api/settings', read)
     app.router.add_put('/api/settings', save)
     app.router.add_put('/api/connections/{name}', credential)

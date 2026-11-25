@@ -12,6 +12,7 @@ from pathlib import Path
 from aiohttp import ClientSession, ClientTimeout, web
 from dotenv import load_dotenv
 from src.utils.logger import get_logger
+from . import hosting
 from .queries import LedgerReader
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,12 +46,13 @@ async def _sensitive(request, action):
         if not isinstance(body, dict):
             return False
         return body.get('action') == 'emergency_exit' or (body.get('action') == 'start' and body.get('mode') == 'live')
-    return (action == 'deployment.submit' or action.startswith('history.')
+    # An alias joining two teams trades the wrong one; muting alerts hides problems.
+    return (action == 'deployment.submit' or action.startswith(('history.', 'aliases.')) or action == 'alerts.rules'
             or (action.startswith('connection.') and not action.endswith('.test')))
 
 
 def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_token='', interval=2, preferences=None,
-               journal=None, supervisor_url='http://127.0.0.1:9091', sessions=None):
+               journal=None, supervisor_url='http://127.0.0.1:9091', sessions=None, root=None):
     from .operations import Journal
     from .preferences import Preferences
     from .sessions import SessionStore
@@ -102,7 +104,7 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
 
     def origin_ok(request):
         origin = request.headers.get('Origin')
-        return origin is None or origin == f'{request.scheme}://{request.host}'
+        return origin is None or origin == f'{hosting.public_scheme(request)}://{request.host}'
 
     @web.middleware
     async def security(request, handler):
@@ -120,12 +122,14 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
         return response
 
     async def guarded(request, handler):
-        if request.host.split(':')[0] not in ('localhost', '127.0.0.1'):
+        # Locally only 127.0.0.1; a hosted install also answers to its proxy's public name.
+        if not hosting.host_allowed(request.host):
             raise web.HTTPForbidden()
         if not origin_ok(request):
             raise web.HTTPForbidden()
         await current_account()
-        if request.path.startswith('/api/') and request.path != '/api/session' and not authorized(request):
+        if (request.path.startswith('/api/') and request.path not in ('/api/session', '/api/session/setup')
+                and not authorized(request)):
             raise web.HTTPUnauthorized()
         cookie = request.cookies.get('monitor_session')
         request['actor'] = 'session:' + hashlib.sha256(request.cookies.get('monitor_session', '').encode()).hexdigest()[:16]
@@ -134,10 +138,13 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
             if request.path == '/api/settings': action = 'settings.save'
             elif request.path == '/api/session': action = 'session.login' if request.method == 'POST' else 'session.logout'
             elif request.path == '/api/session/confirm': action = 'session.confirm'
+            elif request.path == '/api/session/setup': action = 'session.setup'
             elif request.path == '/api/account/password': action = 'account.password'
             elif request.path == '/api/commands': action = 'command.submit'
             elif request.path == '/api/deployment/jobs': action = 'deployment.submit'
             elif request.path == '/api/positions/exit': action = 'position.exit'
+            elif request.path == '/api/esports-aliases': action = 'aliases.' + ('add' if request.method == 'POST' else 'remove')
+            elif request.path == '/api/alerts/rules': action = 'alerts.rules'
             elif request.path.startswith('/api/connections/'):
                 from .preferences import CONNECTIONS
                 provider = request.path.split('/')[3]
@@ -218,10 +225,54 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
         session, key = await asyncio.to_thread(sessions.create, current.fingerprint)
         # The page keeps the key in this origin's storage and sends it with
         # every request; see authorized().
+        return signed_in_response(request, current, session, key)
+
+    def signed_in_response(request, current, session, key):
         response = web.json_response({'authenticated': True, 'key': key, 'username': current.username})
+        # Over HTTPS (a hosted install behind its proxy) the cookie is never sent in clear.
         response.set_cookie('monitor_session', session, httponly=True, samesite='Strict',
-                            max_age=SESSION_COOKIE_MAX_AGE)
+                            max_age=SESSION_COOKIE_MAX_AGE, secure=hosting.public_scheme(request) == 'https')
         return response
+
+    setup_lock = asyncio.Lock()
+    data_root = Path(root) if root else ROOT
+
+    async def setup_status(request):
+        """Hosted installs only: whether the first admin account still has to be created."""
+        if not hosting.hosted():
+            raise web.HTTPNotFound()
+        return web.json_response({'setup_required': await current_account(force=True) is None})
+
+    async def setup(request):
+        """Hosted installs only: create the first admin account with the one-time setup code."""
+        from .admin import create_account
+        if not hosting.hosted():
+            raise web.HTTPNotFound()
+        body = await json_body(request)
+        async with setup_lock:
+            if await current_account(force=True) is not None:
+                raise web.HTTPConflict(text='The admin account already exists. Sign in instead.')
+            if not await asyncio.to_thread(hosting.setup_code_matches, data_root, body.get('code')):
+                now = time.monotonic()
+                failed_logins[:] = [t for t in failed_logins[-1000:] if t > now - 60]
+                failed_logins.append(now)
+                await asyncio.sleep(FAILED_LOGIN_DELAY_SECONDS)
+                if len(failed_logins) > FAILED_LOGIN_LIMIT:
+                    raise web.HTTPTooManyRequests(text='Too many failed attempts; wait a minute')
+                raise web.HTTPForbidden(text='Wrong setup code')
+            username, password = body.get('username'), body.get('password')
+            if not isinstance(username, str) or not isinstance(password, str):
+                raise web.HTTPBadRequest(text='Enter a username and password')
+            try:
+                created = create_account(username.strip(), password)
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc)) from None
+            await asyncio.to_thread(admin.save, created)
+            await asyncio.to_thread(hosting.clear_setup_code, data_root)
+            current = await current_account(force=True)
+        logger.info('Dashboard admin account %s created with the setup code', current.username)
+        session, key = await asyncio.to_thread(sessions.create, current.fingerprint)
+        return signed_in_response(request, current, session, key)
 
     async def confirm(request):
         body = await json_body(request)
@@ -333,6 +384,43 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
         paper = os.getenv('SHADOW_PAPER_TRADING', 'true').strip().lower() == 'true'
         select('shadow' if mode == 'shadow' and paper else 'live')
 
+    def health_rows(rows):
+        """The engine's pipeline health rows, shape-checked; None when not reported."""
+        if not isinstance(rows, list):
+            return None
+        def number(value):
+            return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        result = []
+        for row in rows[:10]:
+            if not isinstance(row, dict) or row.get('status') not in ('ok', 'warn', 'down', 'idle'):
+                continue
+            rate, errors, latency = (row.get(k) if isinstance(row.get(k), dict) else {} for k in ('rate', 'errors', 'latency'))
+            result.append({'key': str(row.get('key', ''))[:40], 'label': str(row.get('label', ''))[:80], 'status': row['status'],
+                           'rate': {'value': number(rate.get('value')), 'unit': str(rate.get('unit', ''))[:40]},
+                           'errors': {'value': number(errors.get('value')), 'label': str(errors.get('label', ''))[:60]},
+                           'latency': {'value_ms': number(latency.get('value_ms')), 'label': str(latency.get('label', ''))[:60]},
+                           'note': str(row['note'])[:200] if row.get('note') else None})
+        return result
+
+    def paper_account(report):
+        """The engine's paper starting balance, when it reports a valid one."""
+        value = (report or {}).get('starting_balance') if isinstance(report, dict) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e12:
+            return None
+        return {'starting_balance': value}
+
+    def live_edges(report):
+        """The engine's live edge board, shape-checked and bounded; None when not reported."""
+        if not isinstance(report, dict) or not isinstance(report.get('markets'), list):
+            return None
+        fields = ('ticker', 'title', 'team', 'sport', 'fair_cents', 'bid_cents', 'ask_cents', 'spread_cents',
+                  'gap_cents', 'net_edge_cents', 'to_threshold_cents', 'pinnacle_age_seconds',
+                  'book_age_seconds', 'status', 'last_decision', 'last_reason', 'evaluated_at')
+        markets = [{key: row.get(key) for key in fields}
+                   for row in report['markets'][:300] if isinstance(row, dict) and isinstance(row.get('ticker'), str)]
+        return {'markets': markets, **{key: report.get(key) for key in
+                ('min_edge_cents', 'max_spread_cents', 'max_reference_age_seconds')}}
+
     async def collect():
         status = await engine_status()
         await choose_ledger(status)
@@ -345,7 +433,7 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
         data.setdefault('ledger', getattr(reader, 'active', 'live'))
         from .readiness import readiness
         data.update(readiness=readiness(None), engine_online=False, mode='unknown', trading_mode='offline', ready=False, feeds={},
-                    provider_errors=[])
+                    provider_errors=[], live_edges=None, health_row=None)
         try:
             if status is None:
                 raise RuntimeError('Engine unavailable')
@@ -355,7 +443,10 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
                 feeds={k: status.get('feeds', {}).get(k) for k in ('kalshi_connected', 'pinnodds_connected', 'pinnodds_age_seconds', 'books_synchronized')},
                 alerts=[a.get('code', 'unknown') for a in status.get('alerts', [])],
                 provider_errors=[e for e in status.get('provider_errors', []) if isinstance(e, dict)][:10],
-                latency=status.get('latency_timing', {}).get('latency_ms', {}) if status.get('latency_timing') else {})
+                latency=status.get('latency_timing', {}).get('latency_ms', {}) if status.get('latency_timing') else {},
+                live_edges=live_edges(status.get('live_edges')),
+                paper_account=paper_account(status.get('paper_account')),
+                health_row=health_rows(status.get('health_row')))
             for p in data['positions']:
                 control = status.get('position_controls', {}).get(p['id'], {})
                 p['exit_token'] = control.get('token')
@@ -458,12 +549,15 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
     app.router.add_post('/api/session', login)
     app.router.add_delete('/api/session', logout)
     app.router.add_post('/api/session/confirm', confirm)
+    app.router.add_get('/api/session/setup', setup_status)
+    app.router.add_post('/api/session/setup', setup)
     app.router.add_post('/api/account/password', change_password)
     app.router.add_get('/api/snapshot', state)
     app.router.add_get('/api/{view:orders|trades}', page)
     app.router.add_get('/api/stream', stream)
     from .product import register_product
-    register_product(app, control_url=control_url, control_token=control_token, preferences=preferences)
+    register_product(app, control_url=control_url, control_token=control_token, preferences=preferences,
+                     supervisor_url=supervisor_url, root=root)
     from .deployment import register_deployment
     register_deployment(app, preferences)
     from .release import register_release
@@ -524,4 +618,6 @@ def main():
         supervisor_url=f"http://127.0.0.1:{int(os.getenv('SUPERVISOR_PORT', '9091'))}",
         control_url=f"http://127.0.0.1:{os.getenv('CONTROL_PLANE_PORT', '9090')}",
         control_token=os.getenv('CONTROL_PLANE_TOKEN', ''))
-    web.run_app(app, host='127.0.0.1', port=args.port, access_log=None)
+    # Hosted installs listen inside their private container network, behind the HTTPS proxy.
+    host = os.getenv('DASHBOARD_HOST', '127.0.0.1') if hosting.hosted() else '127.0.0.1'
+    web.run_app(app, host=host, port=args.port, access_log=None)

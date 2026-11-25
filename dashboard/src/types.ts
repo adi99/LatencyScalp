@@ -109,10 +109,54 @@ export type Snapshot = {
   feeds: Record<string, boolean | number | null>;
   alerts?: string[];
   provider_errors?: ProviderError[];
+  // Recently evaluated markets priced against their current Kalshi books; null/absent when the engine is offline.
+  live_edges?: LiveEdges | null;
+  // Cumulative realized P&L per accounting day (last 90 days) of the ledger shown.
+  realized_history?: RealizedPoint[];
+  paper_account?: {starting_balance: number} | null;
+  // Pipeline health, one row per stage in data-flow order (rate, errors, latency).
+  health_row?: HealthStage[] | null;
   error?: string;
 };
 
-export type BankrollPoint = {venue: string; mode: string; day: string; as_of: string; cash: string; holdings: string; equity: string};
+export type LiveEdgeStatus = "entry" | "near" | "far" | "wide" | "stale" | "no_quote";
+
+export type LiveEdge = {
+  ticker: string;
+  title: string | null;
+  team: string | null;
+  sport: string | null;
+  fair_cents: number;
+  bid_cents: number | null;
+  ask_cents: number | null;
+  spread_cents: number | null;
+  gap_cents: number | null;
+  net_edge_cents: number | null;
+  to_threshold_cents: number | null;
+  pinnacle_age_seconds: number | null;
+  book_age_seconds: number | null;
+  status: LiveEdgeStatus;
+  last_decision: string | null;
+  last_reason: string | null;
+  evaluated_at: number;
+};
+
+export type LiveEdges = {
+  markets: LiveEdge[];
+  min_edge_cents: number | null;
+  max_spread_cents: number | null;
+  max_reference_age_seconds: number | null;
+};
+
+export type BankrollPoint = {venue: string; mode: string; day: string; as_of: string; cash: string; holdings: string; equity: string;
+  // Since the previous observation: cash moved by recorded fills, the rest of the cash change, and whether that rest is material.
+  trading_cash?: string; external_flow?: string; flow?: boolean};
+export type HealthStage = {
+  key: string; label: string; status: "ok" | "warn" | "down" | "idle";
+  rate: {value: number | null; unit: string}; errors: {value: number | null; label: string};
+  latency: {value_ms: number | null; label: string}; note: string | null;
+};
+export type RealizedPoint = {day: string; net_realized_pnl: string; cumulative: string};
 
 /** A Pinnodds, SportsMeld or Kalshi failure with its documented cause (src/utils/provider_errors.py). */
 export type ProviderError = {

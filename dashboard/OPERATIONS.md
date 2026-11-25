@@ -151,6 +151,37 @@ exits. Positive-fill rate is not a per-trade win rate. Missing cost basis stays 
 and is excluded from known P&L; the accounting coverage is displayed. Daily known exit
 P&L is not account equity or the ledger's daily P&L (entry fees can be charged earlier).
 
+**Opportunity funnel** counts market evaluations (one per market per Pinnacle alert, from
+event capture) and how many get through each check in pipeline order: market data, net edge,
+signal and contract checks, price verification, sizing against liquidity and execution value,
+other checks, ranking, and the final check before sending (submission-time `strategy_decisions`).
+Each evaluation records one outcome, so a step's survivors are the previous step's minus its
+rejections; the edge step is exact (candidates). Selecting a step lists its rejection reasons;
+the edge step also lists near misses (edge rejections within 2¢ of the minimum net edge, 20 most
+recent, counted up to 1,000). Entry orders sent and filled, and accounted exit fills in profit,
+follow in their own units. Rejection reasons not assigned to a step are shown under Other checks.
+Without event capture there are no evaluation records and the funnel says so.
+
+**Signal timeline** (Trades → Signals → Inspect evidence) puts one signal on a logarithmic time
+axis from Pinnacle's move (Pinnacle's clock, so the first gap includes clock offset) through
+alert, decision, order, fill and exit, with Kalshi's best bid and ask drawn as steps, the Pinnacle
+fair value, the entry limit and book milestones (edge gone, converged, depth pulled, someone else
+traded). The engine persists each change of a tracked signal's best bid/ask as a `book_quote`
+latency observation (at most 64 per signal); quotes bypass the bounded timing window and a full
+queue drops only quotes, so they never make timing evidence incomplete. Signals recorded before
+this have only the receipt and decision books.
+
+**Markouts after entry fills** shows how far the Kalshi midpoint moved in each fill's favour
+100 ms, 1 s, 5 s and 30 s after it, in cents per contract: positive after an entry means the
+market moved toward the position (the latency edge was real), negative means adverse selection.
+It reads the engine's persisted `execution_samples` of kind `markout` (one per fill and horizon,
+recorded only while a fresh Kalshi book gives a midpoint) for the selected dates (by record time),
+mode and sport. Entry fills are charted by horizon and tabulated by Pinnacle price age and by sport,
+with sample counts, medians, adverse share and the mean after the entry fee; exit fills get one
+summary line. Each fill counts once per horizon regardless of size. Samples recorded before fills
+stored their side, sport and price age are counted as unclassified, not guessed. More than 200,000
+matching samples are refused with a note. Midpoint markouts are not realized returns.
+
 CSV contains the matching exit fills with IDs, UTC timestamps, sport, mode, venue, market, quantity,
 prices, allocated costs, fees, known P&L, exit reason and partial/full closure status.
 Text cells that could execute spreadsheet formulas are escaped. No raw JSON blobs,
@@ -258,6 +289,26 @@ Delivery retries every poll; the receiver must deduplicate the payload `id`
 and observation times, not account details or provider error bodies.
 Home shows configuration, queued events and delivery errors. No endpoint
 is configured by default. Retain the outbox when restoring this installation.
+
+**Telegram and ntfy.** Save a **Telegram alerts** connection (bot token from @BotFather and
+the chat ID of a chat that has messaged the bot) or an **ntfy alerts** connection (an HTTPS
+topic URL, plus an access token for protected topics) in Setup → Connections; **Test** sends a
+real test message. They are stored in the OS credential store like other connections, read by
+the supervisor on each delivery pass (no restart), and never loaded into the engine. Each alert
+goes to every configured channel; delivery is tracked per channel, so a failing channel is
+retried without re-sending to the others. Messages read "🔴 URGENT: Disk space is running out —
+What to do: …" with the code; resolutions are sent too. ntfy priority follows severity.
+
+**Setup → Alerts** lists every alert with its severity (urgent: money or positions at risk;
+warning: trading degraded; info) and a runbook ("what to do", from
+`src/dashboard/alert_catalog.py`), marks active ones, and edits per-alert rules saved in
+`data/alert-rules.json` after re-entering the password: send or mute, and send at once or only
+after the alert has lasted 1, 5, 15 or 60 minutes. A held alert that clears in time is never sent,
+and its resolution is sent only if the alert was. Without rules every alert is sent at once, as
+before; **Use recommended timing** holds warnings 5 minutes and info alerts 15. Muting stops
+messages only: the alert still shows on Home and in Setup → Alerts. An unreadable rules file
+mutes nothing. The alert conditions themselves (latency, loss and disk limits) remain engine
+settings. Home's alert notice links to the runbooks.
 If the entire host or supervisor is down, it cannot send: an external host-level
 watchdog is still required. Configure the OS to restart the supervisor at boot.
 

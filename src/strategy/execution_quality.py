@@ -83,6 +83,12 @@ def _parse_epoch(value: Any) -> Optional[float]:
     return parsed.timestamp()
 
 
+def _finite_or_none(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
 class ExecutionQualityEngine:
     """Collect rolling execution telemetry and pause entries on degradation."""
 
@@ -179,6 +185,7 @@ class ExecutionQualityEngine:
         start_time: Any = None,
         book_depth: Optional[float] = None,
         submitted_at: Optional[float] = None,
+        reference_age_seconds: Optional[float] = None,
     ) -> None:
         self._prune_orders()
         now = submitted_at or time.time()
@@ -194,6 +201,8 @@ class ExecutionQualityEngine:
             "submitted_monotonic": time.perf_counter(),
             "time_to_start": self.time_to_start_bucket(start_time, now),
             "book_depth": float(book_depth) if book_depth is not None else None,
+            # Age of the oldest Pinnacle price behind an entry, for markout analysis.
+            "reference_age_seconds": _finite_or_none(reference_age_seconds),
             "filled_quantity": 0,
         }
 
@@ -318,6 +327,7 @@ class ExecutionQualityEngine:
             "side": order["side"],
             "action": order["action"],
             "time_to_start": order["time_to_start"],
+            "reference_age_seconds": order.get("reference_age_seconds"),
             "expected_price_cents": expected,
             "realized_price_cents": realized,
             "slippage_cents": slippage,
@@ -400,9 +410,15 @@ class ExecutionQualityEngine:
                     else None),
                 "adverse": value < -self.config.adverse_markout_threshold_cents,
             })
+            sample = self.markouts[horizon_ms][-1]
+            # Sport, side and price age let the dashboard split markout curves.
             self._publish_sample("markout", f"markout:{fill['fill_id']}:{horizon_ms}", {
                 "ticker": fill["ticker"], "horizon_ms": horizon_ms, "markout_cents": value,
-                "adverse": value < -self.config.adverse_markout_threshold_cents,
+                "adverse": sample["adverse"], "fill_id": fill["fill_id"], "sport": fill["sport"],
+                "action": fill["action"], "quantity": fill["quantity"],
+                "realized_price_cents": fill["realized_price_cents"],
+                "after_entry_fee_cents": sample["after_entry_fee_cents"],
+                "reference_age_seconds": fill.get("reference_age_seconds"),
             })
             if horizon_ms == self.config.adverse_markout_horizon_ms:
                 self._evaluate_suspension()

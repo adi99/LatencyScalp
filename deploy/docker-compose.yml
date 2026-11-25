@@ -1,0 +1,84 @@
+# LatencyScalp one-click hosted install (Hostinger Docker Manager, Vultr startup script).
+#
+# Two containers:
+#   app    the dashboard and supervisor (the trading engine starts only from the
+#          dashboard, paused, in paper trading). Listens only on this private network.
+#   proxy  Caddy, the public HTTPS entry point on ports 80 and 443. It gets a free
+#          certificate for PUBLIC_HOSTNAME, or for <server-ip>.sslip.io when unset.
+#
+# First visit: https://<the address printed in the app's logs>, then create the admin
+# login with the one-time setup code printed next to it.
+#
+# Optional settings (environment or a .env file next to this one):
+#   PUBLIC_HOSTNAME        your own domain pointing at this server (default: <ip>.sslip.io)
+#   DASHBOARD_SETUP_CODE   your own first-run setup code (default: generated and logged)
+#   LATENCYSCALP_VERSION   image tag (default: stable)
+name: latencyscalp
+
+services:
+  app:
+    image: ghcr.io/adi99/latencyscalp/vps:${LATENCYSCALP_VERSION:-stable}
+    command: [python, -m, src.dashboard.hosted]
+    init: true
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:size=128m,noexec,nosuid]
+    # Docker stop asks the engine to exit safely; give it time to resolve positions.
+    stop_grace_period: 10m
+    environment:
+      PUBLIC_HOSTNAME: ${PUBLIC_HOSTNAME:-}
+      PUBLIC_IP: ${PUBLIC_IP:-}
+      DASHBOARD_SETUP_CODE: ${DASHBOARD_SETUP_CODE:-}
+      HOSTED_SHARED_DIR: /app/hosted
+      SECRET_PROVIDER: file
+      DASHBOARD_CREDENTIAL_BACKEND: file
+      DASHBOARD_CREDENTIAL_DIR: /app/data/credentials
+      CONTROL_PLANE_ENABLED: "true"
+      CONTROL_PLANE_HOST: 127.0.0.1
+      OPERATING_MODE: shadow
+      DEPLOYMENT_STAGE: shadow
+      DASHBOARD_START_PAUSED: "true"
+      LEDGER_DATABASE_URL: sqlite+aiosqlite:////app/data/ledger.db
+      SHADOW_LEDGER_DATABASE_URL: sqlite+aiosqlite:////app/data/ledger-shadow.db
+      ESPORTS_TEAM_ALIASES_FILE: /app/data/esports-team-aliases.json
+    volumes:
+      - app-data:/app/data
+      - app-logs:/app/logs
+      - hosted:/app/hosted
+    expose: ["8080"]
+    healthcheck:
+      test: [CMD, python, -m, src.dashboard.container, --health]
+      interval: 15s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
+  proxy:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports: ["80:80", "443:443"]
+    volumes:
+      - hosted:/shared:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    # Automatic HTTPS for the hostname the app chose; HTTP redirects to HTTPS.
+    command: [sh, -c, 'exec caddy reverse-proxy --from "$$(cat /shared/hostname)" --to app:8080']
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
+volumes:
+  app-data: {}
+  app-logs: {}
+  hosted: {}
+  caddy-data: {}
+  caddy-config: {}

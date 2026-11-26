@@ -371,3 +371,19 @@ class TestEsportsMatching:
     def test_the_resolver_reports_why_nothing_matched(self):
         resolver = EsportsResolver(max_start_delta_seconds=5400)
         assert resolver.get_stats() == {"event_checks": 0, "name_mismatches": 0, "start_mismatches": 0}
+
+
+# --- Rejections for match review -----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_matcher_lists_esports_rejections_with_their_candidate_games():
+    game = "KXCS2GAME-26NOV211600NAVIALKAA"
+    matcher, _, _, _ = make_matcher({"KXCS2GAME": cs2_game(game, ("Natus Vincere", "ALKA"), ("NAVI", "ALKAA"))})
+    await resolve(matcher, esport("7", home="NAVI"))
+    await resolve(matcher, esport("8", starts=STARTS + timedelta(hours=5), home="Natus Vincere"))
+    rows = {row["event_id"]: row for row in matcher.review_rejections()}
+    assert rows["7"]["reason"] == "no_match" and rows["7"]["home"] == "NAVI"
+    assert rows["7"]["candidates"] == [{"event_ticker": game, "outcomes": ["Natus Vincere", "ALKA"],
+                                        "start_time_utc": rows["7"]["candidates"][0]["start_time_utc"], "start_time_exact": True}]
+    assert rows["8"]["reason"] == "start_time_mismatch"

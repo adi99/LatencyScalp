@@ -25,7 +25,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:size=128m,noexec,nosuid]
+    # A quoted string: inside [ ] YAML would split the options at each comma.
+    tmpfs: ["/tmp:size=128m,noexec,nosuid"]
     # Docker stop asks the engine to exit safely; give it time to resolve positions.
     stop_grace_period: 10m
     environment:

@@ -536,3 +536,39 @@ class TestDashboardShutdownDiagnostics:
         state = service.process_state()
         assert state['state'] == 'failed'
         assert 'without a shutdown report' in state['shutdown_reason']
+
+
+def test_a_new_journal_waits_for_another_process_creating_it(tmp_path, monkeypatch):
+    # A fresh hosted install starts the supervisor and the dashboard together; the second
+    # to open the journal must wait for the first instead of exiting with "database is locked".
+    path = tmp_path / 'operator.db'
+    holder = sqlite3.connect(path, check_same_thread=False)
+    holder.execute('BEGIN EXCLUSIVE')
+    release = threading.Timer(1.0, holder.rollback)
+    release.start()
+    try:
+        journal = Journal(path)
+    finally:
+        release.join()
+        holder.close()
+    with sqlite3.connect(path) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {'commands', 'audit', 'incident_events'} <= tables and journal.path == path
+
+    from src.dashboard import operations
+    attempts = []
+    original = Journal._create_schema
+
+    def flaky(self):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise sqlite3.OperationalError('database is locked')
+        return original(self)
+
+    monkeypatch.setattr(Journal, '_create_schema', flaky)
+    monkeypatch.setattr(operations.time, 'sleep', lambda seconds: None)
+    Journal(tmp_path / 'other.db')
+    assert len(attempts) == 3
+    monkeypatch.setattr(Journal, '_create_schema', lambda self: (_ for _ in ()).throw(sqlite3.OperationalError('disk I/O error')))
+    with pytest.raises(sqlite3.OperationalError, match='disk I/O'):
+        Journal(tmp_path / 'third.db')

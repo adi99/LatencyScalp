@@ -491,3 +491,46 @@ test("A fresh hosted install asks for the setup code and signs in", async ({ pag
   await expect(form).toBeHidden();
   expect(created).toEqual({ code: "ABCD-EFGH-JKLM-NPQR", username: "owner", password: "a long hosted password" });
 });
+
+test("Dark theme follows the system, switches from the sidebar and is remembered", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const state = await backend(page);
+  const totals = (net: number) => ({ exit_fills: 4, accounted_fills: 4, missing_accounting: 0, net_pnl: net.toFixed(2),
+    exit_fees: "0.40", win_rate: net > 0 ? 0.6 : 0.4 });
+  await page.route("**/api/analytics?**", route => route.fulfill({ json: {
+    summary: totals(9.6), generated_at: new Date().toISOString(), latency: null, competition: null, verification: null,
+    daily: [4.2, -1.3, 6.8, 2.1, -3.4, 1.2].map((net, i) => ({ date: `2026-11-${String(i + 15)}`, ...totals(net) })),
+    by_sport: [{ sport: "soccer", mode: "shadow", ...totals(6.4) }, { sport: "tennis", mode: "shadow", ...totals(-1.1) }],
+    by_reference_age: [{ bucket: "0-1 s", ...totals(7.5) }, { bucket: "1-3 s", ...totals(-2.4) }],
+    skips: [{ stage: "evaluation", reason: "spread_too_wide", count: 120 }, { stage: "evaluation", reason: "below_min_edge", count: 80 }],
+  } }));
+  const background = () => page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
+  const dark = await background();
+  state.sockets[0].send(JSON.stringify({ ...snapshot(80), engine_online: true, engine_observed_at: Date.now() / 1000, ledger: "shadow",
+    trading_mode: "active", ready: true, paper_account: { starting_balance: 1000 },
+    realized_history: [{ day: "2026-11-20", net_realized_pnl: "4", cumulative: "4" }, { day: "2026-11-21", net_realized_pnl: "-1.5", cumulative: "2.5" }] }));
+  await expect(page.getByRole("region", { name: "Paper equity" })).toBeVisible();
+  await page.screenshot({ path: "test-results/dark-home.png", fullPage: true });
+  for (const section of ["Trades", "Analytics", "Setup"]) {
+    await page.getByRole("button", { name: section, exact: true }).click();
+    await page.screenshot({ path: `test-results/dark-${section.toLowerCase()}.png`, fullPage: true });
+  }
+  expect(errors).toEqual([]);
+  // System → light → dark → system.
+  await page.getByRole("button", { name: /^System theme/ }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  const light = await background();
+  expect(light).toBe("rgb(244, 246, 250)");
+  expect(dark).not.toBe(light);
+  await page.getByRole("button", { name: /^Light theme/ }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.emulateMedia({ colorScheme: "light" });
+  expect(await background()).toBe(dark);  // an explicit choice beats the system
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.getByRole("button", { name: /^Dark theme/ }).click();
+  await expect(page.locator("html")).not.toHaveAttribute("data-theme", /.+/);
+  expect(await background()).toBe(light);
+});

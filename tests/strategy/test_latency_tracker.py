@@ -13,6 +13,7 @@ from tests.main.orchestration_helpers import _bot
 from tests.strategy.executor.reconciliation_helpers import _executor, _fill
 from tests.storage.ledger_helpers import _executor_unsent_order_cleanup as _queue_executor
 from tests.strategy.latency_tracker_helpers import apply, begin, delta, snapshot, tracker
+from src.storage.ledger import TransactionalLedger
 
 
 class TestLatencyTracker:
@@ -261,3 +262,55 @@ class TestLatencyTracker:
         assert execution['execution_context']['latency_signal'] == context
         assert execution['price'] == 52
         assert context['approved_entry_price_cents'] == 52
+
+
+# --- Published Kalshi quotes ---------------------------------------------------
+
+
+def _quotes(t):
+    events = []
+    while not t.queue.empty():
+        events.append(t.queue.get_nowait()[0])
+    return [e for e in events if e['stage'] == 'book_quote']
+
+
+def test_each_changed_quote_is_published_once_outside_the_event_window():
+    t = tracker()
+    context = begin(t)
+    signal = context['signal_id']
+    apply(t, delta(2, 51))          # bid moves 50 -> 51
+    apply(t, delta(3, 51, '50.00'))  # depth only: same quote, not published again
+    quotes = _quotes(t)
+    assert [(q['bid'], q['ask']) for q in quotes] == [(50, 52), (51, 52)]
+    assert all(q['signal_id'] == signal and q['boundary']['wall_time'] for q in quotes)
+    assert not any(e['stage'] == 'book_quote' for e in t.events)  # never truncates the timing window
+
+
+@pytest.mark.asyncio
+async def test_published_quotes_never_mark_timing_evidence_incomplete(tmp_path):
+    ledger = TransactionalLedger('sqlite+aiosqlite:///' + (tmp_path / 'quotes.db').as_posix())
+    await ledger.initialize()
+    try:
+        t = tracker(ledger=ledger, run_id='run')
+        begin(t)
+        apply(t, delta(2, 51))
+        await t.start()
+        await t.stop()
+        assert t.persistence_failures == 0 and not t.report_incomplete
+        _signals, events = await ledger.latency_evidence(run_id='run')
+        assert [(e['bid'], e['ask']) for e in events if e['stage'] == 'book_quote'] == [(50, 52), (51, 52)]
+    finally:
+        await ledger.close()
+
+
+def test_quotes_are_capped_per_signal_and_a_full_queue_only_drops_quotes():
+    t = tracker(queue_size=1)
+    begin(t)
+    state = next(iter(t.signals.values()))
+    state['quotes_published'] = t.MAX_QUOTE_EVENTS
+    apply(t, delta(2, 51))
+    assert _quotes(t) == []
+    state['quotes_published'] = 0
+    t.queue.put_nowait(({'stage': 'filler'}, None))
+    apply(t, delta(3, 49, '200.00'))
+    assert t.dropped_quotes >= 1 and not state.get('telemetry_incomplete')

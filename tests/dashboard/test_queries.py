@@ -422,3 +422,30 @@ class TestDashboardIncrementalReads:
             exit_fill(db, 'x', NOW, '0.25')
         restored = reader_after_restore.snapshot()['pnl_scopes']
         assert restored['all']['exit_count'] == 1 and restored['all']['realized_exit_pnl'] == '0.25'
+
+
+# --- Realized history ----------------------------------------------------------
+
+
+def _accounting_ledger(tmp_path):
+    path = tmp_path / 'ledger.db'
+    db = sqlite3.connect(path)
+    db.execute('CREATE TABLE fills (exchange_fill_id TEXT, action TEXT, size NUMERIC, price_cents NUMERIC, fee NUMERIC, processed_at TEXT)')
+    db.execute('CREATE TABLE reconciliation_runs (id INTEGER PRIMARY KEY, started_at TEXT, summary TEXT)')
+    db.execute('CREATE TABLE daily_accounting (accounting_day TEXT, net_realized_pnl NUMERIC)')
+    return path, db
+
+
+def test_realized_history_is_cumulative_from_the_first_day(tmp_path):
+    path, db = _accounting_ledger(tmp_path)
+    today = datetime.now(timezone.utc).date()
+    db.executemany('INSERT INTO daily_accounting VALUES (?,?)', [
+        ((today - timedelta(days=200)).isoformat(), 10),  # before the window, still counted
+        ((today - timedelta(days=1)).isoformat(), -2.5),
+        (today.isoformat(), 4),
+    ])
+    db.commit()
+    db.row_factory = sqlite3.Row
+    history = LedgerReader._realized_history(db)
+    assert [p['cumulative'] for p in history] == ['7.5', '11.5']
+    assert history[-1]['net_realized_pnl'] == '4'

@@ -104,6 +104,7 @@ def paths(tmp_path, monkeypatch):
     for name in ('ROOT', 'DATA', 'CREDS', 'LOGS', 'BACKUPS'):
         path = tmp_path / name
         path.mkdir()
+        path.chmod(0o700)  # as install() leaves them; the credential store refuses looser modes on Linux
         monkeypatch.setattr(host, name, path)
     return tmp_path
 

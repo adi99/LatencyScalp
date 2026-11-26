@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 from uuid import UUID, uuid4
 from threading import RLock
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTIONS = {'start', 'pause', 'resume', 'shutdown', 'emergency_exit'}
@@ -19,6 +20,8 @@ MAX_REMOVE_IDS = 500
 # A current effect observed this recently is ongoing (the monitor samples every
 # 5 seconds) and cannot be removed; the Incidents page marks older ones STALE.
 INCIDENT_ONGOING_SECONDS = 15
+# Creating the journal's tables retries this many times while another process holds the file.
+SCHEMA_ATTEMPTS = 8
 
 
 def now():
@@ -33,7 +36,21 @@ class Journal:
         self.path = Path(path or ROOT / 'data' / 'operator.db')
         if not self.memory_uri:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock, closing(self.connect()) as db:
+        # The supervisor and the dashboard create this file together on a fresh
+        # install; the loser of that race waits instead of exiting.
+        for attempt in range(SCHEMA_ATTEMPTS):
+            try:
+                self._create_schema()
+                break
+            except sqlite3.OperationalError as error:
+                if 'locked' not in str(error) or attempt == SCHEMA_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+        self.writes = 0
+        self.prune()
+
+    def _create_schema(self):
+        with self._lock, closing(self.connect(timeout=10)) as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS commands (
               id TEXT PRIMARY KEY, action TEXT NOT NULL, actor TEXT NOT NULL,
               mode TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL,
@@ -56,11 +73,9 @@ class Journal:
               id INTEGER PRIMARY KEY, time TEXT, venue TEXT, code TEXT, state TEXT,
               effect TEXT, recovery TEXT);''')
             db.commit()
-        self.writes = 0
-        self.prune()
 
-    def connect(self):
-        db = sqlite3.connect(self.memory_uri or self.path, timeout=3, uri=bool(self.memory_uri))
+    def connect(self, timeout=3):
+        db = sqlite3.connect(self.memory_uri or self.path, timeout=timeout, uri=bool(self.memory_uri))
         db.row_factory = sqlite3.Row
         return db
 

@@ -607,7 +607,10 @@ def main():
     if admin.load() is None:
         # Still serve: the page explains how to create the account, and a
         # VPS can be set up while the service runs.
-        print('No dashboard admin account. Run: python -m src.dashboard.admin setup')
+        if hosting.hosted():
+            print('No dashboard admin account yet: open the dashboard and create it with the setup code.', flush=True)
+        else:
+            print('No dashboard admin account. Run: python -m src.dashboard.admin setup')
     from .operations import Journal
     from .queries import ledger_path
     from .queries import ActiveLedgerReader, SHADOW_LEDGER

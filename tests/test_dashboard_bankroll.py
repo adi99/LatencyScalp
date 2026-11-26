@@ -1,11 +1,12 @@
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 
 from src.storage.bankroll import venue_bankroll
-from src.dashboard.bankroll import BankrollHistory
+from src.dashboard.bankroll import BankrollHistory, trading_cash
 
 
 def test_venue_bankroll_keeps_cash_holdings_and_modes_separate():
@@ -62,3 +63,48 @@ async def test_reconciliation_persists_the_kalshi_bankroll_without_dashboard():
         assert all(p['as_of'] == summary['user_data_as_of'] for p in summary['venue_bankroll'])
     finally:
         await executor.ledger.close()
+
+
+# --- Cash transfers ------------------------------------------------------------
+
+
+def _ledger(tmp_path):
+    path = tmp_path / 'ledger.db'
+    db = sqlite3.connect(path)
+    db.execute('CREATE TABLE fills (exchange_fill_id TEXT, action TEXT, size NUMERIC, price_cents NUMERIC, fee NUMERIC, processed_at TEXT)')
+    db.execute('CREATE TABLE reconciliation_runs (id INTEGER PRIMARY KEY, started_at TEXT, summary TEXT)')
+    db.execute('CREATE TABLE daily_accounting (accounting_day TEXT, net_realized_pnl NUMERIC)')
+    return path, db
+
+
+def test_trading_cash_counts_purchases_sales_and_fees_in_the_interval(tmp_path):
+    _path, db = _ledger(tmp_path)
+    db.executemany('INSERT INTO fills VALUES (?,?,?,?,?,?)', [
+        ('a', 'buy', 10, 52, 0.18, '2026-10-16T10:00:00+00:00'),
+        ('b', 'sell', 10, 60, 0.17, '2026-10-16T10:01:00+00:00'),
+        ('c', 'buy', 5, 40, 0.1, '2026-10-17T10:00:00+00:00'),  # outside the interval
+    ])
+    assert trading_cash(db, '2026-10-15T23:00:00Z', '2026-10-16T23:00:00Z') == Decimal('0.4500')
+    assert trading_cash(db, None, '2026-10-16T23:00:00Z') is None
+
+
+def test_cash_changes_the_fills_do_not_explain_are_marked_as_transfers(tmp_path):
+    import json
+    path, db = _ledger(tmp_path)
+    db.executemany('INSERT INTO fills VALUES (?,?,?,?,?,?)', [
+        ('a', 'buy', 10, 50, 0.2, '2026-10-17T10:00:00+00:00'),   # -5.20 on day two
+    ])
+    today = datetime.now(timezone.utc).date()
+    days = [(today - timedelta(days=2 - i)).isoformat() for i in range(3)]
+    balances = [('100', '0'), ('300', '0'), ('294.80', '5')]  # +200 deposit, then a -5.20 purchase
+    for i, (day, (cash, holdings)) in enumerate(zip(days, balances), start=1):
+        point = {'venue': 'kalshi', 'mode': 'live', 'cash': cash, 'holdings': holdings,
+                 'equity': str(Decimal(cash) + Decimal(holdings)), 'as_of': f'{day}T23:00:00+00:00'}
+        db.execute('INSERT INTO reconciliation_runs VALUES (?,?,?)', (i, f'{day}T23:00:00', json.dumps({'venue_bankroll': [point]})))
+    db.execute("UPDATE fills SET processed_at=?", (f'{days[2]}T10:00:00+00:00',))
+    db.commit()
+    db.row_factory = sqlite3.Row
+    points = BankrollHistory().read(db)['points']
+    assert 'flow' not in points[0]
+    assert points[1]['flow'] is True and Decimal(points[1]['external_flow']) == 200
+    assert points[2]['flow'] is False and Decimal(points[2]['trading_cash']) == Decimal('-5.2')

@@ -1,4 +1,6 @@
-import React, { useEffect, useState, useRef, useCallback } from "react";
+import React, { useEffect, useLayoutEffect, useState, useRef, useCallback } from "react";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import { modeLabel } from "./modes";
 import { apiFetch, clearSessionKey, setSessionKey, streamProtocols } from "./session";
 import { ChangePassword, PasswordConfirmation } from "./Account";
@@ -16,15 +18,21 @@ import {
   KeyRound,
   LockKeyhole,
   LogOut,
+  Monitor,
+  Moon,
   Radio,
   RefreshCw,
   Search,
   ShieldCheck,
+  Sun,
   Wallet,
   X,
 } from "lucide-react";
+import { THEME_LABEL, applyTheme, nextTheme, saveTheme, storedTheme, type Theme } from "./theme";
 import type { Position, Order, Trade, Snapshot, Page } from "./types";
 import "./styles.css";
+import "./neon-tokens.css";
+import "./neon.css";
 import { Product } from "./Product";
 import { Operations } from "./Operations";
 import { Analytics } from "./Analytics";
@@ -83,12 +91,67 @@ const SECTIONS = [
   ] },
 ] as const;
 type Section = (typeof SECTIONS)[number];
+// A short glowing line under each section title.
+const SECTION_SUBLABEL: Record<string, string> = {
+  Home: "Mission control",
+  Trades: "Positions, orders and signals",
+  Analytics: "Performance intelligence",
+  Setup: "Configuration and connections",
+};
+// Every view in sidebar order: a move to a later view slides in from the right.
+const VIEW_ORDER: string[] = SECTIONS.flatMap((section) => section.views.map(([key]) => key as string));
+/** Segmented view switcher with an indicator that glides to the active view. */
+function Subnav({ section, views, tab, count, navigate }: {
+  section: string;
+  views: readonly (readonly [string, string])[];
+  tab: string;
+  count?: number;
+  navigate: (page: string) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const group = ref.current;
+    if (!group) return;
+    const place = () => {
+      const active = group.querySelector<HTMLElement>("button.active");
+      group.style.setProperty("--ind-x", `${active ? active.offsetLeft : 0}px`);
+      group.style.setProperty("--ind-w", `${active ? active.offsetWidth : 0}px`);
+      group.style.setProperty("--ind-y", `${active ? active.offsetTop : 0}px`);
+      group.style.setProperty("--ind-h", `${active ? active.offsetHeight : 0}px`);
+    };
+    place();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(place);
+    observer.observe(group);
+    return () => observer.disconnect();
+  }, [tab, views.length, count]);
+  return (
+    <div className="subnav" role="group" aria-label={`${section} views`} ref={ref}>
+      <span className="subnav-indicator" aria-hidden="true" />
+      {views.map(([key, label]) => (
+        <button
+          key={key}
+          className={tab === key ? "active" : ""}
+          aria-pressed={tab === key}
+          onClick={() => navigate(key)}
+        >
+          {label}
+          {key === "Active positions" && !!count && (
+            <span className="view-count" aria-hidden="true">{count}</span>
+          )}
+        </button>
+      ))}
+    </div>
+  );
+}
 // Readiness links name a section; it opens on that section's first view.
 const PAGE_ALIASES: Record<string, string> = {
   Home: "Overview", Trades: "Active positions", Setup: "Settings",
 };
 const sectionOf = (page: string): Section =>
   SECTIONS.find((section) => section.views.some(([key]) => key === page)) ?? SECTIONS[0];
+applyTheme(storedTheme()); // before the first render, so the page never flashes the other theme
+const THEME_ICON: Record<Theme, typeof Sun> = { system: Monitor, light: Sun, dark: Moon };
 const VPS_KEY = "latencyscalp.showDeployment";
 function storedShowVps() {
   try {
@@ -370,6 +433,8 @@ export function App() {
   const canLeaveSettings = () => !settingsDirty.current || window.confirm(
     "Discard unsaved settings and leave this screen?",
   );
+  const [theme, setTheme] = useState(storedTheme);
+  const ThemeIcon = THEME_ICON[theme];
   const [showVps, setShowVpsState] = useState(storedShowVps);
   const setShowVps = (value: boolean) => {
     setShowVpsState(value);
@@ -387,6 +452,14 @@ export function App() {
     setSearch("");
     setMode("all");
   };
+  // Which way the next view slides: decided once per change of view.
+  const viewOrder = VIEW_ORDER.indexOf(tab);
+  const lastViewOrder = useRef(viewOrder);
+  const slide = useRef<"forward" | "back">("forward");
+  if (lastViewOrder.current !== viewOrder) {
+    slide.current = viewOrder > lastViewOrder.current ? "forward" : "back";
+    lastViewOrder.current = viewOrder;
+  }
   const [exitRequest, setExitRequest] = useState<{
     position: Position;
     id: string;
@@ -695,21 +768,20 @@ export function App() {
       <aside className="sidebar">
         <a className="brand" href="/" aria-label="LatencyScalp home">
           <span className="brand-symbol">
-            <Activity size={22} />
+            <Activity size={20} />
           </span>
-          Latency<span>Scalp</span>
+          <span className="rail-label" aria-hidden="true">LatencyScalp</span>
         </a>
         <nav>
           {SECTIONS.map(({ name, icon: Icon, views: [[first]] }) => (
             <button
-              title={name}
               key={name}
               className={section.name === name ? "active" : ""}
               aria-current={section.name === name ? "page" : undefined}
               onClick={() => navigate(first)}
             >
-              <Icon size={18} />
-              {name}
+              <Icon size={20} strokeWidth={1.8} />
+              <span className="rail-label">{name}</span>
               {name === "Trades" && !!s?.positions_total && (
                 <span className="nav-count" aria-hidden="true">{s.positions_total}</span>
               )}
@@ -717,9 +789,20 @@ export function App() {
           ))}
         </nav>
         <div className="sidebar-bottom">
+          <button
+            aria-label={`${THEME_LABEL[theme]}. Switch to ${THEME_LABEL[nextTheme(theme)].toLowerCase()}`}
+            onClick={() => {
+              const next = nextTheme(theme);
+              saveTheme(next);
+              setTheme(next);
+            }}
+          >
+            <ThemeIcon size={18} strokeWidth={1.8} />
+            <span className="rail-label" aria-hidden="true">{THEME_LABEL[theme]}</span>
+          </button>
           <button onClick={() => setChangingPassword(true)}>
-            <KeyRound size={16} />
-            Change password
+            <KeyRound size={18} strokeWidth={1.8} />
+            <span className="rail-label">Change password</span>
           </button>
           <button
             disabled={logoutBusy}
@@ -740,13 +823,11 @@ export function App() {
               }
             }}
           >
-            <LogOut size={16} />
-            {logoutBusy ? "Ending session…" : "End session"}
+            <LogOut size={18} strokeWidth={1.8} />
+            <span className="rail-label">{logoutBusy ? "Ending session…" : "End session"}</span>
           </button>
-          {logoutError && <p role="alert" className="negative">{logoutError}</p>}
-          <small>
-            LATENCYSCALP <span>DESK v0.4</span>
-          </small>
+          {logoutError && <p role="alert" className="negative rail-alert">{logoutError}</p>}
+          <small aria-hidden="true">v0.4</small>
         </div>
       </aside>
       <main>
@@ -787,23 +868,12 @@ export function App() {
           {s?.error && <div className="notice warning">{s.error}</div>}
           <div className="page-heading">
             <div className="page-title">
-              <h1>{section.name}</h1>
+              <div className="page-title-text" key={section.name}>
+                <h1>{section.name}</h1>
+                <span className="page-sublabel">{SECTION_SUBLABEL[section.name]}</span>
+              </div>
               {views.length > 1 && (
-                <div className="subnav" role="group" aria-label={`${section.name} views`}>
-                  {views.map(([key, label]) => (
-                    <button
-                      key={key}
-                      className={tab === key ? "active" : ""}
-                      aria-pressed={tab === key}
-                      onClick={() => navigate(key)}
-                    >
-                      {label}
-                      {key === "Active positions" && !!s?.positions_total && (
-                        <span className="view-count" aria-hidden="true">{s.positions_total}</span>
-                      )}
-                    </button>
-                  ))}
-                </div>
+                <Subnav section={section.name} views={views} tab={tab} count={s?.positions_total ?? undefined} navigate={navigate} />
               )}
             </div>
             <div className="heading-actions">
@@ -835,6 +905,7 @@ export function App() {
               </button>
             </div>
           </div>
+          <div className="view-stage" key={tab} data-slide={slide.current}>
           {tab === "Deployment" ? (
             <Deployment />
           ) : tab === "Incidents" ? (
@@ -1206,6 +1277,7 @@ export function App() {
               )}
             </section>
           )}
+          </div>
           <footer className="page-footer">
             <span>
               <ShieldCheck size={13} />

@@ -194,3 +194,38 @@ class TestFilledEntryMarkouts:
         assert report['after_entry_fee_cents']['mean'] == 2
         await engine.close()
 
+
+# --- Published markouts --------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_published_markouts_carry_side_sport_price_age_and_fees(monkeypatch):
+    async def immediate_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("src.strategy.execution_quality.asyncio.sleep", immediate_sleep)
+    published = []
+    engine = ExecutionQualityEngine(ExecutionQualityConfig(minimum_fills=10), mark_provider=lambda *_: 55.0)
+    engine.sample_sink = lambda kind, sample_id, details: published.append((kind, sample_id, details))
+    engine.record_submission("c1", ticker="KXNBAGAME-HOME", side="yes", action="buy", expected_price_cents=52,
+                             quantity=10, sport="basketball", reference_age_seconds=1.7)
+    engine.record_fill(fill_id="f1", client_order_id="c1", order_id="o1", realized_price_cents=52, quantity=10,
+                       predicted_fee_dollars=0.18, actual_fee_dollars=0.18)
+    await asyncio.gather(*engine._markout_tasks)
+
+    markouts = {details["horizon_ms"]: (sample_id, details) for kind, sample_id, details in published if kind == "markout"}
+    assert sorted(markouts) == [100, 1000, 5000, 30000]
+    sample_id, details = markouts[1000]
+    assert sample_id == "markout:f1:1000"
+    assert details["markout_cents"] == 3 and details["adverse"] is False
+    assert (details["action"], details["sport"], details["reference_age_seconds"]) == ("buy", "basketball", 1.7)
+    assert (details["fill_id"], details["quantity"], details["realized_price_cents"]) == ("f1", 10, 52)
+    assert details["after_entry_fee_cents"] == pytest.approx(3 - 1.8)
+
+
+def test_an_invalid_price_age_is_stored_as_unknown():
+    engine = ExecutionQualityEngine()
+    for bad in (float("nan"), True, "2"):
+        engine.record_submission("c", ticker="T", side="yes", action="buy", expected_price_cents=50,
+                                 quantity=1, reference_age_seconds=bad)
+        assert engine.orders["c"]["reference_age_seconds"] is None

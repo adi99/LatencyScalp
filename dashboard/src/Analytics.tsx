@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { BarList, ChartTable, ColumnChart, LineChart, PnlKey, type Datum } from "./Charts";
+import { BarList, ChartTable, ColumnChart, DonutChart, LineChart, PnlKey, type Datum } from "./Charts";
 import { modeLabel } from "./modes";
 import { apiFetch } from "./session";
 import { Markouts, type MarkoutReport } from "./Markouts";
@@ -539,7 +539,10 @@ export function Analytics() {
             </p>
             {report.skips?.length ? (
               <>
-              <BarList data={skipChart} single label="Skipped entries by reason" format={(n) => n.toLocaleString()} />
+              <div className="viz-split">
+                <DonutChart data={skipRows} label="Share of skipped entries by reason" total="Skipped entries" />
+                <BarList data={skipChart} single label="Skipped entries by reason" format={(n) => n.toLocaleString()} />
+              </div>
               <div className="table-wrap">
                 <table>
                   <thead>

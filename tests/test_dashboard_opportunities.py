@@ -9,6 +9,8 @@ from src.dashboard.opportunities import detail, listing
 from src.dashboard.analytics import filters
 from src.dashboard.queries import LedgerReader
 from src.dashboard.exposure import exit_evidence
+from datetime import datetime, timezone
+from src.dashboard.opportunities import build_timeline, epoch
 
 
 @pytest.fixture
@@ -115,3 +117,38 @@ def test_market_matched_stage_uses_recorded_match_evidence(evidence, matched, ti
     assert stage['time'] == time_shown and stage['note'] == note
 
 
+# --- Signal timeline -----------------------------------------------------------
+
+
+def test_epoch_reads_wall_times_and_iso_strings():
+    assert epoch(1_700_000_000.5) == 1_700_000_000.5
+    assert epoch("2026-11-25T12:00:00Z") == datetime(2026, 11, 25, 12, tzinfo=timezone.utc).timestamp()
+    assert epoch(None) is epoch(True) is epoch("nope") is epoch(float("nan")) is None
+
+
+def test_the_timeline_puts_pinnacle_stages_quotes_and_milestones_on_one_axis():
+    t0 = 1_700_000_000.0
+    context = {'fair_probability': 0.65, 'approved_entry_price_cents': 52,
+               'receipt_book': {'bid': 50, 'ask': 52, 'observed': {'wall_time': t0 + 0.02}},
+               'decision_book': {'bid': 50, 'ask': 52}, 'decision_completed': {'wall_time': t0 + 0.03}}
+    events = [{'stage': 'book_quote', 'bid': 51, 'ask': 53, 'boundary': {'wall_time': t0 + 0.4}},
+              {'stage': 'gap_closed', 'ask': 60, 'boundary': {'wall_time': t0 + 1.2}},
+              {'stage': 'competing_trade', 'price_cents': 52, 'boundary': {'wall_time': t0 + 0.2}},
+              {'stage': 'order_queued', 'observed': {'wall_time': t0 + 0.05}}]
+    stages = [('Alert received', t0 + 0.01), ('Market matched', None), ('Order sent', t0 + 0.25),
+              ('Position exited', '2023-11-14T22:14:20+00:00')]
+    fills_ = [{'action': 'buy', 'quantity': '10', 'price': '52', 'time': '2023-11-14T22:13:20.300000+00:00'}]
+    timeline = build_timeline(context, events, stages, t0, fills_)
+
+    labels = [s['label'] for s in timeline['stages']]
+    assert labels == ['Pinnacle moved', 'Alert received', 'Order sent', 'Bought 10 at 52¢', 'Position exited']
+    assert timeline['stages'][0]['cross_clock'] is True
+    assert [(q['bid'], q['ask']) for q in timeline['quotes']] == [(50, 52), (50, 52), (51, 53)]
+    assert [m['label'] for m in timeline['markers']] == ['Someone else traded', 'Edge gone on Kalshi']
+    assert timeline['markers'][1]['price'] == 60
+    assert (timeline['fair_cents'], timeline['entry_price_cents'], timeline['start']) == (65, 52, t0)
+
+
+def test_a_signal_without_times_has_an_empty_timeline():
+    timeline = build_timeline({}, [], [('Alert received', None)], None, [])
+    assert timeline['stages'] == [] and timeline['start'] is None and timeline['fair_cents'] is None

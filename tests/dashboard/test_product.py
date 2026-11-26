@@ -19,6 +19,8 @@ from src.utils.health_check import ControlPlaneServer
 from tests.dashboard_session import login, admin_store, confirm
 from tests.factories import make_bot
 from tests.dashboard.product_helpers import Vault, bot_and_request
+from src.dashboard import alerts as alerts_module
+from tests.dashboard_session import MemoryVault
 
 
 async def fake_supervisor(readable_after_submit=True):
@@ -514,3 +516,34 @@ class TestDashboardPositionExit:
         assert error.value.code==1
         state=json.loads((tmp_path/'data/engine-process.json').read_text())
         assert state['state']=='failed' and state['startup_errors']==['KALSHI_ORDER_GROUP_ID is required']
+
+
+# --- Alert connections ---------------------------------------------------------
+
+
+def test_alert_connections_are_saved_securely_but_never_loaded_into_the_engine(tmp_path, monkeypatch):
+    from src.dashboard import preferences as module
+    store = Preferences(tmp_path / 'prefs.json', vault=MemoryVault())
+    with pytest.raises(ValueError, match='HTTPS'):
+        store.save_credential('ntfy', {'NTFY_TOPIC_URL': 'https://user:pw@ntfy.sh/t'}, store.revision())
+    store.save_credential('ntfy', {'NTFY_TOPIC_URL': 'https://ntfy.sh/t', 'NTFY_TOKEN': 'tk'}, store.revision())
+    store.save_credential('telegram', {'TELEGRAM_BOT_TOKEN': 'b', 'TELEGRAM_CHAT_ID': '1'}, store.revision())
+    assert store.credential('ntfy') == {'NTFY_TOPIC_URL': 'https://ntfy.sh/t', 'NTFY_TOKEN': 'tk'}
+    monkeypatch.setattr(module, 'Preferences', lambda: store)
+    for name in ('TELEGRAM_BOT_TOKEN', 'NTFY_TOPIC_URL', 'NTFY_TOKEN'):
+        monkeypatch.delenv(name, raising=False)
+    module.load_startup_preferences()
+    import os
+    assert not {'TELEGRAM_BOT_TOKEN', 'NTFY_TOPIC_URL', 'NTFY_TOKEN'} & set(os.environ)
+
+
+@pytest.mark.asyncio
+async def test_testing_an_alert_connection_sends_a_test_message(monkeypatch):
+    from src.dashboard import product
+    sent = AsyncMock()
+    monkeypatch.setattr(alerts_module, 'send_telegram', sent)
+    result = await product.probe('telegram', {'TELEGRAM_BOT_TOKEN': 'b', 'TELEGRAM_CHAT_ID': '1'})
+    assert result['ok'] and 'test' in sent.await_args.args[1].lower()
+    monkeypatch.setattr(alerts_module, 'send_ntfy', AsyncMock(side_effect=RuntimeError('ntfy rejected delivery (HTTP 403)')))
+    result = await product.probe('ntfy', {'NTFY_TOPIC_URL': 'https://ntfy.sh/t'})
+    assert not result['ok'] and 'HTTP 403' in result['message']

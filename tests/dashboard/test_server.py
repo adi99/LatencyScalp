@@ -25,6 +25,9 @@ from src.dashboard.server import create_app, SESSION_KEY_HEADER
 from src.dashboard.sessions import SessionStore
 from tests.dashboard_session import MemoryVault, admin_store, confirm, login
 from tests.dashboard.queries_helpers import reader
+import re
+from aiohttp import web
+from src.dashboard import hosting
 
 
 PASSWORD = 'correct horse battery'
@@ -864,3 +867,167 @@ class TestDashboardHistoryRemoval:
         actions = {(row['action'], row['outcome']) for row in journal.activity()['items']}
         assert ('history.incident-effects.remove', 'accepted') in actions
         assert ('history.incidents.remove', 'accepted') in actions
+
+
+# --- Snapshot health row, match review, alerts and hosted first-run setup ------
+
+
+@pytest.mark.asyncio
+async def test_health_rows_and_paper_balance_are_shape_checked(reader):
+    good = {'key': 'kalshi', 'label': 'Kalshi order books', 'status': 'warn', 'rate': {'value': 12.5, 'unit': 'updates/min'},
+            'errors': {'value': 2, 'label': 'sequence gaps (1 min)'}, 'latency': {'value_ms': 3.0, 'label': 'p95'},
+            'note': 'x' * 500, 'secret': 'dropped'}
+    status = {'operating_mode': 'shadow', 'paper_account': {'starting_balance': 1000},
+              'health_row': [good, {'status': 'exploded'}, 'nonsense', {**good, 'rate': {'value': True}}]}
+    engine = web.Application()
+    engine.router.add_get('/status', lambda request: web.json_response(status))
+    async with TestServer(engine) as control:
+        app = create_app(reader, admin_store('test-token'), control_url=str(control.make_url('')).rstrip('/'))
+        async with TestClient(TestServer(app)) as client:
+            await login(client, 'test-token')
+            data = await (await client.get('/api/snapshot')).json()
+    rows = data['health_row']
+    assert len(rows) == 2 and 'secret' not in rows[0] and len(rows[0]['note']) == 200
+    assert rows[0]['rate'] == {'value': 12.5, 'unit': 'updates/min'} and rows[1]['rate']['value'] is None
+    assert data['paper_account'] == {'starting_balance': 1000}
+
+
+async def _engine(status):
+    app = web.Application()
+    app.router.add_get('/status', lambda request: web.json_response(status))
+    return TestServer(app)
+
+
+@pytest.mark.asyncio
+async def test_match_review_lists_rejections_and_alias_changes_need_the_password(reader, tmp_path, monkeypatch):
+    alias_file = tmp_path / 'aliases.json'
+    monkeypatch.setenv('ESPORTS_TEAM_ALIASES_FILE', str(alias_file))
+    rejection = {'event_id': '7', 'sport': 'esports_cs2', 'home': 'NAVI', 'away': 'ALKA', 'starts_utc': None,
+                 'game_date_et': '2026-11-21', 'reason': 'no_match', 'candidates': []}
+    async with await _engine({'match_review': {'rejections': [rejection], 'alias_file': str(alias_file)}}) as engine:
+        app = create_app(reader, admin_store(PASSWORD), control_url=str(engine.make_url('')).rstrip('/'),
+                         control_token='token', preferences=Preferences(tmp_path / 'p.json', vault=MemoryVault()))
+        async with TestClient(TestServer(app)) as client:
+            await login(client, PASSWORD)
+            review = await (await client.get('/api/match-review')).json()
+            assert review['rejections'] == [rejection] and review['groups'] == [] and review['engine_online']
+            body = {'names': ['NAVI', 'Natus Vincere']}
+            assert (await client.post('/api/esports-aliases', json=body)).status == 428
+            assert not alias_file.exists()
+            await confirm(client, PASSWORD)
+            response = await client.post('/api/esports-aliases', json=body)
+            assert response.status == 200 and (await response.json())['groups'] == [['NAVI', 'Natus Vincere']]
+            await confirm(client, PASSWORD)
+            bad = await client.post('/api/esports-aliases', json={'names': ['G2', 'G2 Esports']})
+            assert bad.status == 400 and 'already match' in await bad.text()
+            await confirm(client, PASSWORD)
+            assert (await client.delete('/api/esports-aliases', json={'group': ['NAVI', 'Natus Vincere']})).status == 200
+            assert json.loads(alias_file.read_text())['teams'] == []
+
+
+@pytest.mark.asyncio
+async def test_alerts_api_reports_rules_channels_and_active_alerts(reader, tmp_path, monkeypatch):
+    monkeypatch.delenv('ALERT_WEBHOOK_URL', raising=False)
+    store = Preferences(tmp_path / 'p.json', vault=MemoryVault())
+    store.save_credential('telegram', {'TELEGRAM_BOT_TOKEN': 'b', 'TELEGRAM_CHAT_ID': '1'}, store.revision())
+    async with await _engine({'alerts': [{'code': 'disk_space_exhaustion'}, {'code': 'brand_new_problem'}]}) as engine:
+        app = create_app(reader, admin_store(PASSWORD), control_url=str(engine.make_url('')).rstrip('/'),
+                         control_token='token', preferences=store, root=tmp_path)
+        async with TestClient(TestServer(app)) as client:
+            await login(client, PASSWORD)
+            data = await (await client.get('/api/alerts')).json()
+            items = {a['code']: a for a in data['alerts']}
+            assert data['channels'] == {'webhook': False, 'telegram': True, 'ntfy': False}
+            assert items['disk_space_exhaustion']['active'] and items['disk_space_exhaustion']['severity'] == 'urgent'
+            assert items['brand_new_problem']['active'] and not items['brand_new_problem']['known']
+            assert data['alerts'][0]['severity'] == 'urgent'  # most severe first
+            rules = {'pipeline_latency': {'deliver': True, 'delay_seconds': 300}}
+            assert (await client.put('/api/alerts/rules', json={'rules': rules})).status == 428
+            await confirm(client, PASSWORD)
+            assert (await client.put('/api/alerts/rules', json={'rules': rules})).status == 200
+            items = {a['code']: a for a in (await (await client.get('/api/alerts')).json())['alerts']}
+            assert items['pipeline_latency']['delay_seconds'] == 300
+            await confirm(client, PASSWORD)
+            assert (await client.put('/api/alerts/rules', json={'rules': {'x': {'deliver': 'no'}}})).status == 400
+
+
+HOSTED_HOST = '203-0-113-7.sslip.io'
+
+
+HOSTED_PASSWORD = 'a long hosted password'
+
+
+class EmptyAdminStore:
+    """An in-memory admin store that starts without an account."""
+
+    def __init__(self):
+        from src.dashboard.admin import AdminStore
+        self.inner = AdminStore(MemoryVault())
+
+    def load(self):
+        return self.inner.load()
+
+    def save(self, account):
+        self.inner.save(account)
+
+
+@pytest.fixture
+def hosted_env(monkeypatch, tmp_path):
+    monkeypatch.setenv('DASHBOARD_HOSTED', '1')
+    monkeypatch.setenv('DASHBOARD_ALLOWED_HOSTS', HOSTED_HOST)
+    monkeypatch.delenv('DASHBOARD_SETUP_CODE', raising=False)
+    return tmp_path
+
+
+def _hosted_app(reader, root, store=None):
+    return create_app(reader, store or EmptyAdminStore(), root=root)
+
+
+async def _setup(client, code, username='owner', password=HOSTED_PASSWORD, **headers):
+    return await client.post('/api/session/setup', json={'code': code, 'username': username, 'password': password},
+                             headers={'Host': HOSTED_HOST, 'X-Forwarded-Proto': 'https', 'Origin': f'https://{HOSTED_HOST}', **headers})
+
+
+@pytest.mark.asyncio
+async def test_the_first_admin_is_created_once_with_the_setup_code(reader, hosted_env):
+    code = hosting.ensure_setup_code(hosted_env)
+    async with TestClient(TestServer(_hosted_app(reader, hosted_env))) as client:
+        status = await client.get('/api/session/setup', headers={'Host': HOSTED_HOST})
+        assert (await status.json()) == {'setup_required': True}
+        assert (await _setup(client, 'WRON-GCOD-EWRO-NGCO')).status == 403
+        weak = await _setup(client, code, password='short')
+        assert weak.status == 400 and 'at least 12' in await weak.text()
+        created = await _setup(client, code)
+        assert created.status == 200
+        body = await created.json()
+        assert body['authenticated'] and body['username'] == 'owner'
+        cookie = created.headers['Set-Cookie']
+        assert 'Secure' in cookie and 'HttpOnly' in cookie and 'SameSite=Strict' in cookie
+        # The session works through the proxy, and the code is gone for good.
+        # A Secure cookie is not sent back over this plain-HTTP test client; the browser sends it over HTTPS.
+        session = re.search(r'monitor_session=([^;]+)', cookie).group(1)
+        snapshot = await client.get('/api/snapshot', headers={'Host': HOSTED_HOST, SESSION_KEY_HEADER: body['key'],
+                                                              'Cookie': f'monitor_session={session}'})
+        assert snapshot.status == 200
+        assert (await (await client.get('/api/session/setup', headers={'Host': HOSTED_HOST})).json()) == {'setup_required': False}
+        assert (await _setup(client, code)).status == 409
+    assert not hosting.setup_code_path(hosted_env).exists()
+
+
+@pytest.mark.asyncio
+async def test_hosted_mode_rejects_other_hosts_and_cross_site_origins(reader, hosted_env):
+    async with TestClient(TestServer(_hosted_app(reader, hosted_env))) as client:
+        assert (await client.get('/', headers={'Host': 'evil.example'})).status == 403
+        assert (await client.get('/api/session/setup', headers={'Host': HOSTED_HOST})).status == 200
+        # Behind the proxy the browser's origin is https; a plain-http or foreign origin is refused.
+        assert (await _setup(client, 'X', Origin='https://evil.example')).status == 403
+        assert (await _setup(client, 'X', **{'X-Forwarded-Proto': 'http'})).status == 403
+
+
+@pytest.mark.asyncio
+async def test_local_installs_have_no_browser_setup(reader, tmp_path, monkeypatch):
+    monkeypatch.delenv('DASHBOARD_HOSTED', raising=False)
+    async with TestClient(TestServer(_hosted_app(reader, tmp_path))) as client:
+        assert (await client.get('/api/session/setup')).status == 404
+        assert (await client.post('/api/session/setup', json={})).status == 404
+        assert (await client.get('/', headers={'Host': HOSTED_HOST})).status == 403

@@ -1,4 +1,5 @@
-"""Signal timelines (Kalshi quotes on the signal's time axis) and the opportunity funnel."""
+"""Analytics reports: markout curves and the opportunity funnel."""
+import sqlite3
 from datetime import datetime, timezone
 
 import pytest
@@ -6,99 +7,86 @@ import pytest_asyncio
 from sqlalchemy import insert
 
 from src.dashboard import analytics
-from src.dashboard.opportunities import build_timeline, epoch
 from src.dashboard.queries import LedgerReader
 from src.storage.ledger import TransactionalLedger, captured_events, fills, orders, strategy_decisions, trade_records
-from tests.strategy.latency_tracker_helpers import apply, begin, delta, tracker
 
 
-# --- Quotes published by the latency tracker --------------------------------
+# --- Markouts ---------------------------------------------------------------
 
 
-def _quotes(t):
-    events = []
-    while not t.queue.empty():
-        events.append(t.queue.get_nowait()[0])
-    return [e for e in events if e['stage'] == 'book_quote']
+def _sample(fill, horizon, value, *, action="buy", sport="basketball", age=0.5, mode="shadow", after=None):
+    details = {"run_id": "run", "mode": mode, "ticker": "T", "horizon_ms": horizon, "markout_cents": value,
+               "adverse": value < 0, "fill_id": fill, "sport": sport, "action": action, "quantity": 1,
+               "reference_age_seconds": age, "after_entry_fee_cents": after}
+    return {"sample_id": f"markout:{fill}:{horizon}", "run_id": "run", "kind": "markout",
+            "details": {k: v for k, v in details.items() if v is not None or k == "after_entry_fee_cents"}}
 
 
-def test_each_changed_quote_is_published_once_outside_the_event_window():
-    t = tracker()
-    context = begin(t)
-    signal = context['signal_id']
-    apply(t, delta(2, 51))          # bid moves 50 -> 51
-    apply(t, delta(3, 51, '50.00'))  # depth only: same quote, not published again
-    quotes = _quotes(t)
-    assert [(q['bid'], q['ask']) for q in quotes] == [(50, 52), (51, 52)]
-    assert all(q['signal_id'] == signal and q['boundary']['wall_time'] for q in quotes)
-    assert not any(e['stage'] == 'book_quote' for e in t.events)  # never truncates the timing window
-
-
-@pytest.mark.asyncio
-async def test_published_quotes_never_mark_timing_evidence_incomplete(tmp_path):
-    ledger = TransactionalLedger('sqlite+aiosqlite:///' + (tmp_path / 'quotes.db').as_posix())
+@pytest_asyncio.fixture
+async def markout_reader(tmp_path):
+    path = tmp_path / "markouts.db"
+    ledger = TransactionalLedger("sqlite+aiosqlite:///" + path.as_posix())
     await ledger.initialize()
-    try:
-        t = tracker(ledger=ledger, run_id='run')
-        begin(t)
-        apply(t, delta(2, 51))
-        await t.start()
-        await t.stop()
-        assert t.persistence_failures == 0 and not t.report_incomplete
-        _signals, events = await ledger.latency_evidence(run_id='run')
-        assert [(e['bid'], e['ask']) for e in events if e['stage'] == 'book_quote'] == [(50, 52), (51, 52)]
-    finally:
-        await ledger.close()
+    samples = []
+    for horizon in (100, 1000, 5000, 30000):
+        # Fresh basketball entries gained; a stale hockey entry lost.
+        samples += [_sample("b1", horizon, 2.0, after=0.25), _sample("b2", horizon, 4.0, after=2.25),
+                    _sample("h1", horizon, -3.0, sport="ice_hockey", age=7.0),
+                    _sample("x1", horizon, 1.0, action="sell"),
+                    _sample("live1", horizon, 9.0, mode="live")]
+    # Recorded before the side was stored: counted, never guessed.
+    legacy = {"sample_id": "markout:old:1000", "run_id": "run", "kind": "markout",
+              "details": {"run_id": "run", "mode": "shadow", "ticker": "T", "horizon_ms": 1000, "markout_cents": 5.0}}
+    await ledger.record_execution_samples([*samples, legacy,
+        {"sample_id": "ack:1", "run_id": "run", "kind": "ack", "details": {"mode": "shadow", "latency_ms": 20}}])
+    await ledger.close()
+    return LedgerReader(path)
 
 
-def test_quotes_are_capped_per_signal_and_a_full_queue_only_drops_quotes():
-    t = tracker(queue_size=1)
-    begin(t)
-    state = next(iter(t.signals.values()))
-    state['quotes_published'] = t.MAX_QUOTE_EVENTS
-    apply(t, delta(2, 51))
-    assert _quotes(t) == []
-    state['quotes_published'] = 0
-    t.queue.put_nowait(({'stage': 'filler'}, None))
-    apply(t, delta(3, 49, '200.00'))
-    assert t.dropped_quotes >= 1 and not state.get('telemetry_incomplete')
+def _report(markout_reader, **query):
+    day = datetime.now(timezone.utc).date().isoformat()
+    return analytics.report(markout_reader, analytics.filters({"start": day, "end": day, **query}))["markouts"]
 
 
-# --- Timeline assembled for the signal detail ----------------------------
+def test_entry_markouts_are_averaged_by_horizon_and_split_by_sport_and_price_age(markout_reader):
+    report = _report(markout_reader, mode="shadow")
+    entries = {p["horizon_ms"]: p for p in report["entries"]["horizons"]}
+    assert report["entries"]["fills"] == 3 and entries[1000]["samples"] == 3
+    assert entries[1000]["mean_cents"] == 1.0 and entries[1000]["median_cents"] == 2.0
+    assert entries[1000]["adverse_share"] == pytest.approx(1 / 3, abs=1e-4)
+    assert entries[1000]["mean_after_entry_fee_cents"] == 1.25  # only fills with a known fee
+
+    by_sport = {row["sport"]: row for row in report["by_sport"]}
+    assert [row["sport"] for row in report["by_sport"]] == ["basketball", "ice_hockey"]
+    assert by_sport["basketball"]["horizons"][1]["mean_cents"] == 3.0
+    assert by_sport["ice_hockey"]["horizons"][1]["mean_cents"] == -3.0
+
+    assert [row["bucket"] for row in report["by_reference_age"]] == ["Under 1 s", "5–15 s"]
+    assert report["by_reference_age"][1]["horizons"][0]["mean_cents"] == -3.0
+
+    assert report["exits"]["fills"] == 1 and report["exits"]["horizons"][2]["mean_cents"] == 1.0
+    assert report["unclassified_samples"] == 1
 
 
-def test_epoch_reads_wall_times_and_iso_strings():
-    assert epoch(1_700_000_000.5) == 1_700_000_000.5
-    assert epoch("2026-11-25T12:00:00Z") == datetime(2026, 11, 25, 12, tzinfo=timezone.utc).timestamp()
-    assert epoch(None) is epoch(True) is epoch("nope") is epoch(float("nan")) is None
+def test_mode_and_sport_filters_apply_to_markouts(markout_reader):
+    assert _report(markout_reader, mode="live")["entries"]["horizons"][1]["mean_cents"] == 9.0
+    hockey = _report(markout_reader, mode="all", sport="ice_hockey")
+    assert hockey["entries"]["fills"] == 1 and hockey["exits"] is None
 
 
-def test_the_timeline_puts_pinnacle_stages_quotes_and_milestones_on_one_axis():
-    t0 = 1_700_000_000.0
-    context = {'fair_probability': 0.65, 'approved_entry_price_cents': 52,
-               'receipt_book': {'bid': 50, 'ask': 52, 'observed': {'wall_time': t0 + 0.02}},
-               'decision_book': {'bid': 50, 'ask': 52}, 'decision_completed': {'wall_time': t0 + 0.03}}
-    events = [{'stage': 'book_quote', 'bid': 51, 'ask': 53, 'boundary': {'wall_time': t0 + 0.4}},
-              {'stage': 'gap_closed', 'ask': 60, 'boundary': {'wall_time': t0 + 1.2}},
-              {'stage': 'competing_trade', 'price_cents': 52, 'boundary': {'wall_time': t0 + 0.2}},
-              {'stage': 'order_queued', 'observed': {'wall_time': t0 + 0.05}}]
-    stages = [('Alert received', t0 + 0.01), ('Market matched', None), ('Order sent', t0 + 0.25),
-              ('Position exited', '2023-11-14T22:14:20+00:00')]
-    fills_ = [{'action': 'buy', 'quantity': '10', 'price': '52', 'time': '2023-11-14T22:13:20.300000+00:00'}]
-    timeline = build_timeline(context, events, stages, t0, fills_)
+def test_no_samples_or_no_samples_table_is_reported_as_such(markout_reader, tmp_path):
+    empty = _report(markout_reader, mode="replay")
+    assert empty["entries"] is None and empty["by_sport"] == [] and empty["unclassified_samples"] == 0
 
-    labels = [s['label'] for s in timeline['stages']]
-    assert labels == ['Pinnacle moved', 'Alert received', 'Order sent', 'Bought 10 at 52¢', 'Position exited']
-    assert timeline['stages'][0]['cross_clock'] is True
-    assert [(q['bid'], q['ask']) for q in timeline['quotes']] == [(50, 52), (50, 52), (51, 53)]
-    assert [m['label'] for m in timeline['markers']] == ['Someone else traded', 'Edge gone on Kalshi']
-    assert timeline['markers'][1]['price'] == 60
-    assert (timeline['fair_cents'], timeline['entry_price_cents'], timeline['start']) == (65, 52, t0)
+    import sqlite3
+    bare = tmp_path / "bare.db"
+    sqlite3.connect(bare).close()
+    assert analytics.markouts(sqlite3.connect(bare), analytics.filters({}), set()) is None
 
 
-def test_a_signal_without_times_has_an_empty_timeline():
-    timeline = build_timeline({}, [], [('Alert received', None)], None, [])
-    assert timeline['stages'] == [] and timeline['start'] is None and timeline['fair_cents'] is None
+def test_too_many_samples_returns_a_note(markout_reader, monkeypatch):
+    monkeypatch.setattr(analytics, "MARKOUT_LIMIT", 3)
+    assert "Narrow" in _report(markout_reader)["note"]
 
 
 # --- Opportunity funnel ----------------------------------------------------
@@ -112,7 +100,7 @@ def _evaluation(i, decision, reason=None, **extra):
 
 
 @pytest_asyncio.fixture
-async def reader(tmp_path):
+async def funnel_reader(tmp_path):
     path = tmp_path / 'funnel.db'
     ledger = TransactionalLedger('sqlite+aiosqlite:///' + path.as_posix())
     await ledger.initialize()
@@ -153,13 +141,13 @@ async def reader(tmp_path):
     return LedgerReader(path)
 
 
-def _funnel(reader, **query):
+def _funnel(funnel_reader, **query):
     day = datetime.now(timezone.utc).date().isoformat()
-    return analytics.report(reader, analytics.filters({'start': day, 'end': day, **query}))['funnel']
+    return analytics.report(funnel_reader, analytics.filters({'start': day, 'end': day, **query}))['funnel']
 
 
-def test_the_funnel_counts_survivors_and_reasons_step_by_step(reader):
-    funnel = _funnel(reader)
+def test_the_funnel_counts_survivors_and_reasons_step_by_step(funnel_reader):
+    funnel = _funnel(funnel_reader)
     assert funnel['evaluated'] == 19  # 2 without market data + 7 below the edge + 10 candidates
     steps = {s['key']: s for s in funnel['steps']}
     assert [s['key'] for s in funnel['steps']] == ['market_data', 'edge', 'signal', 'verification', 'sizing',
@@ -173,8 +161,8 @@ def test_the_funnel_counts_survivors_and_reasons_step_by_step(reader):
     assert funnel['outcomes'] == {'orders_sent': 2, 'orders_filled': 1, 'exit_fills': 2, 'profitable_exit_fills': 1}
 
 
-def test_near_misses_are_edge_rejections_within_two_cents(reader):
-    funnel = _funnel(reader)
+def test_near_misses_are_edge_rejections_within_two_cents(funnel_reader):
+    funnel = _funnel(funnel_reader)
     assert funnel['near_miss_count'] == 2 and len(funnel['near_misses']) == 2
     miss = funnel['near_misses'][0]
     assert (miss['team'], miss['net_edge_cents'], miss['minimum_edge_cents'], miss['fair_cents']) == ('Home', 4, 5, 60)
@@ -187,6 +175,6 @@ def test_reasons_map_to_steps_with_unknown_reasons_kept_visible():
     assert analytics.funnel_step(None) == analytics.funnel_step('brand_new') == 'other'
 
 
-def test_filters_apply_and_no_evaluations_means_no_funnel(reader):
-    assert _funnel(reader, mode='live') is None
-    assert _funnel(reader, sport='tennis') is None
+def test_filters_apply_and_no_evaluations_means_no_funnel(funnel_reader):
+    assert _funnel(funnel_reader, mode='live') is None
+    assert _funnel(funnel_reader, sport='tennis') is None

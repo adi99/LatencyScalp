@@ -15,6 +15,7 @@ from src.matching.market_index import StaleCloseTimeError
 from src.utils.circuit_breaker import CircuitBreakerOpenError
 from tests.pinnacle.sse_helpers import client, drain, drop
 from tests.main.orchestration_helpers import _assignment, _bot
+from tests.factories import make_bot
 
 
 class TestMainOrchestration:
@@ -952,3 +953,103 @@ does carry; for the others there is nothing to confirm against."""
             "pinnacle_event_id": "event", "team_code": "H", "risk_context": {"sport": str(RUGBY)}})
         assert await bot._resolve_fresh_pinnacle_price(opportunity, "yes") is None
         bot.pinnodds_feed.get_fresh_pipeline_event.assert_awaited_once()
+
+
+# --- Health row and live edges in status ---------------------------------------
+
+
+def test_the_engine_reports_a_health_row_and_never_fails_status_for_it():
+    from tests.factories import make_bot
+    bot = make_bot()
+    bot.pinnodds_feed.total_events_count = 10
+    bot.pinnodds_feed.dropped_events_count = 0
+    bot.mapping_pipeline.matcher = SimpleNamespace(get_stats=lambda: {'lookups': 3, 'api_failures': 0, 'pending': 1, 'consecutive_failures': 0})
+    bot.orderbook_manager.applied_updates = {'A': 5, 'B': 7}
+    bot.executor.order_submission_times = [datetime.now().timestamp() - 5, datetime.now().timestamp() - 90]
+    bot.executor.order_ack_latencies_ms = [40, 60, 80]
+    bot.executor.trading_mode = lambda: 'active'
+    rows = bot._health_row(now=datetime.now().timestamp(), stream_age=1.0, pinnodds_connected=True, kalshi_connected=True,
+                           books_synchronized=True, gap_count=0, dispatch={'delay_p95_ms': 2.0},
+                           recent_rejections=0, auth_error_count=0)
+    by_key = {r['key']: r for r in rows}
+    assert by_key['orders']['rate']['value'] == 1 and by_key['orders']['latency']['value_ms'] == 80
+    assert by_key['matching']['note'] == '1 games waiting for a match'
+    bot.mapping_pipeline.matcher = SimpleNamespace(get_stats=lambda: 1 / 0)
+    assert bot._health_row(now=0, stream_age=None, pinnodds_connected=False, kalshi_connected=False,
+                           books_synchronized=False, gap_count=0, dispatch={}, recent_rejections=0, auth_error_count=0) == []
+
+
+def books(bid, ask, *, ready=True, age=0.5):
+    return SimpleNamespace(get_best_bid_ask=lambda ticker, side: (bid, ask),
+                           is_ready=lambda ticker: ready, get_age_seconds=lambda ticker: age)
+
+
+def bot_with_book(bid, ask, **kwargs):
+    bot = make_bot()
+    bot.orderbook_manager = books(bid, ask, **kwargs)
+    bot.mapping_pipeline.market_index = SimpleNamespace(get_market_metadata=lambda ticker: {"title": "Home vs Away"})
+    bot.fee_calculator.fee_lookup = lambda ticker: None  # the configured 0.07 taker rate
+    return bot
+
+
+async def evaluate(bot, fair=0.65, age=1.0, decision="candidate", reason=None):
+    await bot._capture_strategy_evaluation({
+        "ticker": "KXNBAGAME-HOME", "team_name": "Home", "fair_probability_yes": fair,
+        "pinnacle_reference_age_seconds": age,
+    }, decision, reason)
+
+
+@pytest.mark.asyncio
+async def test_an_evaluated_market_is_reported_with_its_fee_adjusted_edge(monkeypatch):
+    monkeypatch.setattr(main.Config, "MIN_EDGE_THRESHOLD", 0.05)
+    monkeypatch.setattr(main.Config, "MAX_BID_ASK_SPREAD", 0.03)
+    bot = bot_with_book(51, 52)
+    token = main._EVALUATION_SPORT.set("basketball")
+    try:
+        await evaluate(bot)
+    finally:
+        main._EVALUATION_SPORT.reset(token)
+
+    report = bot._live_edges_status()
+    (row,) = report["markets"]
+    # The strategy guide's worked example B: 65% fair, 51/52 book, 8.63c net per contract.
+    assert row["net_edge_cents"] == pytest.approx(8.63, abs=0.01)
+    assert (row["status"], row["sport"], row["title"], row["gap_cents"]) == ("entry", "basketball", "Home vs Away", 13)
+    assert (report["min_edge_cents"], report["max_spread_cents"]) == (5, 3)
+
+
+@pytest.mark.asyncio
+async def test_the_edge_follows_the_current_book_between_alerts():
+    bot = bot_with_book(51, 52)
+    await evaluate(bot)
+    bot.orderbook_manager = books(63, 64)  # Kalshi caught up; no new Pinnacle alert
+    (row,) = bot._live_edges_status()["markets"]
+    assert row["net_edge_cents"] < 0 and row["status"] == "far"
+
+
+@pytest.mark.asyncio
+async def test_an_unready_book_reports_no_book_age():
+    bot = bot_with_book(51, 52, ready=False)
+    await evaluate(bot)
+    (row,) = bot._live_edges_status()["markets"]
+    assert row["book_age_seconds"] is None
+
+
+@pytest.mark.asyncio
+async def test_evaluations_reach_the_board_without_an_event_recorder():
+    bot = bot_with_book(51, 52)
+    bot.event_recorder = None
+    await evaluate(bot, decision="rejected", reason="edge_below_threshold")
+    (row,) = bot._live_edges_status()["markets"]
+    assert (row["last_decision"], row["last_reason"]) == ("rejected", "edge_below_threshold")
+
+
+def test_a_pricing_failure_reports_an_empty_board():
+    bot = bot_with_book(51, 52)
+    bot.live_edges.observe({"ticker": "X", "fair_probability_yes": 0.6}, "candidate", None)
+
+    def broken(**_kwargs):
+        raise RuntimeError("boom")
+
+    bot.live_edges.snapshot = broken
+    assert bot._live_edges_status()["markets"] == []

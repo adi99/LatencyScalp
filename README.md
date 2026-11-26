@@ -122,10 +122,16 @@ See [dashboard/README.md](dashboard/README.md) for setup, accounting rules and A
 
 ## One-click hosting
 
-Run the bot on a server near Kalshi and use the dashboard from any browser over HTTPS.
+Run the bot on a rented server near Kalshi and use the dashboard from any browser over HTTPS. Every install runs the same [deploy/docker-compose.yml](deploy/docker-compose.yml):
+
+- **app**: the dashboard and supervisor from the published image `ghcr.io/adi99/latencyscalp/vps:stable`. The trading engine starts only when you start it from **Home**, paused, in paper trading (`shadow`).
+- **proxy**: [Caddy](https://caddyserver.com/), the only thing listening publicly (ports 80 and 443). It gets a free HTTPS certificate and redirects HTTP to HTTPS.
+
+Without your own domain the address is `https://<server-ip-with-dashes>.sslip.io`, e.g. `https://203-0-113-7.sslip.io`. [sslip.io](https://sslip.io) is a free DNS service that answers with the IP written in the name, which lets the proxy get a certificate for a bare server.
 
 <!-- Affiliate tracking: replace the four links below with your affiliate links once approved
-     (keep Hostinger's compose_url parameter). See docs/HOSTED.md. -->
+     (keep Hostinger's compose_url parameter). Liquid Web's program runs on Impact; hosting.com's links
+     are created in its Hosting Panel under Profile → Affiliate Program. Keep the affiliate disclosure. -->
 [![Deploy on Hostinger](https://img.shields.io/badge/Deploy%20on-Hostinger-673DE6?style=for-the-badge)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml)
 [![Deploy on Vultr (Chicago)](https://img.shields.io/badge/Deploy%20on-Vultr%20Chicago-007BFC?style=for-the-badge)](https://www.vultr.com/)
 [![Deploy on Liquid Web (Michigan)](https://img.shields.io/badge/Deploy%20on-Liquid%20Web%20Michigan-0B5FFF?style=for-the-badge)](https://www.liquidweb.com/vps-hosting/)
@@ -135,22 +141,95 @@ Run the bot on a server near Kalshi and use the dashboard from any browser over 
 | --- | --- | --- | --- | --- |
 | Best for | Easiest start, paper trading | Low latency, live trading | Low latency, live trading | Paper trading |
 | Location | Boston (farther from Kalshi) | **Chicago** | **Lansing, Michigan** | Ashburn, VA or Buffalo, NY |
-| Install | The button opens Hostinger's Docker VPS with this bot preloaded | Deploy in Chicago with the [startup script](deploy/vultr/startup.sh) | Paste [one line](#paste-one-line-install) after buying the server | Paste [one line](#paste-one-line-install) after buying the server |
+| Install | The button opens Hostinger's Docker VPS with this bot preloaded | A startup script runs on first boot | Paste one command after buying the server | Paste one command after buying the server |
 | Find your address and setup code | Docker Manager → latencyscalp → Logs | Your server → **View Console** | Printed by the install | Printed by the install |
+| Guide | [Hostinger](#hostinger) | [Vultr](#vultr-chicago) | [Liquid Web](#liquid-web-lansing-michigan) | [hosting.com](#hostingcom) |
 
-### Paste-one-line install
+Kalshi does not publish where its servers are; independent measurements suggest AWS us-east-2 (Ohio) or Chicago, so the locations above are estimates. After a few hours of paper trading, **Analytics → Advanced** shows the measured latency to Kalshi from your server; compare locations with those numbers. Use a plan with at least 2 vCPU and 4 GB RAM, and size up if you monitor many sports.
 
-Liquid Web and hosting.com have no way to run an install script for you, so it takes one paste. Buy a **self-managed** Linux VPS (x86_64, 2 vCPU / 4 GB or more, **no control panel**) with Ubuntu 24.04, Debian 12 or AlmaLinux 9. Then open SSH or the provider's browser console as root and run:
+### Hostinger
+
+1. Click **Deploy on Hostinger** above. It opens Hostinger's Docker VPS page with this project's compose file preloaded.
+2. Choose a plan and the **Boston** location, and complete the purchase.
+3. When the deployment finishes, open **hPanel → VPS → Docker Manager → latencyscalp → Logs** (the `app` container). You will see:
+
+   ```
+   LatencyScalp dashboard: https://203-0-113-7.sslip.io
+   Setup code (create your admin login with it): ABCD-EFGH-JKLM-NPQR
+   ```
+
+4. Open that address (the certificate can take a minute on first start) and continue with [First visit](#first-visit).
+
+To use your own domain, point its DNS `A` record at the server, set `PUBLIC_HOSTNAME` to it in the project's environment variables in Docker Manager, and redeploy.
+
+### Vultr (Chicago)
+
+1. Click **Deploy on Vultr** above and sign in or create an account.
+2. **Orchestration → Scripts → Add Startup Script**, type *Boot*, and paste the contents of [deploy/vultr/startup.sh](deploy/vultr/startup.sh). Save it as `latencyscalp`.
+3. **Deploy → Cloud Compute**: location **Chicago**, image **Ubuntu 24.04 x64**, a plan with at least 2 vCPU / 4 GB, and under *Server Settings* choose the `latencyscalp` startup script. Deploy.
+4. After about five minutes, open the server and click **View Console**. The sign-in screen shows the dashboard address and setup code. The install log is in `/var/log/latencyscalp-install.log` if anything goes wrong.
+5. Open that address and continue with [First visit](#first-visit).
+
+The startup script hands over to the same [installer](#the-install-command) the other providers use.
+
+### Liquid Web (Lansing, Michigan)
+
+1. Click **Deploy on Liquid Web** above and choose **Cloud VPS**.
+2. Choose **Self-managed**, location **Lansing**, at least 2 vCPU / 4 GB, Linux (Ubuntu 24.04 if offered, otherwise AlmaLinux 9) and **no control panel** (cPanel, Plesk and InterWorx use ports 80 and 443). Add your SSH key or set a root password, and complete the purchase.
+3. When the server is ready, connect as root (`ssh root@SERVER-IP`) and run [the install command](#the-install-command).
+
+### hosting.com
+
+1. Click **Deploy on hosting.com** above and choose **VPS → Self Managed Linux** (a 4 GB plan or larger).
+2. Choose location **Ashburn, VA** or **Buffalo, NY**, operating system **Ubuntu 24.04 LTS**, and **No cPanel**. Complete the purchase.
+3. When the server is ready, open its browser console in the Hosting Panel (or connect with SSH as root) and run [the install command](#the-install-command).
+
+### The install command
+
+Liquid Web and hosting.com cannot run an install script when the server is created, so you paste one command. It works on any plain x86_64 VPS with Ubuntu 22.04/24.04, Debian 12 or AlmaLinux/Rocky 9:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/install.sh | sudo bash
 ```
 
-It takes a few minutes and ends by printing your dashboard address and setup code. The same command works on any other plain Linux VPS. Read [the installer](deploy/install.sh) first if you prefer: it installs Docker, opens ports 80 and 443, and starts [deploy/docker-compose.yml](deploy/docker-compose.yml).
+Read [the installer](deploy/install.sh) first if you prefer. It takes a few minutes: it installs Docker from Docker's own repository, opens ports 80 and 443 in `ufw` or `firewalld`, puts the compose file and a private `.env` (setup code and hostname) in `/opt/latencyscalp`, starts the app, and ends by printing the dashboard address and setup code. The same lines appear on the server console and after every SSH login; the full log is in `/var/log/latencyscalp-install.log`. Running it again is safe: it keeps the existing code, hostname and data.
 
-**First visit.** Open the `https://…sslip.io` address shown with your setup code (or your own domain, if you set `PUBLIC_HOSTNAME`), enter the code, and create your admin login. The code works once. Then save your Pinnodds, SportsMeld and Kalshi keys in **Setup → Connections** and start paper trading, paused, from **Home**. The trading engine never starts by itself.
+To use your own domain from the start, point its DNS `A` record at the server and run `curl -fsSL https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/install.sh | sudo PUBLIC_HOSTNAME=bot.example.com bash` instead. If the address does not open, check that the provider's network firewall (some providers have one outside the server) allows TCP 80 and 443.
 
-Step-by-step instructions, security notes and updating are in [docs/HOSTED.md](docs/HOSTED.md).
+### First visit
+
+1. Open the dashboard address. A fresh install shows **Create your admin login**.
+2. Enter the setup code, a username and a password of at least 12 characters. The code works once: after the account exists it is deleted and the form is gone.
+3. **Setup → Connections**: save and test your Pinnodds (plan with SSE), SportsMeld and Kalshi keys. They are stored on the server's disk, readable only by the app.
+4. **Home**: start the engine in paper trading. It starts paused; resume once feeds, books and reconciliation are ready. The trading engine never starts by itself.
+5. Optional: **Setup → Connections** → Telegram or ntfy, and **Setup → Alerts**, so problems reach your phone.
+
+Only switch to live trading after reading the warnings above and checking paper results.
+
+### Security
+
+- The dashboard is public on the internet, protected by your admin password. Use a long, unique password. Wrong passwords are answered slowly and rate-limited; risky actions (live start, emergency exit, saving keys, changing alerts or aliases) ask for it again.
+- Until the admin account exists, only someone with the setup code can create it. The code is shown only where the server's owner can see it (container logs, server console, install output). Create the account right after installing.
+- Exchange keys are files on the server's disk (mode 0600 inside the app's data volume), not encrypted. Anyone with root on the server, or your hosting account, can read them. Use a strong hosting-account password with two-factor authentication, and consider a dedicated Kalshi subaccount.
+- Only ports 80 and 443 are published. The supervisor (9091) and the engine's control plane (9090) are reachable only inside the app container.
+
+### Updating, backups and password reset
+
+The installs follow the `stable` image tag, which moves only when a release passes the **VPS approved release** workflow. Stop trading safely first: on **Home**, use *Safe shutdown* and wait until positions and orders are resolved.
+
+- Hostinger: Docker Manager → latencyscalp → **Redeploy** (pulls the newest image).
+- Vultr, Liquid Web, hosting.com and other installs: as root, `cd /opt/latencyscalp && docker compose pull && docker compose up -d`.
+
+Data, settings and keys live in the `app-data` Docker volume and survive updates. Back it up before major updates: `docker run --rm -v latencyscalp_app-data:/data -v "$PWD":/backup alpine tar czf /backup/latencyscalp-data.tgz -C /data .`
+
+Forgot the password? Open a shell on the server as root (Hostinger's browser terminal for the app container, the Vultr console, or SSH) and run `cd /opt/latencyscalp && docker compose exec app python -m src.dashboard.admin reset`.
+
+### For maintainers: publishing the installs
+
+1. Make the repository public and scan its full git history for secrets first (for example with [gitleaks](https://github.com/gitleaks/gitleaks)).
+2. Run the **VPS approved release** workflow on `main`. It publishes `ghcr.io/adi99/latencyscalp/vps:<commit>` and moves `:stable`. Make the GHCR package **public** (package settings → visibility) so servers can pull it without a login.
+3. Replace the four links above with your affiliate links once each program approves you (keep Hostinger's `compose_url` parameter), and keep the disclosure below.
+4. Optional: apply as a [Vultr Marketplace vendor](https://docs.vultr.com/vultr-marketplace) and package `deploy/vultr/startup.sh` as an imageless app, so the Vultr button opens a ready-made app instead of asking users to add the startup script.
 
 > **Affiliate disclosure:** the hosting links above may be affiliate links. If you sign up through them, the maintainer may earn a commission at no extra cost to you. The choice of providers is based on location, one-click installation and price.
 
@@ -317,7 +396,6 @@ CI runs the full suite on every push and pull request to `main`. It requires at 
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common problems |
 | [dashboard/README.md](dashboard/README.md), [dashboard/OPERATIONS.md](dashboard/OPERATIONS.md) | Dashboard setup, APIs and operations |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | Production deployment |
-| [docs/HOSTED.md](docs/HOSTED.md) | Hosted installs (Hostinger, Vultr, Liquid Web, hosting.com, any VPS), first visit, security and updates |
 | [docs/VPS.md](docs/VPS.md) | VPS install, SSH tunnel, admin account setup, updates and backups |
 | [src/matching/README.md](src/matching/README.md) | Matching pipeline design |
 

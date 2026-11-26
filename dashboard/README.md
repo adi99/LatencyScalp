@@ -234,7 +234,7 @@ or history access. Engine start/stop and process supervision are provided by mil
   revision checks. This file contains settings and opaque credential references, not keys.
   Saved overrides take precedence over .env on the next engine startup. Other configuration
   stays in .env; operating mode and trading-account selection are not changed by this UI.
-  `.env.example` lists only credentials and the settings you are expected to choose;
+  `.env.example` lists only the credentials and `OPERATING_MODE`;
   anything unset in both `.env` and Settings uses its built-in default from `config.py`.
 - **Apply behavior:** all settings and credential changes require an explicit engine restart.
   The page distinguishes saved from loaded revisions. Saving does not mutate the running

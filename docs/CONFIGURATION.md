@@ -1,6 +1,8 @@
 # Configuration reference
 
-Important settings and their defaults. `config.py` holds the complete list and validation rules. `.env.example` lists only the credentials and the settings you are expected to choose; leave everything else unset to use its default.
+Important settings and their defaults. `config.py` holds the complete list and validation rules. `.env.example` lists only the credentials and `OPERATING_MODE`; leave everything else unset to use its default, and add a line only for a setting you mean to change.
+
+Settings marked **(fixed)**, plus `BETFAIR_ODDS_MIN_EDGE` (`0.02`), are constants in `config.py` (`FIXED_IN_CODE`): they are not read from `.env`, so change them by editing `config.py`. If one is still set in the environment, startup prints a warning that it is ignored.
 
 Kalshi REST timeouts are `KALSHI_REST_CONNECT_TIMEOUT_SECONDS=1`, `KALSHI_REST_REQUEST_TIMEOUT_SECONDS=2` and `KALSHI_REST_OPERATION_TIMEOUT_SECONDS=5` (connect ≤ request ≤ operation; the operation budget includes token waits and retries). They are safeguards, not measurements: tune them from observed acknowledgement and cancel P95/P99.
 
@@ -11,13 +13,13 @@ Transient failures are retried up to three times with a short jittered backoff (
 | `OPERATING_MODE` | `shadow` | `live`, `shadow`, or `replay` |
 | `SHADOW_PAPER_TRADING` | `true` | Shadow mode trades against a paper exchange: fills, held positions and exits on live books ([STRATEGY.md](STRATEGY.md#shadow-paper-trading)). `false` records orders without filling them |
 | `SHADOW_LEDGER_DATABASE_URL` | `sqlite+aiosqlite:///./data/ledger-shadow.db` | Shadow paper trading's own ledger. Must differ from `LEDGER_DATABASE_URL` |
-| `SHADOW_KALSHI_LATENCY_MS` | `20` | Fallback round trip for a Kalshi paper order, used until a live run has recorded 20 acknowledgement latencies (see `SHADOW_LATENCY_PERCENTILE`). The default assumes a VPS in Ohio (AWS us-east-2, where Kalshi's engine reportedly runs) or Chicago; confirm it from live acknowledgement times on that VPS |
-| `SHADOW_LATENCY_PERCENTILE` | `95` | The paper round trip is this percentile of the newest live run's acknowledgement latencies, read from the live ledger (read-only) at startup. Below 20 samples `SHADOW_KALSHI_LATENCY_MS` is used instead (0 < p ≤ 100) |
+| `SHADOW_KALSHI_LATENCY_MS` | `20` (fixed) | Fallback round trip for a Kalshi paper order, used until a live run has recorded 20 acknowledgement latencies (see `SHADOW_LATENCY_PERCENTILE`). The default assumes a VPS in Ohio (AWS us-east-2, where Kalshi's engine reportedly runs) or Chicago; confirm it from live acknowledgement times on that VPS |
+| `SHADOW_LATENCY_PERCENTILE` | `95` (fixed) | The paper round trip is this percentile of the newest live run's acknowledgement latencies, read from the live ledger (read-only) at startup. Below 20 samples `SHADOW_KALSHI_LATENCY_MS` is used instead (0 < p ≤ 100) |
 | `EXECUTION_REVERSAL_PROBABILITY` | `0.25` | Conditional-on-fill probability of the adverse-price scenario |
 | `EXECUTION_REVERSAL_LOSS_CENTS` | `5` | Bid decline in the reversal scenario, in cents per share |
 | `EXECUTION_FAILED_EXIT_PROBABILITY` | `0.02` | Conditional-on-fill probability of losing the whole premium when liquidation fails; together with reversal probability must sum to at most 1 |
-| `CONTRACT_RULES_FILE` | `data/contract-rules.json` | Expiring source/venue payout-rule reviews; missing or changed rules block new entries. See [setup](CONTRACT_RULES.md) |
-| `VERIFIED_PRICE_MAX_AGE_SECONDS` | `1` | Maximum age of a qualifying REST or independent price observation; recent alerts and incident-only confirmation do not qualify |
+| `CONTRACT_RULES_FILE` | `data/contract-rules.json` (fixed) | Expiring source/venue payout-rule reviews; missing or changed rules block new entries. See [setup](CONTRACT_RULES.md) |
+| `VERIFIED_PRICE_MAX_AGE_SECONDS` | `1` (fixed) | Maximum age of a qualifying REST or independent price observation; recent alerts and incident-only confirmation do not qualify |
 | `INSTANCE_ROLE` | `writer` | `writer` owns the lease; `standby` is exchange-monitoring-only |
 | `SPORTS_TO_MONITOR` | `soccer,tennis,basketball,ice_hockey,american_football,baseball,rugby,volleyball` | Comma-separated sports requested from Pinnodds: the eight SportsMeld sports, plus `esports` (off by default; matched locally, see [esports](STRATEGY.md#esports)). Any other sport (MMA, boxing, golf, handball, sport 10 "Other") or an unknown name is a configuration error |
 | `ESPORTS_TEAM_ALIASES_FILE` | `data/esports-team-aliases.json` | Groups of esports team names that are the same team, for names that differ beyond spelling (`{"version": 1, "teams": [["Natus Vincere", "NAVI"]]}`). Checked every 5 s; a change re-matches every esports game on its next alert. An invalid file is ignored as a whole |
@@ -53,13 +55,13 @@ Transient failures are retried up to three times with a short jittered backoff (
 | `PINNODDS_CONNECT_TIMEOUT_SECONDS` | `5` | Total SSE establishment/error-body deadline; independent of the established stream read-idle timeout |
 | `PINNODDS_STREAM_IDLE_SECONDS` | `180` | Reconnect the drop stream after this long without any bytes; the kill switch trips if it stays silent for this plus `DISCONNECT_GRACE_SECONDS`. Pinnodds documents no keep-alives, so a quiet market can be this silent; see `idle_timeout_count` and `keepalive_comments` in the feed stats |
 | `PINNODDS_SSE_URL` | `https://pinnodds.com/odds-drop` | Live drop stream; streams drops of 5% or more (Pinnodds default). Append `?min_drop=N` (floor 1) to change the threshold |
-| `KELLY_FRACTION` | `0.25` | Fraction of full settlement Kelly used to size entries, in (0, 1]. The bankroll is read from the accounts (see `MAX_TOTAL_EXPOSURE`) |
+| `KELLY_FRACTION` | `0.25` (fixed) | Fraction of full settlement Kelly used to size entries, in (0, 1]. The bankroll is read from the accounts (see `MAX_TOTAL_EXPOSURE`) |
 | `MAX_ENTRY_TO_BID_DEPTH_RATIO` | `0.5` | Maximum combined held quantity, pending buys and new entry relative to best-bid depth |
 | `URGENT_EXIT_MAX_SLIPPAGE_CENTS` | `2` | Maximum distance below the current best bid for each urgent sell attempt; zero uses the best bid only |
 | `MAX_URGENT_EXIT_EXPOSURE` | `100` | Pause all new entries when unresolved urgent-exit quantity at entry cost reaches this dollar amount, scaled by deployment allocation; the affected market is always blocked |
 | `URGENT_EXIT_ALERT_SECONDS` | `5` | Alert after an urgent exit remains unresolved for this many seconds |
 | `MAX_TOTAL_EXPOSURE` | `1000` | Not a live limit: live bankroll and exposure cap are the Kalshi account's equity, read at startup and each reconciliation. Used only until the first read, and as shadow's starting paper balance |
-| `MAX_CORRELATED_EXPOSURE` | `300` | Maximum exposure grouped by underlying event |
+| `MAX_CORRELATED_EXPOSURE` | `300` (fixed) | Maximum exposure grouped by underlying event |
 | `MAX_DAILY_LOSS` | `500` | Stop opening positions after this UTC day's persisted net loss reaches the dollar limit |
 | `KALSHI_SUBACCOUNT` | `0` | Optional dedicated subaccount (`1`–`63`). Used only together with `KALSHI_ORDER_GROUP_ID`; if either is missing, orders go to primary account 0 without a group |
 | `KALSHI_ORDER_GROUP_ID` | unset | Existing order group in that subaccount, attached to every strategy order and checked at startup and during reconciliation |

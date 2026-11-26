@@ -285,16 +285,7 @@ python -m pip install -r requirements.txt
 cp .env.example .env                # PowerShell: Copy-Item .env.example .env
 ```
 
-`.env.example` is a short template with only the settings you are expected to choose, in four commented sections:
-
-| Section | Settings |
-| --- | --- |
-| Credentials | `SECRET_PROVIDER`, `KALSHI_PROD_API_KEY_ID`, `KALSHI_PROD_PRIVATE_KEY`, `PINNODDS_API_KEY`, `SPORTSMELD_API_KEY`, `BETFAIR_ODDS_API_KEY` |
-| What the bot does | `OPERATING_MODE`, `SPORTS_TO_MONITOR`, `PINNODDS_PLAN`, `SPORTSMELD_PLAN` |
-| Money and risk | `MIN_EDGE_THRESHOLD`, `KELLY_FRACTION`, `MAX_DAILY_LOSS`, `MAX_CORRELATED_EXPOSURE` |
-| Betfair cross-check | `BETFAIR_ODDS_VERIFICATION_MODE`, `BETFAIR_ODDS_MIN_EDGE` |
-
-Fill in the credentials and leave anything else unset: every setting the file omits uses its built-in default, and a line that only repeats a default does nothing. Add a setting from [docs/CONFIGURATION.md](docs/CONFIGURATION.md) or `config.py` only when you mean to change it. The smallest working `.env` for shadow mode is:
+`.env.example` holds only what the bot cannot run without: the four required credentials (plus the optional Betfair key) and `OPERATING_MODE`. Filled in, it is the smallest working `.env` for shadow mode:
 
 ```env
 KALSHI_PROD_API_KEY_ID=your-key-id
@@ -303,6 +294,8 @@ PINNODDS_API_KEY=your-pinnodds-key
 SPORTSMELD_API_KEY=your-sportsmeld-key
 OPERATING_MODE=shadow
 ```
+
+Every other setting has a built-in default in `config.py`, including the sports, plans, edge, Kelly fraction and loss limits from the [key settings](#key-settings) below. A line that only repeats a default does nothing. To change a setting, add its line from [docs/CONFIGURATION.md](docs/CONFIGURATION.md) to `.env`, or save it in the dashboard's **Setup → Settings**, which overrides `.env` on the next engine start.
 
 For live trading, store credentials in the dashboard's Connections tab or with `SECRET_PROVIDER=keyring` or `file`, not in `.env`: live mode rejects `SECRET_PROVIDER=environment`.
 
@@ -336,7 +329,7 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | `EXECUTION_REQUEST_TAIL_SECONDS` | `1.0` | Kalshi request-tail allowance in seconds |
 | `ENTRY_SUBMISSION_CONCURRENCY` | `2` | Concurrent independent-market entry workers; supports 1 or 2 |
 | `MAX_BID_ASK_SPREAD` | `0.03` | Widest spread accepted for entries |
-| `KELLY_FRACTION` | `0.25` | Fraction of full Kelly staked. The bankroll is the Kalshi account's equity, read automatically |
+| `KELLY_FRACTION` | `0.25` | Fraction of full Kelly staked; fixed in `config.py`, not read from `.env`. The bankroll is the Kalshi account's equity, read automatically |
 | `MAX_TOTAL_EXPOSURE` | `1000` | Shadow mode's paper starting balance (paper equity adds realized shadow P&L); live uses the measured equity |
 | `MAX_DAILY_LOSS` | `500` | Stop new entries after this UTC-day loss |
 | `MAX_HOLD_TIME_SECONDS` | `60` | Sell after this long |
@@ -346,7 +339,7 @@ Stop with Ctrl+C. Shutdown stays in exit-only mode until positions and uncertain
 | `BETFAIR_ODDS_VERIFICATION_MODE` | `observe` with a key | `off`, `observe` or `enforce` Betfair cross-checks |
 | `SPORTS_TO_MONITOR` | all eight | Soccer, tennis, basketball, ice hockey, American football, baseball, rugby, volleyball; add `esports` for CS2, Dota 2, League of Legends and Valorant ([docs/STRATEGY.md](docs/STRATEGY.md#esports)) |
 
-[docs/CONFIGURATION.md](docs/CONFIGURATION.md) lists the important settings and `config.py` has the complete list and validation rules. `.env.example` is a short template: anything it leaves out uses the built-in default.
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md) lists the important settings and `config.py` has the complete list and validation rules. `.env.example` lists only the credentials and `OPERATING_MODE`: anything it leaves out uses the built-in default.
 
 ## Execution measurements and hosting comparisons
 

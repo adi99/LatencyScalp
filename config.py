@@ -46,6 +46,19 @@ def _secret_value(name: str, default: Optional[str] = None) -> Optional[str]:
         return default
 
 
+# Settings fixed in code: Config never reads them from the environment. Edit their
+# values in Config to change them.
+FIXED_IN_CODE = (
+    "KELLY_FRACTION", "MAX_CORRELATED_EXPOSURE", "BETFAIR_ODDS_MIN_EDGE", "CONTRACT_RULES_FILE",
+    "VERIFIED_PRICE_MAX_AGE_SECONDS", "SHADOW_LATENCY_PERCENTILE", "SHADOW_KALSHI_LATENCY_MS",
+)
+
+
+def ignored_fixed_settings() -> List[str]:
+    """Fixed settings that are also set in the environment, where they have no effect."""
+    return [name for name in FIXED_IN_CODE if os.getenv(name, "").strip()]
+
+
 def _betfair_odds_mode(requested: Optional[str], api_key: Optional[str]) -> str:
     """Effective betfair-odds verification mode.
 
@@ -298,7 +311,8 @@ class Config:
     # Quotes exclude commission; set the effective net-winnings rate explicitly.
     BETFAIR_ODDS_COMMISSION_RATE = float(os.getenv("BETFAIR_ODDS_COMMISSION_RATE", "0"))
     # Require at least break-even after spread and round-trip Kalshi fees by default.
-    BETFAIR_ODDS_MIN_EDGE = float(os.getenv("BETFAIR_ODDS_MIN_EDGE", "0.02"))
+    # Fixed in code (not read from the environment); edit here to change it.
+    BETFAIR_ODDS_MIN_EDGE = 0.02
     # Minimum stake at both the best back and lay of every runner.
     BETFAIR_ODDS_MIN_LIQUIDITY = float(os.getenv("BETFAIR_ODDS_MIN_LIQUIDITY", "20"))
     # Maximum back/lay gap per runner, in probability points.
@@ -322,7 +336,8 @@ class Config:
     # Fraction of full Kelly used to size entries (settlement Kelly; see
     # PositionManager), against the bankroll: the accounts' equity read from
     # the exchanges (see ReconciliationMixin._update_bankroll).
-    KELLY_FRACTION = float(os.getenv("KELLY_FRACTION", "0.25"))
+    # Fixed in code (not read from the environment): quarter Kelly. Edit here to change it.
+    KELLY_FRACTION = 0.25
     # Largest entry relative to the contracts resting at the current bid, so
     # stop-loss and timeout exits, which sell only the visible bid, can get out.
     MAX_ENTRY_TO_BID_DEPTH_RATIO = float(os.getenv("MAX_ENTRY_TO_BID_DEPTH_RATIO", "0.5"))
@@ -447,15 +462,18 @@ class Config:
     EXECUTION_REVERSAL_PROBABILITY = float(os.getenv('EXECUTION_REVERSAL_PROBABILITY', '0.25'))
     EXECUTION_REVERSAL_LOSS_CENTS = float(os.getenv('EXECUTION_REVERSAL_LOSS_CENTS', '5'))
     EXECUTION_FAILED_EXIT_PROBABILITY = float(os.getenv('EXECUTION_FAILED_EXIT_PROBABILITY', '0.02'))
-    CONTRACT_RULES_FILE = os.getenv('CONTRACT_RULES_FILE', 'data/contract-rules.json')
+    # Fixed in code (not read from the environment); edit here to change it.
+    CONTRACT_RULES_FILE = 'data/contract-rules.json'
     # Groups of esports team names that are the same team on Pinnacle and
     # Kalshi; esports names otherwise have to be equal to match.
     ESPORTS_TEAM_ALIASES_FILE = os.getenv('ESPORTS_TEAM_ALIASES_FILE', 'data/esports-team-aliases.json')
-    VERIFIED_PRICE_MAX_AGE_SECONDS = float(os.getenv('VERIFIED_PRICE_MAX_AGE_SECONDS', '1'))
+    # Fixed in code (not read from the environment); edit here to change it.
+    VERIFIED_PRICE_MAX_AGE_SECONDS = 1.0
     
     # Risk Management
     MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "500"))
-    MAX_CORRELATED_EXPOSURE = float(os.getenv("MAX_CORRELATED_EXPOSURE", "300"))
+    # Fixed in code (not read from the environment); edit here to change it.
+    MAX_CORRELATED_EXPOSURE = 300.0
     MAX_OPEN_ORDER_NOTIONAL = float(os.getenv("MAX_OPEN_ORDER_NOTIONAL", "500"))
     MAX_OPEN_ORDER_COUNT = int(os.getenv("MAX_OPEN_ORDER_COUNT", "10"))
     MAX_CONTRACTS_PER_MINUTE = int(os.getenv("MAX_CONTRACTS_PER_MINUTE", "250"))
@@ -564,13 +582,15 @@ class Config:
     SHADOW_LEDGER_DATABASE_URL = _resolve_ledger_url(
         os.getenv("SHADOW_LEDGER_DATABASE_URL", "sqlite+aiosqlite:///./data/ledger-shadow.db")
     )
-    # Defaults assume a VPS in Ohio (AWS us-east-2, near Kalshi) or Chicago; measure and override.
-    SHADOW_KALSHI_LATENCY_MS = float(os.getenv("SHADOW_KALSHI_LATENCY_MS", "20"))
+    # Fixed in code (not read from the environment). Assumes a VPS in Ohio (AWS
+    # us-east-2, near Kalshi) or Chicago; measure it there and edit here to change it.
+    SHADOW_KALSHI_LATENCY_MS = 20.0
     SHADOW_LATENCY_JITTER = float(os.getenv("SHADOW_LATENCY_JITTER", "0.35"))
     # The paper round trip is this percentile of the newest live run's
     # acknowledgement latencies (live ledger, read-only); below 20 samples it
     # falls back to SHADOW_KALSHI_LATENCY_MS.
-    SHADOW_LATENCY_PERCENTILE = float(os.getenv("SHADOW_LATENCY_PERCENTILE", "95"))
+    # Fixed in code (not read from the environment); edit here to change it.
+    SHADOW_LATENCY_PERCENTILE = 95.0
     PAPER_TRADING = OPERATING_MODE == "shadow" and SHADOW_PAPER_TRADING
     LEDGER_DATABASE_URL = SHADOW_LEDGER_DATABASE_URL if PAPER_TRADING else LIVE_LEDGER_DATABASE_URL
     CONTROL_PLANE_ENABLED = os.getenv("CONTROL_PLANE_ENABLED", "false").lower() == "true"
@@ -1411,6 +1431,9 @@ class Config:
         print(f"Operating Mode: {cls.OPERATING_MODE.upper()} ({cls.INSTANCE_ROLE})")
         print(f"Deployment Stage: {cls.DEPLOYMENT_STAGE}")
         print(f"Ledger Backend: {cls.LEDGER_DATABASE_URL.split(':', 1)[0]}")
+        for name in ignored_fixed_settings():
+            print(f"WARNING: {name} is set in the environment but is fixed in config.py "
+                  f"({getattr(cls, name)}); the environment value is ignored.")
         print("=" * 60)
 
 if __name__ == "__main__":

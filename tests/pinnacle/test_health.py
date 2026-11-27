@@ -120,6 +120,7 @@ stream, within the plan's REST budget."""
         ({}, {"error": "rate_limited", "window": "minute", "limit": 20, "retry_after_ms": 41052}, 41.052),
         ({"Retry-After": "soon"}, None, 60.0),
         ({}, {"retry_after_ms": "x"}, 60.0),
+        ({}, {"type": "error", "error": "rate_limited", "retry_after_s": 42}, 42.0),  # the SSE body
     ])
     def test_retry_after_reads_the_header_then_the_body(self, headers, body, expected):
         assert health_module.retry_after_seconds(headers, body) == pytest.approx(expected)

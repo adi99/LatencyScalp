@@ -40,11 +40,15 @@ logger = get_logger(__name__)
 
 
 # Error codes that mean the key or plan cannot stream: reconnecting cannot help,
-# whether Pinnodds says so on connect or mid-stream (https://pinnodds.com/llms-full.txt, Errors).
+# whether Pinnodds says so on connect or mid-stream (https://pinnodds.com/docs#sse-errors).
 FATAL_STREAM_ERRORS = frozenset({
-    "missing_key", "invalid_key", "unauthorized", "plan_lacks_sse", "key_expired",
-    "plan_expired", "plan_forbidden",
+    "missing_key", "invalid_key", "expired", "invalid_token", "unauthorized", "plan_lacks_sse",
+    "key_expired", "plan_expired", "plan_forbidden",
 })
+# The stream's last frame when Pinnodds closes it: {"type": "evicted", "cap": ...}.
+# cap "user" means a newer connection with this key took the stream over; reconnecting
+# would only evict that one in turn, so the feed stops (https://pinnodds.com/docs#sse-live).
+EVICTED_BY_NEWER_CONNECTION = "evicted_by_newer_connection"
 
 
 class PinnoddsAccessDenied(ConnectionError):
@@ -517,13 +521,18 @@ class PinnoddsSSEClient:
         return urlunparse((parsed.scheme, parsed.netloc, "/api/drops", "", "", ""))
 
     def _stream_min_drop(self) -> float:
-        """The stream's drop threshold (its ``min_drop``, Pinnodds' default 5%)."""
+        """The stream's drop threshold: its ``min_drop``, else 1%.
+
+        Without ``min_drop`` the stream sends every drop (the smallest are about
+        1%), so gap recovery asks /api/drops, whose own default is 5%, for the same
+        drops (https://pinnodds.com/docs#sse-live, #api-drops).
+        """
         query = dict(parse_qsl(urlparse(self.sse_url).query))
         try:
-            value = float(query.get("min_drop", 5))
+            value = float(query.get("min_drop", 1))
         except ValueError:
-            return 5.0
-        return max(1.0, value) if math.isfinite(value) else 5.0
+            return 1.0
+        return max(1.0, value) if math.isfinite(value) else 1.0
 
     def _schedule_backfill(self, gap_started_at: float) -> None:
         if not self.backfill_enabled or self.session is None or (
@@ -1660,11 +1669,22 @@ class PinnoddsSSEClient:
             "unsubscribed",
             "auth",
             "error",
+            "evicted",
         }
 
     def _handle_control_message(self, data: Dict[str, Any]) -> None:
         self.control_messages_count += 1
         msg_type = data.get("type")
+        if msg_type == "evicted":
+            reason = str(data.get("reason") or "evicted")
+            self.errors.record("stream", None, "evicted", f"{reason} (cap {data.get('cap')})"[:300])
+            if data.get("cap") == "user":
+                raise PinnoddsAccessDenied(409, EVICTED_BY_NEWER_CONNECTION, json.dumps(data))
+            # An IP or server connection cap: reconnect with the usual backoff.
+            raise ConnectionError(f"Pinnodds closed the stream: {reason}")
+        if msg_type == "connected" and data.get("replaced") is True:
+            logger.warning("This Pinnodds stream replaced an older connection with the same API key; "
+                           "only one stream per key is allowed, so the other one was closed")
         if msg_type == "error":
             code = str(data.get("error") or "")
             self.errors.record("stream", None, code or None, str(data.get("message") or data)[:300])
@@ -1738,19 +1758,22 @@ class PinnoddsSSEClient:
                 # A plan or key problem: retrying only hammers the API.
                 self.connected = False
                 self.disabled_reason = exc.code
+                if exc.code == EVICTED_BY_NEWER_CONNECTION:
+                    hint = ("Another connection using this Pinnodds API key took over the stream "
+                            "(one stream per key). Stop the other bot or client, then restart.")
+                elif exc.code == "plan_lacks_sse":
+                    hint = "The Pinnodds plan does not include SSE streaming; use an SSE-enabled plan."
+                else:
+                    hint = "Check PINNODDS_API_KEY and the Pinnodds plan."
                 logger.critical(
                     "Pinnodds refused the live SSE stream (HTTP %s %s). %s No odds will "
-                    "arrive; the feed is stopped.", exc.status, exc.code,
-                    "The Pinnodds plan does not include SSE streaming; upgrade the plan."
-                    if exc.code == "plan_lacks_sse"
-                    else "Check PINNODDS_API_KEY and the Pinnodds plan.",
+                    "arrive; the feed is stopped.", exc.status, exc.code, hint,
                 )
                 self.running = False
                 # Propagate a safe explanation so the supervised engine records
                 # a failure instead of reporting a normal, successful shutdown.
-                hint = ("The Pinnodds plan does not include SSE streaming; use an SSE-enabled plan."
-                        if exc.code == "plan_lacks_sse"
-                        else "Check PINNODDS_API_KEY and the Pinnodds plan.")
+                if exc.code == EVICTED_BY_NEWER_CONNECTION:
+                    raise RuntimeError(f"Pinnodds live feed closed. {hint}") from None
                 raise RuntimeError(f"Pinnodds live feed refused (HTTP {exc.status}). {hint}") from None
             except Exception as exc:
                 logger.error("Pinnodds SSE connection lost: %s", exc)

@@ -1,6 +1,7 @@
 """Pinnodds SSE: snapshots, bootstrap, latest events and access errors."""
 import asyncio
 import json
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -788,3 +789,44 @@ class TestPinnacleAccessDenied:
         assert "sent no bytes for 60s" in caplog.text
         # It reconnected, and the next attempt's refusal stopped the feed.
         assert client.disabled_reason == "invalid_key"
+
+
+# --- Pinnodds stream control frames (https://pinnodds.com/docs#sse-live, #sse-errors) ---
+
+
+def test_an_eviction_by_a_newer_connection_stops_the_feed_and_other_caps_reconnect():
+    from src.pinnacle.sse import EVICTED_BY_NEWER_CONNECTION
+    feed = PinnoddsSSEClient(api_key="offline-test")
+    evicted = {"type": "evicted", "reason": "evicted by newer connection", "cap": "user", "limit": 1}
+    assert feed._is_control_message(evicted)
+    with pytest.raises(PinnoddsAccessDenied) as stopped:
+        feed._handle_control_message(evicted)
+    assert stopped.value.code == EVICTED_BY_NEWER_CONNECTION
+    for cap in ("ip", "global"):
+        with pytest.raises(ConnectionError) as closed:
+            feed._handle_control_message({"type": "evicted", "reason": "server connection limit reached", "cap": cap})
+        assert not isinstance(closed.value, PinnoddsAccessDenied)
+
+
+@pytest.mark.parametrize("code", ["expired", "invalid_token", "invalid_key", "plan_lacks_sse"])
+def test_documented_key_and_plan_errors_stop_the_stream(code):
+    feed = PinnoddsSSEClient(api_key="offline-test")
+    with pytest.raises(PinnoddsAccessDenied):
+        feed._handle_control_message({"type": "error", "error": code})
+
+
+def test_a_stream_rate_limit_waits_for_its_retry_after_seconds():
+    feed = PinnoddsSSEClient(api_key="offline-test")
+    with pytest.raises(ConnectionError):
+        feed._handle_control_message({"type": "error", "error": "rate_limited", "retry_after_s": 42})
+    assert 40 < feed._stream_retry_at - time.monotonic() <= 42
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("https://pinnodds.com/odds-drop", 1.0),             # no min_drop: every drop is streamed
+    ("https://pinnodds.com/odds-drop?min_drop=3", 3.0),
+    ("https://pinnodds.com/odds-drop?min_drop=0.2", 1.0),  # the server raises values below 1 to 1
+    ("https://pinnodds.com/odds-drop?min_drop=x", 1.0),
+])
+def test_gap_recovery_asks_for_the_same_drops_the_stream_sends(url, expected):
+    assert PinnoddsSSEClient(api_key="offline-test", sse_url=url)._stream_min_drop() == expected

@@ -94,9 +94,10 @@ PLAN_CHOICES = tuple(PLANS)
 
 
 def retry_after_seconds(headers: Any, body: Any = None, default: float = 60.0) -> float:
-    """Seconds to wait after a 429: ``Retry-After``, else the body's ``retry_after_ms``.
+    """Seconds to wait after a 429: ``Retry-After``, else the body's wait.
 
-    https://pinnodds.com/llms-full.txt (Rate Limits)
+    REST bodies give ``retry_after_ms``; the SSE streams give ``retry_after_s``
+    (https://pinnodds.com/docs#ratelimits, #sse-errors).
     """
     try:
         value = float((headers or {}).get("Retry-After"))
@@ -105,12 +106,13 @@ def retry_after_seconds(headers: Any, body: Any = None, default: float = 60.0) -
     except (TypeError, ValueError):
         pass
     if isinstance(body, dict):
-        try:
-            value = float(body.get("retry_after_ms")) / 1000
+        for field, scale in (("retry_after_ms", 1000), ("retry_after_s", 1)):
+            try:
+                value = float(body.get(field)) / scale
+            except (TypeError, ValueError):
+                continue
             if math.isfinite(value) and value >= 0:
                 return value
-        except (TypeError, ValueError):
-            pass
     return default
 
 

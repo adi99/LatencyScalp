@@ -205,11 +205,11 @@ class Config:
     PINNODDS_DATA_SILENCE_SECONDS = float(os.getenv("PINNODDS_DATA_SILENCE_SECONDS", "180"))
     # A stream that delivers no bytes at all (data, handshake or keep-alive)
     # for this long is treated as dead and reconnected; this catches a
-    # connection that dropped without being closed. Pinnodds does not document
-    # stream keep-alives, so a quiet market alone can be this silent: 180 s,
-    # in line with PINNODDS_DATA_SILENCE_SECONDS, avoids reconnecting every
-    # quiet minute (the feed stats report idle_timeout_count and keepalive_comments).
-    PINNODDS_STREAM_IDLE_SECONDS = float(os.getenv("PINNODDS_STREAM_IDLE_SECONDS", "180"))
+    # connection that dropped without being closed. Pinnodds sends a keep-alive
+    # comment every 8 s (https://pinnodds.com/docs#sse-live), so 30 s is about
+    # four missed keep-alives; quiet markets still send them (the feed stats
+    # report idle_timeout_count and keepalive_comments).
+    PINNODDS_STREAM_IDLE_SECONDS = float(os.getenv("PINNODDS_STREAM_IDLE_SECONDS", "30"))
     PINNODDS_CONNECT_TIMEOUT_SECONDS = float(os.getenv("PINNODDS_CONNECT_TIMEOUT_SECONDS", "5"))
     # Pro + SSE and Scale: how often the live volleyball board is fetched to
     # tell volleyball from handball in sport 10 "Other" alerts (one request).
@@ -222,8 +222,8 @@ class Config:
     PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_MIN_INTERVAL_SECONDS", "0"))
     PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS = float(os.getenv("PINNODDS_SNAPSHOT_RETRY_DELAY_SECONDS", "0.05"))
     PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS = float(os.getenv("PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS", "1.0"))
-    # In-play only: the live drop stream (https://pinnodds.com/docs). Without
-    # ?min_drop=N the server streams drops of 5% or more (its default).
+    # In-play only: the live drop stream (https://pinnodds.com/docs#sse-live).
+    # Without ?min_drop=N the server streams every drop (the smallest about 1%).
     PINNODDS_SSE_URL = os.getenv(
         "PINNODDS_SSE_URL",
         "https://pinnodds.com/odds-drop",

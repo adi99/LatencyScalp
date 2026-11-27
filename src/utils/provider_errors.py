@@ -86,6 +86,19 @@ _PINNODDS_CODES = {
         "Nothing to do if it reconnects. If it repeats, check this computer's network; "
         "another process using the same key can also take the stream (one connection per key).",
     ),
+    "evicted": (
+        "Pinnodds closed the live stream",
+        "Pinnodds allows one stream per API key (and caps connections per IP and per server). "
+        "If the details say 'evicted by newer connection', another bot, dashboard test or script "
+        "using this key took the stream over, and the feed stops instead of fighting it.",
+        "Stop the other connection that uses this key, then restart the engine. For an IP or "
+        "server limit, the bot reconnects by itself.",
+    ),
+    "expired": (
+        "Pinnodds plan expired",
+        "Pinnodds refused the live stream because the key's plan has expired.",
+        f"Renew the plan at {PINNODDS_PANEL}, then restart the engine.",
+    ),
     "upstream_degraded": (
         "Pinnodds live feed degraded",
         "Pinnodds' /health reports its live feed is not current (reason in the details): its upstream "

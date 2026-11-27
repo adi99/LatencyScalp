@@ -1,36 +1,25 @@
 # Contract rule reviews
 
-SportsMeld can tell that a Pinnacle event and a Kalshi market are the same game. It cannot tell whether they pay out the same way. A moneyline that excludes overtime and a Kalshi market that includes it can disagree on the winner. So can contracts that treat a retirement, a postponement or a draw differently. The bot never infers payout rules from names, sports or period numbers. A person reviews both contracts and records the review, and **no entry is made without a current review**.
+SportsMeld can tell that a Pinnacle event and a Kalshi market are the same game, not whether they pay out the same way: overtime, draws, retirements and postponements can be treated differently. The bot never infers payout rules. A person reviews both contracts and records the review, and **no entry is made without a current review**.
 
-The reviews live in `CONTRACT_RULES_FILE` (default `data/contract-rules.json`). The code is in `src/matching/contract_rules.py`.
+Reviews live in `CONTRACT_RULES_FILE` (`data/contract-rules.json`). The file is reloaded when it changes; an unreadable or invalid file blocks every entry.
 
-## Where the check applies
+## When it is checked
 
-A review is looked up for the exact pair of Pinnacle event id and Kalshi market ticker. It is checked:
-
-- when an alert is evaluated (a failure is recorded as a rejected strategy evaluation with the reason below),
-- when a queued entry is validated, and again immediately before it is submitted,
-- before a fresh fair value is used as a verified exit target. Stop-loss and timeout exits never wait for it.
-
-A Betfair price counts as current price evidence ([SIGNAL_VERIFICATION.md](SIGNAL_VERIFICATION.md)) only when the review also records Betfair's rules as identical (`betfair_rules` and an `https` `betfair_reference`).
+A review is looked up for the exact Pinnacle event id and Kalshi ticker when an alert is evaluated, when a queued entry is validated, immediately before submission, and before a fair value is used as an exit target (stops and timeouts never wait for it). A Betfair price counts as current evidence only if the review also records Betfair's rules as identical (`betfair_rules` and an `https` `betfair_reference`).
 
 ## What a valid review needs
-
-Every condition must hold, otherwise the entry is blocked:
 
 | Condition | Reason when it fails |
 | --- | --- |
 | A review exists for this event id and ticker | `contract_rules_unverified` |
-| `reviewed_at` ≤ now < `expires_at` (Unix seconds), and the review lasts at most 7 days | `contract_rules_review_expired` |
-| `pinnacle_identity_sha256` still matches the event's `sport_id`, `home`, `away`, `starts`, `period` and `outcome_count`, and `venue_rules_sha256` still matches the Kalshi market's rule text | `contract_rules_changed` |
-| `pinnacle_reference` and `venue_reference` are `https` URLs | `contract_rules_unverified` |
-| `pinnacle_rules` and `venue_rules` each describe all six dimensions (`period`, `overtime`, `draw`, `retirement`, `postponement`, `cancellation`), none blank or `unknown`, `same`, `todo` or `unverified` | `contract_rules_unverified` |
-| The two descriptions are identical | `contract_rules_mismatch` |
-| The scope is one the bot can price: the event is full game (`period` 0) with 2 or 3 outcomes; `period` is `full_game`; `overtime` is `included`, `excluded` or `not_applicable`; `draw` is `not_possible`, `separate_outcome`, `refund_stake`, `pays_no` or `split_payout_50`, and is `separate_outcome` exactly when the event has three outcomes | `contract_rules_scope_unknown` |
+| `reviewed_at` ≤ now < `expires_at`, lasting at most 7 days | `contract_rules_review_expired` |
+| The Pinnacle identity hash and Kalshi rule-text hash still match | `contract_rules_changed` |
+| Both references are `https` URLs, and both rule profiles fill all six dimensions (`period`, `overtime`, `draw`, `retirement`, `postponement`, `cancellation`) with real values | `contract_rules_unverified` |
+| The two profiles are identical | `contract_rules_mismatch` |
+| The scope is priceable: full game, 2 or 3 outcomes, `draw` is `separate_outcome` exactly when there are three | `contract_rules_scope_unknown` |
 
-A passing review returns `contract_rules_compatible`. The failure reasons appear in Analytics' skipped entries: always for the check just before submission, and for evaluations while `EVENT_CAPTURE_ENABLED` is on.
-
-The Kalshi rule text is the market's `rules_primary`, `rules_secondary`, `title` and `yes_sub_title`, as stored by the market index. If Kalshi edits any of them, or Pinnodds reschedules or renames the event, the hash stops matching and the review must be redone.
+If Kalshi edits the market's rules or title, or Pinnodds reschedules or renames the event, the hash stops matching and the review must be redone. Failures show in **Analytics → Skipped entries**.
 
 ## File format
 
@@ -56,24 +45,22 @@ The Kalshi rule text is the market's `rules_primary`, `rules_secondary`, `title`
 }
 ```
 
-The file is re-read whenever its size or modification time changes, so edits apply without a restart. An unreadable or invalid file blocks every entry rather than allowing any: a wrong `version`, a missing field, two reviews for the same event and ticker, or a file over 1 MiB.
-
 ## Writing a review
 
-`scripts/contract_rules.py` prepares and checks reviews from saved JSON. It never approves one.
+`scripts/contract_rules.py` prepares and checks reviews; it never approves one.
 
-1. Save the Pinnodds event as the pipeline sees it (for example from a captured event) and the Kalshi market (the raw API response or indexed metadata).
-2. Draft a review. The hashes are filled in, both rule profiles are `unknown`, and the review expires after a day. The output file must not already exist.
+1. Save the Pinnodds event and the Kalshi market as JSON.
+2. Draft a review (hashes filled in, rules `unknown`, expiring after a day):
 
    ```bash
    python scripts/contract_rules.py draft --event event.json --market market.json --ticker KXMLBGAME-26SEP302200CHCSD-SD --output draft.json
    ```
 
-3. Read both contracts. Fill in all six dimensions for each side and the two `https` references, then merge the row into `data/contract-rules.json`.
-4. Check it against the saved data. The command exits non-zero and prints the reason unless the review passes.
+3. Read both contracts, fill in all six dimensions for each side and the two references, and merge the row into `data/contract-rules.json`.
+4. Check it; the command exits non-zero with the reason unless the review passes:
 
    ```bash
    python scripts/contract_rules.py check --event event.json --market market.json --ticker KXMLBGAME-26SEP302200CHCSD-SD
    ```
 
-A review covers one Kalshi market. A game needs one review per ticker it may trade, so a two-way game needs two and a three-way game needs three.
+A review covers one Kalshi market, so a two-way game needs two reviews and a three-way game three.

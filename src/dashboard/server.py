@@ -48,7 +48,7 @@ async def _sensitive(request, action):
         return body.get('action') == 'emergency_exit' or (body.get('action') == 'start' and body.get('mode') == 'live')
     # An alias joining two teams trades the wrong one; muting alerts hides problems.
     return (action == 'deployment.submit' or action.startswith(('history.', 'aliases.')) or action == 'alerts.rules'
-            or (action.startswith('connection.') and not action.endswith('.test')))
+            or (action.startswith('connection.') and not action.endswith(('.test', '.find_chat'))))
 
 
 def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_token='', interval=2, preferences=None,
@@ -150,6 +150,7 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
                 provider = request.path.split('/')[3]
                 if provider in CONNECTIONS:
                     action = 'connection.' + provider + ('.test' if request.path.endswith('/test') else
+                                                         '.find_chat' if request.path.endswith('/chats') else
                                                          '.remove' if request.method == 'DELETE' else '.save')
             elif request.path.startswith('/api/records/') and request.path.count('/') == 4:
                 action = 'records.' + '.'.join(request.path.split('/')[3:5])
@@ -621,6 +622,29 @@ def main():
         supervisor_url=f"http://127.0.0.1:{int(os.getenv('SUPERVISOR_PORT', '9091'))}",
         control_url=f"http://127.0.0.1:{os.getenv('CONTROL_PLANE_PORT', '9090')}",
         control_token=os.getenv('CONTROL_PLANE_TOKEN', ''))
+    app.on_startup.append(_quiet_connection_resets)
     # Hosted installs listen inside their private container network, behind the HTTPS proxy.
     host = os.getenv('DASHBOARD_HOST', '127.0.0.1') if hosting.hosted() else '127.0.0.1'
     web.run_app(app, host=host, port=args.port, access_log=None)
+
+
+def ignore_connection_reset(loop, context, fallback=None):
+    """Event-loop exception handler that drops a client's abrupt disconnect.
+
+    On Windows, asyncio's proactor transport logs a full traceback
+    (``ConnectionResetError`` in ``_call_connection_lost``) whenever a browser or
+    script closes a connection abruptly. Nothing is wrong and the dashboard keeps
+    serving, so it is not shown; everything else goes to the usual handler.
+    """
+    if isinstance(context.get('exception'), ConnectionResetError):
+        return
+    if fallback is None:
+        loop.default_exception_handler(context)
+    else:
+        fallback(loop, context)
+
+
+async def _quiet_connection_resets(app):
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda loop, context: ignore_connection_reset(loop, context, previous))

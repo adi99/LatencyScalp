@@ -830,3 +830,15 @@ def test_a_stream_rate_limit_waits_for_its_retry_after_seconds():
 ])
 def test_gap_recovery_asks_for_the_same_drops_the_stream_sends(url, expected):
     assert PinnoddsSSEClient(api_key="offline-test", sse_url=url)._stream_min_drop() == expected
+
+
+def test_gap_recovery_reads_the_outcome_from_designation_as_api_drops_sends_it():
+    # A real /api/drops moneyline row: the outcome is in "designation"; "side" is null.
+    row = {"age_s": 3, "designation": "home", "drop_pct": 6.18, "event_id": 1641236754, "from": 1.781,
+           "is_live": True, "market": "moneyline", "market_key": "s;0;m", "nvp": 1.7646, "period": 0,
+           "points": None, "side": None, "sport_id": 3, "starts": "2026-11-28T09:00:00Z", "to": 1.671}
+    feed = PinnoddsSSEClient(api_key="offline-test")
+    assert feed._drop_key(row) == ("1641236754", "home", 1.781, 1.671)
+    feed._event_books["1641236754"] = {"sport_id": 3, "starts": "2026-11-28T09:00:00Z", "home": "A", "away": "B"}
+    item = feed._backfill_item(row, 1_000_000.0)
+    assert item is not None and (item["outcome"], item["from_price"], item["to_price"]) == ("Home", 1.781, 1.671)

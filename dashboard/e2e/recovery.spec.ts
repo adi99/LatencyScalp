@@ -534,3 +534,33 @@ test("Dark theme follows the system, switches from the sidebar and is remembered
   await expect(page.locator("html")).not.toHaveAttribute("data-theme", /.+/);
   expect(await background()).toBe(light);
 });
+
+test("Telegram Find my chat fills in the chat ID on desktop and mobile", async ({ page }) => {
+  await backend(page);
+  let lookedUp: unknown = null;
+  await page.route("**/api/settings", route => route.fulfill({ json: {
+    revision: "a", applied_revision: null, engine_online: false, reasons: [],
+    values: {}, fields: {}, choices: {}, sports: [], overrides: [], invalid_overrides: [], environment_errors: [],
+    environment_values: {}, required_connections: [], credentials: { telegram: false },
+    connections: { telegram: ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"] },
+    optional_connection_fields: {}, setting_connection_fields: [],
+  } }));
+  await page.route("**/api/connections/telegram/chats", route => {
+    lookedUp = route.request().postDataJSON();
+    return route.fulfill({ json: { chats: [{ id: "42", name: "Adi", type: "private" },
+      { id: "-100777", name: "Bot alerts", type: "supergroup" }], message: "Found 2 chats; choose yours." } });
+  });
+  await page.getByRole("button", { name: "Setup", exact: true }).click();
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await page.getByLabel(/Bot token/).fill("123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+  await page.getByRole("button", { name: "Find my chat" }).click();
+  await page.getByRole("button", { name: /Bot alerts/ }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Chat ID filled in for Bot alerts" })).toBeVisible();
+  await expect(page.getByLabel(/Chat ID/)).toHaveValue("-100777");
+  expect(lookedUp).toEqual({ token: "123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" });
+  const card = page.locator("form.product-card").filter({ hasText: "Telegram alerts" });
+  await card.screenshot({ path: "test-results/telegram-find-chat-desktop.png" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await card.screenshot({ path: "test-results/telegram-find-chat-mobile.png" });
+});

@@ -73,6 +73,67 @@ const FIELD_LABELS: Record<string, string> = {
 };
 const groupName = (group: string[]) =>
   group.map((c) => CONNECTION_NAMES[c] || c).join(" or ");
+type TelegramChat = { id: string; name: string; type: string };
+
+/** Find my chat: reads the chats that messaged the bot and fills in the chat ID. */
+export function TelegramChatFinder({ token, busy, onChoose }: {
+  token: string; busy: boolean; onChoose: (chatId: string) => void;
+}) {
+  const [looking, setLooking] = useState(false);
+  const [chats, setChats] = useState<TelegramChat[]>([]);
+  const [chosen, setChosen] = useState("");
+  const [status, setStatus] = useState("");
+  const choose = (chat: TelegramChat) => {
+    setChosen(chat.id);
+    onChoose(chat.id);
+    setStatus(`Chat ID filled in for ${chat.name}. Save the connection, then Test it.`);
+  };
+  return (
+    <div className="telegram-finder">
+      <button
+        type="button"
+        disabled={busy || looking}
+        onClick={async () => {
+          setLooking(true);
+          setChats([]);
+          setChosen("");
+          setStatus("Looking for chats that messaged the bot…");
+          try {
+            // The typed token, or the saved one when the field is empty.
+            const typed = token.trim();
+            const result = await api("/api/connections/telegram/chats", "POST", typed ? { token: typed } : {});
+            const found: TelegramChat[] = result.chats || [];
+            if (found.length === 1) choose(found[0]);
+            else {
+              setChats(found);
+              setStatus(result.message);
+            }
+          } catch (e) {
+            setStatus((e as Error).message);
+          } finally {
+            setLooking(false);
+          }
+        }}
+      >
+        {looking ? "Looking…" : "Find my chat"}
+      </button>
+      <p className="product-help">Send your bot any message in Telegram first (or press Start), then click.</p>
+      {chats.length > 1 && (
+        <ul className="telegram-chats" aria-label="Chats that messaged the bot">
+          {chats.map((chat) => (
+            <li key={chat.id}>
+              <button type="button" aria-pressed={chosen === chat.id} onClick={() => choose(chat)}>
+                {chat.name} <span>{chat.type}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {status && <p role="status" className="product-help">{status}</p>}
+    </div>
+  );
+}
+
 async function api(path: string, method = "GET", body?: unknown) {
   const response = await apiFetch(path, {
     method,
@@ -330,6 +391,13 @@ function Connection({
             />
           </label>
         ),
+      )}
+      {name === "telegram" && (
+        <TelegramChatFinder
+          token={values.TELEGRAM_BOT_TOKEN || ""}
+          busy={busy}
+          onChoose={(chatId) => setValues((v) => ({ ...v, TELEGRAM_CHAT_ID: chatId }))}
+        />
       )}
       <div className="product-actions">
         <button className="primary" disabled={busy}>

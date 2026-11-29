@@ -2328,3 +2328,22 @@ tr.alert-active td { background: var(--c-fdf7ec); }
 .health-stage dl.health-metrics dt { margin: 0; color: var(--c-7d877f); font-size: 11px; }
 .health-stage dl.health-metrics dd { margin: 0; min-width: 0; word-break: normal; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--c-2b3a31); }
 .health-stage dl.health-metrics dd small { display: block; font-weight: 400; color: var(--c-7d877f); font-size: 11px; }
+
+/* Forgot password help on the sign-in card (ForgotPassword.tsx). */
+.forgot-password { margin-top: 14px; font-size: 12px; text-align: center; }
+.forgot-password .link-button { color: var(--c-3f5a4c); font-size: 12px; }
+.forgot-password section { margin-top: 12px; padding: 14px; text-align: left; border: 1px solid var(--c-e2e8e2);
+  border-radius: 8px; background: var(--c-f4f7f2); color: var(--c-233833); }
+.login-card .forgot-password p { margin: 0 0 8px; font-size: 12px; line-height: 1.6; color: var(--c-233833); }
+.forgot-password ol { margin: 0 0 10px; padding-left: 18px; display: grid; gap: 10px; line-height: 1.5; }
+.forgot-password code { display: block; margin-top: 4px; padding: 6px 8px; border-radius: 5px; background: var(--c-ffffff);
+  border: 1px solid var(--c-e2e8e2); font-size: 11px; overflow-wrap: anywhere; user-select: all; }
+.login-card .forgot-password small { display: block; margin-top: 4px; font-size: 11px; justify-content: flex-start; color: var(--c-65795c); }
+
+/* Telegram "Find my chat" (Product.tsx, Setup → Connections). */
+.telegram-finder { margin: 4px 0 12px; display: grid; gap: 8px; justify-items: start; }
+.telegram-finder .product-help { margin: 0; }
+.telegram-chats { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; width: 100%; }
+.telegram-chats button { width: 100%; justify-content: space-between; gap: 12px; text-align: left; overflow-wrap: anywhere; }
+.telegram-chats button span { color: var(--c-65795c); font-size: 12px; }
+.telegram-chats button[aria-pressed="true"] { border-color: var(--c-3f5a4c); background: var(--c-f4f7f2); }

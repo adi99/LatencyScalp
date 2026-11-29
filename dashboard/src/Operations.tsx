@@ -17,7 +17,7 @@ type Status = {
   // Stage of the engine the supervisor launched; null when it cannot tell.
   deployment_stage?: string | null;
   supervisor_online: boolean;
-  alert_delivery?: {configured: boolean; pending: number; error: string | null};
+  alert_delivery?: {configured: boolean; channels?: string[]; pending: number; error: string | null};
   engine_online: boolean;
   mode: string;
   trading_mode: string;
@@ -52,6 +52,13 @@ const human = (value: string) => value.replaceAll("_", " ");
 const stamp = (value: string) => new Date(value).toLocaleString();
 // The supervisor is still acting on these, so they cannot be removed.
 const inProgress = (c: Command) => c.state === "requested" || c.state === "running";
+const CHANNEL_NAMES: Record<string, string> = { webhook: "Webhook", telegram: "Telegram", ntfy: "ntfy" };
+/** The alert channels the supervisor delivers to, e.g. "Telegram, ntfy". */
+export function alertChannels(delivery?: { configured: boolean; channels?: string[] }) {
+  if (!delivery) return "unknown";
+  const names = (delivery.channels ?? (delivery.configured ? ["webhook"] : [])).map((c) => CHANNEL_NAMES[c] ?? c);
+  return names.length ? names.join(", ") : "No channel set up (Setup → Connections)";
+}
 type HistoryKind = "commands" | "audit";
 
 function toggle<T>(set: Set<T>, value: T) {
@@ -364,7 +371,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
             running.
           </div>
         )}
-        <p>Critical webhook: {status?.alert_delivery?.configured ? 'Configured' : 'Not configured'} · Pending: {status?.alert_delivery?.pending ?? 'unknown'} {status?.alert_delivery?.error}</p>
+        <p>Alerts: {alertChannels(status?.alert_delivery)} · Pending: {status?.alert_delivery?.pending ?? 'unknown'} {status?.alert_delivery?.error}</p>
         <div className="product-grid">
           <label>
             Mode for next start

@@ -500,7 +500,7 @@ class PinnoddsSSEClient:
     @classmethod
     def _drop_key(cls, drop: Dict[str, Any]) -> Optional[tuple]:
         event_id = cls._first_present(drop, "event_id", "id")
-        side = cls._normalize_side(cls._first_present(drop, "side", "outcome"))
+        side = cls._normalize_side(cls._first_present(drop, "side", "designation", "outcome"))
         before = cls._coerce_decimal_odds(cls._first_present(drop, "from_price", "from"))
         after = cls._coerce_decimal_odds(cls._first_present(drop, "to_price", "to"))
         if event_id is None or side is None or after is None:
@@ -683,7 +683,7 @@ class PinnoddsSSEClient:
             return False
         if self._normalize_market(self._first_present(drop, "market", "sect", "section")) not in self.MONEYLINE_MARKETS:
             return False
-        if self._normalize_side(self._first_present(drop, "side", "outcome")) is None:
+        if self._normalize_side(self._first_present(drop, "side", "designation", "outcome")) is None:
             return False
         now = time.time()
         source_time = self._source_timestamp(drop, now)
@@ -709,7 +709,7 @@ class PinnoddsSSEClient:
             if pending_time is not None and source_time < pending_time:
                 return True
             if pending_time == source_time:
-                fields = ("outcome", "side", "to_price", "to", "nvp")
+                fields = ("outcome", "side", "designation", "to_price", "to", "nvp")
                 if any(pending.get(field) != drop.get(field) for field in fields):
                     pending["_bootstrap_conflict"] = True
                 return True
@@ -1135,7 +1135,7 @@ class PinnoddsSSEClient:
             self.unsupported_market_count += 1
             return None
 
-        side = self._normalize_side(self._first_present(drop, "side", "outcome"))
+        side = self._normalize_side(self._first_present(drop, "side", "designation", "outcome"))
         if side is None:
             return None
 

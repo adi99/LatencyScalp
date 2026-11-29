@@ -43,6 +43,7 @@ import { Opportunities } from "./Opportunities";
 import { LiveEdge } from "./LiveEdge";
 import { HealthRow } from "./HealthRow";
 import { FirstRunSetup } from "./FirstRunSetup";
+import { ForgotPassword } from "./ForgotPassword";
 import { MatchReview } from "./MatchReview";
 import { Alerts } from "./Alerts";
 import { Exposure } from "./Exposure";
@@ -401,6 +402,7 @@ function Positions({
 export function App() {
   const [auth, setAuth] = useState(false),
     [setupRequired, setSetupRequired] = useState(false),
+    [hosted, setHosted] = useState(false),
     [checking, setChecking] = useState(true),
     [username, setUsername] = useState(""),
     [password, setPassword] = useState(""),
@@ -557,6 +559,7 @@ export function App() {
         }
         // Hosted installs create the first admin login here; local ones answer 404.
         const setup = await apiFetch("/api/session/setup");
+        setHosted(setup.ok);
         if (setup.ok) setSetupRequired(!!(await setup.json()).setup_required);
       })
       .catch(() => {})
@@ -738,6 +741,7 @@ export function App() {
               {error}
             </p>
           )}
+          <ForgotPassword hosted={hosted} />
           <small>
             <LockKeyhole size={13} /> Admin only · Stays signed in until you
             sign out

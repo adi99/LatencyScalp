@@ -576,9 +576,16 @@ settings, audit retention and supervisor output."""
         popen = Mock()
         monkeypatch.setattr(launcher.subprocess, 'Popen', popen)
         monkeypatch.setattr('src.dashboard.server.main', lambda: None)
+        opened = []
+        monkeypatch.setattr(launcher, 'open_when_ready', lambda: opened.append(True))
+        monkeypatch.delenv('DASHBOARD_OPEN_BROWSER', raising=False)
         (tmp_path / 'data').mkdir()
         (tmp_path / 'data' / 'supervisor.log').write_text('last run')
         launcher.main()
+        for thread in __import__('threading').enumerate():
+            if thread.name == 'open-dashboard':
+                thread.join(5)
+        assert opened == [True]  # the sign-in page opens by default
         kwargs = popen.call_args.kwargs
         assert kwargs['stderr'] == subprocess.STDOUT
         assert kwargs['stdout'].name == str(tmp_path / 'data' / 'supervisor.log')
@@ -1031,3 +1038,57 @@ async def test_local_installs_have_no_browser_setup(reader, tmp_path, monkeypatc
         assert (await client.get('/api/session/setup')).status == 404
         assert (await client.post('/api/session/setup', json={})).status == 404
         assert (await client.get('/', headers={'Host': HOSTED_HOST})).status == 403
+
+
+# --- start-local opens the sign-in page -------------------------------------------
+
+
+def test_the_browser_opens_once_the_dashboard_answers():
+    from src.dashboard import launcher
+    answers, opened, clock = iter([False, False, True]), [], [0.0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+    assert launcher.open_when_ready('http://127.0.0.1:8080/', ready=lambda url: next(answers),
+                                    open_page=lambda url: opened.append(url) or True,
+                                    sleep=sleep, clock=lambda: clock[0])
+    assert opened == ['http://127.0.0.1:8080/'] and clock[0] == 1.0
+
+
+def test_a_dashboard_that_never_answers_or_no_browser_opens_nothing():
+    from src.dashboard import launcher
+    clock = [0.0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+    opened = []
+    assert not launcher.open_when_ready(ready=lambda url: False, open_page=opened.append,
+                                        sleep=sleep, clock=lambda: clock[0], wait=3)
+    assert opened == [] and clock[0] >= 3
+
+    def no_browser(url):
+        raise RuntimeError('no display')
+    assert not launcher.open_when_ready(ready=lambda url: True, open_page=no_browser)
+
+
+@pytest.mark.parametrize('value,wanted', [(None, True), ('true', True), ('false', False), ('0', False), (' No ', False)])
+def test_opening_the_browser_can_be_turned_off(monkeypatch, value, wanted):
+    from src.dashboard import launcher
+    if value is None:
+        monkeypatch.delenv('DASHBOARD_OPEN_BROWSER', raising=False)
+    else:
+        monkeypatch.setenv('DASHBOARD_OPEN_BROWSER', value)
+    assert launcher.browser_wanted() is wanted
+
+
+def test_a_clients_abrupt_disconnect_is_not_reported_but_other_errors_are():
+    from src.dashboard.server import ignore_connection_reset
+    loop = Mock()
+    ignore_connection_reset(loop, {'message': 'Exception in callback', 'exception': ConnectionResetError(10054)})
+    loop.default_exception_handler.assert_not_called()
+    other = {'message': 'boom', 'exception': RuntimeError('boom')}
+    ignore_connection_reset(loop, other)
+    loop.default_exception_handler.assert_called_once_with(other)
+    previous = Mock()
+    ignore_connection_reset(loop, other, previous)
+    previous.assert_called_once_with(loop, other)

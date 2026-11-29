@@ -547,3 +547,30 @@ async def test_testing_an_alert_connection_sends_a_test_message(monkeypatch):
     monkeypatch.setattr(alerts_module, 'send_ntfy', AsyncMock(side_effect=RuntimeError('ntfy rejected delivery (HTTP 403)')))
     result = await product.probe('ntfy', {'NTFY_TOPIC_URL': 'https://ntfy.sh/t'})
     assert not result['ok'] and 'HTTP 403' in result['message']
+
+
+@pytest.mark.asyncio
+async def test_find_my_chat_uses_the_typed_or_saved_token_and_never_returns_it(tmp_path, monkeypatch):
+    from src.dashboard import alerts as alerts_module
+    token = '123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+    found = AsyncMock(return_value=[{'id': '42', 'name': 'Adi', 'type': 'private'}])
+    monkeypatch.setattr(alerts_module, 'telegram_chats', found)
+    store = Preferences(tmp_path / 'settings.json', vault=Vault())
+    async with TestClient(TestServer(create_app(None, admin_store('login'), preferences=store))) as client:
+        assert (await client.post('/api/connections/telegram/chats', json={})).status == 401  # signed in only
+        await login(client, 'login')
+        response = await client.post('/api/connections/telegram/chats', json={'token': token})
+        body = await response.text()
+        assert response.status == 200 and token not in body
+        assert json.loads(body) == {'chats': [{'id': '42', 'name': 'Adi', 'type': 'private'}], 'message': 'Found your chat.'}
+        found.assert_awaited_once_with(token)
+        assert (await client.post('/api/connections/telegram/chats', json={'token': token})).status == 429
+        monkeypatch.setattr('src.dashboard.product.time.monotonic', lambda: 10 ** 9)
+        missing = await client.post('/api/connections/telegram/chats', json={})
+        assert missing.status == 400 and 'bot token' in await missing.text()
+        store.save_credential('telegram', {'TELEGRAM_BOT_TOKEN': token, 'TELEGRAM_CHAT_ID': '42'}, store.revision())
+        monkeypatch.setattr('src.dashboard.product.time.monotonic', lambda: 10 ** 9 + 10)
+        found.side_effect = ValueError('Telegram rejected the bot token. Copy it again from @BotFather.')
+        refused = await client.post('/api/connections/telegram/chats', json={})
+        assert refused.status == 400 and 'rejected the bot token' in await refused.text()
+        assert found.await_args.args == (token,)  # the saved token, when none was typed

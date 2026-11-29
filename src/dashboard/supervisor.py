@@ -96,7 +96,8 @@ class Supervisor:
                 return False
         occupied = engine is not None or await asyncio.to_thread(port_open)
         return {'supervisor_online': True, 'release_version': os.getenv('RELEASE_VERSION', 'development'), 'latency_gate': await asyncio.to_thread(self.latency_gate.status),
-                'alert_delivery': {'configured': bool(self.alerts.url), 'pending': len(self.alerts.state['pending']),
+                'alert_delivery': {'configured': bool(self.alerts.channel_names), 'channels': list(self.alerts.channel_names),
+                                   'pending': len(self.alerts.state['pending']),
                                    'error': self.alerts.last_error, 'channel_errors': dict(self.alerts.channel_errors)},
                 'process': process, 'engine_online': engine is not None,
                 # Stage of the engine this supervisor launched; None when it cannot tell.

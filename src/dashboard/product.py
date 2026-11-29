@@ -287,6 +287,32 @@ def register_product(app, *, control_url, control_token, preferences=None, super
                 raise web.HTTPServiceUnavailable(text='Credential store unavailable; the credential was not removed') from None
         return web.json_response({'removed': True, 'message': 'Removed. After the next engine restart, .env or file credentials apply.'})
 
+    async def telegram_chats(request):
+        """Find my chat: the chats that messaged the bot, for its token as typed or as saved.
+
+        Read-only (Telegram's getUpdates without an offset); the token is never echoed back.
+        """
+        data = await body(request)
+        if time.monotonic() - last_probe.get('telegram_chats', -100) < 10:
+            raise web.HTTPTooManyRequests(text='Wait ten seconds before looking again')
+        last_probe['telegram_chats'] = time.monotonic()
+        token = data.get('token') if isinstance(data, dict) and isinstance(data.get('token'), str) else ''
+        if not token.strip():
+            saved = await asyncio.to_thread(store.credential, 'telegram')
+            token = (saved or {}).get('TELEGRAM_BOT_TOKEN') or ''
+        if not token.strip():
+            raise web.HTTPBadRequest(text='Enter the bot token from @BotFather first.')
+        from . import alerts as alerts_module
+        try:
+            chats = await alerts_module.telegram_chats(token)
+        except ValueError as error:
+            raise web.HTTPBadRequest(text=str(error)) from None
+        except (ClientError, OSError, asyncio.TimeoutError):
+            raise web.HTTPBadGateway(text='Telegram could not be reached. Check this computer\'s network.') from None
+        message = ('No messages yet. Open your bot in Telegram, press Start or send it any message, then try again.'
+                   if not chats else 'Found your chat.' if len(chats) == 1 else f'Found {len(chats)} chats; choose yours.')
+        return web.json_response({'chats': chats, 'message': message})
+
     async def test(request):
         name = request.match_info['name']
         if name not in CONNECTIONS:
@@ -424,6 +450,7 @@ def register_product(app, *, control_url, control_token, preferences=None, super
     app.router.add_delete('/api/esports-aliases', remove_alias)
     app.router.add_get('/api/settings', read)
     app.router.add_put('/api/settings', save)
+    app.router.add_post('/api/connections/telegram/chats', telegram_chats)
     app.router.add_put('/api/connections/{name}', credential)
     app.router.add_delete('/api/connections/{name}', remove_credential)
     app.router.add_post('/api/connections/{name}/test', test)

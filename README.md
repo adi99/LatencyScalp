@@ -31,10 +31,10 @@ Pinnacle odds drop → Match to Kalshi market → Calculate edge → Buy at ask 
 
 | Service | Purpose | Cost |
 | --- | --- | --- |
-| **[Pinnodds](https://pinnodds.com/)** | Live Pinnacle odds stream | Pro + SSE $149/mo (required for live trading) |
+| **[Pinnodds](https://pinnodds.com/)** | Live Pinnacle odds stream | **3-day free trial** with the live stream (ask Pinnodds to switch it on), then Pro + SSE $149/mo (required for live trading) |
 | **[SportsMeld](https://sportsmeld.arbitragex.pro/)** | Match Pinnacle games to Kalshi markets | 30-day free trial, then paid |
 | **[Kalshi](https://kalshi.com/)** | Trading exchange API access | Free (funded account for live trading) |
-| **[betfair-odds.com](https://betfair-odds.com/)** | Optional price verification | Free trial (100 req/day) or $99/mo |
+| **[betfair-odds.com](https://betfair-odds.com/)** | Optional price verification | **3-day free trial** of Pro (on request), a free tier (100 requests/day), or Pro from $99/mo |
 
 > **Note:** Pinnodds Pro + SSE or Scale plan required for full functionality. Stream plan ($99/mo) has limited REST requests.
 
@@ -80,17 +80,14 @@ Deploy to a server near Kalshi for lower latency. Access your dashboard over HTT
 
 ### Hosting Options
 
-[![Deploy on Vultr](https://img.shields.io/badge/Deploy%20on-Vultr-007BFC?style=for-the-badge)](https://www.vultr.com/)
-[![Deploy on Hostinger](https://img.shields.io/badge/Deploy%20on-Hostinger-673DE6?style=for-the-badge)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml)
-[![Deploy on Liquid Web](https://img.shields.io/badge/Deploy%20on-Liquid%20Web-0B5FFF?style=for-the-badge)](https://www.liquidweb.com/vps-hosting/)
-[![Deploy on hosting.com](https://img.shields.io/badge/Deploy%20on-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/)
-
-| Provider | VPS location to choose | Best For | Specs |
+| Provider | VPS location to choose | What you get | Deploy |
 | --- | --- | --- | --- |
-| **Vultr** | **Chicago, IL** | **Live trading** | 2+ vCPU, 4+ GB RAM |
-| **Liquid Web** | **Lansing, MI** | **Live trading** | 2+ vCPU, 4+ GB RAM |
-| **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Paper trading | 2+ vCPU, 4+ GB RAM |
-| **Hostinger** | **Boston, MA** (its nearest US location) | Paper trading, easiest setup | 2+ vCPU, 4+ GB RAM |
+| **Vultr** | **Chicago, IL** | **$300 free credit** to try it for 30 days (new accounts; add a card or PayPal) | [![Deploy on Vultr](https://img.shields.io/badge/Deploy%20on-Vultr-007BFC?style=for-the-badge)](https://www.vultr.com/) |
+| **Hostinger** | **Boston, MA** (its nearest US location) | **Up to 20% off** for new customers; one click installs LatencyScalp for you; free weekly backups | [![Deploy on Hostinger](https://img.shields.io/badge/Deploy%20on-Hostinger-673DE6?style=for-the-badge)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) |
+| **Liquid Web** | **Lansing, MI** | Monthly billing with no long-term contract; full root access | [![Deploy on Liquid Web](https://img.shields.io/badge/Deploy%20on-Liquid%20Web-0B5FFF?style=for-the-badge)](https://www.liquidweb.com/vps-hosting/) |
+| **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Monthly or longer terms; full root access | [![Deploy on hosting.com](https://img.shields.io/badge/Deploy%20on-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/) |
+
+Use at least 2 vCPU and 4 GB RAM on any provider. Vultr and Liquid Web are the closest to Kalshi, for live trading.
 
 > **Affiliate disclosure:** the hosting links above may be affiliate links. If you sign up through them, the maintainer may earn a commission at no extra cost to you. The choice of providers is based on location, one-click installation and price.
 

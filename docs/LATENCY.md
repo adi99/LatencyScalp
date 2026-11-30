@@ -28,7 +28,7 @@ The bot tracks timing from alert receipt through decision, order request, respon
 
 ## Validation Before Live Trading
 
-1. Run tests ([TESTING.md](TESTING.md))
+1. Run the tests (`python -m pytest`)
 2. Run shadow mode with real feeds
 3. Run `tiny_production` live (1% allocation) to collect evidence
 4. Measure latency and validate before promoting to full production

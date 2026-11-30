@@ -188,7 +188,6 @@ def check_documentation():
         "docs/CONFIGURATION.md",
         "docs/STRATEGY.md",
         "docs/RELIABILITY.md",
-        "docs/TESTING.md",
         "DEPLOYMENT.md",
         "dashboard/OPERATIONS.md",
     ]

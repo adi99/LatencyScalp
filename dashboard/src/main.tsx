@@ -13,6 +13,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock3,
+  Heart,
   LayoutDashboard,
   ListOrdered,
   KeyRound,
@@ -44,6 +45,7 @@ import { LiveEdge } from "./LiveEdge";
 import { HealthRow } from "./HealthRow";
 import { FirstRunSetup } from "./FirstRunSetup";
 import { ForgotPassword } from "./ForgotPassword";
+import { SupportCard, SupportDialog } from "./Support";
 import { MatchReview } from "./MatchReview";
 import { Alerts } from "./Alerts";
 import { Exposure } from "./Exposure";
@@ -408,6 +410,7 @@ export function App() {
     [password, setPassword] = useState(""),
     [error, setError] = useState(""),
     [changingPassword, setChangingPassword] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(false);
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState("");
   const [s, setSnapshot] = useState<Snapshot | null>(null),
@@ -793,6 +796,10 @@ export function App() {
           ))}
         </nav>
         <div className="sidebar-bottom">
+          <button className="support-link" aria-label="Support LatencyScalp" onClick={() => setSupportOpen(true)}>
+            <Heart size={18} strokeWidth={1.8} />
+            <span className="rail-label" aria-hidden="true">Support</span>
+          </button>
           <button
             aria-label={`${THEME_LABEL[theme]}. Switch to ${THEME_LABEL[nextTheme(theme)].toLowerCase()}`}
             onClick={() => {
@@ -955,6 +962,7 @@ export function App() {
                 />
               </div>
               <HealthRow snapshot={s} fresh={fresh} />
+              <SupportCard snapshot={s} />
               <div className="overview-middle single">
                 <section className="panel performance">
                   <div className="panel-heading">
@@ -1297,6 +1305,7 @@ export function App() {
         </div>
       </main>
       <PasswordConfirmation />
+      {supportOpen && <SupportDialog onClose={() => setSupportOpen(false)} />}
       {changingPassword && (
         <ChangePassword
           onClose={() => setChangingPassword(false)}

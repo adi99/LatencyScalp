@@ -564,3 +564,36 @@ test("Telegram Find my chat fills in the chat ID on desktop and mobile", async (
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await card.screenshot({ path: "test-results/telegram-find-chat-mobile.png" });
 });
+
+test("Support link and the thank-you card on Home, light, dark and mobile", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("latencyscalp.support",
+    JSON.stringify({ firstLive: Date.now() - 40 * 86400000, remindAfter: 0, never: false, shown: [] })));
+  const state = await backend(page);
+  const now = new Date();
+  const lastMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 15)).toISOString().slice(0, 10);
+  const exits = { exit_count: 42, accounted_exits: 42, realized_exit_pnl: "12.40", recent_exits: [] };
+  const history = [{ day: lastMonth, net_realized_pnl: "6.20", cumulative: "6.20" }];
+  // Paper trading never asks, even with a good month behind it.
+  state.sockets[0].send(JSON.stringify({ ...snapshot(90), ledger: "shadow", daily_pnl: "3.20", realized_history: history,
+    pnl_scopes: { all: exits, shadow: exits } }));
+  const card = page.getByRole("region", { name: "Support LatencyScalp" });
+  await expect(page.getByRole("region", { name: "Pipeline health" })).toBeVisible();
+  await expect(card).toHaveCount(0);
+  state.sockets[0].send(JSON.stringify({ ...snapshot(91), ledger: "live", mode: "live", daily_pnl: "3.20",
+    realized_history: history, pnl_scopes: { all: exits, live: exits } }));
+  await expect(card).toContainText("A positive");
+  await card.screenshot({ path: "test-results/support-card-light.png" });
+  await page.getByRole("button", { name: "Support LatencyScalp" }).click();
+  const dialog = page.getByRole("dialog", { name: "Support LatencyScalp" });
+  await expect(dialog.getByRole("link", { name: /Sponsor monthly/ })).toHaveAttribute("href", "https://github.com/sponsors/adi99");
+  await page.screenshot({ path: "test-results/support-dialog-light.png" });
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await page.emulateMedia({ colorScheme: "dark" });
+  await card.screenshot({ path: "test-results/support-card-dark.png" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await card.screenshot({ path: "test-results/support-card-mobile.png" });
+  await card.getByRole("button", { name: "Close" }).click();
+  await expect(card).toHaveCount(0);
+});

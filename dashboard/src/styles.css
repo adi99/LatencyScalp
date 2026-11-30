@@ -2347,3 +2347,32 @@ tr.alert-active td { background: var(--c-fdf7ec); }
 .telegram-chats button { width: 100%; justify-content: space-between; gap: 12px; text-align: left; overflow-wrap: anywhere; }
 .telegram-chats button span { color: var(--c-65795c); font-size: 12px; }
 .telegram-chats button[aria-pressed="true"] { border-color: var(--c-3f5a4c); background: var(--c-f4f7f2); }
+
+/* Support (Support.tsx): sidebar link, dialog and the Home thank-you card. */
+.sidebar-bottom > button.support-link svg { color: #e0559c; }
+.support-links { display: flex; flex-wrap: wrap; gap: 10px; margin: 14px 0 6px; }
+.support-links a { display: inline-flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 8px;
+  font-weight: 600; font-size: 13px; text-decoration: none; }
+.support-links a:focus-visible { outline: 3px solid var(--c-3f5a4c); outline-offset: 2px; }
+.support-sponsor { background: #bf3989; color: #ffffff; }
+.support-sponsor:hover { background: #a42f74; }
+.support-coffee { background: #ffdd00; color: #1f1f1f; }
+.support-coffee:hover { background: #f2d000; }
+.support-modal { position: relative; max-width: 460px; }
+.support-modal p { line-height: 1.6; }
+.support-modal small { display: block; margin-top: 10px; color: var(--c-65795c); font-size: 12px; }
+.support-close { position: absolute; top: 12px; right: 12px; padding: 6px; border: 0; background: transparent; }
+.support-card { display: grid; gap: 4px; padding: 20px 22px; border: 1px solid var(--c-e2e8e2);
+  border-left: 4px solid #bf3989; }
+.support-card h3 { margin: 0 0 6px; font-size: 15px; }
+.support-card p { margin: 0; line-height: 1.6; color: var(--c-233833); }
+.support-dismiss { display: flex; gap: 16px; font-size: 12px; color: var(--c-65795c); }
+.support-dismiss .link-button { color: var(--c-65795c); }
+.support-card { position: relative; }
+.support-card h3, .support-modal h2 { padding-right: 36px; }
+.support-close { display: inline-flex; width: 30px; height: 30px; justify-content: center; border-radius: 8px;
+  color: var(--c-65795c); cursor: pointer; }
+.support-close:hover { background: var(--c-f4f7f2); color: var(--c-233833); }
+.support-close:focus-visible { outline: 3px solid var(--c-3f5a4c); outline-offset: 2px; }
+.support-supporter { display: block; margin-top: 12px; font-size: 12px; color: var(--c-65795c); }
+.support-dismiss { flex-wrap: wrap; }

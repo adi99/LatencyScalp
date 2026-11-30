@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/adi99/LatencyScalp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/adi99/LatencyScalp/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-db61a2?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/adi99)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/adityagautam)
 
 Automated sports arbitrage bot that exploits latency differences between Pinnacle odds movements and Kalshi market updates. When Pinnacle's odds shift, the bot buys on Kalshi before it reprices, then exits for profit.
 
@@ -189,3 +191,10 @@ See [CONFIGURATION.md](docs/CONFIGURATION.md) for all settings.
 **Documentation:** [STRATEGY.md](docs/STRATEGY.md) · [RELIABILITY.md](docs/RELIABILITY.md) · [CONFIGURATION.md](docs/CONFIGURATION.md)
 
 **Support:** Questions? Open an issue or check the docs folder.
+
+## Sponsor
+
+LatencyScalp is free and open source. If it is useful to you, you can support its development through [GitHub Sponsors](https://github.com/sponsors/adi99), with a one-time or monthly contribution, or [buy me a coffee](https://buymeacoffee.com/adityagautam). Support funds maintenance, testing against the live APIs and new features; it does not buy trading advice or any guarantee of results.
+
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor%20on-GitHub-db61a2?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/adi99)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a-coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/adityagautam)

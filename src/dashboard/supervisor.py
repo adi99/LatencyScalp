@@ -16,9 +16,15 @@ from .preferences import Preferences
 from .process import ProcessLock, locked
 from .latency_gate import DashboardLatencyGate
 from .alerts import WebhookAlerts
+from src.utils.logger import get_logger, redact_secrets
+
+logger = get_logger(__name__)
 
 
 class Supervisor:
+    # Seconds between command-loop passes (create_supervisor_app's worker).
+    tick_interval = 1.0
+
     def __init__(self, journal, token, control_url, *, root=ROOT, launcher=None, preferences=None, ledger=None):
         self.journal, self.token, self.control_url = journal, token, control_url
         # Read-only ledger: lets a stopped live run qualify a baseline.
@@ -309,9 +315,23 @@ def create_supervisor_app(supervisor):
                                       else 'Unable to capture engine evidence; check the engine and saved configuration']})
     async def worker(app):
         async def loop():
+            # An error escaping tick() (a locked operator.db, a failed state
+            # write) must not end this task: nothing else runs queued Start,
+            # Pause, Shutdown or Emergency Exit commands. Log each distinct
+            # failure once, retry every second, and say when it recovers.
+            failing = None
             while True:
-                await supervisor.tick()
-                await asyncio.sleep(1)
+                try:
+                    await supervisor.tick()
+                    if failing is not None:
+                        logger.warning('Supervisor command loop recovered')
+                        failing = None
+                except Exception as exc:
+                    text = redact_secrets(f'{type(exc).__name__}: {exc}')[:500]
+                    if text != failing:
+                        logger.error('Supervisor command loop failed; retrying every second: %s', text)
+                    failing = text
+                await asyncio.sleep(supervisor.tick_interval)
         task = asyncio.create_task(loop())
         alert_task = asyncio.create_task(supervisor.alerts.monitor(supervisor))
         yield

@@ -24,7 +24,7 @@ def evidence(tmp_path):
         CREATE TABLE fills(exchange_fill_id TEXT, client_order_id TEXT, action TEXT, processed_at TEXT, size REAL, price_cents REAL, fee REAL);
         CREATE TABLE trade_records(exchange_fill_id TEXT, details TEXT);
         CREATE TABLE strategy_decisions(decision_id TEXT, decision TEXT, reason TEXT);
-        CREATE TABLE captured_events(sequence INTEGER PRIMARY KEY, event_type TEXT, wall_time TEXT, normalized TEXT);
+        CREATE TABLE captured_events(sequence INTEGER PRIMARY KEY, event_type TEXT, wall_time TEXT, payload TEXT NOT NULL DEFAULT '{}', normalized TEXT);
         ''')
         context = {'signal_id': 's1', 'ticker': 'KX-123', 'mode': 'live', 'sport': 'basketball', 'clock_session_id': 'c1',
                    'received': {'wall_time': 100, 'monotonic_ns': 1000000000}, 'source_updated_at': 99,
@@ -39,7 +39,7 @@ def evidence(tmp_path):
         db.execute('INSERT INTO strategy_decisions VALUES(?,?,?)', ('buy1:entry-skipped', 'rejected', 'stale_pinnacle_signal'))
         event = {'event_id': 'e1', 'signal_id': 's1', 'clock_session_id': 'c1', 'stage': 'order_queued', 'client_order_id': 'buy1', 'observed': {'wall_time': 102, 'monotonic_ns': 3000000000}}
         db.execute('INSERT INTO latency_observations(signal_id,details) VALUES(?,?)', ('s1', json.dumps(event)))
-        db.execute('INSERT INTO captured_events VALUES(?,?,?,?)', (1, 'strategy_evaluation', '2026-10-17T00:01:00', json.dumps({'ticker': 'KX-123', 'decision': 'rejected', 'reason': 'edge_small', 'fair_probability_yes': .6, 'kalshi_yes_bid_cents': 50, 'kalshi_yes_ask_cents': 52})))
+        db.execute('INSERT INTO captured_events(sequence,event_type,wall_time,normalized) VALUES(?,?,?,?)', (1, 'strategy_evaluation', '2026-10-17T00:01:00', json.dumps({'ticker': 'KX-123', 'decision': 'rejected', 'reason': 'edge_small', 'fair_probability_yes': .6, 'kalshi_yes_bid_cents': 50, 'kalshi_yes_ask_cents': 52})))
     return LedgerReader(path)
 
 

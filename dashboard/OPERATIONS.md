@@ -69,7 +69,7 @@ Closing the dashboard leaves supervisor and engine running. Neither service auto
 
 **Back up:**
 - `data/ledger.db` (use `scripts/backup_ledger.py` for consistency)
-- `data/operator.db`
+- `data/operator.db` (`scripts/backup_ledger.py --source data/operator.db`; a plain copy can miss writes still in `operator.db-wal`)
 - `data/dashboard-settings.json`
 - `.env`
 - Private key files in `data/private-keys/`

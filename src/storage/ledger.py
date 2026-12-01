@@ -19,7 +19,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from sqlalchemy import (
-    JSON, BigInteger, Column, Date, DateTime, Integer, MetaData, Numeric, String,
+    JSON, BigInteger, Column, Date, DateTime, Index, Integer, MetaData, Numeric, String,
     Table, UniqueConstraint, delete, event, func, insert, inspect as sa_inspect, select, update,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -214,9 +214,36 @@ outbox = Table(
     UniqueConstraint("event_id", "topic", name="uq_outbox_event_topic"),
 )
 
+# Indexes for the dashboard's time-ranged reads. captured_events holds every
+# feed message, so filtering it by type and time must not scan the table.
+# create_all only indexes tables it creates; initialize() adds these to
+# ledgers created before they existed.
+LEDGER_INDEXES = (
+    Index("ix_captured_events_type_time", captured_events.c.event_type, captured_events.c.wall_time),
+    Index("ix_strategy_decisions_decision_time",
+          strategy_decisions.c.decision, strategy_decisions.c.created_at),
+    Index("ix_latency_signals_created_at", latency_signals.c.created_at),
+)
+
+
+def create_missing_indexes(connection) -> None:
+    """Add LEDGER_INDEXES that an older ledger lacks. Indexes hold no data."""
+    for index in LEDGER_INDEXES:
+        index.create(connection, checkfirst=True)
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+async def database_now(connection) -> datetime:
+    """The database's UTC clock to the millisecond.
+
+    CURRENT_TIMESTAMP truncates to the second, which makes a lease expire up
+    to a second early when renewed and later than stored when checked.
+    """
+    now = await connection.scalar(select(func.strftime("%Y-%m-%d %H:%M:%f", "now")))
+    return datetime.fromisoformat(now).replace(tzinfo=timezone.utc)
 
 
 def json_safe(value: Any) -> Any:
@@ -252,6 +279,8 @@ class TransactionalLedger:
         self.database_url = database_url
         self.admission_timings = deque(maxlen=1000)
         database = sqlite_database_path(database_url, allow_memory=True)
+        self._database = database
+        self._companion: Optional["TransactionalLedger"] = None
         if database != ":memory:":
             Path(database).parent.mkdir(parents=True, exist_ok=True)
         self.engine: AsyncEngine = create_async_engine(
@@ -306,6 +335,7 @@ class TransactionalLedger:
         async with self.engine.begin() as connection:
             await connection.run_sync(metadata.create_all)
             await connection.run_sync(self._validate_schema)
+            await connection.run_sync(create_missing_indexes)
 
     @staticmethod
     def _validate_schema(connection) -> None:
@@ -316,6 +346,21 @@ class TransactionalLedger:
             missing = set(table.columns.keys()) - columns.keys()
             if missing:
                 raise RuntimeError(f"Unsupported ledger schema: {table.name} missing {sorted(missing)}")
+            # Duplicate-fill and exactly-once guarantees rest on these keys;
+            # create_all never adds them to a table that already exists.
+            declared = {frozenset(c.name for c in constraint.columns) for constraint in table.constraints
+                        if isinstance(constraint, UniqueConstraint)}
+            declared |= {frozenset([column.name]) for column in table.columns if column.unique}
+            present = {frozenset(u["column_names"]) for u in inspector.get_unique_constraints(table.name)}
+            present |= {frozenset(i["column_names"]) for i in inspector.get_indexes(table.name) if i["unique"]}
+            primary_key = frozenset(inspector.get_pk_constraint(table.name)["constrained_columns"])
+            if primary_key != frozenset(table.primary_key.columns.keys()):
+                raise RuntimeError(f"Unsupported ledger schema: {table.name} primary key "
+                                   f"{sorted(primary_key)} is not {sorted(table.primary_key.columns.keys())}")
+            unenforced = declared - present - {primary_key}
+            if unenforced:
+                raise RuntimeError(f"Unsupported ledger schema: {table.name} lacks unique "
+                                   f"{sorted(sorted(columns) for columns in unenforced)}")
         for table_name, names in {
             'orders': ('quantity', 'filled_quantity'), 'fills': ('size',),
             'position_cost_lots': ('size',), 'capital_reservations': ('size',),
@@ -357,17 +402,31 @@ class TransactionalLedger:
         expires_at = row["expires_at"]
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
-        database_now = await connection.scalar(select(func.current_timestamp()))
-        if database_now.tzinfo is None:
-            database_now = database_now.replace(tzinfo=timezone.utc)
         if (
             row["owner_id"] != self.fencing_owner_id
             or int(row["fencing_token"]) != self.fencing_token
-            or expires_at <= database_now
+            or expires_at <= await database_now(connection)
         ):
             raise RuntimeError("Stale writer fencing token")
 
+    def companion_engine(self) -> AsyncEngine:
+        """A second connection to this ledger file, with the same pragmas, closed with it.
+
+        The ledger engine has exactly one connection, so a slow fill commit or
+        read makes every other caller wait for it. Work that must not queue
+        behind it, such as renewing the writer lease, uses this one instead.
+        An in-memory ledger has no file to share and returns its own engine.
+        """
+        if self._database == ":memory:":
+            return self.engine
+        if self._companion is None:
+            self._companion = TransactionalLedger(self.database_url)
+        return self._companion.engine
+
     async def close(self) -> None:
+        if self._companion is not None:
+            await self._companion.close()
+            self._companion = None
         await self.engine.dispose()
 
     @staticmethod

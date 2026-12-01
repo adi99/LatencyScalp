@@ -9,7 +9,7 @@ import uuid
 
 from sqlalchemy import inspect
 
-from .ledger import TransactionalLedger, metadata
+from .ledger import TransactionalLedger, create_missing_indexes, metadata
 from .sqlite import sqlite_database_path
 
 
@@ -38,6 +38,7 @@ def _create_schema(connection) -> None:
     """Create missing tables; refuse a ledger whose schema is not current."""
     metadata.create_all(connection)
     TransactionalLedger._validate_schema(connection)
+    create_missing_indexes(connection)
 
 
 async def migrate_database(database_url: str) -> Path | None:

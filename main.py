@@ -137,6 +137,7 @@ class LatencyBot:
                 ttl_seconds=Config.WRITER_LEASE_TTL_SECONDS,
                 renew_interval_seconds=Config.WRITER_LEASE_RENEW_INTERVAL_SECONDS,
                 on_lost=self._on_writer_lease_lost,
+                on_regained=self._on_writer_lease_regained,
             )
             if Config.INSTANCE_ROLE == "writer" and Config.OPERATING_MODE != "replay"
             else None
@@ -647,6 +648,17 @@ class LatencyBot:
                 lifecycle.force_exit_only("writer_lease_lost", error=str(error))
             else:
                 executor.block_new_entries("writer_lease_lost")
+
+    async def _on_writer_lease_regained(self, state) -> None:
+        """No other writer took the lapsed lease, so exits may be submitted again.
+
+        Entries stay blocked: exit-only lasts until restart, and fills that
+        arrived while the ledger rejected writes are left to reconciliation.
+        """
+        logger.critical(
+            "Writer lease recovered with fencing token %s; exits resume, entries stay "
+            "suspended until restart", state.fencing_token,
+        )
 
     @staticmethod
     def _unmapped_event_key(odds_data: Dict[str, Any]) -> str:

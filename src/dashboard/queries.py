@@ -30,6 +30,17 @@ def mode_sql(expression):
     return f"CASE WHEN {expression} IN {RECORDED_MODES} THEN {expression} ELSE 'unknown' END"
 
 
+# The ledger stores ``normalized`` as ``{}`` when it equals ``payload`` (see
+# TransactionalLedger.append_captured_events), so SQL that reads a captured
+# event must fall back to ``payload``, as list_captured_events does.
+CAPTURED_DATA = "COALESCE(NULLIF(normalized, '{}'), payload)"
+
+
+def captured_field(name):
+    """SQL for one top-level field of a captured event's normalized data."""
+    return f"json_extract({CAPTURED_DATA},'$.{name}')"
+
+
 def iso(value):
     if not value:
         return None

@@ -51,6 +51,11 @@ class Journal:
 
     def _create_schema(self):
         with self._lock, closing(self.connect(timeout=10)) as db:
+            if not self.memory_uri:
+                # WAL (persistent in the file): the supervisor and the dashboard
+                # both write here, and the ledger reader ATTACHes it for every
+                # Orders / Trades page. Readers then never wait for a writer.
+                db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''CREATE TABLE IF NOT EXISTS commands (
               id TEXT PRIMARY KEY, action TEXT NOT NULL, actor TEXT NOT NULL,
               mode TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL,

@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import io
 import json
-from .queries import RECORDED_MODES, iso, mode_sql, obj, recorded_mode
+from .queries import CAPTURED_DATA, RECORDED_MODES, captured_field, iso, mode_sql, obj, recorded_mode
 from src.strategy.latency_report import build_latency_report, distribution, elapsed
 
 LIMIT = 50000
@@ -42,8 +42,15 @@ def filters(query):
 
 
 def clause(f, time_column, mode_column, sport_column):
-    conditions = [f'julianday({time_column}) >= julianday(?)', f'julianday({time_column}) < julianday(?)']
-    args = [f['start'], (date.fromisoformat(f['end']) + timedelta(days=1)).isoformat()]
+    start, end = date.fromisoformat(f['start']), date.fromisoformat(f['end']) + timedelta(days=1)
+    # The first two conditions compare the stored ISO text directly, so SQLite
+    # can use an index on the time column; julianday() cannot. They are a day
+    # wider than the range, since a UTC offset (at most 14 h) can move a stored
+    # time across midnight. The julianday() conditions then decide exactly.
+    conditions = [f'{time_column} >= ?', f'{time_column} < ?',
+                  f'julianday({time_column}) >= julianday(?)', f'julianday({time_column}) < julianday(?)']
+    args = [(start - timedelta(days=1)).isoformat(), (end + timedelta(days=1)).isoformat(),
+            start.isoformat(), end.isoformat()]
     if f['mode'] != 'all':
         conditions.append(f"{mode_sql(mode_column)} = ?")
         args.append(f['mode'])
@@ -51,6 +58,11 @@ def clause(f, time_column, mode_column, sport_column):
         conditions.append(f"lower(coalesce({sport_column}, 'Unknown')) = ?")
         args.append(f['sport'])
     return ' AND '.join(conditions), args
+
+
+def captured_clause(f):
+    """``clause`` for captured_events, reading mode and sport from the normalized data."""
+    return clause(f, 'wall_time', captured_field('operating_mode'), captured_field('sport'))
 
 
 def summarize(rows):
@@ -124,11 +136,10 @@ def skips(db, f, tables):
             f"SELECT reason, count(*) FROM strategy_decisions WHERE decision='rejected' "
             f"AND json_extract(details,'$.stage')='submission' AND {where} GROUP BY reason", args)]
     if 'captured_events' in tables:
-        where, args = clause(f, 'wall_time', "json_extract(normalized,'$.operating_mode')",
-                             "json_extract(normalized,'$.sport')")
+        where, args = captured_clause(f)
         counts += [('evaluation', r[0], r[1]) for r in db.execute(
-            f"SELECT json_extract(normalized,'$.reason'), count(*) FROM captured_events "
-            f"WHERE event_type='strategy_evaluation' AND json_extract(normalized,'$.decision')='rejected' "
+            f"SELECT {captured_field('reason')}, count(*) FROM captured_events "
+            f"WHERE event_type='strategy_evaluation' AND {captured_field('decision')}='rejected' "
             f"AND {where} GROUP BY 1", args)]
     return [{'stage': stage, 'reason': reason or 'unknown', 'count': count}
             for stage, reason, count in sorted(counts, key=lambda c: (-c[2], c[0], c[1] or ''))]
@@ -338,8 +349,8 @@ def funnel(db, f, tables):
     """
     if 'captured_events' not in tables:
         return None
-    where, args = clause(f, 'wall_time', "json_extract(normalized,'$.operating_mode')", "json_extract(normalized,'$.sport')")
-    rows = db.execute(f"SELECT json_extract(normalized,'$.decision'), json_extract(normalized,'$.reason'), count(*) "
+    where, args = captured_clause(f)
+    rows = db.execute(f"SELECT {captured_field('decision')}, {captured_field('reason')}, count(*) "
                       f"FROM captured_events WHERE event_type='strategy_evaluation' AND {where} GROUP BY 1, 2", args).fetchall()
     if not rows:
         return None
@@ -391,10 +402,11 @@ def funnel(db, f, tables):
                         profitable_exit_fills=sum(1 for r in accounted if Decimal(str(r['net_pnl'])) > 0))
 
     near = []
-    where, args = clause(f, 'wall_time', "json_extract(normalized,'$.operating_mode')", "json_extract(normalized,'$.sport')")
-    near_rows = db.execute(f"""SELECT wall_time, normalized FROM captured_events WHERE event_type='strategy_evaluation'
-        AND json_extract(normalized,'$.decision')='rejected' AND json_extract(normalized,'$.reason')='edge_below_threshold'
-        AND json_extract(normalized,'$.yes_fee_adjusted_edge') >= json_extract(normalized,'$.minimum_edge') - ?
+    where, args = captured_clause(f)
+    near_rows = db.execute(f"""SELECT wall_time, {CAPTURED_DATA} AS normalized FROM captured_events
+        WHERE event_type='strategy_evaluation'
+        AND {captured_field('decision')}='rejected' AND {captured_field('reason')}='edge_below_threshold'
+        AND {captured_field('yes_fee_adjusted_edge')} >= {captured_field('minimum_edge')} - ?
         AND {where} ORDER BY wall_time DESC LIMIT 1001""", [NEAR_MISS_CENTS / 100, *args]).fetchall()
     for row in near_rows[:20]:
         data = obj(row['normalized'])
@@ -439,8 +451,8 @@ def report(reader, f):
                     result['latency'] = {k: reduced[k] for k in ('signal_count', 'incomplete_signals', 'latency_ms', 'outcomes', 'clock_basis', 'clock_skew_samples')}
                     result['competition'] = competition(contexts, events, reduced)
         if 'captured_events' in tables:
-            where, args = clause(f, 'wall_time', "json_extract(normalized,'$.operating_mode')", "json_extract(normalized,'$.sport')")
-            rows = db.execute(f"SELECT event_type, normalized FROM captured_events WHERE event_type IN ('betfair_odds_verification','pinnodds_rest_verification') AND {where} ORDER BY sequence LIMIT ?", [*args, LIMIT + 1]).fetchall()
+            where, args = captured_clause(f)
+            rows = db.execute(f"SELECT event_type, {CAPTURED_DATA} AS normalized FROM captured_events WHERE event_type IN ('betfair_odds_verification','pinnodds_rest_verification') AND {where} ORDER BY sequence LIMIT ?", [*args, LIMIT + 1]).fetchall()
             if len(rows) > LIMIT:
                 result['verification_note'] = 'More than 50,000 verification checks match. Narrow filters.'
             elif rows:

@@ -4,8 +4,8 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import math
 
-from .analytics import clause
-from .queries import obj, iso, recorded_mode, money
+from .analytics import captured_clause, clause
+from .queries import CAPTURED_DATA, obj, iso, recorded_mode, money
 from src.strategy.latency_report import build_latency_report, wall_elapsed
 
 LIMIT = 5000
@@ -27,9 +27,8 @@ def listing(reader, filters, offset=0):
             queries.append(f"SELECT 'signal:' || signal_id AS id, created_at AS time, context AS data, 'signal' AS kind FROM latency_signals WHERE {where}")
             args.extend(params)
         if 'captured_events' in available:
-            where, params = clause(filters, 'wall_time', "json_extract(normalized,'$.operating_mode')",
-                                   "json_extract(normalized,'$.sport')")
-            queries.append(f"SELECT 'evaluation:' || sequence AS id, wall_time AS time, normalized AS data, 'evaluation' AS kind FROM captured_events WHERE event_type='strategy_evaluation' AND {where}")
+            where, params = captured_clause(filters)
+            queries.append(f"SELECT 'evaluation:' || sequence AS id, wall_time AS time, {CAPTURED_DATA} AS data, 'evaluation' AS kind FROM captured_events WHERE event_type='strategy_evaluation' AND {where}")
             args.extend(params)
         if not queries:
             return {'items': [], 'has_more': False, 'offset': offset, 'note': 'No signal or evaluation tables available.'}
@@ -126,7 +125,8 @@ def detail(reader, identity):
         row = db.execute(f'SELECT * FROM {table} WHERE {column}=?' + (" AND event_type='strategy_evaluation'" if kind == 'evaluation' else ''), (key,)).fetchone()
         if row is None:
             return None
-        context = obj(row['context'] if kind == 'signal' else row['normalized'])
+        # An empty normalized copy means it equals the payload (append_captured_events).
+        context = obj(row['context']) if kind == 'signal' else (obj(row['normalized']) or obj(row['payload']))
         events = [obj(r[0]) for r in bounded(db.execute('SELECT details FROM latency_observations WHERE signal_id=? ORDER BY sequence LIMIT ?', (key, LIMIT + 1)))] if kind == 'signal' and 'latency_observations' in available else []
         order_rows = bounded(db.execute("SELECT * FROM orders WHERE json_extract(details,'$.execution_context.latency_signal.signal_id')=? ORDER BY updated_at LIMIT ?", (key, LIMIT + 1))) if kind == 'signal' and 'orders' in available else []
         orders, fills, values = [], [], []

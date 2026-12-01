@@ -17,9 +17,11 @@ from src.storage.sqlite import sqlite_database_path
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path,
+                        help="SQLite file to back up, such as data/operator.db (default: the configured ledger)")
     parser.add_argument("--output", type=Path, help="New backup file; existing files are never overwritten")
     args = parser.parse_args()
-    source = Path(sqlite_database_path(Config.LEDGER_DATABASE_URL))
+    source = args.source or Path(sqlite_database_path(Config.LEDGER_DATABASE_URL))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     destination = args.output or source.parent / "backups" / f"{source.stem}-{stamp}-{uuid.uuid4().hex[:8]}.db"
     print(f"Verified backup: {backup_database(source, destination)}")

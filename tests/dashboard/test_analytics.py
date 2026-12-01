@@ -8,7 +8,7 @@ from sqlalchemy import insert
 
 from src.dashboard import analytics
 from src.dashboard.queries import LedgerReader
-from src.storage.ledger import TransactionalLedger, captured_events, fills, orders, strategy_decisions, trade_records
+from src.storage.ledger import TransactionalLedger, fills, orders, strategy_decisions, trade_records
 
 
 # --- Markouts ---------------------------------------------------------------
@@ -120,8 +120,10 @@ async def funnel_reader(tmp_path):
     for decision, reason, extra in plan:
         i += 1
         rows.append(_evaluation(i, decision, reason, **extra))
+    # Through the engine's own write path, which stores an identical
+    # normalized copy as {} (the dashboard must read it from payload).
+    assert await ledger.append_captured_events(rows) == len(rows)
     async with ledger.engine.begin() as connection:
-        await connection.execute(insert(captured_events), rows)
         await connection.execute(insert(strategy_decisions).values(
             decision_id='o1:entry-skipped', decision='rejected', reason='stale_pinnacle_signal', created_at=now,
             details={'stage': 'submission', 'operating_mode': 'shadow', 'sport': 'basketball'}))
@@ -178,3 +180,33 @@ def test_reasons_map_to_steps_with_unknown_reasons_kept_visible():
 def test_filters_apply_and_no_evaluations_means_no_funnel(funnel_reader):
     assert _funnel(funnel_reader, mode='live') is None
     assert _funnel(funnel_reader, sport='tennis') is None
+
+
+@pytest.mark.asyncio
+async def test_engine_written_events_reach_verification_and_opportunities(tmp_path):
+    """The engine stores normalized as {} when it equals payload; every view still reads it."""
+    from src.dashboard import opportunities
+    path = tmp_path / 'engine.db'
+    ledger = TransactionalLedger('sqlite+aiosqlite:///' + path.as_posix())
+    await ledger.initialize()
+    check = {'operating_mode': 'shadow', 'sport': 'basketball', 'mode': 'enforce', 'stage': 'queued_entry',
+             'reason': 'snapshot_confirmed', 'verified': True}
+    await ledger.append_captured_events([
+        _evaluation(1, 'rejected', 'edge_below_threshold', ticker='KXNBAGAME-A'),
+        dict(_evaluation(2, 'rejected'), event_type='pinnodds_rest_verification', source='pinnodds',
+             payload=check, normalized=check),
+    ])
+    await ledger.close()
+    with sqlite3.connect(path) as db:
+        assert {row[0] for row in db.execute('SELECT normalized FROM captured_events')} == {'{}'}
+    reader = LedgerReader(path)
+    day = datetime.now(timezone.utc).date().isoformat()
+    report = analytics.report(reader, analytics.filters({'start': day, 'end': day, 'mode': 'shadow'}))
+    assert [(row['reason'], row['verified'], row['count']) for row in report['verification']] == [
+        ('snapshot_confirmed', True, 1)]
+    assert report['funnel']['steps'][1]['reasons'] == [{'reason': 'edge_below_threshold', 'count': 1}]
+    listed = opportunities.listing(reader, analytics.filters({'start': day, 'end': day, 'mode': 'shadow'}))
+    assert [(item['ticker'], item['mode'], item['reason']) for item in listed['items']] == [
+        ('KXNBAGAME-A', 'shadow', 'edge_below_threshold')]
+    evaluation = opportunities.detail(reader, listed['items'][0]['id'])
+    assert evaluation is not None

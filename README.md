@@ -93,9 +93,11 @@ Deploy to a server near Kalshi for lower latency. Access your dashboard over HTT
 
 | Provider | VPS location to choose | What you get | Deploy |
 | --- | --- | --- | --- |
-| **Vultr** | **Chicago, IL** | Deploy page for an Ubuntu 24.04 VPS with 2 vCPU and 4 GB RAM | [![Vultr Chicago setup](https://img.shields.io/badge/Vultr%20Chicago-Setup-007BFC?style=for-the-badge)](#vultr-chicago) |
+| **Vultr** | **Chicago, IL** | Deploy page for an Ubuntu 24.04 VPS with 2 vCPU and 4 GB RAM | [![Sign up for Vultr](https://img.shields.io/badge/Sign%20Up-Vultr-007BFC?style=for-the-badge)](https://www.vultr.com/register/) [![Open the local Vultr deploy form](https://img.shields.io/badge/Deploy-Vultr%20Chicago%20(local)-007BFC?style=for-the-badge)][vultr-deploy-form]<br>[Start the deploy service](#vultr-chicago) |
 | **Hostinger** | **Boston, MA** | Docker VPS checkout with the LatencyScalp Compose file preloaded | [![Deploy on Hostinger](https://assets.hostinger.com/vps/deploy.svg)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) |
-| **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Windows, macOS, and Linux SSH installers for an existing self-managed VPS | [![Register and buy a VPS on hosting.com](https://img.shields.io/badge/Register%20%26%20Buy%20VPS-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/hosting/vps-hosting/unmanaged/linux/) [![hosting.com installer](https://img.shields.io/badge/hosting.com-Installer-E4002B?style=for-the-badge)](#hostingcom) |
+| **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Windows, macOS, and Linux SSH installers for an existing self-managed VPS | [![Register and buy a VPS on hosting.com](https://img.shields.io/badge/Register%20%26%20Buy%20VPS-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/hosting/vps-hosting/unmanaged/linux/)<br>[![Windows installer](https://img.shields.io/badge/Install-Windows-E4002B?style=for-the-badge)](deploy/hosting.com/Install-LatencyScalp.cmd) [![macOS installer](https://img.shields.io/badge/Install-macOS-E4002B?style=for-the-badge)](deploy/hosting.com/Install-LatencyScalp.command) [![Linux installer](https://img.shields.io/badge/Install-Linux-E4002B?style=for-the-badge)](deploy/hosting.com/Install-LatencyScalp.desktop)<br>[Launcher instructions](#hostingcom) |
+
+[vultr-deploy-form]: http://127.0.0.1:8787/
 
 Use at least 2 vCPU and 4 GB RAM on any provider.
 
@@ -105,13 +107,19 @@ Use at least 2 vCPU and 4 GB RAM on any provider.
 
 #### Vultr Chicago
 
-The **Deploy to Chicago** page creates a VPS through Vultr and installs LatencyScalp on first boot. To host the page, run this from the repository checkout on a Linux server with a public IPv4, Python 3, Docker Compose, and ports `80` and `443` available.
+Use **Sign Up** to create a Vultr account. To open the API-key form with the **Deploy** button above, start the deploy service locally from the repository checkout with Node.js 22 or later.
+
+```sh
+node deploy/vultr/server.mjs
+```
+
+For a shared HTTPS form, run the launcher on a Linux server with a public IPv4, Python 3, Docker Compose, and ports `80` and `443` available.
 
 ```sh
 bash deploy/vultr/start-https.sh YOUR_PUBLIC_IPV4
 ```
 
-Open the printed `sslip.io` HTTPS URL. Allowlist the deploy host’s outbound IP in Vultr, enter your Vultr API key, review the price, and click **Deploy to Chicago** after confirming the charge. Once installation finishes, open **View Console** for the new instance to find the dashboard URL and one-time setup code. [Vultr deploy page guide](deploy/vultr/README.md#use-a-free-sslipio-hostname)
+Open the [local deploy form][vultr-deploy-form] or the printed `sslip.io` HTTPS URL. Allowlist the deploy host’s outbound IP in Vultr, enter your Vultr API key, review the price, and click **Deploy to Chicago** after confirming the charge. Once installation finishes, open **View Console** for the new instance to find the dashboard URL and one-time setup code. [Vultr deploy page guide](deploy/vultr/README.md#use-a-free-sslipio-hostname)
 
 #### Hostinger Boston
 

@@ -36,7 +36,7 @@ DEPLOY_ORIGIN=https://deploy.example.com node deploy/vultr/server.mjs
 
 Tell visitors the host's outbound IP so they can allowlist it. The service forwards each visitor's token to Vultr for the provisioning request. It does not store the token. Keep request headers and bodies out of proxy logs and telemetry, since a Vultr API key grants access to the user's account. [Vultr API key permissions](https://docs.vultr.com/support/platform/api/can-i-scope-api-keys-to-specific-products)
 
-Once the page loads over HTTPS and shows Vultr's price, replace the root README's Vultr badge target with the verified URL. Visitors review the price and confirm the charge on that page.
+Once the page loads over HTTPS and shows Vultr's price, set the root README's `vultr-deploy-form` link reference to the verified URL and remove the `local` label from the Deploy badge. Visitors review the price and confirm the charge on that page.
 
 ### Use your Vultr referral link
 

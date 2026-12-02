@@ -73,7 +73,6 @@ jobs:
           CONTROL_PLANE_ENABLED: "false"
           REPLAY_CAPTURE_SESSION_ID: ci-smoke
           REPLAY_STRATEGY_FACTORY: tests.ledger_stub:StubReplayStrategy
-          LEDGER_DATABASE_URL: sqlite+aiosqlite:///./migration-smoke.db
         run: |
           python scripts/migrate.py
           python scripts/startup_smoke.py

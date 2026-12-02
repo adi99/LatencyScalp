@@ -120,7 +120,7 @@ test("opportunity evidence and same-game exposure remain explicit on desktop and
 test("operating bar persists across pages and emergency confirmation exposes holdings", async ({ page }) => {
   const state = await backend(page);
   await page.route("**/api/operations", route => route.fulfill({json: {
-    supervisor_online: true, engine_online: true, commands: [], reasons: [], mode: "live",
+    supervisor_online: true, engine_online: true, instance: "engine-1", commands: [], reasons: [], mode: "live",
     trading_mode: "paused", ready: false, positions: 2, orders: 1, revision: "a",
   }}));
   state.sockets[0].send(JSON.stringify({...snapshot(10), engine_online: true, engine_observed_at: Date.now() / 1000,

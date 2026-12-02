@@ -1051,8 +1051,8 @@ class PinnoddsSSEClient:
         # Use that structural evidence for nullable draws on ambiguous sports,
         # while preserving any three-way evidence already held for this game.
         periods = data.get('periods')
-        period = (periods.get('num_0') if 'num_0' in periods else periods.get('0')) if isinstance(periods, dict) else None
-        raw_prices = (period.get('money_line') if 'money_line' in period else period.get('moneyline')) if isinstance(period, dict) else None
+        period = periods.get('num_0') if isinstance(periods, dict) else None
+        raw_prices = period.get('money_line') if isinstance(period, dict) else None
         if (isinstance(raw_prices, dict) and 'draw' in raw_prices and raw_prices['draw'] is None
                 and previous_count != 3 and self._outcome_count_provider is not None):
             identity = {**data, 'sport_id': sport_id,

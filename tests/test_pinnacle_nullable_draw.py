@@ -18,7 +18,7 @@ def saved_tennis_snapshot():
     return {
         'event_id': 1639374222, 'sport_id': 2, 'starts': '2026-10-28T07:00:00Z',
         'league': 'ITF Women Istanbul - R1', 'home': 'Lia Karatancheva', 'away': 'Nastasja Schunk',
-        'event_type': 'live', 'periods': {'0': {'description': 'Game', 'status': 'open',
+        'event_type': 'live', 'periods': {'num_0': {'description': 'Game', 'status': 'open',
             'money_line': {'home': 3.29, 'away': 1.354, 'draw': None}}},
     }
 
@@ -44,7 +44,7 @@ def test_saved_tennis_snapshot_is_accepted_without_mutating_provider_data(feed):
     original = deepcopy(snapshot)
     adapted = feed._event_object_to_pipeline_message(snapshot, strict=True)
     assert adapted['outcome_count'] == 2 and set(adapted['moneyline']) == {'home', 'away'}
-    assert snapshot == original and snapshot['periods']['0']['money_line']['draw'] is None
+    assert snapshot == original and snapshot['periods']['num_0']['money_line']['draw'] is None
 
 
 @pytest.mark.asyncio
@@ -84,7 +84,7 @@ def test_no_three_way_evidence_can_be_downgraded(feed, sport, evidence):
         snapshot['outcome_count'] = 3
     else:
         previous = deepcopy(snapshot)
-        previous['periods']['0']['money_line']['draw'] = 4
+        previous['periods']['num_0']['money_line']['draw'] = 4
         feed._replace_event_book(feed._event_object_to_pipeline_message(previous))
     with pytest.raises(SnapshotValidationError, match='snapshot_required_draw_missing'):
         feed._event_object_to_pipeline_message(snapshot, strict=True)
@@ -93,7 +93,7 @@ def test_no_three_way_evidence_can_be_downgraded(feed, sport, evidence):
 @pytest.mark.parametrize('bad', ['', 'not-a-price', 0, 1, False, float('nan'), float('inf')])
 def test_non_null_invalid_draw_is_never_treated_as_unused(feed, bad):
     snapshot = saved_tennis_snapshot()
-    snapshot['periods']['0']['money_line']['draw'] = bad
+    snapshot['periods']['num_0']['money_line']['draw'] = bad
     assert feed._event_object_to_pipeline_message(snapshot) is None
 
 
@@ -109,7 +109,7 @@ def test_ambiguous_sports_still_require_two_way_evidence(feed, sport):
 def test_cached_same_game_two_way_structure_is_usable_but_not_reused_across_identity_changes(feed):
     snapshot = saved_tennis_snapshot() | {'sport_id': 3}
     initial = deepcopy(snapshot)
-    initial['periods']['0']['money_line'].pop('draw')
+    initial['periods']['num_0']['money_line'].pop('draw')
     feed._replace_event_book(feed._event_object_to_pipeline_message(initial))
     assert feed._event_object_to_pipeline_message(snapshot, strict=True)['outcome_count'] == 2
     snapshot['home'] = 'Different team'
@@ -126,7 +126,7 @@ def test_ambiguous_sport_can_use_existing_verified_structure_cache(feed, count, 
 def test_cached_three_way_takes_precedence_over_external_two_way_claim(feed):
     snapshot = saved_tennis_snapshot() | {'sport_id': 3}
     original = deepcopy(snapshot)
-    original['periods']['0']['money_line']['draw'] = 4
+    original['periods']['num_0']['money_line']['draw'] = 4
     feed._replace_event_book(feed._event_object_to_pipeline_message(original))
     feed._outcome_count_provider = lambda _: 2
     assert feed._event_object_to_pipeline_message(snapshot) is None
@@ -155,7 +155,7 @@ async def test_bootstrap_reports_safe_specific_rejection_reasons(feed, headers, 
 @pytest.mark.asyncio
 async def test_invalid_draw_reports_shape_without_echoing_untrusted_value(feed, caplog):
     snapshot = saved_tennis_snapshot()
-    snapshot['periods']['0']['money_line']['draw'] = 'untrusted-sensitive-response-value'
+    snapshot['periods']['num_0']['money_line']['draw'] = 'untrusted-sensitive-response-value'
     feed.session.get.return_value = response({'events': [snapshot]})
     await feed._process_sse_data(json.dumps(alert(snapshot)))
     await drain(feed)
@@ -169,7 +169,6 @@ async def test_invalid_draw_reports_shape_without_echoing_untrusted_value(feed, 
 async def test_stream_board_classifies_nullable_two_way_and_retains_three_way_history():
     from tests.test_pinnodds_volleyball_board import _board, _Response
     snapshot = saved_tennis_snapshot()
-    snapshot['periods']['num_0'] = snapshot['periods'].pop('0')
     three = deepcopy(snapshot)
     three['periods']['num_0']['money_line']['draw'] = 4
     board, _, _ = _board([_Response(payload={'events': [snapshot]}),
@@ -185,5 +184,5 @@ async def test_stream_board_classifies_nullable_two_way_and_retains_three_way_hi
 
 def test_missing_opponent_cannot_be_bootstrapped_from_sport(feed):
     snapshot = saved_tennis_snapshot()
-    snapshot['periods']['0']['money_line']['away'] = None
+    snapshot['periods']['num_0']['money_line']['away'] = None
     assert feed._event_object_to_pipeline_message(snapshot) is None

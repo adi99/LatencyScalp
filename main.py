@@ -632,6 +632,7 @@ class LatencyBot:
                 shutdown_handler=self._operator_shutdown,
                 emergency_exit_handler=self._operator_emergency_exit,
                 position_exit_handler=self._operator_exit_position,
+                operator_target=self._operator_target,
                 auth_token=Config.CONTROL_PLANE_TOKEN,
                 host=Config.CONTROL_PLANE_HOST,
                 port=Config.CONTROL_PLANE_PORT,
@@ -2861,6 +2862,9 @@ class LatencyBot:
         identity = [position.get(k) for k in ('ticker', 'side', 'client_order_id', 'entry_time')]
         return hashlib.sha256(json.dumps(identity, default=str).encode()).hexdigest()
 
+    def _operator_target(self):
+        return Config.OPERATING_MODE, os.getenv('LATENCYSCALP_PROCESS_INSTANCE') or self.strategy_run_id
+
     async def _operator_exit_position(self, data):
         required = {'id', 'ticker', 'side', 'mode', 'instance', 'position_token'}
         if not isinstance(data, dict) or set(data) != required or any(not isinstance(v, str) for v in data.values()):
@@ -2870,8 +2874,8 @@ class LatencyBot:
                 raise ValueError()
         except ValueError:
             raise RuntimeError('Invalid exit request ID') from None
-        instance = os.getenv('LATENCYSCALP_PROCESS_INSTANCE') or self.strategy_run_id
-        if data['mode'] != Config.OPERATING_MODE or data['instance'] != instance:
+        mode, instance = self._operator_target()
+        if data['mode'] != mode or data['instance'] != instance:
             raise RuntimeError('Engine changed. Refresh the position before requesting an exit.')
         if not (Config.SUBMISSIONS_ENABLED or Config.PAPER_TRADING):
             raise RuntimeError('This engine cannot submit orders. Start paper or live trading mode.')
@@ -3263,7 +3267,7 @@ class LatencyBot:
             metric_values['latency_scalp_timing_observed_fill_rate'] = latency_timing['observed_order_fill_rate'] or 0
         return {
             "strategy_run_id": self.strategy_run_id,
-            "process_instance": os.getenv('LATENCYSCALP_PROCESS_INSTANCE') or self.strategy_run_id,
+            "process_instance": self._operator_target()[1],
             "position_controls": {f"{p['ticker']}:{p['side']}": {
                 **exit_evidence(self.exit_monitor, p, list(getattr(self.executor, 'trade_metadata', {}).values())),
                 'token': self._position_exit_token(p),

@@ -1151,28 +1151,19 @@ class KalshiAsyncClient(ShardRouting):
         status: Optional[str] = None,
         limit: int = 100
     ) -> Dict[str, Any]:
-        """Get orders via documented REST/SDK path."""
+        """Get all matching orders, using limit as the page size."""
         self._update_activity()
         try:
-            async def _get_orders():
+            async def _get_orders(cursor):
                 return await self.client.get_orders(
                     ticker=ticker,
                     status=status,
                     limit=limit,
+                    cursor=cursor,
                     subaccount=self.subaccount,
                 )
 
-            response = await self._execute_with_rate_limit(
-                _get_orders,
-                bucket="read",
-                endpoint="get_orders",
-                method="GET",
-                path="/portfolio/orders",
-                max_retries=4,
-                initial_delay=1.0,
-                max_delay=30.0,
-            )
-            orders = self._extract_list_payload(response, "orders", "order")
+            orders = await self._get_portfolio_pages("orders", _get_orders)
 
             for order in orders:
                 self.remember_market_shard(order)
@@ -1180,10 +1171,50 @@ class KalshiAsyncClient(ShardRouting):
                 if order_id:
                     self.orders_by_id[str(order_id)] = order
 
-            return {"orders": orders[:max(limit, 0)]}
+            return {"orders": orders}
         except Exception as e:
             logger.error(f"Error getting orders: {e}")
             raise
+
+    async def _get_portfolio_pages(
+        self, collection: str, fetch: Callable[[Optional[str]], Awaitable[Any]]
+    ) -> List[Dict[str, Any]]:
+        cursor = None
+        seen_cursors = set()
+        rows = []
+
+        async def fetch_page():
+            return await fetch(cursor)
+
+        while True:
+            response = await self._execute_with_rate_limit(
+                fetch_page,
+                bucket="read",
+                endpoint=f"get_{collection}",
+                method="GET",
+                path=f"/portfolio/{collection}",
+                max_retries=4,
+                initial_delay=1.0,
+                max_delay=30.0,
+            )
+            payload = self._as_dict(response)
+            page = payload.get(collection)
+            if not isinstance(page, list):
+                raise RuntimeError(f"Malformed {collection} response: expected a list")
+            for item in page:
+                row = self._as_dict(item)
+                if not row:
+                    raise RuntimeError(f"Malformed {collection} response: invalid row")
+                rows.append(row)
+
+            cursor = payload.get("cursor")
+            if cursor is None or cursor == "":
+                return rows
+            if not isinstance(cursor, str):
+                raise RuntimeError(f"Malformed {collection} response: cursor must be a string")
+            if cursor in seen_cursors:
+                raise RuntimeError(f"Malformed {collection} response: repeated cursor")
+            seen_cursors.add(cursor)
     
     async def get_order(self, order_id: str) -> Dict[str, Any]:
         """Get single order by ID via documented REST/SDK path."""
@@ -1410,29 +1441,19 @@ class KalshiAsyncClient(ShardRouting):
         order_id: Optional[str] = None,
         limit: int = 100
     ) -> Dict[str, Any]:
-        """Get fill history via documented REST/SDK path."""
+        """Get all matching fills, using limit as the page size."""
         self._update_activity()
         try:
-            async def _get_fills():
+            async def _get_fills(cursor):
                 return await self.client.get_fills(
                     ticker=ticker,
                     order_id=order_id,
                     limit=limit,
+                    cursor=cursor,
                     subaccount=self.subaccount,
                 )
 
-            response = await self._execute_with_rate_limit(
-                _get_fills,
-                bucket="read",
-                endpoint="get_fills",
-                method="GET",
-                path="/portfolio/fills",
-                max_retries=4,
-                initial_delay=1.0,
-                max_delay=30.0,
-            )
-            fills = self._extract_list_payload(response, "fills", "fill")
-            return {"fills": fills[:max(limit, 0)]}
+            return {"fills": await self._get_portfolio_pages("fills", _get_fills)}
         except Exception as e:
             logger.error(f"Error getting fills: {e}")
             raise
@@ -1484,7 +1505,7 @@ class KalshiAsyncClient(ShardRouting):
 
     async def cancel_all_resting_orders(self) -> Dict[str, Any]:
         """Best-effort explicit cancellation in addition to the group trigger."""
-        response = await self.get_orders(status="open", limit=1000)
+        response = await self.get_orders(status="resting", limit=1000)
         cancelled, failed = [], []
         for order in response.get("orders", []):
             order_id = order.get("order_id") or order.get("id")

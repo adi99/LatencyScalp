@@ -8,6 +8,7 @@ from sqlalchemy import MetaData
 from src.dashboard import analytics
 from src.dashboard.operations import Journal
 from src.storage.ledger import LEDGER_INDEXES, TransactionalLedger, metadata
+from src.storage.retention import ANALYTICS_EVENT_TYPES_SQL
 
 
 def url(path):
@@ -32,6 +33,12 @@ async def test_dashboard_time_filters_use_the_ledger_indexes(tmp_path):
     where, args = analytics.clause(analytics.filters({"start": day, "end": day}), "created_at", "'x'", "'x'")
     plan = _plan(path, f"SELECT count(*) FROM strategy_decisions WHERE decision='rejected' AND {where}", args)
     assert "ix_strategy_decisions_decision_time" in plan
+    for clause, index in [("NOT IN", "raw"), ("IN", "analytics")]:
+        plan = _plan(path, "SELECT sequence, capture_session_id, wall_time FROM captured_events "
+                     f"INDEXED BY ix_captured_events_{index}_retention "
+                     f"WHERE wall_time < ? AND event_type {clause} ({ANALYTICS_EVENT_TYPES_SQL}) "
+                     "ORDER BY wall_time, sequence LIMIT ?", (day, 1000))
+        assert f"ix_captured_events_{index}_retention" in plan and "wall_time<?" in plan
 
 
 @pytest.mark.asyncio

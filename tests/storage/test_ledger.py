@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from sqlalchemy import func, select, event, insert, Integer, MetaData
 
-from config import Config, _resolve_ledger_url
+from config import Config
 from src.kalshi.websocket import KalshiOrderbookManager
 from src.storage import DatabaseLeaderLease, LeaseUnavailable
 from src.storage.ledger import (
@@ -35,7 +35,7 @@ from src.storage.ledger import (
     metadata,
 )
 from src.storage.maintenance import backup_database, migrate_database
-from src.storage.sqlite import sqlite_database_path
+from src.storage.sqlite import project_ledger_path, sqlite_database_path
 from src.strategy.execution_samples import ExecutionSampleRecorder
 from src.strategy.executor import TradeExecutor
 from src.strategy.position_manager import PositionManager
@@ -945,14 +945,26 @@ class TestSqliteStorage:
     def test_runtime_config_rejects_nonpersistent_or_nonlocal_ledger(self, value):
         config = type("SQLiteConfig", (Config,), {"LEDGER_DATABASE_URL": value})
         assert any("LEDGER_DATABASE_URL" in error for error in config.validate())
-        assert _resolve_ledger_url(value) == value
 
-    def test_live_mode_allows_local_sqlite(self, tmp_path):
+    def test_live_mode_rejects_sqlite_outside_the_project(self, tmp_path):
+        external_url = url(tmp_path / 'live.db')
         config = type("SQLiteConfig", (Config,), {
-            "OPERATING_MODE": "live", "LEDGER_DATABASE_URL": url(tmp_path / "live.db"),
+            'OPERATING_MODE': 'live', 'PAPER_TRADING': False, 'LEDGER_DATABASE_URL': external_url,
         })
-        assert not any("ledger" in error.lower() or "sqlite" in error.lower() for error in config.validate())
-        assert sqlite_database_path(url(tmp_path / "live.db")) == (tmp_path / "live.db").as_posix()
+        assert any('LEDGER_DATABASE_URL must use the project ledger' in error for error in config.validate())
+        assert sqlite_database_path(external_url) == (tmp_path / 'live.db').as_posix()
+
+    def test_project_ledger_refuses_a_symlink_outside_the_project(self, tmp_path):
+        root = tmp_path / 'checkout'
+        root.mkdir()
+        outside = tmp_path / 'external'
+        outside.mkdir()
+        try:
+            (root / 'data').symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f'Symlinks unavailable: {exc}')
+        with pytest.raises(ValueError, match='must resolve inside the project'):
+            project_ledger_path(root)
 
     @pytest.mark.asyncio
     async def test_durable_pragmas_reapplied_after_reconnect(self, tmp_path):

@@ -27,3 +27,6 @@ prometheus-client>=0.19.0
 # Durable SQLite trading ledger (all modes)
 sqlalchemy[asyncio]>=2.0.36,<3.0.0
 aiosqlite>=0.20.0,<1.0.0
+
+# PDF exports for the dashboard's trade removal workflow
+reportlab==5.1.3

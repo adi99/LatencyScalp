@@ -28,11 +28,13 @@ it('says when older days are still being read', () => {
   render(<Bankroll scope="live" snapshot={{bankroll_history: {start: '2026-07-21', end: '2026-10-18', points, complete: false}} as Snapshot} />);
   expect(screen.getByRole('status').textContent).toMatch(/Loading earlier account evidence/);
 });
-it('does not present account balances as a paper trading bankroll', () => {
-  render(<Bankroll scope="shadow" snapshot={{bankroll_history: {start: '', end: '', points}} as Snapshot} />);
+it('does not present live balances or realized results as paper equity', () => {
+  render(<Bankroll scope="shadow" snapshot={{ledger: 'live', bankroll_history: {start: '', end: '', points},
+    realized_history: [{day: '2026-10-18', net_realized_pnl: '42', cumulative: '42'}]} as Snapshot} />);
   const paper = screen.getByRole('region', {name: 'Paper equity'});
-  expect(paper.textContent).toContain('No realized paper trades yet');
+  expect(paper.textContent).toContain('Paper ledger data is unavailable');
   expect(paper.textContent).not.toContain('$120.00');
+  expect(paper.textContent).not.toContain('$42.00');
   expect(screen.queryByRole('img')).toBeNull();
 });
 

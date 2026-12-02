@@ -10,9 +10,12 @@ Dashboard **Setup → Settings** overrides `.env` on next engine start.
 | --- | --- | --- |
 | `OPERATING_MODE` | `shadow` | `live`, `shadow`, or `replay` |
 | `SECRET_PROVIDER` | `environment` | `environment`, `keyring`, or `file` (live rejects environment) |
-| `LEDGER_DATABASE_URL` | `sqlite+aiosqlite:///./data/ledger.db` | Live ledger (local disk only) |
-| `SHADOW_LEDGER_DATABASE_URL` | `sqlite+aiosqlite:///./data/ledger-shadow.db` | Shadow ledger |
 | `INSTANCE_ROLE` | `writer` | `standby` for monitor-only |
+
+The SQLite ledgers are under the project's `data` directory. Live trading uses
+`ledger.db`, and paper trading uses `ledger-shadow.db`. If you previously used
+a custom ledger path, stop the engine and restore a verified copy of the ledger
+to the corresponding project path before removing the old URL setting.
 
 ## Feeds and Matching
 

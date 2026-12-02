@@ -8,7 +8,8 @@ from src.dashboard.supervisor import Supervisor
 
 
 def command(action='start', **changes):
-    return {'id': str(uuid.uuid4()), 'action': action, 'mode': 'shadow', 'revision': '', **changes}
+    target = {'instance': 'engine-1'} if action == 'emergency_exit' else {}
+    return {'id': str(uuid.uuid4()), 'action': action, 'mode': 'shadow', 'revision': '', **target, **changes}
 
 
 def status(**changes):

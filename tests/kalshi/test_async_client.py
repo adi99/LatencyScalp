@@ -352,6 +352,55 @@ class TestKalshiDiscoveryPositions:
         ]
 
 
+class TestPortfolioPagination:
+    @pytest.mark.asyncio
+    async def test_cancel_all_requests_resting_orders_and_cancels_every_page(self, client):
+        client.client.get_orders = AsyncMock(side_effect=[
+            SDKModel({"orders": [SDKModel({"order_id": "one"})], "cursor": "more"}),
+            SDKModel({"orders": [{"order_id": "two"}], "cursor": ""}),
+        ])
+        client.cancel_order = AsyncMock(side_effect=[RuntimeError("already closed"), None])
+
+        assert await client.cancel_all_resting_orders() == {
+            "cancelled": ["two"], "failed": [{"order_id": "one", "error": "already closed"}],
+        }
+        filters = dict(ticker=None, status="resting", limit=1000, subaccount=0)
+        assert client.client.get_orders.await_args_list == [
+            call(cursor=None, **filters), call(cursor="more", **filters),
+        ]
+        assert client.cancel_order.await_args_list == [call("one"), call("two")]
+        assert set(client.orders_by_id) == {"one", "two"}
+
+    @pytest.mark.asyncio
+    async def test_fills_use_limit_per_page_and_keep_order_filter(self, client):
+        client.client.get_fills = AsyncMock(side_effect=[
+            SDKModel({"fills": [{"fill_id": "one"}], "cursor": "second"}),
+            SDKModel({"fills": [], "cursor": "third"}),
+            SDKModel({"fills": [SDKModel({"fill_id": "two"})], "cursor": ""}),
+        ])
+
+        assert await client.get_fills("TEST", order_id="order", limit=1) == {
+            "fills": [{"fill_id": "one"}, {"fill_id": "two"}],
+        }
+        filters = dict(ticker="TEST", order_id="order", limit=1, subaccount=0)
+        assert client.client.get_fills.await_args_list == [
+            call(cursor=None, **filters), call(cursor="second", **filters),
+            call(cursor="third", **filters),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_orders_reject_a_repeated_cursor_without_caching_partial_state(self, client):
+        client.client.get_orders = AsyncMock(side_effect=[
+            {"orders": [{"order_id": "one"}], "cursor": "repeat"},
+            {"orders": [{"order_id": "two"}], "cursor": "repeat"},
+        ])
+
+        with pytest.raises(RuntimeError, match="repeated cursor"):
+            await client.get_orders(status="resting")
+
+        assert client.orders_by_id == {}
+
+
 class TestExchangeApiControls:
     @pytest.mark.asyncio
     async def test_websocket_subscribes_to_market_lifecycle_channel(self):

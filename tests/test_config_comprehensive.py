@@ -18,10 +18,9 @@ def test_configuration_helpers_cover_every_path(tmp_path: Path):
     assert config._resolve_project_path("relative.pem") == config.PROJECT_ROOT / "relative.pem"
     assert config._looks_like_placeholder("  YOUR-key")
     assert not config._looks_like_placeholder("real-key")
-    assert config._resolve_ledger_url("postgresql+asyncpg://db") == "postgresql+asyncpg://db"
-    assert config._resolve_ledger_url("sqlite+aiosqlite:///state.db").startswith(
-        "sqlite+aiosqlite:///"
-    )
+    with pytest.raises(ValueError, match='sqlite'):
+        config._configured_ledger_path('postgresql+asyncpg://db')
+    assert config._configured_ledger_path('sqlite+aiosqlite:///state.db') == config.PROJECT_ROOT / 'state.db'
     assert config._parse_strategy_budgets('{"alpha": 12.5}') == {"alpha": 12.5}
     assert config._parse_strategy_budgets("[]") == {}
     assert config._parse_strategy_budgets("not-json") == {}
@@ -35,6 +34,30 @@ def test_secret_helpers_fail_closed(monkeypatch):
     monkeypatch.setattr(config._secret_resolver, "file_reference", fail)
     assert config._secret_value("TOKEN", "safe-default") == "safe-default"
     assert config._secret_file("PRIVATE_KEY") is None
+
+
+def test_ledger_paths_are_fixed_and_legacy_overrides_cannot_redirect_them(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('LEDGER_DATABASE_URL', raising=False)
+    monkeypatch.delenv('SHADOW_LEDGER_DATABASE_URL', raising=False)
+    external = f'sqlite+aiosqlite:///{(tmp_path / "old.db").as_posix()}'
+
+    def secret(name, default=None):
+        if name == 'LEDGER_DATABASE_URL':
+            return external
+        return default
+
+    monkeypatch.setattr(config, '_secret_value', secret)
+    assert config._configured_ledger_path(config.Config.LIVE_LEDGER_DATABASE_URL) == config.PROJECT_ROOT / 'data/ledger.db'
+    assert config._configured_ledger_path(config.Config.SHADOW_LEDGER_DATABASE_URL) == config.PROJECT_ROOT / 'data/ledger-shadow.db'
+    assert any('LEDGER_DATABASE_URL must use the project ledger' in reason for reason in config.Config.validate())
+
+    monkeypatch.setenv('LEDGER_DATABASE_URL', 'sqlite+aiosqlite:///./data/ledger.db')
+    monkeypatch.setenv('SHADOW_LEDGER_DATABASE_URL', external)
+    assert any(reason.startswith('SHADOW_LEDGER_DATABASE_URL must use the project ledger') for reason in config.Config.validate())
+    monkeypatch.setenv('SHADOW_LEDGER_DATABASE_URL', 'sqlite+aiosqlite:///./data/ledger-shadow.db')
+    assert not any('LEDGER_DATABASE_URL' in reason for reason in config.Config.validate())
+    assert not (tmp_path / 'old.db').exists()
 
 
 def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path: Path):

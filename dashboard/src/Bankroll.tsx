@@ -41,14 +41,20 @@ export function paperCurve(history: RealizedPoint[], start: number | null, unrea
 export function Bankroll({ snapshot, scope }: { snapshot: Snapshot | null; scope: string }) {
   const history = snapshot?.bankroll_history;
   const paper = snapshot?.ledger === "shadow";
-  if (paper || scope === "shadow") return <PaperEquity snapshot={snapshot} />;
+  if (scope === "shadow" || (paper && scope === "all")) {
+    if (paper && snapshot.ledger_available !== false) return <PaperEquity snapshot={snapshot} />;
+    return <section className="panel bankroll-panel" aria-label="Paper equity">
+      <div className="panel-heading"><h2>Paper equity</h2></div>
+      <p className="bankroll-note">Paper ledger data is unavailable in this view.</p>
+    </section>;
+  }
   return <section className="panel bankroll-panel" aria-label="Kalshi bankroll history">
     <div className="panel-heading"><div><h2>Kalshi equity</h2>
       <p>Equity = Kalshi-reported cash + holdings value (so it includes unrealized P&amp;L) · USD · Live account only</p></div></div>
     <p className="bankroll-note">Latest observation for each UTC day over 90 days. Today updates as the engine reconciles accounts, including while this dashboard is closed. Missing days are breaks in the line. Triangles mark cash changes that recorded fills do not explain: deposits, withdrawals, or trading outside this bot.</p>
-    {!history && <p className="bankroll-note">Bankroll history unavailable.</p>}
-    {history?.complete === false && <p className="bankroll-note" role="status">Loading earlier account evidence; more days appear over the next few updates.</p>}
-    {!["live", "all"].includes(scope) ? <p className="bankroll-note">No Kalshi account bankroll for {modeLabel(scope)}. Select Live to inspect funded account evidence.</p> : (() => {
+    {(!history || paper) && <p className="bankroll-note">Bankroll history unavailable.</p>}
+    {!paper && history?.complete === false && <p className="bankroll-note" role="status">Loading earlier account evidence; more days appear over the next few updates.</p>}
+    {!["live", "all"].includes(scope) ? <p className="bankroll-note">No Kalshi account bankroll for {modeLabel(scope)}. Select Live to inspect funded account evidence.</p> : !paper && (() => {
       const points = (history?.points || []).filter(p => p.mode === "live" && p.venue === "kalshi");
       const latest = points.at(-1), previous = points.at(-2);
       const { data, markers, flows } = liveCurve(points);

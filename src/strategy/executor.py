@@ -402,13 +402,10 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             if hasattr(self.kalshi_client, "block_new_entries"):
                 self.kalshi_client.block_new_entries()
             positions_response = await self.kalshi_client.get_positions()
-            orders_response = await self.kalshi_client.get_orders(status="open")
+            orders_response = await self.kalshi_client.get_orders(status="resting")
             normalized_positions = self._normalize_exchange_positions(positions_response)
             position_sides = {row["ticker"]: row["side"] for row in normalized_positions}
-            normalized_orders = [
-                parsed for raw in orders_response.get("orders", [])
-                if (parsed := self._extract_open_exchange_order(raw, position_sides))
-            ]
+            normalized_orders = self._normalize_resting_orders(orders_response, position_sides)
             await self.position_manager.replace_positions(normalized_positions)
             await self.position_manager.replace_pending_orders(normalized_orders)
             self.last_reconciliation = {

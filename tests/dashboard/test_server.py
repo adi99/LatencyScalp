@@ -7,6 +7,8 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -28,6 +30,7 @@ from tests.dashboard.queries_helpers import reader
 import re
 from aiohttp import web
 from src.dashboard import hosting
+from src.storage.ledger import TransactionalLedger
 
 
 PASSWORD = 'correct horse battery'
@@ -40,7 +43,8 @@ def _app(reader, store, **kwargs):
 # --- Re-confirmation -----------------------------------------------------------
 
 def _command(action, mode):
-    return {'id': '00000000-0000-4000-8000-000000000001', 'action': action, 'mode': mode, 'revision': ''}
+    target = {'instance': 'engine-1'} if action == 'emergency_exit' else {}
+    return {'id': '00000000-0000-4000-8000-000000000001', 'action': action, 'mode': mode, 'revision': '', **target}
 
 
 # --- Commands --------------------------------------------------------------------
@@ -611,7 +615,7 @@ def _app_dashboard_hidden_records(reader, journal):
 
 
 class TestDashboardHiddenRecords:
-    """Removing orders and trades from their tables hides them; the trading ledger is never changed."""
+    """Verify reversible order hiding and permanent trade removal."""
 
     @pytest.fixture
     def journal(self, tmp_path):
@@ -633,13 +637,81 @@ class TestDashboardHiddenRecords:
         assert journal.restore_records('orders', ['order-1']) == 1
         assert _ids(reader, journal, 'orders')[1]['total'] == 3
 
-    def test_hiding_trades_keeps_pnl_and_accounting(self, reader, journal):
-        snapshot = reader.snapshot()
+    def test_trade_history_ignores_old_hidden_flags(self, reader, journal):
         journal.hide_records('trades', reader.record_ids('trades'))
-        assert _ids(reader, journal, 'trades')[0] == []
+        ids, page = _ids(reader, journal, 'trades')
+        assert set(ids) == {'fill-0', 'fill-1'} and not page.get('hidden_total')
+
+    @pytest.mark.asyncio
+    async def test_trade_removal_deletes_older_fill_but_retains_execution_receipt(self, reader, journal):
+        before = reader.snapshot()
+        assert before['pnl_scopes']['replay']['exit_count'] == 2
+        route = '/api/records/trades/delete'
+        selection = {'ids': ['fill-0'], 'ledger': 'live'}
+        async with TestClient(TestServer(_app_dashboard_hidden_records(reader, journal))) as client:
+            await login(client, PASSWORD)
+            assert (await client.post(route, json=selection)).status == 428
+            await confirm(client, PASSWORD)
+            assert (await client.post(route, json={**selection, 'ledger': 'shadow'})).status == 409
+            await confirm(client, PASSWORD)
+            response = await client.post(route, json=selection)
+            assert response.status == 200, await response.text()
+            assert await response.json() == {'deleted': 1}
+            await confirm(client, PASSWORD)
+            assert (await (await client.post(route, json=selection)).json()) == {'deleted': 0}
+            page = await (await client.get('/api/trades?hidden=show')).json()
+            assert [row['id'] for row in page['items']] == ['fill-1']
+        with closing(sqlite3.connect(reader.path)) as db:
+            for table in ('fills', 'trade_records'):
+                assert db.execute(f'SELECT exchange_fill_id FROM {table}').fetchall() == [('fill-1',)]
+            assert db.execute('SELECT exchange_fill_id FROM removed_exit_fills').fetchall() == [('fill-0',)]
         after = reader.snapshot()
-        assert after['pnl_scopes'] == snapshot['pnl_scopes'] and after['daily_pnl'] == snapshot['daily_pnl']
-        assert journal.restore_records('trades') == 2
+        assert after['pnl_scopes']['replay']['exit_count'] == 1
+        assert after['daily_pnl'] == before['daily_pnl']
+        ledger = TransactionalLedger('sqlite+aiosqlite:///' + reader.path.as_posix())
+        try:
+            assert await ledger.processed_fill_ids() == {'fill-0', 'fill-1'}
+            assert await ledger.load_fill_repair_state({'fill-0': (None, None)}) == ({'fill-0'}, [])
+            activity = await ledger.recent_fill_activity(datetime.now(timezone.utc) - timedelta(minutes=10))
+            assert {fill['fill_id'] for fill in activity} == {'fill-0', 'fill-1'}
+        finally:
+            await ledger.close()
+
+    @pytest.mark.asyncio
+    async def test_filtered_pdf_is_generated_before_deletion_and_failure_keeps_rows(self, reader, journal, monkeypatch):
+        with closing(sqlite3.connect(reader.path)) as db, db:
+            db.execute("UPDATE fills SET ticker = 'TEST-HOCKEY' WHERE exchange_fill_id = 'fill-1'")
+        from src.dashboard import release
+        render_pdf = release.trade_pdf
+        generator = Mock(side_effect=OSError('PDF generation failed'))
+        monkeypatch.setattr(release, 'trade_pdf', generator)
+        route = '/api/records/trades/delete'
+        selection = {'all': True, 'ledger': 'live', 'search': 'basket', 'mode': 'replay', 'pdf': True}
+        async with TestClient(TestServer(_app_dashboard_hidden_records(reader, journal))) as client:
+            await login(client, PASSWORD)
+            await confirm(client, PASSWORD)
+            assert (await client.post(route, json={**selection, 'pdf': 'true'})).status == 400
+            await confirm(client, PASSWORD)
+            assert (await client.post(route, json=selection)).status == 503
+            assert set(_ids(reader, journal, 'trades')[0]) == {'fill-0', 'fill-1'}
+
+            def generate(trades, ledger):
+                assert ledger == 'live'
+                assert [row['id'] for row in trades] == ['fill-0']
+                assert 'fill-0' in _ids(reader, journal, 'trades')[0]
+                return render_pdf(trades, ledger)
+
+            generator.side_effect = generate
+            await confirm(client, PASSWORD)
+            response = await client.post(route, json=selection)
+            assert response.status == 200, await response.text()
+            assert response.content_type == 'application/pdf'
+            assert response.headers['Content-Disposition'] == 'attachment; filename="latencyscalp-removed-trades.pdf"'
+            assert response.headers['X-Deleted-Count'] == '1'
+            assert (await response.read()).startswith(b'%PDF-')
+            assert _ids(reader, journal, 'trades')[0] == ['fill-1']
+            await confirm(client, PASSWORD)
+            assert (await (await client.post(route, json=selection)).json()) == {'deleted': 0}
 
     def test_record_ids_cover_orders_and_exit_fills(self, reader):
         assert sorted(reader.record_ids('orders')) == ['order-0', 'order-1', 'order-2']
@@ -681,6 +753,28 @@ class TestDashboardHiddenRecords:
         assert _ledger_rows(reader) == before
         actions = {(row['action'], row['outcome']) for row in journal.activity()['items']}
         assert {('records.orders.hide', 'accepted'), ('records.orders.restore', 'accepted')} <= actions
+
+    @pytest.mark.asyncio
+    async def test_bulk_history_changes_are_filtered_across_pages(self, reader, journal):
+        from contextlib import closing
+        with closing(sqlite3.connect(reader.path)) as db, db:
+            db.execute("UPDATE orders SET details=json_set(details,'$.operating_mode','live') WHERE client_order_id='order-1'")
+            db.execute("UPDATE orders SET ticker='TEST-HOCKEY' WHERE client_order_id='order-2'")
+            db.execute("INSERT INTO orders SELECT 'order-3', NULL, ticker, side, action, price_cents, quantity, "
+                       "filled_quantity, fees, status, details, updated_at FROM orders WHERE client_order_id='order-0'")
+        journal.hide_records('orders', ['order-1'])
+        async with TestClient(TestServer(_app_dashboard_hidden_records(reader, journal))) as client:
+            await login(client, PASSWORD)
+            filtered = await (await client.get('/api/orders?search=basket&mode=replay&limit=1')).json()
+            assert filtered['total'] == 2 and filtered['hidden_total'] == 0
+            selection = {'all': True, 'search': 'basket', 'mode': 'replay', 'ledger': filtered['ledger']}
+            assert (await client.post('/api/records/orders/hide', json={**selection, 'ledger': 'shadow'})).status == 409
+            assert (await (await client.post('/api/records/orders/hide', json=selection)).json()) == {'hidden': 2}
+            visible = await (await client.get('/api/orders')).json()
+            assert [row['id'] for row in visible['items']] == ['order-2']
+            assert (await (await client.post('/api/records/orders/restore', json=selection)).json()) == {'restored': 2}
+            visible = await (await client.get('/api/orders')).json()
+            assert {row['id'] for row in visible['items']} == {'order-0', 'order-2', 'order-3'}
 
 
 def _command_dashboard_history_removal(journal, action='pause', state=None):

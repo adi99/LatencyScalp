@@ -36,6 +36,7 @@ class ControlPlaneServer:
         resume_handler: Callable[[], Any], kill_handler: Callable[[], Any],
         auth_token: str, host: str = "127.0.0.1", port: int = 9090,
         shutdown_handler=None, emergency_exit_handler=None, position_exit_handler=None,
+        operator_target: Optional[Callable[[], tuple[str, str]]] = None,
     ):
         if not auth_token:
             raise ValueError("Control-plane auth token cannot be empty")
@@ -45,6 +46,7 @@ class ControlPlaneServer:
         self.kill_handler = kill_handler
         self.shutdown_handler = shutdown_handler
         self.emergency_exit_handler = emergency_exit_handler
+        self.operator_target = operator_target
         self.position_exit_handler = position_exit_handler
         self.auth_token = auth_token
         self.host, self.port = host, port
@@ -110,7 +112,7 @@ class ControlPlaneServer:
         if shutdown_handler:
             self.app.router.add_post('/shutdown', self._shutdown)
         if emergency_exit_handler:
-            self.app.router.add_post('/emergency_exit', self._emergency_exit)
+            self.app.router.add_post('/operator/emergency_exit', self._emergency_exit)
         self.app.router.add_post('/exit_position', self._exit_position)
 
     async def _call(self, callback: Callable[[], Any]) -> Any:
@@ -189,6 +191,17 @@ class ControlPlaneServer:
         return await self._operator_action(request, self.shutdown_handler)
 
     async def _emergency_exit(self, request):
+        if not self._authorized(request):
+            return web.json_response({'error': 'unauthorized'}, status=401)
+        try:
+            data = await request.json()
+        except (ValueError, TypeError):
+            return web.json_response({'error': 'Invalid emergency exit target'}, status=400)
+        if self.operator_target is None:
+            return web.json_response({'error': 'Engine identity is unavailable'}, status=409)
+        mode, instance = self.operator_target()
+        if not instance or data != {'mode': mode, 'instance': instance}:
+            return web.json_response({'error': 'Emergency exit target changed. Review the current engine and confirm again.'}, status=409)
         return await self._operator_action(request, self.emergency_exit_handler)
 
     async def _exit_position(self, request):

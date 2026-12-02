@@ -153,31 +153,9 @@ class ExchangePayloadMixin:
 
         return time.time() if fallback is None else fallback
 
-    @staticmethod
-    def _is_open_order_status(status: Any) -> bool:
-        """Return whether an exchange order status represents live risk."""
-        if status is None:
-            return True
-
-        normalized = str(status).strip().lower().replace("-", "_")
-        if not normalized:
-            return True
-
-        return normalized in {
-            "open",
-            "resting",
-            "pending",
-            "accepted",
-            "partially_filled",
-            "partially_executed",
-            "working",
-            "unfilled",
-        }
-
     def _extract_order_remaining_size(self, order: Dict[str, Any]) -> float:
         """Read REST order or V2 response remaining quantity."""
-        remaining = self._first_present(order, ['remaining_count_fp', 'remaining_count'])
-        return self._contracts_from_fp(remaining)
+        return self._contracts_from_fp(order.get('remaining_count_fp'))
 
     def _infer_reconciled_order_intent(
         self,
@@ -234,7 +212,7 @@ class ExchangePayloadMixin:
         order_id = order.get('order_id')
         status = order.get('status')
 
-        if not ticker or not self._is_open_order_status(status):
+        if not ticker or status != 'resting':
             return None
 
         side, action = self._infer_reconciled_order_intent(order, position_sides)
@@ -269,13 +247,25 @@ class ExchangePayloadMixin:
             'exit_monitor': None,
             'close_reason': 'reconciled_exit' if action == "sell" else None,
             'accepted_at': accepted_at,
-            'status': str(status or "open").lower(),
+            'status': status,
             'reconciled_from_exchange': True,
             **({'exchange_index': order['exchange_index']}
                if order.get('exchange_index') is not None else {}),
             # Portfolio reconciliation already includes these historical fills.
             'reconciled_fill_count': self._terminal_fill_count(order) or 0,
         }
+
+    def _normalize_resting_orders(self, response, position_sides):
+        raw_orders = response.get('orders') if isinstance(response, dict) else None
+        if not isinstance(raw_orders, list):
+            raise RuntimeError('Invalid Kalshi resting order list')
+        orders = []
+        for raw in raw_orders:
+            order = self._extract_open_exchange_order(raw, position_sides) if isinstance(raw, dict) else None
+            if order is None:
+                raise RuntimeError('Invalid Kalshi resting order in reconciliation')
+            orders.append(order)
+        return orders
 
     @staticmethod
     def _message_payload(update: Dict[str, Any]) -> Dict[str, Any]:

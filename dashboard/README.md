@@ -18,7 +18,7 @@ Use `scripts/start-local.ps1` to start dashboard and supervisor together.
 ## Behavior
 
 - **Sessions:** One admin account, scrypt-hashed password in OS credential store. Session lasts until sign-out or password change. Sensitive actions require password re-entry.
-- **Ledger:** Read-only access. Shadow mode uses `SHADOW_LEDGER_DATABASE_URL`, live uses `LEDGER_DATABASE_URL`.
+- **Ledger:** Uses `data/ledger.db` for live trading and `data/ledger-shadow.db` for paper trading. Permanent trade removal requires dashboard password confirmation.
 - **Live Updates:** WebSocket snapshots every 2 seconds. Stale (>10s) data marked as such.
 - **Settings:** Saved to `data/dashboard-settings.json` and OS keychain. Override `.env`. Apply on next engine start (which begins paused).
 - **Pause:** Discards queued buys, keeps exits/reconciliation running.
@@ -35,6 +35,12 @@ Use `scripts/start-local.ps1` to start dashboard and supervisor together.
 | **Signals** | Timeline from alert → fills → exits |
 | **Analytics** | Performance, markouts, funnel, skipped entries, CSV |
 | **Setup** | Settings, connections, alerts, match review, activity log |
+
+### Remove trades
+
+In **Trade History**, select exit fills or choose **Remove all** to include all trades matching the current filters. Choose **Download PDF and delete** for a browser download or **Delete without PDF**. Confirm with the dashboard password when prompted. The dashboard generates the PDF before deleting the selected trades, then starts the download after SQLite commits the deletion. A PDF generation error leaves the trades available to retry.
+
+Trade History reads from the selected project SQLite ledger. Removal deletes the exit fills and trade details from that ledger. Compact fill receipts, positions, and daily accounting remain available for reconciliation. SQLite can reuse freed pages for future writes.
 
 ## Development
 
@@ -60,7 +66,7 @@ All routes require authenticated session:
 
 - **Session:** `POST /api/session`, `DELETE /api/session`, `POST /api/session/confirm`, `POST /api/account/password`
 - **Data:** `GET /api/snapshot`, `/api/orders`, `/api/trades`, `/api/stream` (WebSocket), `/api/opportunities`, `/api/analytics`
-- **Control:** `POST /api/commands`, `/api/control/pause`, `/api/control/resume`, `/api/positions/exit`
+- **Control:** `POST /api/commands` (including Pause and Resume), `POST /api/positions/exit`
 - **Config:** `GET/PUT /api/settings`, `PUT/DELETE /api/connections/{name}`, `POST /api/connections/{name}/test`, `PUT /api/alerts/rules`
 
 See [OPERATIONS.md](OPERATIONS.md) for release packaging, analytics details, and backup procedures.

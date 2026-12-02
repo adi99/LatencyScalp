@@ -47,7 +47,7 @@ async def _sensitive(request, action):
             return False
         return body.get('action') == 'emergency_exit' or (body.get('action') == 'start' and body.get('mode') == 'live')
     # An alias joining two teams trades the wrong one; muting alerts hides problems.
-    return (action == 'deployment.submit' or action.startswith(('history.', 'aliases.')) or action == 'alerts.rules'
+    return (action in ('deployment.submit', 'records.trades.delete', 'alerts.rules') or action.startswith(('history.', 'aliases.'))
             or (action.startswith('connection.') and not action.endswith(('.test', '.find_chat'))))
 
 
@@ -157,8 +157,6 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
             elif request.path in ('/api/history/commands/remove', '/api/history/audit/remove',
                                   '/api/history/incidents/remove', '/api/history/incident-effects/remove'):
                 action = 'history.' + request.path.split('/')[3] + '.remove'
-            elif request.path in ('/api/control/pause', '/api/control/resume'):
-                action = 'control.' + request.path.rsplit('/', 1)[1]
         if action:
             await asyncio.to_thread(journal.audit, request['actor'], action, 'requested')
         if action and signed_in(cookie) and await _sensitive(request, action):
@@ -320,15 +318,16 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
         try:
             # Records hidden in Orders / Trade history stay in the ledger; the
             # operator journal lists them and the reader leaves them out.
-            data = await asyncio.to_thread(reader.page, request.match_info['view'],
-                int(request.query.get('limit', 25)), int(request.query.get('offset', 0)),
-                request.query.get('search', ''), request.query.get('mode', 'all'),
+            limit, offset = int(request.query.get('limit', 25)), int(request.query.get('offset', 0))
+            data, ledger = await read_history(lambda selected: selected.page(request.match_info['view'],
+                limit, offset, request.query.get('search', ''), request.query.get('mode', 'all'),
                 hidden_uri=journal.attach_uri,
-                show_hidden=request.query.get('hidden') == 'show')
-            return web.json_response(data)
+                show_hidden=request.query.get('hidden') == 'show'))
+            return web.json_response({**data, 'ledger': ledger})
         except ValueError:
             raise web.HTTPBadRequest(text='Invalid filter or pagination')
         except Exception:
+            logger.exception('Could not read dashboard history')
             return web.json_response({'error': 'Ledger unavailable'}, status=503)
 
     async def stream(request):
@@ -373,8 +372,10 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
         if select is None:
             return
         if status is not None:
-            # Engines that do not report a ledger write to the live one.
-            select(status.get('ledger') or 'live')
+            ledger = status.get('ledger') if isinstance(status, dict) else None
+            if ledger not in ('live', 'shadow'):
+                raise RuntimeError('Engine status does not identify a supported trading ledger. Update the engine.')
+            select(ledger)
             return
         try:  # Engine offline: the last supervised run decides.
             async with http.get(supervisor_url + '/status', headers={'Authorization': f'Bearer {control_token}'}) as response:
@@ -384,6 +385,18 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
             return
         paper = os.getenv('SHADOW_PAPER_TRADING', 'true').strip().lower() == 'true'
         select('shadow' if mode == 'shadow' and paper else 'live')
+
+    async def read_history(read, *args, expected_ledger=None, **kwargs):
+        selected = reader
+        ledger = 'live'
+        if getattr(reader, 'select', None) is not None:
+            # Resolve without a snapshot and pin the reader before handing it to a worker.
+            async with refresh_lock:
+                await choose_ledger(await engine_status())
+                selected, ledger = reader.current_reader, reader.active
+        if expected_ledger is not None and expected_ledger != ledger:
+            raise web.HTTPConflict(text='The trading ledger changed. Refresh the view and try again.')
+        return await asyncio.to_thread(read, selected, *args, **kwargs), ledger
 
     def health_rows(rows):
         """The engine's pipeline health rows, shape-checked; None when not reported."""
@@ -424,14 +437,18 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
 
     async def collect():
         status = await engine_status()
-        await choose_ledger(status)
+        ledger = None
         try:
+            await choose_ledger(status)
+            ledger = getattr(reader, 'active', 'live')
             data = await asyncio.to_thread(reader.snapshot)
-        except Exception:
+        except Exception as exc:
             data = {'ledger_available': False, 'positions': [], 'positions_total': None,
                     'orders': {'items': [], 'total': 0}, 'trades': {'items': [], 'total': 0},
-                    'error': 'Ledger unavailable. Start or configure the bot; existing data is never created or migrated by this service.'}
-        data.setdefault('ledger', getattr(reader, 'active', 'live'))
+                    'error': str(exc) if ledger is None else 'Ledger unavailable. Start or configure the bot; '
+                             'existing data is never created or migrated by this service.'}
+        if ledger is not None:
+            data.setdefault('ledger', ledger)
         from .readiness import readiness
         data.update(readiness=readiness(None), engine_online=False, mode='unknown', trading_mode='offline', ready=False, feeds={},
                     provider_errors=[], live_edges=None, health_row=None)
@@ -562,8 +579,8 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
     from .deployment import register_deployment
     register_deployment(app, preferences)
     from .release import register_release
-    register_release(app, reader, journal, supervisor_url=supervisor_url, token=control_token,
-                     preferences=preferences, control_url=control_url)
+    register_release(app, journal, supervisor_url=supervisor_url, token=control_token,
+                     preferences=preferences, control_url=control_url, read_history=read_history)
     async def incident_history(request):
         from .incidents import safe_commands
         data = await asyncio.to_thread(journal.incidents)
@@ -613,9 +630,10 @@ def main():
         else:
             print('No dashboard admin account. Run: python -m src.dashboard.admin setup')
     from .operations import Journal
-    from .queries import ledger_path
-    from .queries import ActiveLedgerReader, SHADOW_LEDGER
-    ledgers = ActiveLedgerReader(LedgerReader(ledger_path(ROOT)), LedgerReader(ledger_path(ROOT, SHADOW_LEDGER)))
+    from .queries import ActiveLedgerReader
+    from src.storage.sqlite import project_ledger_path
+    ledgers = ActiveLedgerReader(LedgerReader(project_ledger_path(ROOT)),
+                                 LedgerReader(project_ledger_path(ROOT, paper=True)))
     from .sessions import SessionStore
     app = create_app(ledgers, admin, journal=Journal(None),
         sessions=SessionStore(ROOT / 'data' / 'dashboard-sessions.json'),

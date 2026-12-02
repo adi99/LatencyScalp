@@ -9,7 +9,6 @@ import {
   Activity,
   ArrowUpRight,
   BarChart3,
-  Check,
   ChevronLeft,
   ChevronRight,
   Clock3,
@@ -21,7 +20,6 @@ import {
   LogOut,
   Monitor,
   Moon,
-  Radio,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -53,6 +51,7 @@ import { PnlSummary, scopeLabel } from "./PnlSummary";
 import { Bankroll } from "./Bankroll";
 import { Incidents } from "./Incidents";
 import { Deployment } from "./Deployment";
+import { TradeRemoval } from "./TradeRemoval";
 import { ColumnChart, PnlKey } from "./Charts";
 const cash = (v: unknown) =>
   v == null
@@ -239,16 +238,6 @@ function Stat({
     </section>
   );
 }
-function Health({ label, good }: { label: string; good: boolean }) {
-  return (
-    <div className="health-row">
-      <span>{label}</span>
-      <span className={good ? "positive" : "muted"}>
-        {good && <Check size={13} />} {good ? "Connected" : "Unavailable"}
-      </span>
-    </div>
-  );
-}
 function ExitChart({ trades }: { trades: Trade[] }) {
   // Oldest on the left, whatever order the snapshot lists them in.
   const rows = trades
@@ -428,6 +417,9 @@ export function App() {
     [showHidden, setShowHidden] = useState(false),
     [recordsBusy, setRecordsBusy] = useState(false),
     [recordsMessage, setRecordsMessage] = useState("");
+  const [tradeRemoval, setTradeRemoval] = useState<{
+    ids: string[] | null; ledger: "live" | "shadow"; search: string; mode: string;
+  } | null>(null);
   const [selected, setSelected] = useState<Order | Trade | Position | null>(
       null,
     ),
@@ -515,12 +507,11 @@ export function App() {
   }
   const searchRef = useRef<HTMLInputElement>(null);
   const pageKey = `${tab}:${search}:${mode}:${offset}:${showHidden}`;
-  const recordKind = tab === "Orders" ? "orders" : "trades";
-  // Hiding changes only these two lists; the ledger, P&L and analytics keep every record.
+  // Order history is an operational record. Only exit fills can be removed from Trade History.
   async function changeRecords(verb: "hide" | "restore", ids: string[] | null) {
-    const noun = tab === "Orders" ? "order" : "trade";
+    const noun = "order";
     const count = ids ? ids.length : verb === "hide" ? page?.total ?? 0 : page?.hidden_total ?? 0;
-    const what = ids ? `${count} selected ${noun}${count === 1 ? "" : "s"}` : `all ${noun}s`;
+    const what = `${ids ? count + " selected" : `all ${count} matching`} ${noun}${count === 1 ? "" : "s"}`;
     const question = verb === "hide"
       ? `Remove ${what} from this list? They stay in the trading ledger, P&L and analytics, and can be restored with Show hidden.`
       : `Restore ${what} to this list?`;
@@ -528,10 +519,10 @@ export function App() {
     setRecordsBusy(true);
     setRecordsMessage("");
     try {
-      const r = await apiFetch(`/api/records/${recordKind}/${verb}`, {
+      const r = await apiFetch(`/api/records/orders/${verb}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(ids ? { ids } : { all: true }),
+        body: JSON.stringify(ids ? { ids, ledger: page?.ledger } : { all: true, search, mode, ledger: page?.ledger }),
       });
       if (!r.ok) throw Error((await r.text()) || "Nothing was changed.");
       const result = await r.json();
@@ -546,6 +537,43 @@ export function App() {
     }
   }
   const page = loadedFor === pageKey ? loadedPage : null;
+  const selectedRows = page?.items.filter(row => selectedRecords.has(row.id)) ?? [];
+  const selectedOrders = tab === "Orders" ? selectedRows as Order[] : [];
+  const visibleOrderIds = selectedOrders.filter(order => !order.hidden).map(order => order.id);
+  const hiddenOrderIds = selectedOrders.filter(order => order.hidden).map(order => order.id);
+  function chooseTradeRemoval(ids: string[] | null) {
+    if (!page?.ledger) return;
+    setRecordsMessage("");
+    setTradeRemoval({ids, ledger: page.ledger, search, mode});
+  }
+  async function removeTrades(download: boolean) {
+    if (!tradeRemoval) return;
+    const {ids, ledger, search, mode} = tradeRemoval;
+    const response = await apiFetch("/api/records/trades/delete", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ledger, search, mode, pdf: download, ...(ids ? {ids} : {all: true})}),
+    });
+    if (!response.ok) throw Error(response.status === 428 ? "Password confirmation is required." : await response.text());
+    const hasPdf = response.headers.get("Content-Type") === "application/pdf";
+    const deleted = hasPdf ? Number(response.headers.get("X-Deleted-Count")) : (await response.json()).deleted;
+    if (hasPdf) {
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "latencyscalp-removed-trades.pdf";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    setTradeRemoval(null);
+    setSelected(null);
+    setSelectedRecords(new Set());
+    setLoadedFor("");
+    setOffset(0);
+    setRecordsMessage(`Deleted ${deleted} ${deleted === 1 ? "trade" : "trades"}.${hasPdf ? " PDF download started." : ""}`);
+    setRefresh(value => value + 1);
+  }
   const receive = (v: Snapshot) => {
     if (v.sequence >= seq.current) {
       seq.current = v.sequence;
@@ -626,7 +654,7 @@ export function App() {
     let timer: ReturnType<typeof setTimeout>;
     const loadPage = () => {
       void apiFetch(
-        `/api/${tab === "Orders" ? "orders" : "trades"}?limit=25&offset=${offset}&search=${encodeURIComponent(search)}&mode=${mode}${showHidden ? "&hidden=show" : ""}`,
+        `/api/${tab === "Orders" ? "orders" : "trades"}?limit=25&offset=${offset}&search=${encodeURIComponent(search)}&mode=${mode}${tab === "Orders" && showHidden ? "&hidden=show" : ""}`,
         { signal: controller.signal },
       )
         .then(async (r) => {
@@ -934,8 +962,7 @@ export function App() {
           ) : tab === "Analytics" ? (
             <Analytics />
           ) : ["Connections", "Settings"].includes(tab) ? (
-            // Pause and Resume live on Home; Setup only changes configuration.
-            <Product key={tab} page={tab} onDirtyChange={onSettingsDirty} engineControls={false} />
+            <Product key={tab} page={tab} onDirtyChange={onSettingsDirty} />
           ) : tab === "Overview" ? (
             <>
               {!!s?.alerts?.length && (
@@ -1067,14 +1094,14 @@ export function App() {
                   />} />
                 </>
               ) : null}
-              {tab !== "Active positions" && (
+              {tab === "Orders" && (
                 <div className="record-actions">
                   <button
                     className="danger-button"
-                    disabled={recordsBusy || !page?.items.some((r) => selectedRecords.has(r.id) && !r.hidden)}
-                    onClick={() => changeRecords("hide", (page?.items || []).filter((r) => selectedRecords.has(r.id) && !r.hidden).map((r) => r.id))}
+                    disabled={recordsBusy || !visibleOrderIds.length}
+                    onClick={() => changeRecords("hide", visibleOrderIds)}
                   >
-                    Remove selected ({(page?.items || []).filter((r) => selectedRecords.has(r.id) && !r.hidden).length})
+                    Remove selected ({visibleOrderIds.length})
                   </button>
                   <button disabled={recordsBusy || !page?.total || showHidden} onClick={() => changeRecords("hide", null)}>
                     Remove all
@@ -1086,8 +1113,8 @@ export function App() {
                   {showHidden && (
                     <>
                       <button
-                        disabled={recordsBusy || !page?.items.some((r) => selectedRecords.has(r.id) && r.hidden)}
-                        onClick={() => changeRecords("restore", (page?.items || []).filter((r) => selectedRecords.has(r.id) && r.hidden).map((r) => r.id))}
+                        disabled={recordsBusy || !hiddenOrderIds.length}
+                        onClick={() => changeRecords("restore", hiddenOrderIds)}
                       >
                         Restore selected
                       </button>
@@ -1097,6 +1124,16 @@ export function App() {
                     </>
                   )}
                   <span className="product-help">Removing only hides records here; the ledger, P&amp;L and analytics keep them.</span>
+                  {recordsMessage && <span role="status">{recordsMessage}</span>}
+                </div>
+              )}
+              {tab === "Trade history" && (
+                <div className="record-actions">
+                  <button className="danger-button" disabled={!page?.ledger || !selectedRows.length}
+                    onClick={() => chooseTradeRemoval(selectedRows.map(row => row.id))}>
+                    Remove selected ({selectedRows.length})
+                  </button>
+                  <button disabled={!page?.ledger || !page.total} onClick={() => chooseTradeRemoval(null)}>Remove all</button>
                   {recordsMessage && <span role="status">{recordsMessage}</span>}
                 </div>
               )}
@@ -1116,7 +1153,7 @@ export function App() {
                 <Empty
                   title="No matching records"
                   text={
-                    !showHidden && page.hidden_total
+                    tab === "Orders" && !showHidden && page.hidden_total
                       ? "Every matching record is hidden. Turn on Show hidden to see or restore them."
                       : "Try another ticker or mode, or wait for confirmed activity."
                   }
@@ -1164,9 +1201,10 @@ export function App() {
                     <tbody>
                       {page.items.map((row) => {
                         const order = row as Order,
-                          trade = row as Trade;
+                          trade = row as Trade,
+                          hidden = tab === "Orders" && order.hidden;
                         return (
-                          <tr key={row.id} className={row.hidden ? "hidden-record" : undefined}>
+                          <tr key={row.id} className={hidden ? "hidden-record" : undefined}>
                             <td className="select-cell">
                               <input
                                 type="checkbox"
@@ -1190,7 +1228,7 @@ export function App() {
                                 {tab === "Trade history"
                                   ? ` · ${trade.status}`
                                   : ""}
-                                {row.hidden ? " · Hidden" : ""}
+                                {hidden ? " · Hidden" : ""}
                               </small>
                             </td>
                             {tab === "Orders" ? (
@@ -1304,6 +1342,7 @@ export function App() {
           </footer>
         </div>
       </main>
+      {tradeRemoval && <TradeRemoval count={tradeRemoval.ids?.length ?? null} close={() => setTradeRemoval(null)} remove={removeTrades} />}
       <PasswordConfirmation />
       {supportOpen && <SupportDialog onClose={() => setSupportOpen(false)} />}
       {changingPassword && (

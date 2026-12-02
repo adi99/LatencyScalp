@@ -461,10 +461,8 @@ function Connection({
   );
 }
 
-export function Product({ page, onDirtyChange, engineControls = true }: {
+export function Product({ page, onDirtyChange }: {
   page: string; onDirtyChange?: (dirty: boolean) => void;
-  // The dashboard shell shows Pause and Resume on Home instead.
-  engineControls?: boolean;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [values, setValues] = useState<Settings["values"]>({});
@@ -477,9 +475,6 @@ export function Product({ page, onDirtyChange, engineControls = true }: {
     onDirtyChange?.(dirty);
     return () => onDirtyChange?.(false);
   }, [dirty, onDirtyChange]);
-  const [controlMessage, setControlMessage] = useState("");
-  // A failed request may still have been recorded: a retry reuses its ID.
-  const [retry, setRetry] = useState<{ name: string; id: string } | null>(null);
   async function load() {
     const result = await api("/api/settings");
     setSettings(result);
@@ -574,102 +569,8 @@ export function Product({ page, onDirtyChange, engineControls = true }: {
     <span className="setting-source">Saved: {settingValue(key, settings.values[key], settings.fields)} · Loaded: {settings.engine_online ? settingValue(key, settings.loaded_values?.[key], settings.fields) : 'Unavailable (engine offline)'}</span>
     {overrideSource(key)}
   </>;
-  async function action(name: string, id: string = crypto.randomUUID()) {
-    setBusy(true);
-    setRetry({ name, id });
-    setControlMessage(
-      name === "pause"
-        ? "Pausing new entries…"
-        : "Checking readiness and resuming…",
-    );
-    try {
-      // Sent through the supervisor's command queue, like Operations.
-      const result = await api(`/api/control/${name}`, "POST", { id });
-      setRetry(null);
-      const current = await api("/api/settings");
-      setSettings((previous) =>
-        previous
-          ? {
-              ...previous,
-              trading_mode: current.trading_mode,
-              engine_online: current.engine_online,
-              applied_revision: current.applied_revision,
-              operating_mode: current.operating_mode,
-              reasons: current.reasons,
-            }
-          : current,
-      );
-      setControlMessage(
-        result.state === "completed"
-          ? `Engine confirmed: ${title(current.trading_mode)}.`
-          : result.message,
-      );
-    } catch (e) {
-      setControlMessage(
-        (e as Error).message +
-          " Retry uses the same command ID; check Setup → Activity log before another action.",
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
   return (
     <div className="product">
-      {engineControls && <section className="product-card">
-        <div className="product-card-heading">
-          <h2>Engine controls</h2>
-          <span className="badge">
-            {settings.engine_online ? title(settings.trading_mode) : "Offline"}
-          </span>
-        </div>
-        <p>
-          Pause stops new entries and discards queued buys. Open positions
-          continue to be managed; orders already accepted by the exchange can
-          still fill.
-        </p>
-        <div className="product-actions">
-          <button
-            disabled={busy || !!retry || !settings.engine_online}
-            onClick={() => action("pause")}
-          >
-            Pause new entries
-          </button>
-          <button
-            className="primary"
-            disabled={busy || !!retry || !settings.engine_online || pending}
-            onClick={() => action("resume")}
-          >
-            Resume entries
-          </button>
-        </div>
-        {controlMessage && (
-          <div className="notice" role="status" aria-live="polite">
-            {controlMessage}
-          </div>
-        )}
-        {retry && !busy && (
-          <div className="product-actions">
-            <button onClick={() => action(retry.name, retry.id)}>
-              Retry {retry.name} ({retry.id.slice(0, 8)})
-            </button>
-            <button onClick={() => setRetry(null)}>Dismiss</button>
-          </div>
-        )}
-        {!settings.engine_online && (
-          <p>
-            Engine offline. Start it from Home, or run the local
-            launcher. Pause and Resume require a running engine.
-          </p>
-        )}
-        {pending && (
-          <p>
-            Saved changes need an engine restart before Resume is available.
-          </p>
-        )}
-        {!!settings.reasons.length && (
-          <p>Readiness: {settings.reasons.map(title).join(", ")}</p>
-        )}
-      </section>}
       <div className="notice">
         {pending
           ? "Saved configuration is pending engine restart, or the engine is offline. Resume requires the saved revision to be loaded."

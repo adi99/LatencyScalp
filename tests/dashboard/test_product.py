@@ -1,4 +1,5 @@
 """Operator controls: secrets, private keys and exits."""
+import asyncio
 import json
 import os
 import uuid
@@ -21,27 +22,6 @@ from tests.factories import make_bot
 from tests.dashboard.product_helpers import Vault, bot_and_request
 from src.dashboard import alerts as alerts_module
 from tests.dashboard_session import MemoryVault
-
-
-async def fake_supervisor(readable_after_submit=True):
-    """A supervisor that records commands; its status turns unreadable once asked to."""
-    commands, state = [], {'readable': True}
-    async def status(request):
-        if not state['readable']:
-            return web.Response(text='not json')
-        return web.json_response({'engine_online': True, 'mode': 'shadow', 'revision': '', 'commands': commands})
-    async def submit(request):
-        item = await request.json()
-        existing = next((c for c in commands if c['id'] == item['id']), None)
-        if existing is None:
-            existing = {**item, 'state': 'requested', 'message': 'Queued'}
-            commands.append(existing)
-        state['readable'] = readable_after_submit
-        return web.json_response(existing, status=202)
-    app = web.Application()
-    app.router.add_get('/status', status)
-    app.router.add_post('/commands', submit)
-    return app, commands
 
 
 class TestDashboardProduct:
@@ -115,12 +95,14 @@ class TestDashboardProduct:
 
     @pytest.mark.asyncio
     async def test_operator_api_auth_revision_and_engine_failures(self, tmp_path):
-        # Settings-page pause/resume go through the supervisor's command queue.
+        # Dashboard Pause and Resume go through the supervisor command queue.
         from src.dashboard.operations import Journal
         from src.dashboard.supervisor import Supervisor, create_supervisor_app
+        from tests.dashboard.process_helpers import command
         store = Preferences(tmp_path/'settings.json', vault=Vault())
         calls = []
-        state = {'dashboard_revision': '', 'trading_mode': 'active', 'operating_mode': 'shadow', 'not_ready_reasons': []}
+        state = {'dashboard_revision': '', 'trading_mode': 'active', 'operating_mode': 'shadow',
+                 'process_instance': 'paper-engine', 'not_ready_reasons': []}
         async def status(request): return web.json_response(state)
         async def action(request):
             assert request.headers['Authorization'] == 'Bearer control-secret'
@@ -142,30 +124,38 @@ class TestDashboardProduct:
                 async with TestClient(TestServer(app)) as client:
                     assert (await client.put('/api/settings', json={})).status == 401
                     await login(client, 'login')
-                    assert (await client.post('/api/control/pause', headers={'Origin': 'https://evil.example'})).status == 403
+                    async def submit(item):
+                        response = await client.post('/api/commands', json=item)
+                        assert response.status == 202
+                        async with asyncio.timeout(10):
+                            while (record := journal.get(item['id']))['state'] in ('requested', 'running'):
+                                await asyncio.sleep(.05)
+                        return record
+
+                    assert (await client.post('/api/commands', json=command('pause'),
+                                             headers={'Origin': 'https://evil.example'})).status == 403
                     assert not calls
-                    response = await client.post('/api/control/pause')
-                    assert response.status == 200 and (await response.json())['state'] == 'completed'
+                    assert (await submit(command('pause')))['state'] == 'completed'
                     assert calls == ['/pause']
-                    response = await client.post('/api/control/resume')
-                    assert response.status == 409 and 'Engine rejected' in await response.text()
+                    rejected = await submit(command('resume'))
+                    assert rejected['state'] == 'failed' and 'Engine rejected' in rejected['message']
                     initial = await (await client.get('/api/settings')).json()
                     assert initial['engine_online'] is True
                     assert initial['trading_mode'] == 'paused'
                     result = await client.put('/api/settings', json={'revision': '', 'values': {'MAX_DAILY_LOSS': 100}})
                     assert result.status == 200
                     before = len(calls)
-                    response = await client.post('/api/control/resume')
-                    assert response.status == 409 and 'pending engine restart' in await response.text()
-                    assert len(calls) == before
                     latest = await (await client.get('/api/settings')).json()
                     assert latest['applied_revision'] != latest['revision']
+                    rejected = await submit(command('resume', revision=latest['revision']))
+                    assert rejected['state'] == 'failed' and 'pending engine restart' in rejected['message']
+                    assert len(calls) == before
                     assert (await client.put('/api/settings', json={'revision': '', 'values': {}})).status == 400
-                    assert (await client.post('/api/control/kill')).status == 404
+                    assert (await client.post('/api/control/pause')).status == 404
                     actions = [c['action'] for c in journal.commands()]
                     assert actions.count('pause') == 1 and actions.count('resume') == 2
                     await client.delete('/api/session')
-                    assert (await client.post('/api/control/pause')).status == 401
+                    assert (await client.post('/api/commands', json=command('pause'))).status == 401
 
     @pytest.mark.asyncio
     async def test_resume_does_not_clear_risk_or_readiness_blocks(self, monkeypatch):
@@ -207,7 +197,6 @@ class TestDashboardProduct:
             assert (await client.post('/api/connections/pinnodds/test')).status == 200
             mock_probe.assert_awaited_once_with('pinnodds', {'PINNODDS_API_KEY': 'private-key-value'})
             assert (await client.post('/api/connections/pinnodds/test')).status == 429
-            assert (await client.post('/api/control/pause')).status == 503
 
     def test_saved_configuration_starts_paused(self):
         from src.strategy.lifecycle import ExchangeLifecycle, ExchangeLifecycleState
@@ -272,24 +261,6 @@ class TestDashboardProduct:
         actions = [row['action'] for row in journal.activity()['items']]
         assert 'connection.pinnodds.remove' in actions
 
-    @pytest.mark.asyncio
-    async def test_settings_control_reuses_a_supplied_command_id_and_reports_unread_results(self, tmp_path):
-        from uuid import uuid4
-        store = Preferences(tmp_path/'settings.json', vault=Vault())
-        supervisor, commands = await fake_supervisor(readable_after_submit=False)
-        async with TestServer(supervisor) as server:
-            app = create_app(None, admin_store('login'), preferences=store, control_token='control-secret',
-                             supervisor_url=str(server.make_url('')).rstrip('/'))
-            async with TestClient(TestServer(app)) as client:
-                await login(client, 'login')
-                assert (await client.post('/api/control/pause', json={'id': 'not-a-uuid'})).status == 400
-                command_id = str(uuid4())
-                response = await client.post('/api/control/pause', json={'id': command_id})
-                # Recorded, but its outcome could not be read: not a failure.
-                assert response.status == 202
-                assert await response.json() == {'id': command_id, 'state': 'unconfirmed', 'message':
-                    'The command was recorded, but its result could not be read. Follow it in Operations.'}
-                assert [c['id'] for c in commands] == [command_id]
 
 
 class TestDashboardPrivateKeys:
@@ -473,7 +444,8 @@ class TestDashboardPositionExit:
                 assert (await client.post('/api/positions/exit',json=request)).status==200
                 assert (await client.post('/api/positions/exit',json={**request,'price':100})).status==400
                 # Pause/resume need the supervisor; position exits do not.
-                assert (await client.post('/api/control/pause')).status==503
+                from tests.dashboard.process_helpers import command
+                assert (await client.post('/api/commands', json=command('pause'))).status == 503
                 audit=await (await client.get('/api/activity')).json()
                 assert any(r['action']=='position.exit' and r['outcome']=='accepted' for r in audit['items'])
 

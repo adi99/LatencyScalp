@@ -51,6 +51,7 @@ type Competition = {
   }[];
 };
 type Report = {
+  ledger?: "live" | "shadow";
   summary: Totals;
   by_sport: (Totals & { sport: string; mode: string })[];
   daily: (Totals & { date: string })[];
@@ -298,7 +299,9 @@ export function Analytics() {
     setBusy(true);
     setError("");
     try {
-      const r = await apiFetch("/api/exports/trades.csv?" + query);
+      const params = new URLSearchParams(query);
+      if (report?.ledger) params.set("ledger", report.ledger);
+      const r = await apiFetch("/api/exports/trades.csv?" + params);
       if (!r.ok) throw Error(await r.text());
       const url = URL.createObjectURL(await r.blob());
       const a = document.createElement("a");

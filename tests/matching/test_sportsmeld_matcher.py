@@ -933,7 +933,7 @@ and across requests both copies would map to the same venue game."""
             client.match_events = answer  # only the copy's request is intercepted
             response = await answer(sport, sources)
             matcher.lookup(FIRST)
-            await matcher.resolve_events("baseball", "2026-09-30", [matcher.pending_events()[-1]])
+            await matcher.resolve_events("baseball", "2026-09-30", [list(matcher._pending.values())[-1]])
             return response
 
         client.match_events = holder_matches_meanwhile

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Coffee, Heart, X } from "lucide-react";
 import type { Snapshot } from "./types";
 

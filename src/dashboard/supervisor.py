@@ -63,9 +63,10 @@ class Supervisor:
         from src.utils.logger import redact_secrets
         return redact_secrets(tail)
 
-    async def engine(self, path='/status', method='GET'):
+    async def engine(self, path='/status', method='GET', body=None):
         async with ClientSession(timeout=ClientTimeout(total=10 if method == 'POST' else 2)) as client:
-            async with client.request(method, self.control_url + path, headers={'Authorization': 'Bearer ' + self.token}) as response:
+            async with client.request(method, self.control_url + path, json=body,
+                                      headers={'Authorization': 'Bearer ' + self.token}) as response:
                 if response.status >= 400:
                     raise RuntimeError('Engine rejected command; check readiness and active safeguards')
                 return await response.json()
@@ -199,15 +200,22 @@ class Supervisor:
             raise RuntimeError('Engine unavailable; no action was confirmed')
         if status['mode'] != command['mode']:
             raise RuntimeError('Engine mode changed; reload before issuing this command')
+        instance = status['instance']
+        emergency = command['action'] == 'emergency_exit'
+        if emergency and (not instance or command.get('instance') != instance):
+            raise RuntimeError('Emergency exit target changed. Review the current engine and confirm again.')
         if command['action'] == 'resume' and status['revision'] != command['revision']:
             raise RuntimeError('Saved configuration is pending engine restart')
         if not self.update(
-                command['id'], 'running', 'Sending command', instance=status['instance']):
+                command['id'], 'running', 'Sending command', instance=instance):
             return
         # Once dispatched, network loss is ambiguous. The worker reconciles state;
         # it never blindly resubmits a command after a timeout or service restart.
         try:
-            await self.engine('/' + command['action'], 'POST')
+            if emergency:
+                await self.engine('/operator/emergency_exit', 'POST', {'mode': command['mode'], 'instance': instance})
+            else:
+                await self.engine('/' + command['action'], 'POST')
         except RuntimeError:
             raise
         except (ClientError, OSError, ValueError, asyncio.TimeoutError):
@@ -216,7 +224,7 @@ class Supervisor:
         if command['action'] in ('pause', 'resume'):
             fresh = await self.status()
             expected = 'paused' if command['action'] == 'pause' else 'active'
-            if fresh['engine_online'] and fresh['trading_mode'] == expected:
+            if fresh['engine_online'] and instance and fresh['instance'] == instance and fresh['trading_mode'] == expected:
                 self.update(command['id'], 'completed', f'Engine confirmed {expected}')
             else:
                 self.update(command['id'], 'needs_attention', 'Engine has not confirmed the requested trading state')
@@ -309,7 +317,7 @@ def create_supervisor_app(supervisor):
             supervisor.journal.audit(actor, 'latency_baseline', 'captured', data['revision'])
             return web.json_response(result)
         except sqlite3.Error:
-            return web.json_response({'ready': False, 'reasons': ['The trading ledger could not be read; check LEDGER_DATABASE_URL']})
+            return web.json_response({'ready': False, 'reasons': ['The trading ledger could not be read; check data/ledger.db']})
         except (ValueError, TypeError, KeyError, RuntimeError, ClientError, OSError, asyncio.TimeoutError) as exc:
             return web.json_response({'ready': False, 'reasons': [str(exc) if isinstance(exc, ValueError)
                                       else 'Unable to capture engine evidence; check the engine and saved configuration']})
@@ -367,9 +375,10 @@ def main():
         lock.close()
         raise SystemExit('A supervisor is already running for this workspace')
     try:
-        from .queries import LedgerReader, ledger_path
+        from .queries import LedgerReader
+        from src.storage.sqlite import project_ledger_path
         supervisor = Supervisor(Journal(), token, f"http://127.0.0.1:{int(os.getenv('CONTROL_PLANE_PORT', '9090'))}",
-                                ledger=LedgerReader(ledger_path(ROOT)))
+                                ledger=LedgerReader(project_ledger_path(ROOT)))
         web.run_app(create_supervisor_app(supervisor), host='127.0.0.1', port=int(os.getenv('SUPERVISOR_PORT', '9091')), access_log=None)
     finally:
         lock.close()

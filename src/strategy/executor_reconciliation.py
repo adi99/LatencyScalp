@@ -20,7 +20,7 @@ class ReconciliationMixin:
         """
         Verify ledger-restored state against Kalshi before workers start.
 
-        Uncommitted recent fills are replayed into SQL first. Kalshi positions
+        Uncommitted fills from the live endpoint are replayed into SQL first. Kalshi positions
         must then match the ledger exactly; discrepancies stop startup.
         """
         if not self.submissions_enabled:
@@ -49,9 +49,11 @@ class ReconciliationMixin:
             )
 
         try:
-            orders_task = asyncio.create_task(self.kalshi_client.get_orders(status="open"))
+            orders_task = asyncio.create_task(self.kalshi_client.get_orders(status="resting"))
             positions_task = asyncio.create_task(self.kalshi_client.get_positions())
-            fills_task = asyncio.create_task(self.kalshi_client.get_fills(limit=100))
+            fills_task = asyncio.create_task(
+                self.kalshi_client.get_fills(limit=self.reconciliation_fill_limit)
+            )
             balance_task = asyncio.create_task(self.kalshi_client.get_balance())
             orders_response, positions_response, fills_response, balance_response = await asyncio.gather(
                 orders_task,
@@ -70,18 +72,7 @@ class ReconciliationMixin:
             for position in normalized_positions
         }
 
-        raw_orders = (
-            orders_response.get('orders', [])
-            if isinstance(orders_response, dict)
-            else []
-        )
-        reconciled_orders = []
-        for raw in raw_orders:
-            if not isinstance(raw, dict):
-                continue
-            parsed = self._extract_open_exchange_order(raw, position_sides)
-            if parsed:
-                reconciled_orders.append(parsed)
+        reconciled_orders = self._normalize_resting_orders(orders_response, position_sides)
 
         raw_fills = (
             fills_response.get('fills', [])
@@ -93,12 +84,8 @@ class ReconciliationMixin:
         # commit. Replay against the ledger-restored state *before* adopting
         # the exchange position snapshot, otherwise the fill would be applied
         # twice locally.
-        def fill_timestamp(raw):
-            payload = self._message_payload(raw) if isinstance(raw, dict) else {}
-            return payload.get('ts_ms') or payload.get('ts') or payload.get('created_time') or 0
-
         for raw_fill in sorted(
-            (raw for raw in raw_fills if isinstance(raw, dict)), key=fill_timestamp
+            (raw for raw in raw_fills if isinstance(raw, dict)), key=self._event_timestamp_seconds
         ):
             payload = self._message_payload(raw_fill)
             fill_key = self._extract_fill_key(payload)
@@ -273,7 +260,7 @@ class ReconciliationMixin:
         """Fetch one lag-qualified view of every user-data endpoint."""
         required = self._latest_user_event_ts
         as_of, caught_up = await self._await_user_data_catchup(required)
-        orders_task = asyncio.create_task(self.kalshi_client.get_orders(status="open"))
+        orders_task = asyncio.create_task(self.kalshi_client.get_orders(status="resting"))
         positions_task = asyncio.create_task(self.kalshi_client.get_positions())
         fills_task = asyncio.create_task(
             self.kalshi_client.get_fills(limit=self.reconciliation_fill_limit)
@@ -452,10 +439,24 @@ class ReconciliationMixin:
             else:
                 malformed_open_orders += 1
 
-        ledger_state = await self.ledger.load_runtime_state()
+        fill_candidates = {}
+        fill_refs = {}
+        for raw_fill in raw_fills:
+            if not isinstance(raw_fill, dict):
+                continue
+            payload = self._message_payload(raw_fill)
+            fill_id = self._extract_fill_key(payload)
+            if fill_id in self.processed_fill_ids or fill_id in fill_candidates:
+                continue
+            client_id, exchange_id = payload.get("client_order_id"), payload.get("order_id")
+            fill_refs[fill_id] = (str(client_id) if client_id else None,
+                                  str(exchange_id) if exchange_id else None)
+            fill_candidates[fill_id] = raw_fill
+
+        committed_fills, repair_orders = await self.ledger.load_fill_repair_state(fill_refs)
         ledger_orders = {
             str(row["client_order_id"]): row
-            for row in ledger_state.get("orders", [])
+            for row in repair_orders
             if row.get("client_order_id")
         }
         ledger_orders_by_exchange = {
@@ -464,18 +465,15 @@ class ReconciliationMixin:
             if row.get("order_id")
         }
 
-        def fill_sort_key(raw: Dict[str, Any]) -> float:
-            return self._event_timestamp_seconds(raw)
-
         # REST fills that are absent locally are recoverable only when their
         # original durable order intent still exists.
-        for raw_fill in sorted(
-            (row for row in raw_fills if isinstance(row, dict)), key=fill_sort_key
-        ):
+        missing_fills = (fill_id for fill_id in fill_candidates if fill_id not in committed_fills)
+        for fill_id in sorted(missing_fills,
+                              key=lambda key: self._event_timestamp_seconds(fill_candidates[key])):
+            if fill_id in self.processed_fill_ids:
+                continue  # The WebSocket may have already applied it during the ledger read.
+            raw_fill = fill_candidates[fill_id]
             payload = self._message_payload(raw_fill)
-            fill_id = self._extract_fill_key(payload)
-            if fill_id in ledger_state.get("processed_fill_ids", set()):
-                continue
             metadata = self._find_fill_metadata(payload)
             if metadata is None:
                 client_order_id = payload.get("client_order_id")
@@ -513,7 +511,7 @@ class ReconciliationMixin:
                         "classification": "recoverable_drift",
                     })
 
-        ledger_state = await self.ledger.load_runtime_state()
+        reservations, reserved_orders = await self.ledger.load_reserved_orders()
         local_positions = await self.position_manager.get_all_positions(include_cost_basis=True)
         local_by_key = {
             (row["ticker"], row["side"]): float(row["size"])
@@ -552,12 +550,12 @@ class ReconciliationMixin:
 
         local_reservations = {
             str(row["client_order_id"]): row
-            for row in ledger_state.get("reservations", [])
+            for row in reservations
             if row.get("client_order_id")
         }
         durable_orders = {
             str(row["client_order_id"]): row
-            for row in ledger_state.get("orders", [])
+            for row in reserved_orders
             if row.get("client_order_id")
         }
         exchange_orders = {
@@ -706,15 +704,12 @@ class ReconciliationMixin:
                 await asyncio.sleep(max(self.reconciliation_interval_seconds, 0.05))
                 positions_response, orders_response, balance = await asyncio.gather(
                     self.kalshi_client.get_positions(),
-                    self.kalshi_client.get_orders(status="open"),
+                    self.kalshi_client.get_orders(status="resting"),
                     self.kalshi_client.get_balance(),
                 )
                 positions = self._normalize_exchange_positions(positions_response)
                 position_sides = {row["ticker"]: row["side"] for row in positions}
-                orders = [
-                    parsed for raw in orders_response.get("orders", [])
-                    if (parsed := self._extract_open_exchange_order(raw, position_sides))
-                ]
+                orders = self._normalize_resting_orders(orders_response, position_sides)
                 await self.position_manager.replace_positions(positions)
                 await self.position_manager.replace_pending_orders(orders)
                 self.account_balance = balance

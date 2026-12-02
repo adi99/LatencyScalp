@@ -22,6 +22,7 @@ export function Opportunities() {
   const [end, setEnd] = useState(new Date().toISOString().slice(0, 10));
   const [sport, setSport] = useState("");
   const [items, setItems] = useState<Item[]>([]), [more, setMore] = useState(false), [note, setNote] = useState("");
+  const [ledger, setLedger] = useState<string | undefined>();
   const [selected, setSelected] = useState<string | null>(null), [detail, setDetail] = useState<Detail | null>(null);
   const [error, setError] = useState(""), [detailError, setDetailError] = useState(""), [refresh, setRefresh] = useState(0), [loading, setLoading] = useState(false);
   useEffect(() => {
@@ -29,7 +30,7 @@ export function Opportunities() {
     setLoading(true); setError(""); setItems([]); setSelected(null); setDetail(null);
     apiFetch(`/api/opportunities?${new URLSearchParams({start, end, mode, sport, offset: String(offset)})}`, {signal: controller.signal})
       .then(async r => {if (!r.ok) throw Error(await r.text()); return r.json();})
-      .then(data => {if (!controller.signal.aborted) {setItems(data.items); setMore(data.has_more); setNote(data.note);}})
+      .then(data => {if (!controller.signal.aborted) {setItems(data.items); setMore(data.has_more); setNote(data.note); setLedger(data.ledger);}})
       .catch(e => {if (!controller.signal.aborted) setError(e.message);})
       .finally(() => {if (!controller.signal.aborted) setLoading(false);});
     return () => controller.abort();
@@ -38,12 +39,14 @@ export function Opportunities() {
     setDetail(null); setDetailError("");
     if (!selected) return;
     const controller = new AbortController();
-    apiFetch(`/api/opportunities?id=${encodeURIComponent(selected)}`, {signal: controller.signal})
+    const params = new URLSearchParams({id: selected});
+    if (ledger) params.set("ledger", ledger);
+    apiFetch(`/api/opportunities?${params}`, {signal: controller.signal})
       .then(async r => {if (!r.ok) throw Error(await r.text()); return r.json();})
       .then(data => {if (!controller.signal.aborted) setDetail(data);})
       .catch(e => {if (!controller.signal.aborted) setDetailError(e.message);});
     return () => controller.abort();
-  }, [selected, refresh]);
+  }, [selected, ledger]);
   function filter(set: (s: string) => void, value: string) {set(value); setOffset(0);}
   return <div className="opportunities">
     <section className="product-card">

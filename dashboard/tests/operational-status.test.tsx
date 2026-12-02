@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { engineLabel, OperationalStatus, type OperatingEvidence } from "../src/OperationalStatus";
 import type { Snapshot } from "../src/types";
 
-const active: OperatingEvidence = {supervisor_online: true, engine_online: true, ready: true, mode: "live", trading_mode: "active", revision: "old", positions: 2, orders: 1, commands: []};
+const active: OperatingEvidence = {supervisor_online: true, engine_online: true, ready: true, mode: "live", instance: "engine-1", trading_mode: "active", revision: "old", positions: 2, orders: 1, commands: []};
 it("distinguishes confirmed state from missing, stale and crashed process evidence", () => {
   expect(engineLabel(active, true)).toBe("Trading");
   expect(engineLabel(active, false)).toBe("Needs attention");
@@ -18,12 +18,13 @@ it("distinguishes confirmed state from missing, stale and crashed process eviden
 });
 let requests: any[];
 let failCommand: boolean;
+let evidence: OperatingEvidence;
 beforeEach(() => {
-  vi.useFakeTimers(); requests = []; failCommand = false;
+  vi.useFakeTimers(); requests = []; failCommand = false; evidence = active;
   HTMLDialogElement.prototype.showModal = function() { this.setAttribute("open", ""); };
   HTMLDialogElement.prototype.close = function() { this.removeAttribute("open"); };
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-    if (url === "/api/operations") return new Response(JSON.stringify(active));
+    if (url === "/api/operations") return new Response(JSON.stringify(evidence));
     if (url === "/api/settings") return new Response(JSON.stringify({revision: "new", applied_revision: "old", engine_online: true}));
     if (url === "/api/commands") {
       requests.push(JSON.parse(String(init?.body)));
@@ -62,7 +63,18 @@ it("requires exposure confirmation for emergency exit and preserves command ID a
   fireEvent.click(screen.getByRole("button", {name: "Retry same command"}));
   await act(async () => {});
   expect(requests[0].action).toBe("emergency_exit");
+  expect(requests[0].instance).toBe("engine-1");
   expect(requests[1]).toEqual(requests[0]);
+});
+it("keeps the emergency target shown at confirmation when the engine changes", async () => {
+  evidence = {...active, mode: "shadow", instance: "paper-engine"};
+  await mount();
+  fireEvent.click(screen.getByRole("button", {name: "Emergency exit…"}));
+  evidence = {...active, instance: "replacement-live-engine"};
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  fireEvent.click(screen.getByRole("button", {name: "Confirm emergency exit & shutdown"}));
+  await act(async () => {});
+  expect(requests[0]).toMatchObject({action: "emergency_exit", mode: "shadow", instance: "paper-engine"});
 });
 it("keeps Pause available without an emergency confirmation and ages engine evidence independently", async () => {
   await mount();

@@ -42,8 +42,6 @@ services:
       OPERATING_MODE: shadow
       DEPLOYMENT_STAGE: shadow
       DASHBOARD_START_PAUSED: "true"
-      LEDGER_DATABASE_URL: sqlite+aiosqlite:////app/data/ledger.db
-      SHADOW_LEDGER_DATABASE_URL: sqlite+aiosqlite:////app/data/ledger-shadow.db
       ESPORTS_TEAM_ALIASES_FILE: /app/data/esports-team-aliases.json
     volumes:
       - app-data:/app/data

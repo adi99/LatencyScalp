@@ -6,11 +6,13 @@ import sys
 from sqlalchemy import create_engine
 from src.storage.ledger import TransactionalLedger
 from src.storage.maintenance import migrate_database
+from src.storage.sqlite import project_ledger_path
 
 
 async def maintain(action):
-    for name in ('ledger.db', 'ledger-shadow.db'):
-        path = Path('/app/data') / name
+    root = Path(__file__).resolve().parents[2]
+    for paper in (False, True):
+        path = project_ledger_path(root, paper=paper)
         if action == 'migrate':
             await migrate_database('sqlite+aiosqlite:///' + str(path))
         elif path.exists():

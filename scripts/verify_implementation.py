@@ -280,7 +280,7 @@ def main():
         print()
         print("Next steps:")
         print("1. Run: python -m pytest")
-        print("2. Confirm LEDGER_DATABASE_URL points to durable storage")
+        print("2. Keep the project's data directory on durable local storage")
         print("3. Select paper trading in the dashboard before starting the engine")
         print()
         return 0

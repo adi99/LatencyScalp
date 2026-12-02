@@ -254,6 +254,8 @@ async def _server(handler_map):
     app = web.Application()
     for path, body in handler_map.items():
         async def handle(request, body=body):
+            if body is None:
+                raise web.HTTPServiceUnavailable()
             return web.json_response(body)
         app.router.add_get(path, handle)
     server = TestServer(app)
@@ -268,10 +270,10 @@ class TestDashboardLedgerSelection:
     async def test_the_reader_switches_between_live_and_shadow_ledgers(self, tmp_path):
         live, shadow = await _ledger(tmp_path / "live.db"), await _ledger(tmp_path / "shadow.db")
         reader = ActiveLedgerReader(live, shadow)
-        assert reader.snapshot()["ledger"] == "live" and reader.path == live.path
+        assert reader.snapshot()["ledger"] == "live" and reader.current_reader.path == live.path
         assert reader.select("shadow") == "shadow"
-        assert reader.snapshot()["ledger"] == "shadow" and reader.path == shadow.path
-        assert reader.page("orders")["total"] == 0
+        assert reader.snapshot()["ledger"] == "shadow" and reader.current_reader.path == shadow.path
+        assert reader.current_reader.page("orders")["total"] == 0
         assert reader.select("unknown") == "shadow"  # an unrecognised value changes nothing
 
     def test_a_missing_shadow_ledger_is_unavailable_not_created(self, tmp_path):
@@ -284,27 +286,73 @@ class TestDashboardLedgerSelection:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("engine,supervisor,expected", [
         ({"operating_mode": "shadow", "ledger": "shadow"}, None, "shadow"),
-        ({"operating_mode": "shadow"}, None, "live"),               # an engine that reports no ledger writes the live one
+        ({"operating_mode": "shadow"}, None, None),                # require a declared ledger
         (None, {"process": {"mode": "shadow"}}, "shadow"),          # offline: the last supervised run decides
         (None, {"process": {"mode": "live"}}, "live"),
     ])
-    async def test_the_snapshot_follows_the_engines_ledger(self, tmp_path, engine, supervisor, expected):
-        reader = ActiveLedgerReader(await _ledger(tmp_path / "live.db"), await _ledger(tmp_path / "shadow.db"))
-        engine_server = await _server({"/status": engine}) if engine else None
-        supervisor_server = await _server({"/status": supervisor}) if supervisor else None
-        url = lambda server: str(server.make_url("")).rstrip("/") if server else "http://127.0.0.1:9"
+    async def test_history_and_snapshot_follow_the_engines_ledger(self, tmp_path, engine, supervisor, expected):
+        live, shadow = await _ledger(tmp_path / "live.db"), await _ledger(tmp_path / "shadow.db")
+        reader = ActiveLedgerReader(live, shadow)
+        for n, ledger_reader in enumerate((live, shadow), start=1):
+            with writing(ledger_reader.path) as db:
+                exit_fill(db, n, NOW, '1.00')
+        engine_server = await _server({"/status": engine})
+        supervisor_server = await _server({"/status": supervisor})
+        url = lambda server: str(server.make_url("")).rstrip("/")
         try:
             app = create_app(reader, admin_store("login"), journal=Journal(tmp_path / "operator.db"),
                              preferences=Preferences(tmp_path / "settings.json"), control_token="token",
                              control_url=url(engine_server), supervisor_url=url(supervisor_server))
             async with TestClient(TestServer(app)) as client:
                 await login(client, "login")
+                response = await client.get("/api/trades")
+                if expected is None:
+                    assert response.status == 503
+                    snapshot = await (await client.get("/api/snapshot")).json()
+                    assert not snapshot["ledger_available"] and "ledger" not in snapshot
+                    return
+                assert response.status == 200
+                history = await response.json()
+                assert [row['id'] for row in history['items']] == ['f2' if expected == 'shadow' else 'f1']
                 snapshot = await (await client.get("/api/snapshot")).json()
                 assert snapshot["ledger"] == expected and reader.active == expected
         finally:
             for server in (engine_server, supervisor_server):
-                if server:
-                    await server.close()
+                await server.close()
+
+    @pytest.mark.asyncio
+    async def test_reports_exports_and_signal_requests_resolve_and_pin_the_ledger(self, tmp_path):
+        live, shadow = await _ledger(tmp_path / 'live.db'), await _ledger(tmp_path / 'shadow.db')
+        reader = ActiveLedgerReader(live, shadow)
+        for number, mode, source in [(1, 'live', live), (2, 'shadow', shadow)]:
+            with writing(source.path) as db:
+                exit_fill(db, number, NOW, str(number), mode=mode)
+                db.execute('INSERT INTO latency_signals(signal_id, context, created_at) VALUES (?,?,?)',
+                           ('same-id', json.dumps({'ticker': f'KX-{mode.upper()}', 'mode': mode}), NOW.isoformat()))
+        status = {'operating_mode': 'shadow', 'ledger': 'shadow'}
+        engine = await _server({'/status': status})
+        try:
+            app = create_app(reader, admin_store('login'), control_url=str(engine.make_url('')).rstrip('/'),
+                             journal=Journal(tmp_path / 'operator.db'))
+            date_range = f'start={NOW.date()}&end={NOW.date()}&mode=shadow'
+            async with TestClient(TestServer(app)) as client:
+                await login(client, 'login')
+                report = await (await client.get('/api/analytics?' + date_range)).json()
+                assert report['ledger'] == 'shadow' and report['summary']['net_pnl'] == '2'
+                reader.select('live')  # Each endpoint must resolve independently of previous requests.
+                csv = await (await client.get('/api/exports/trades.csv?' + date_range)).text()
+                assert 'f2,' in csv and 'f1,' not in csv
+                reader.select('live')
+                listing = await (await client.get('/api/opportunities?' + date_range)).json()
+                assert listing['ledger'] == 'shadow' and [row['ticker'] for row in listing['items']] == ['KX-SHADOW']
+                reader.select('live')
+                detail = await (await client.get('/api/opportunities?id=signal:same-id&ledger=shadow')).json()
+                assert detail['ticker'] == 'KX-SHADOW'
+                status.update(operating_mode='live', ledger='live')
+                assert (await client.get('/api/opportunities?id=signal:same-id&ledger=shadow')).status == 409
+                assert (await client.get('/api/exports/trades.csv?' + date_range + '&ledger=shadow')).status == 409
+        finally:
+            await engine.close()
 
 
 @contextmanager

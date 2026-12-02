@@ -39,14 +39,20 @@ Quick comparison of cloud hosting options and advanced self-managed deployment.
 
 **How it works:** the button opens Hostinger's Docker VPS checkout with this project's compose file preloaded; Docker Manager on the new VPS then starts it.
 
-1. Click [![Deploy on Hostinger](https://img.shields.io/badge/Deploy%20on-Hostinger-673DE6)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) and choose a plan
-2. After checkout, in the VPS **Setup** step, choose the **Boston** location yourself. The button cannot preselect a location ([Hostinger docs](https://www.hostinger.com/support/deploy-on-hostinger-button/)), and changing it later means reinstalling the VPS, which erases it ([Hostinger docs](https://www.hostinger.com/support/10289743-how-to-transfer-your-vps-to-a-different-location-in-hostinger/))
-3. Wait a few minutes for the deployment
-4. Go to Docker Manager → latencyscalp → **Logs** (the `app` container)
-5. Find your URL and setup code in the startup logs
+1. Click [![Deploy on Hostinger](https://assets.hostinger.com/vps/deploy.svg)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) and choose a plan
+2. After checkout, in the VPS **Setup** step, choose the **Boston** location yourself. The button has no location option ([Hostinger docs](https://www.hostinger.com/support/deploy-on-hostinger-button/)), and changing it later means reinstalling the VPS, which erases it ([Hostinger docs](https://www.hostinger.com/support/10289743-how-to-transfer-your-vps-to-a-different-location-in-hostinger/))
+3. If Setup asks for an operating system, choose plain **Docker** (Ubuntu 24.04), not Docker with Traefik (see *Ports 80 and 443* below)
+4. Wait a few minutes for the deployment
+5. Go to Docker Manager → latencyscalp → **⋮ → View logs** (the `app` container)
+6. Find your URL and setup code in the startup logs
+
+**Ports 80 and 443:** the compose file's Caddy proxy publishes both, to serve the dashboard over HTTPS and get its certificate. If anything else already listens there (the Docker with Traefik template, a Traefik or Nginx Proxy Manager project, or a catalog app with automatic SSL), the deploy fails with "port already in use" ([Hostinger docs](https://www.hostinger.com/support/12040867-troubleshooting-common-docker-manager-issues/)). Use a VPS with nothing else on those ports, or remove the other proxy project first.
+
+**Firewall:** Hostinger's managed VPS firewall is off until you activate it. Once active, it drops all traffic that no rule accepts, so add accept rules for TCP **80** and **443** ([Hostinger docs](https://www.hostinger.com/support/8172641-how-to-use-a-managed-vps-firewall-at-hostinger/)).
 
 **Technical details:**
 - The `compose_url` parameter points Hostinger at [deploy/docker-compose.yml](../deploy/docker-compose.yml); it is the only setup the link carries
+- The badge is Hostinger's official one, `https://assets.hostinger.com/vps/deploy.svg`
 - Runs on an ordinary Hostinger VPS managed through Docker Manager
 - Detects the public IP through public IP services (no metadata endpoint)
 

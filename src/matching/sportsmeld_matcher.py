@@ -429,10 +429,6 @@ class SportsMeldMatcher:
         """Return True while an event is queued for SportsMeld resolution."""
         return str(event_id) in self._pending
 
-    def pending_events(self) -> List[PendingEvent]:
-        """Every queued event."""
-        return list(self._pending.values())
-
     def duplicate_of(self, event_id: Any) -> Optional[str]:
         """The Pinnacle event holding this listing's venue game, if it is a duplicate listing."""
         rejection = self._no_match.get(str(event_id))

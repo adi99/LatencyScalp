@@ -1,7 +1,19 @@
 """SQLite URL validation shared by configuration and storage tools."""
 
+from pathlib import Path
+
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
+
+
+def project_ledger_path(root: Path, *, paper: bool = False) -> Path:
+    """Resolve the runtime ledger and refuse links outside the project."""
+    root = root.resolve()
+    name = 'ledger-shadow.db' if paper else 'ledger.db'
+    path = (root / 'data' / name).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError(f'{name} must resolve inside the project directory')
+    return path
 
 
 def sqlite_database_path(url: str, *, allow_memory: bool = False) -> str:

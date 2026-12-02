@@ -51,8 +51,6 @@ export type Order = {
 };
 export type Trade = {
   id: string;
-  // Hidden from Trade history by the operator; still in the ledger.
-  hidden?: boolean;
   venue: string;
   market: string;
   ticker: string;
@@ -75,6 +73,7 @@ export type Page<T> = {
   items: T[];
   total: number;
   hidden_total?: number;
+  ledger?: Snapshot['ledger'];
   limit: number;
   offset: number;
 };

@@ -163,7 +163,7 @@ class TestPinnacleEventIdentity:
         assert latest(client) == message
 
     def test_full_event_accepts_zero_alias_without_num_zero(self, client):
-        payload = complete(periods={"0": {"money_line": {"home": 1.5, "away": 3.0}}})
+        payload = complete(periods={"num_0": {"money_line": {"home": 1.5, "away": 3.0}}})
         message, = client._adapt_to_pipeline_messages(payload)
         assert message["period"] == 0
         assert message["moneyline"] == {"home": -200, "away": 200}

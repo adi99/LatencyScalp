@@ -72,10 +72,10 @@ image so an automatic rollback remains safe.
 
 ## SQLite storage and backups
 
-Every mode uses a persistent local SQLite ledger. The Compose files set
-`LEDGER_DATABASE_URL=sqlite+aiosqlite:////app/data/ledger.db` and bind-mount
-`./data:/app/data`. There is no database server or database-password secret.
-For a direct Python launch, the default is the project's `data/ledger.db`.
+Every mode uses persistent local SQLite under the project's `data` directory.
+Live trading uses `ledger.db`, and paper trading uses `ledger-shadow.db`.
+Compose mounts persistent storage at the container's project data path,
+`/app/data`. Direct Python launches use the checkout's data directory.
 Keep `data` and `logs` writable by the container user.
 
 Use one trading host per account and the same file for every local instance.

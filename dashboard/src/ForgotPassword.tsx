@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "react";
 
 // A forgotten admin password is replaced on the machine that runs the dashboard,
 // never from the browser: anyone who can reach this page could otherwise take it over.

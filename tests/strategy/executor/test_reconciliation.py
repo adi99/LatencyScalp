@@ -329,9 +329,9 @@ class TestReconciledExitCleanup:
                 'ticker': 'TEST-MARKET',
                 'outcome_side': 'yes',
                 'book_side': 'ask',  # Selling YES
-                'status': 'open',
+                'status': 'resting',
                 'yes_price_dollars': 0.55,
-                'remaining_count': 10,
+                'remaining_count_fp': 10,
                 'count': 10,
                 'filled_count': 0,
             }]
@@ -507,9 +507,9 @@ class TestReconciledExitCleanup:
                 'ticker': 'TEST-MARKET',
                 'outcome_side': 'yes',
                 'book_side': 'ask',
-                'status': 'open',
+                'status': 'resting',
                 'yes_price_dollars': 0.55,
-                'remaining_count': 10,
+                'remaining_count_fp': 10,
                 'count': 10,
             }]
         })
@@ -845,7 +845,7 @@ class TestContinuousReconciliation:
         await executor.ledger.close()
 
     @pytest.mark.asyncio
-    async def test_missing_exchange_fill_is_replayed_from_durable_order_intent(self):
+    async def test_missing_exchange_fill_on_later_page_is_replayed_from_durable_order_intent(self):
         fill = {
             "fill_id": "fill-1",
             "trade_id": "fill-1",
@@ -862,9 +862,14 @@ class TestContinuousReconciliation:
         }
         executor = await _executor_continuous_reconciliation(
             positions=[_position()],
-            fills=[fill],
             balance={"balance": 10_000, "portfolio_value": 100},
         )
+        api = make_kalshi_client()
+        api.client = SimpleNamespace(get_fills=AsyncMock(side_effect=[
+            {"fills": [], "cursor": "next"},
+            {"fills": [fill], "cursor": ""},
+        ]))
+        executor.kalshi_client.get_fills = api.get_fills
         order = {
             "client_order_id": "client-order-1",
             "order_id": "exchange-order-1",
@@ -884,15 +889,20 @@ class TestContinuousReconciliation:
         await executor.ledger.sync_runtime_state(
             await executor.position_manager.export_durable_state(), [order]
         )
+        await executor.ledger.record_order({**order, "client_order_id": "unrelated", "order_id": "other"})
+        executor.ledger.load_runtime_state = AsyncMock(side_effect=AssertionError("full history read"))
 
         summary = await executor.run_continuous_reconciliation_once()
 
+        executor.kalshi_client.get_orders.assert_awaited_once_with(status="resting")
+        assert [call.kwargs["cursor"] for call in api.client.get_fills.await_args_list] == [None, "next"]
         position = await executor.position_manager.get_position("TEST-MARKET", "yes")
         assert summary["status"] == "recoverable_drift"
         assert summary["fills_repaired"] == 1
         assert position["size"] == 2
         assert await executor.position_manager.get_pending_orders() == []
         assert "fill-1" in await executor.ledger.processed_fill_ids()
+        executor.ledger.load_runtime_state.assert_not_awaited()
         assert executor._entries_blocked is False
         await executor.ledger.close()
 

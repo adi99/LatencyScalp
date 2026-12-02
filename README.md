@@ -58,6 +58,17 @@ Access the dashboard at **http://127.0.0.1:8080**
 4. Click **Resume** when all feeds are ready
 5. Optional: add **Telegram alerts** in **Setup → Connections** (click **Find my chat** to fill in the chat ID) so problems reach your phone ([how it works](dashboard/OPERATIONS.md#telegram))
 
+### Docker on your computer
+
+With Docker Desktop installed, run the same image the cloud installs use, without installing Python:
+
+```powershell
+docker compose -p latencyscalp -f deploy/docker-compose.yml -f deploy/docker-compose.local.yml up -d
+docker logs latencyscalp-app-1    # shows the one-time setup code
+```
+
+Open **http://127.0.0.1:8080** and create the admin login with that code. Data stays in Docker volumes across restarts and updates. Update with the same command after `docker compose -p latencyscalp -f deploy/docker-compose.yml -f deploy/docker-compose.local.yml pull`.
+
 ### Dashboard Overview
 
 | Section | What It Does |
@@ -83,7 +94,7 @@ Deploy to a server near Kalshi for lower latency. Access your dashboard over HTT
 | Provider | VPS location to choose | What you get | Deploy |
 | --- | --- | --- | --- |
 | **Vultr** | **Chicago, IL** | **$300 free credit** to try it for 30 days (new accounts; add a card or PayPal) | [![Deploy on Vultr](https://img.shields.io/badge/Deploy%20on-Vultr-007BFC?style=for-the-badge)](https://www.vultr.com/) |
-| **Hostinger** | **Boston, MA** (its nearest US location) | **Up to 20% off** for new customers; one click installs LatencyScalp for you; free weekly backups | [![Deploy on Hostinger](https://img.shields.io/badge/Deploy%20on-Hostinger-673DE6?style=for-the-badge)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) |
+| **Hostinger** | **Boston, MA** (its nearest US location) | **Up to 20% off** for new customers; one click installs LatencyScalp for you; free weekly backups | [![Deploy on Hostinger](https://assets.hostinger.com/vps/deploy.svg)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) |
 | **Liquid Web** | **Lansing, MI** | Monthly billing with no long-term contract; full root access | [![Deploy on Liquid Web](https://img.shields.io/badge/Deploy%20on-Liquid%20Web-0B5FFF?style=for-the-badge)](https://www.liquidweb.com/vps-hosting/) |
 | **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Monthly or longer terms; full root access | [![Deploy on hosting.com](https://img.shields.io/badge/Deploy%20on-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/) |
 
@@ -102,7 +113,10 @@ Use at least 2 vCPU and 4 GB RAM on any provider. Vultr and Liquid Web are the c
 **Hostinger Boston (easiest setup - good for testing):**
 1. Click "Deploy on Hostinger" button above
 2. After checkout, in the VPS **Setup** step, choose the **Boston** location yourself: the button cannot preselect it, and changing the location later means reinstalling the VPS, which erases it
-3. Find your URL and setup code in Docker Manager → latencyscalp → Logs
+3. If Setup asks for an operating system, choose plain **Docker** (Ubuntu 24.04), not Docker with Traefik: LatencyScalp brings its own HTTPS proxy on ports 80 and 443, and a second proxy there makes the deploy fail with "port already in use"
+4. Find your URL and setup code in Docker Manager → latencyscalp → **⋮ → View logs**
+
+If you turn on Hostinger's VPS firewall, add accept rules for TCP ports **80** and **443**: once active, it drops all traffic that no rule allows.
 
 **Liquid Web Michigan / hosting.com:**
 1. Create a self-managed Ubuntu 24.04 VPS with no control panel, in **Lansing, MI** on Liquid Web (AlmaLinux 9 also works) or **Ashburn, VA** / **Buffalo, NY** on hosting.com

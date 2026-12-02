@@ -22,7 +22,6 @@ async def smoke() -> dict:
             "DEPLOYMENT_STAGE": "replay",
             "INSTANCE_ROLE": "standby",
             "SECRET_PROVIDER": "environment",
-            "LEDGER_DATABASE_URL": f"sqlite+aiosqlite:///{Path(directory, 'ledger.db').as_posix()}",
             "REPLAY_CAPTURE_SESSION_ID": "startup-smoke",
             "REPLAY_STRATEGY_FACTORY": "scripts.startup_smoke:smoke",
         })
@@ -32,7 +31,8 @@ async def smoke() -> dict:
         errors = Config.validate()
         if errors:
             raise RuntimeError(f"startup configuration failed: {errors}")
-        ledger = TransactionalLedger(Config.LEDGER_DATABASE_URL)
+        # Exercise the schema without opening the real project ledger.
+        ledger = TransactionalLedger(f"sqlite+aiosqlite:///{Path(directory, 'ledger.db').as_posix()}")
         await ledger.initialize()
         await ledger.close()
         sdk_version = importlib.metadata.version("kalshi-python-async")

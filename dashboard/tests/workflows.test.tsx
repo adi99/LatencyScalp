@@ -143,7 +143,8 @@ describe("live confirmation", () => {
     latencyGate = {ready: false, reasons: ['No measured baseline saved']};
     const original = globalThis.fetch;
     vi.stubGlobal('fetch', (url: string, init?: RequestInit) => url === '/api/operations'
-      ? json({supervisor_online: true, engine_online: true, commands: [], reasons: [], mode: 'shadow', trading_mode: 'active', latency_gate: latencyGate})
+      ? json({supervisor_online: true, engine_online: true, commands: [], reasons: [], mode: 'shadow',
+          instance: 'paper-engine', trading_mode: 'active', latency_gate: latencyGate})
       : original(url, init));
     render(<Operations />);
     await flush();
@@ -214,6 +215,53 @@ describe("history polling", () => {
   });
 });
 
+it.each([true, false])("removes trades from History with optional PDF download (%s)", async (download) => {
+  const trade = { id: "fill-1", ticker: "TEST-BASKETBALL", sport: "basketball", side: "yes", mode: "shadow", time: null, quantity: "1" };
+  const currentPage = { ...page, ledger: "shadow", items: [trade], total: 1 };
+  history = () => json(currentPage);
+  const createObjectURL = vi.fn(() => "blob:test-pdf");
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL = createObjectURL;
+    static revokeObjectURL = vi.fn();
+  });
+  const downloads: string[] = [];
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+    downloads.push(this.download);
+  });
+  const original = globalThis.fetch;
+  const remove = vi.fn((_url: string, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)));
+    history = () => json({ ...page, ledger: "shadow" });
+    return download ? Promise.resolve(new Response("%PDF-test", { headers: {
+      "Content-Type": "application/pdf", "X-Deleted-Count": "1",
+    } })) : json({ deleted: 1 });
+  });
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => url === "/api/records/trades/delete"
+    ? remove(url, init) : original(url, init));
+  render(<App />);
+  await flush();
+  fireEvent.click(screen.getByRole("button", { name: "Trades", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "History", exact: true }));
+  await tick(200);
+  if (download) {
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all records on this page" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove selected (1)" }));
+  } else {
+    fireEvent.click(screen.getByRole("button", { name: "Remove all" }));
+  }
+  expect(screen.getByRole("dialog", { name: "Permanently remove trades?" })).toBeTruthy();
+  expect(remove).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: download ? "Download PDF and delete" : "Delete without PDF" }));
+  await flush();
+  await tick(200);
+  expect(requests).toEqual([{ ledger: "shadow", search: "", mode: "all", pdf: download, ...(download ? { ids: [trade.id] } : { all: true }) }]);
+  expect(createObjectURL).toHaveBeenCalledTimes(download ? 1 : 0);
+  expect(downloads).toEqual(download ? ["latencyscalp-removed-trades.pdf"] : []);
+  expect(screen.queryByRole("dialog", { name: "Permanently remove trades?" })).toBeNull();
+  expect(screen.queryByText("TEST-BASKETBALL")).toBeNull();
+  expect(screen.getByText("No matching records")).toBeTruthy();
+});
+
 describe("unsaved settings navigation", () => {
   async function edit() {
     render(<App />);
@@ -244,35 +292,6 @@ describe("unsaved settings navigation", () => {
     expect(confirm).not.toHaveBeenCalled();
     expect(screen.queryByLabelText(/Minimum edge/)).toBeNull();
     expect(settings.values.MIN_EDGE_THRESHOLD).toBe(.09);
-  });
-});
-
-describe("settings engine controls", () => {
-  it("retries an uncertain pause with the same command ID", async () => {
-    const { Product } = await import("../src/Product");
-    settings = { ...settings, engine_online: true, applied_revision: "revision-a", trading_mode: "active" };
-    const original = vi.mocked(fetch).getMockImplementation()!;
-    const controls: any[] = [];
-    let fail = true;
-    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
-      if (url === "/api/control/pause") {
-        controls.push(JSON.parse(String(init?.body)));
-        if (fail) return Promise.resolve(new Response("Supervisor unavailable", { status: 503 }));
-        return json({ id: controls[0].id, state: "completed", message: "Engine confirmed paused" });
-      }
-      return original(url, init);
-    }));
-    render(<Product page="Settings" onDirtyChange={vi.fn()} />);
-    await flush();
-    fireEvent.click(screen.getByRole("button", { name: "Pause new entries" }));
-    await flush();
-    expect((screen.getByRole("button", { name: "Pause new entries" }) as HTMLButtonElement).disabled).toBe(true);
-    fail = false;
-    fireEvent.click(screen.getByRole("button", { name: /^Retry pause/ }));
-    await flush();
-    expect(controls).toHaveLength(2);
-    expect(controls[1].id).toBe(controls[0].id);
-    expect(screen.queryByRole("button", { name: /^Retry pause/ })).toBeNull();
   });
 });
 

@@ -18,7 +18,6 @@ services:
       PINNODDS_API_KEY_FILE: /run/secrets/pinnodds_api_key
       SPORTSMELD_API_KEY_FILE: /run/secrets/sportsmeld_api_key
       CONTROL_PLANE_TOKEN_FILE: /run/secrets/control_plane_token
-      LEDGER_DATABASE_URL: sqlite+aiosqlite:////app/data/ledger.db
       CONTROL_PLANE_ENABLED: "true"
       CONTROL_PLANE_HOST: 0.0.0.0
     secrets:

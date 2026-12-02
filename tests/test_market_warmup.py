@@ -42,7 +42,7 @@ async def test_first_signal_hits_prewarmed_mapping_and_identity_change_invalidat
     changed = normalized(home="Different team")
     assert matcher.lookup(changed)[0] != MATCHED
     matcher.warm(normalized())  # late REST response cannot undo the alert
-    assert matcher.pending_events()[0].identity.home_name == "Different team"
+    assert next(iter(matcher._pending.values())).identity.home_name == "Different team"
 
 
 @pytest.mark.asyncio

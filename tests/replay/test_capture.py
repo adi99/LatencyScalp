@@ -59,7 +59,7 @@ class TestEventCaptureBackpressure:
         for index in range(1000):
             assert await recorder.capture("pinnodds_update", source="p", payload={"i": index})
         assert time.perf_counter() - started < 1.0
-        assert recorder.pending_events >= 999
+        assert recorder._queue.qsize() >= 999
         assert await recorder.drain(timeout=0.05) is False
 
     @pytest.mark.asyncio

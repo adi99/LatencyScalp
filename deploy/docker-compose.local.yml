@@ -1,0 +1,24 @@
+# Run the one-click image on your own computer (Docker Desktop on Windows or
+# macOS, or Docker on Linux) instead of a public server.
+#
+#   docker compose -p latencyscalp -f deploy/docker-compose.yml -f deploy/docker-compose.local.yml up -d
+#
+# Then open http://127.0.0.1:8080 and create the admin login with the setup
+# code shown by:  docker logs latencyscalp-app-1
+#
+# What changes from deploy/docker-compose.yml:
+# - The dashboard is published on 127.0.0.1:8080 only, so other machines on
+#   your network cannot reach it.
+# - The public HTTPS proxy does not start: it needs ports 80 and 443 reachable
+#   from the internet to get a certificate, which a home computer usually is
+#   not. Start it anyway with --profile public-proxy.
+# - The app does not look up your public IP. The address it prints
+#   (https://latencyscalp.localhost) is a placeholder; use 127.0.0.1:8080.
+services:
+  app:
+    environment:
+      PUBLIC_HOSTNAME: latencyscalp.localhost
+    ports:
+      - "127.0.0.1:8080:8080"
+  proxy:
+    profiles: [public-proxy]

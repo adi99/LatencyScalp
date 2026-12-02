@@ -383,7 +383,7 @@ class TestPinnacleLatestEvents:
     @pytest.mark.parametrize("period_key", ["num_0", "0"])
     @pytest.mark.parametrize("market_key", ["money_line", "moneyline"])
     @pytest.mark.parametrize("id_key", ["event_id", "id"])
-    async def test_complete_event_aliases_and_soccer(self, client, period_key, market_key, id_key):
+    async def test_soccer_snapshot_requires_documented_moneyline_keys(self, client, period_key, market_key, id_key):
         payload = complete(
             sport_id=1,
             event_type="live",
@@ -392,6 +392,9 @@ class TestPinnacleLatestEvents:
         payload[id_key] = payload.pop("event_id")
         await client._process_sse_data(json.dumps(payload))
         event = latest(client)
+        if (period_key, market_key) != ('num_0', 'money_line'):
+            assert event is None
+            return
         assert event["moneyline"] == {"home": 150, "away": 200, "draw": 250}
         assert event["pinnodds_event_type"] == "live"
         assert event["source"] == "pinnodds_sse_event"

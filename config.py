@@ -18,7 +18,7 @@ from src.pinnacle.limits import parse_sport_limits
 from src.pinnacle.health import PLAN_CHOICES as PINNODDS_PLAN_CHOICES
 from src.pinnacle.sport_board import VOLLEYBALL_SPORT_ID, board_runs_on
 from src.pinnacle.sports import resolve_pinnodds_sports
-from src.storage.sqlite import sqlite_database_path
+from src.storage.sqlite import project_ledger_path, sqlite_database_path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -136,18 +136,8 @@ def _parse_strategy_budgets(value: str) -> dict[str, float]:
         return {}
 
 
-def _resolve_ledger_url(url: str) -> str:
-    prefix = "sqlite+aiosqlite:///"
-    try:
-        raw_path = sqlite_database_path(url)
-    except ValueError:
-        # Keep invalid values intact so validate() reports them, never silently
-        # replace an invalid or ephemeral ledger with a different database.
-        return url
-    database_path = Path(raw_path).expanduser()
-    if not database_path.is_absolute():
-        database_path = PROJECT_ROOT / database_path
-    return f"{prefix}{database_path.resolve().as_posix()}"
+def _configured_ledger_path(url: str) -> Path:
+    return (PROJECT_ROOT / Path(sqlite_database_path(url)).expanduser()).resolve()
 
 
 class Config:
@@ -558,6 +548,7 @@ class Config:
     RECONCILIATION_LAG_TIMEOUT_SECONDS = float(os.getenv("RECONCILIATION_LAG_TIMEOUT_SECONDS", "5"))
     RECONCILIATION_LAG_POLL_SECONDS = float(os.getenv("RECONCILIATION_LAG_POLL_SECONDS", "0.25"))
     RECONCILIATION_MAX_FAILURES = int(os.getenv("RECONCILIATION_MAX_FAILURES", "3"))
+    # Page size for fetching the live endpoint's fill history during reconciliation.
     RECONCILIATION_FILL_LIMIT = int(os.getenv("RECONCILIATION_FILL_LIMIT", "1000"))
     EXCHANGE_LIFECYCLE_POLL_SECONDS = float(
         os.getenv("EXCHANGE_LIFECYCLE_POLL_SECONDS", "15")
@@ -566,22 +557,14 @@ class Config:
     # Logging
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
     LOG_FILE = os.getenv("LOG_FILE", "./logs/bot.log")
-    # Every mode uses a persistent local SQLite file on one trading host.
-    # The path is not a secret; old file/keyring settings remain readable so an
-    # obsolete backend is rejected explicitly rather than silently abandoned.
-    LIVE_LEDGER_DATABASE_URL = _resolve_ledger_url(
-        os.getenv("LEDGER_DATABASE_URL")
-        or _secret_value("LEDGER_DATABASE_URL", "sqlite+aiosqlite:///./data/ledger.db")
-    )
+    LIVE_LEDGER_DATABASE_URL = f"sqlite+aiosqlite:///{project_ledger_path(PROJECT_ROOT).as_posix()}"
     # Shadow mode trades against a paper exchange (src/shadow): orders fill
     # against live books after a simulated round trip, and positions are held
     # and exited. Its fills and positions go to their own ledger, so paper
     # holdings are never restored as real ones or counted toward live limits.
     # SHADOW_PAPER_TRADING=false records orders without filling them.
     SHADOW_PAPER_TRADING = os.getenv("SHADOW_PAPER_TRADING", "true").strip().lower() == "true"
-    SHADOW_LEDGER_DATABASE_URL = _resolve_ledger_url(
-        os.getenv("SHADOW_LEDGER_DATABASE_URL", "sqlite+aiosqlite:///./data/ledger-shadow.db")
-    )
+    SHADOW_LEDGER_DATABASE_URL = f"sqlite+aiosqlite:///{project_ledger_path(PROJECT_ROOT, paper=True).as_posix()}"
     # Fixed in code (not read from the environment). Assumes a VPS in Ohio (AWS
     # us-east-2, near Kalshi) or Chicago; measure it there and edit here to change it.
     SHADOW_KALSHI_LATENCY_MS = 20.0
@@ -1344,11 +1327,22 @@ class Config:
                 "must be <= 2s for live trading"
             )
 
-        try:
-            sqlite_database_path(cls.LEDGER_DATABASE_URL)
-        except ValueError as exc:
-            errors.append(str(exc))
-        if cls.PAPER_TRADING and cls.SHADOW_LEDGER_DATABASE_URL == cls.LIVE_LEDGER_DATABASE_URL:
+        # A leftover override must not silently redirect a running installation to a new ledger.
+        for setting, paper, url, override in (
+            ('LEDGER_DATABASE_URL', False, cls.LIVE_LEDGER_DATABASE_URL,
+             os.getenv('LEDGER_DATABASE_URL') or _secret_value('LEDGER_DATABASE_URL')),
+            ('SHADOW_LEDGER_DATABASE_URL', True, cls.SHADOW_LEDGER_DATABASE_URL,
+             os.getenv('SHADOW_LEDGER_DATABASE_URL')),
+        ):
+            try:
+                expected = project_ledger_path(PROJECT_ROOT, paper=paper)
+                active_url = cls.LEDGER_DATABASE_URL if paper == cls.PAPER_TRADING else url
+                candidates = (active_url, url, override) if override else (active_url, url)
+                if any(_configured_ledger_path(candidate) != expected for candidate in candidates):
+                    errors.append(f'{setting} must use the project ledger at {expected}. Remove any custom ledger URL before starting.')
+            except (OSError, ValueError) as exc:
+                errors.append(f'{setting}: {exc}')
+        if cls.SHADOW_LEDGER_DATABASE_URL == cls.LIVE_LEDGER_DATABASE_URL:
             errors.append("SHADOW_LEDGER_DATABASE_URL must differ from LEDGER_DATABASE_URL: "
                           "paper positions must never share the live ledger")
         if not math.isfinite(cls.SHADOW_KALSHI_LATENCY_MS) or not 0 <= cls.SHADOW_KALSHI_LATENCY_MS <= 60000:

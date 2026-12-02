@@ -41,6 +41,7 @@ ANALYTICS_EVENT_TYPES = (
     "strategy_evaluation", "betfair_odds_verification", "pinnodds_rest_verification",
     "capture_session", "capture_incomplete",
 )
+ANALYTICS_EVENT_TYPES_SQL = ", ".join(f"'{event_type}'" for event_type in ANALYTICS_EVENT_TYPES)
 BATCH_ROWS = 1000
 BATCH_PAUSE_SECONDS = 0.05
 
@@ -59,10 +60,8 @@ def _midnight(value: datetime) -> datetime:
 class LedgerRetention:
     """Applies retention to one ledger. Resumable: deletes are idempotent.
 
-    Rows are written as they happen, so ``started_at`` and ``wall_time`` rise
-    with their integer keys; time cut-offs are found by binary search on the
-    key instead of a scan. The cursors only skip rows this process already
-    kept; after a restart the first pass checks them again.
+    Captured events can arrive out of timestamp order. Select expired rows
+    by wall time on every pass so late inserts are eligible too.
     """
 
     def __init__(self, ledger, *, reconciliation_days: int, capture_days: int, analytics_days: int,
@@ -84,7 +83,7 @@ class LedgerRetention:
         self.analytics_days = max(analytics_days, capture_days)
         self.batch_rows = batch_rows
         self.pause_seconds = pause_seconds
-        self.cursors: Dict[str, int] = {}
+        self.next_run_id = 0
 
     async def _first_key_at(self, table: str, key: str, column: str, at: datetime) -> int:
         """First key whose time is at or after ``at``; one past the last key if none."""
@@ -117,7 +116,7 @@ class LedgerRetention:
     async def _prune_runs(self, now: datetime) -> int:
         cutoff = _midnight(now) - timedelta(days=self.reconciliation_days)
         cutoff_id = await self._first_key_at("reconciliation_runs", "id", "started_at", cutoff)
-        low = self.cursors.get("runs", 0)
+        low = self.next_run_id
         deleted = 0
         while low < cutoff_id:
             async with self.engine.connect() as connection:
@@ -149,23 +148,23 @@ class LedgerRetention:
                     break
                 await self._pause()
             low = day_end
-            self.cursors["runs"] = low
+            self.next_run_id = low
         return deleted
 
-    async def _prune_events(self, name: str, before: int, *, raw: bool) -> int:
-        """Delete captured events below sequence ``before``: every type except
-        the analytics ones when ``raw``, otherwise the analytics ones."""
+    async def _prune_events(self, before: datetime, *, raw: bool) -> int:
+        """Delete expired raw or analytics events using their recorded wall time."""
         clause = "NOT IN" if raw else "IN"
-        types = ", ".join(f"'{event_type}'" for event_type in ANALYTICS_EVENT_TYPES)
-        low, deleted = self.cursors.get(name, 0), 0
+        index = "ix_captured_events_raw_retention" if raw else "ix_captured_events_analytics_retention"
+        cutoff = _stamp(before)
+        deleted = 0
         while True:
             async with self.engine.begin() as connection:
                 await self.ledger._assert_fence(connection)
                 rows = (await connection.execute(text(
-                    f"SELECT sequence, capture_session_id, wall_time FROM captured_events "
-                    f"WHERE sequence > :low AND sequence < :before AND event_type {clause} ({types}) "
-                    f"ORDER BY sequence LIMIT :limit"),
-                    {"low": low, "before": before, "limit": self.batch_rows})).all()
+                    f"SELECT sequence, capture_session_id, wall_time FROM captured_events INDEXED BY {index} "
+                    f"WHERE wall_time < :cutoff AND event_type {clause} ({ANALYTICS_EVENT_TYPES_SQL}) "
+                    "ORDER BY wall_time, sequence LIMIT :limit"),
+                    {"cutoff": cutoff, "limit": self.batch_rows})).all()
                 if not rows:
                     break
                 trimmed, through = Counter(), {}
@@ -185,8 +184,6 @@ class LedgerRetention:
                     "DELETE FROM captured_events WHERE sequence IN (SELECT value FROM json_each(:keys))"),
                     {"keys": "[" + ",".join(str(row[0]) for row in rows) + "]"})
             deleted += len(rows)
-            low = rows[-1][0]
-            self.cursors[name] = low
             if len(rows) < self.batch_rows:
                 break
             await self._pause()
@@ -196,12 +193,8 @@ class LedgerRetention:
         """One retention pass; returns how many rows each step removed."""
         now = now or datetime.now(timezone.utc)
         runs = await self._prune_runs(now)
-        capture_before = await self._first_key_at(
-            "captured_events", "sequence", "wall_time", now - timedelta(days=self.capture_days))
-        analytics_before = await self._first_key_at(
-            "captured_events", "sequence", "wall_time", now - timedelta(days=self.analytics_days))
-        raw = await self._prune_events("raw_events", capture_before, raw=True)
-        analytics = await self._prune_events("analytics_events", analytics_before, raw=False)
+        raw = await self._prune_events(now - timedelta(days=self.capture_days), raw=True)
+        analytics = await self._prune_events(now - timedelta(days=self.analytics_days), raw=False)
         result = {"reconciliation_runs": runs, "captured_events": raw, "analytics_events": analytics}
         if any(result.values()):
             logger.info("Ledger retention removed %s", result)

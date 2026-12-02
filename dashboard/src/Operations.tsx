@@ -20,6 +20,7 @@ type Status = {
   alert_delivery?: {configured: boolean; channels?: string[]; pending: number; error: string | null};
   engine_online: boolean;
   mode: string;
+  instance?: string | null;
   trading_mode: string;
   positions: number | null;
   orders: number | null;
@@ -45,6 +46,7 @@ type Request = {
   action: string;
   mode: string;
   revision: string;
+  instance?: string;
   confirmation?: string;
 };
 type LiveConfirmation = { revision: string };
@@ -176,6 +178,11 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(request),
       });
+      if (response.status === 409 && request.action === "emergency_exit") {
+        setRetry(null);
+        setMessage(await response.text());
+        return;
+      }
       if (!response.ok) throw Error(await response.text());
       const command = await response.json();
       setMessage(
@@ -238,6 +245,11 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
     }
   }
   async function issue(action: string, confirmed?: LiveConfirmation) {
+    const emergencyInstance = action === "emergency_exit" ? status?.instance : undefined;
+    if (action === "emergency_exit" && !emergencyInstance) {
+      setMessage("The engine identity is unavailable. Refresh status before confirming emergency exit.");
+      return;
+    }
     if (
       action === "emergency_exit" &&
       !window.confirm(
@@ -278,6 +290,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
         action,
         mode: action === "start" ? mode : status?.mode || "unknown",
         revision,
+        ...(emergencyInstance ? { instance: emergencyInstance } : {}),
         // Sent only after the operator confirms the production dialog; the
         // supervisor still refuses a live start without it.
         ...(action === "start" && mode === "live"
@@ -434,7 +447,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
           </button>
           <button
             className="danger-button"
-            disabled={busy || !status?.engine_online}
+            disabled={busy || !status?.engine_online || !status.instance}
             onClick={() => issue("emergency_exit")}
           >
             Emergency exit & shutdown

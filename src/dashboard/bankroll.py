@@ -154,9 +154,13 @@ def trading_cash(db, start, end):
     if not start or not end:
         return None
     try:
+        source = 'fills'
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='removed_exit_fills'").fetchone():
+            source = ("(SELECT action, size, price_cents, fee, processed_at FROM fills UNION ALL "
+                      "SELECT 'sell', size, price_cents, fee, processed_at FROM removed_exit_fills)")
         rows = db.execute(
             "SELECT action, sum(CAST(size AS REAL) * CAST(price_cents AS REAL)) / 100, sum(CAST(fee AS REAL)) "
-            "FROM fills WHERE julianday(processed_at) > julianday(?) AND julianday(processed_at) <= julianday(?) "
+            f"FROM {source} WHERE julianday(processed_at) > julianday(?) AND julianday(processed_at) <= julianday(?) "
             "GROUP BY action", (start, end)).fetchall()
     except Exception:
         return None

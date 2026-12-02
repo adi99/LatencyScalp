@@ -8,6 +8,7 @@ effect checkpoints, positions, reservations, accounting, and outbox work.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from collections import deque
 from contextlib import asynccontextmanager
@@ -20,12 +21,13 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from sqlalchemy import (
     JSON, BigInteger, Column, Date, DateTime, Index, Integer, MetaData, Numeric, String,
-    Table, UniqueConstraint, delete, event, func, insert, inspect as sa_inspect, select, update,
+    Table, UniqueConstraint, delete, event, func, insert, inspect as sa_inspect, or_, select, text, update,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
+from .retention import ANALYTICS_EVENT_TYPES_SQL
 from .sqlite import sqlite_database_path
 
 
@@ -95,6 +97,16 @@ fills = Table(
     Column("fee", Numeric(24, 12), nullable=False),
     Column("raw_payload", JSON, nullable=False),
     Column("processed_at", DateTime(timezone=True), nullable=False),
+)
+# Compact execution receipts survive removal of a trade's history and raw payload.
+removed_exit_fills = Table(
+    'removed_exit_fills', metadata,
+    Column('exchange_fill_id', String(255), primary_key=True),
+    Column('exchange_order_id', String(255)),
+    Column('size', Numeric(20, 2), nullable=False),
+    Column('price_cents', Numeric(18, 8), nullable=False),
+    Column('fee', Numeric(24, 12), nullable=False),
+    Column('processed_at', DateTime(timezone=True), nullable=False),
 )
 fill_effect_checkpoints = Table(
     "fill_effect_checkpoints", metadata,
@@ -214,12 +226,16 @@ outbox = Table(
     UniqueConstraint("event_id", "topic", name="uq_outbox_event_topic"),
 )
 
-# Indexes for the dashboard's time-ranged reads. captured_events holds every
+# Indexes for the dashboard's time-ranged reads and retention. captured_events holds every
 # feed message, so filtering it by type and time must not scan the table.
 # create_all only indexes tables it creates; initialize() adds these to
 # ledgers created before they existed.
 LEDGER_INDEXES = (
     Index("ix_captured_events_type_time", captured_events.c.event_type, captured_events.c.wall_time),
+    Index("ix_captured_events_raw_retention", captured_events.c.wall_time,
+          sqlite_where=text(f"event_type NOT IN ({ANALYTICS_EVENT_TYPES_SQL})")),
+    Index("ix_captured_events_analytics_retention", captured_events.c.wall_time,
+          sqlite_where=text(f"event_type IN ({ANALYTICS_EVENT_TYPES_SQL})")),
     Index("ix_strategy_decisions_decision_time",
           strategy_decisions.c.decision, strategy_decisions.c.created_at),
     Index("ix_latency_signals_created_at", latency_signals.c.created_at),
@@ -436,15 +452,20 @@ class TransactionalLedger:
 
     async def processed_fill_ids(self) -> set[str]:
         async with self.engine.connect() as connection:
-            rows = await connection.execute(select(fills.c.exchange_fill_id))
+            rows = await connection.execute(self._committed_fill_ids())
             return set(rows.scalars())
+
+    @staticmethod
+    def _committed_fill_ids():
+        return select(fills.c.exchange_fill_id).union_all(select(removed_exit_fills.c.exchange_fill_id))
 
     async def recent_fill_activity(self, since: datetime) -> List[Dict[str, Any]]:
         """Load committed fills used to reconstruct rolling risk windows."""
         async with self.engine.connect() as connection:
-            rows = (await connection.execute(
-                select(fills).where(fills.c.processed_at >= since).order_by(fills.c.processed_at)
-            )).mappings().all()
+            columns = ('exchange_fill_id', 'size', 'price_cents', 'processed_at')
+            activity = select(*(fills.c[name] for name in columns)).where(fills.c.processed_at >= since).union_all(
+                select(*(removed_exit_fills.c[name] for name in columns)).where(removed_exit_fills.c.processed_at >= since))
+            rows = (await connection.execute(activity.order_by('processed_at'))).mappings().all()
         activity = []
         for row in rows:
             processed_at = row["processed_at"]
@@ -470,7 +491,7 @@ class TransactionalLedger:
             accounting_row = (await connection.execute(
                 select(daily_accounting).where(daily_accounting.c.accounting_day == today)
             )).mappings().first()
-            fill_rows = await connection.execute(select(fills.c.exchange_fill_id))
+            fill_rows = await connection.execute(self._committed_fill_ids())
         return {
             "positions": [dict(row["details"]) for row in position_rows],
             "reservations": [dict(row["details"]) for row in reservation_rows],
@@ -487,6 +508,47 @@ class TransactionalLedger:
             ),
             "processed_fill_ids": set(fill_rows.scalars()),
         }
+
+    async def load_fill_repair_state(
+        self, fill_refs: Dict[str, tuple[Optional[str], Optional[str]]]
+    ) -> tuple[set[str], list[Dict[str, Any]]]:
+        """Look up committed fill IDs and durable intents for unmatched exchange fills."""
+        if not fill_refs:
+            return set(), []
+
+        def keys(values):
+            # One SQLite parameter even when the exchange returned thousands of IDs.
+            return select(func.json_each(json.dumps(list(values))).table_valued("value").c.value)
+
+        async with self.engine.connect() as connection:
+            committed = set((await connection.scalars(select(fills.c.exchange_fill_id).where(
+                fills.c.exchange_fill_id.in_(keys(fill_refs))
+            ).union_all(select(removed_exit_fills.c.exchange_fill_id).where(
+                removed_exit_fills.c.exchange_fill_id.in_(keys(fill_refs))
+            )))).all())
+            client_ids, exchange_ids = set(), set()
+            for fill_id, (client_id, exchange_id) in fill_refs.items():
+                if fill_id not in committed:
+                    if client_id:
+                        client_ids.add(client_id)
+                    if exchange_id:
+                        exchange_ids.add(exchange_id)
+            if not (client_ids or exchange_ids):
+                return committed, []
+            intents = await connection.scalars(select(orders.c.details).where(or_(
+                orders.c.client_order_id.in_(keys(client_ids)),
+                orders.c.exchange_order_id.in_(keys(exchange_ids)),
+            )))
+            return committed, intents.all()
+
+    async def load_reserved_orders(self) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
+        """Read reservations with their durable intents, including orphan reservations."""
+        async with self.engine.connect() as connection:
+            rows = (await connection.execute(select(capital_reservations.c.details, orders.c.details)
+                .select_from(capital_reservations.outerjoin(
+                    orders, capital_reservations.c.client_order_id == orders.c.client_order_id,
+                )))).all()
+        return [reservation for reservation, _ in rows], [order for _, order in rows if order is not None]
 
     async def record_order(self, order: Dict[str, Any]) -> None:
         now = _utcnow()
@@ -533,10 +595,10 @@ class TransactionalLedger:
     async def fill_counts_by_order(self) -> Dict[str, Decimal]:
         """Contracts filled per exchange order ID, for orders known only from this ledger."""
         async with self.engine.connect() as connection:
-            rows = (await connection.execute(
-                select(fills.c.exchange_order_id, func.sum(fills.c.size))
-                .where(fills.c.exchange_order_id.is_not(None))
-                .group_by(fills.c.exchange_order_id))).all()
+            activity = select(fills.c.exchange_order_id, fills.c.size).union_all(
+                select(removed_exit_fills.c.exchange_order_id, removed_exit_fills.c.size)).subquery()
+            rows = (await connection.execute(select(activity.c.exchange_order_id, func.sum(activity.c.size))
+                    .where(activity.c.exchange_order_id.is_not(None)).group_by(activity.c.exchange_order_id))).all()
         return {str(order_id): Decimal(str(size)) for order_id, size in rows}
 
     async def record_execution_samples(self, samples):
@@ -839,7 +901,9 @@ class TransactionalLedger:
             await self._assert_fence(connection)
             if await connection.scalar(select(fills.c.exchange_fill_id).where(
                 fills.c.exchange_fill_id == fill_id
-            )) is not None:
+            ).union_all(select(removed_exit_fills.c.exchange_fill_id).where(
+                removed_exit_fills.c.exchange_fill_id == fill_id
+            ))) is not None:
                 return False
 
             await connection.execute(insert(inbox).values(

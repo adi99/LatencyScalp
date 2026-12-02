@@ -37,10 +37,10 @@ def full_match_moneyline(event, *, sport_id=None, previous_count=None):
     periods = event.get('periods')
     if not isinstance(periods, dict):
         raise SnapshotValidationError('snapshot_periods_missing')
-    period = periods.get('num_0') if 'num_0' in periods else periods.get('0')
+    period = periods.get('num_0')
     if not isinstance(period, dict):
         raise SnapshotValidationError('snapshot_full_match_period_missing')
-    moneyline = period.get('money_line') if 'money_line' in period else period.get('moneyline')
+    moneyline = period.get('money_line')
     if not isinstance(moneyline, dict):
         raise SnapshotValidationError('snapshot_moneyline_missing')
     evidence = dict(home_priced=priced(moneyline.get('home')),

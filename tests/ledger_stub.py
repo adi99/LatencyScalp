@@ -19,6 +19,12 @@ class LedgerStub:
             "daily": None, "processed_fill_ids": set(),
         }
 
+    async def load_fill_repair_state(self, fill_refs):
+        return self.fills.intersection(fill_refs), []
+
+    async def load_reserved_orders(self):
+        return [], []
+
     async def sync_runtime_state(self, runtime_state, order_rows=()):
         return None
 

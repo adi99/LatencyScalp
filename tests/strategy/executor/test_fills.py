@@ -703,10 +703,11 @@ class TestExecutorRealFills:
         assert "entry-1" not in executor.trade_metadata
 
     @pytest.mark.asyncio
-    async def test_startup_reconciliation_rejects_exchange_state_missing_from_ledger(self):
+    @pytest.mark.parametrize('resting_status', ['resting', 'open'])
+    async def test_startup_reconciliation_rejects_exchange_state_missing_from_ledger(self, resting_status):
         class ReconcileClient:
             async def get_orders(self, status=None):
-                assert status == "open"
+                assert status == "resting"
                 return {
                     "orders": [
                         {
@@ -715,9 +716,9 @@ class TestExecutorRealFills:
                             "ticker": "KXNBA-26MAY11GSWLAL-GSW",
                             "outcome_side": "yes",
                             "book_side": "bid",
-                            "remaining_count": 4,
-                            "yes_price": 51,
-                            "status": "open",
+                            "remaining_count_fp": 4,
+                            "yes_price_dollars": "0.51",
+                            "status": resting_status,
                             "created_time": 1_765_000_000,
                         }
                     ]
@@ -734,8 +735,8 @@ class TestExecutorRealFills:
                     ]
                 }
 
-            async def get_fills(self, limit=100):
-                assert limit == 100
+            async def get_fills(self, limit):
+                assert limit == 1000
                 return {
                     "fills": [
                         {
@@ -772,10 +773,14 @@ class TestExecutorRealFills:
         executor.account_balance = None
         executor.last_reconciliation = {}
 
-        with pytest.raises(RuntimeError, match="Ledger/exchange position mismatch"):
+        message = 'Ledger/exchange position mismatch' if resting_status == 'resting' else 'Invalid Kalshi resting order'
+        with pytest.raises(RuntimeError, match=message):
             await executor.reconcile_state()
 
         assert await manager.get_all_positions() == []
+        if resting_status != 'resting':
+            assert not executor.ledger.reconciliations
+            return
         summary, discrepancies = executor.ledger.reconciliations[-1]
         assert summary["status"] == "discrepancy"
         assert discrepancies[0]["ledger_size"] == 0
@@ -799,9 +804,9 @@ class TestExecutorRealFills:
                 "ticker": "KXNBA-26MAY11GSWLAL-GSW",
                 "outcome_side": "no",
                 "book_side": "ask",
-                "remaining_count": 2,
+                "remaining_count_fp": 2,
                 "yes_price_dollars": "0.6000",
-                "status": "open",
+                "status": "resting",
             },
             {"KXNBA-26MAY11GSWLAL-GSW": "yes"},
         )
@@ -827,9 +832,9 @@ class TestExecutorRealFills:
                 "ticker": "KXNBA-26MAY11GSWLAL-GSW",
                 "outcome_side": "no",
                 "book_side": "ask",
-                "remaining_count": 2,
+                "remaining_count_fp": 2,
                 "yes_price_dollars": "0.6000",
-                "status": "open",
+                "status": "resting",
             },
             {},
         )
@@ -1176,7 +1181,7 @@ class TestCurrentPayloadSchema:
     def test_documented_rest_and_v2_quantities(self):
         executor = make_executor()
         assert executor._extract_order_remaining_size({'remaining_count_fp': '.25'}) == .25
-        assert executor._extract_order_remaining_size({'remaining_count': '.25'}) == .25
+        assert executor._extract_order_remaining_size({'remaining_count': '.25'}) == 0
         assert executor._terminal_fill_count({'fill_count_fp': '.75'}) == .75
         assert executor._terminal_fill_count({'fill_count': '.75'}) == .75
         assert executor._terminal_fill_count({'filled_count': 1}) is None

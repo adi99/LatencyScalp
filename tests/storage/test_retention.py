@@ -139,6 +139,35 @@ class TestLedgerRetention:
             await instance.close()
 
     @pytest.mark.asyncio
+    async def test_captured_event_cutoffs_follow_wall_time_even_for_late_inserts(self, tmp_path):
+        instance, path = await ledger(tmp_path)
+        retention = LedgerRetention(instance, reconciliation_days=7, capture_days=14, analytics_days=30,
+                                    batch_rows=1, pause_seconds=0)
+        raw, analytics = 'kalshi_orderbook_delta', 'strategy_evaluation'
+        try:
+            events(path, [
+                ('old-raw', raw, NOW - timedelta(days=15)),
+                ('in-window-raw', raw, NOW - timedelta(days=13)),
+                ('old-raw-late', raw, NOW - timedelta(days=16)),
+                ('boundary-raw', raw, NOW - timedelta(days=14)),
+                ('in-window-analytics', analytics, NOW - timedelta(days=29)),
+                ('old-analytics-late', analytics, NOW - timedelta(days=31)),
+            ])
+            assert await retention.apply(NOW) == {
+                'reconciliation_runs': 0, 'captured_events': 2, 'analytics_events': 1,
+            }
+            assert kept_events(path) == [
+                ('in-window-raw', raw), ('boundary-raw', raw), ('in-window-analytics', analytics),
+            ]
+            events(path, [('between-passes', raw, NOW - timedelta(days=20))])
+            assert (await retention.apply(NOW))['captured_events'] == 1
+            assert (await instance.capture_trim('between-passes'))['trimmed_events'] == 1
+            assert await instance.capture_trim('in-window-raw') is None
+        finally:
+            await retention.close()
+            await instance.close()
+
+    @pytest.mark.asyncio
     async def test_a_stale_writer_deletes_nothing(self, tmp_path):
         instance, path = await ledger(tmp_path)
         try:

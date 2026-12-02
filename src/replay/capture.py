@@ -82,10 +82,6 @@ class DeterministicEventRecorder:
         self._counter += 1
         return f"{source}:{event_type}:{self._counter:020d}"
 
-    @property
-    def pending_events(self) -> int:
-        return self._queue.qsize()
-
     def _enqueue(
         self, event_type: str, *, source: str, payload: Dict[str, Any],
         normalized: Optional[Dict[str, Any]] = None,

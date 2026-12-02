@@ -1131,19 +1131,6 @@ main {
   margin-top: 4px;
   font-size: 9px;
 }
-.health-row {
-  display: flex;
-  justify-content: space-between;
-  padding: 9px 22px;
-  font-size: 10px;
-  color: var(--c-77897b);
-}
-.health-row > span:last-child {
-  display: flex;
-  gap: 5px;
-  align-items: center;
-  font-size: 9px;
-}
 .engine-note {
   display: flex;
   align-items: center;

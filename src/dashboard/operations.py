@@ -28,6 +28,23 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def validate_command(command):
+    if not isinstance(command, dict):
+        raise ValueError('Expected a command object')
+    fields = {'id', 'action', 'mode', 'revision'}
+    if command.get('action') == 'emergency_exit':
+        fields.add('instance')
+        instance = command.get('instance')
+        if not isinstance(instance, str) or not instance.strip() or len(instance) > 128:
+            raise ValueError('Emergency exit requires the confirmed engine instance')
+    if set(command) != fields or command['action'] not in ACTIONS:
+        raise ValueError('Invalid command')
+    if not isinstance(command['id'], str) or str(UUID(command['id'])) != command['id']:
+        raise ValueError('Invalid command ID')
+    if command['mode'] not in ('shadow', 'live') or not isinstance(command['revision'], str) or len(command['revision']) > 64:
+        raise ValueError('Invalid mode or configuration revision')
+
+
 class Journal:
     def __init__(self, path=None):
         self._lock = RLock()
@@ -89,9 +106,9 @@ class Journal:
         """Read-only URI the ledger reader ATTACHes to leave hidden records out."""
         return self.memory_uri or self.path.resolve().as_uri() + '?mode=ro'
 
-    def hide_records(self, kind, ids):
+    def hide_records(self, kind, ids, *, bulk=False):
         """Hide ledger records (``kind`` is orders or trades) from their table. Returns the count newly hidden."""
-        _record_ids(kind, ids)
+        _record_ids(kind, ids, bulk=bulk)
         stamp = now()
         with self._lock, closing(self.connect()) as db:
             before = db.total_changes
@@ -101,10 +118,10 @@ class Journal:
             db.commit()
         return hidden
 
-    def restore_records(self, kind, ids=None):
+    def restore_records(self, kind, ids=None, *, bulk=False):
         """Show hidden records again: the named ones, or all of ``kind``. Returns the count."""
         if ids is not None:
-            _record_ids(kind, ids)
+            _record_ids(kind, ids, bulk=bulk)
             ids = list(dict.fromkeys(ids))
         elif kind not in ('orders', 'trades'):
             raise ValueError('Unknown record kind')
@@ -112,9 +129,9 @@ class Journal:
             if ids is None:
                 restored = db.execute('DELETE FROM hidden_records WHERE kind=?', (kind,)).rowcount
             else:
-                marks = ','.join('?' * len(ids))
-                restored = db.execute(f'DELETE FROM hidden_records WHERE kind=? AND record_id IN ({marks})',
-                                      [kind, *ids]).rowcount
+                restored = db.execute('DELETE FROM hidden_records WHERE kind=? '
+                                      'AND record_id IN (SELECT value FROM json_each(?))',
+                                      (kind, json.dumps(ids))).rowcount
             db.commit()
         return restored
 
@@ -137,19 +154,16 @@ class Journal:
             self.prune()
 
     def submit(self, command, actor):
-        if not isinstance(command, dict) or set(command) != {'id', 'action', 'mode', 'revision'}:
-            raise ValueError('Expected id, action, mode and revision')
-        if str(UUID(command['id'])) != command['id'] or command['action'] not in ACTIONS:
-            raise ValueError('Invalid command')
-        if command['mode'] not in ('shadow', 'live') or not isinstance(command['revision'], str) or len(command['revision']) > 64:
-            raise ValueError('Invalid mode or configuration revision')
+        validate_command(command)
+        instance = command.get('instance')
         with self._lock, closing(self.connect()) as db:
             db.execute('BEGIN IMMEDIATE')
             if db.execute('SELECT 1 FROM removed_commands WHERE id=?', (command['id'],)).fetchone():
                 raise ValueError('Command ID belongs to a removed command; send a new request')
             old = db.execute('SELECT * FROM commands WHERE id=?', (command['id'],)).fetchone()
             if old:
-                if any(old[k] != command[k] for k in ('action', 'mode', 'revision')):
+                if (any(old[k] != command[k] for k in ('action', 'mode', 'revision'))
+                        or (instance is not None and old['instance'] != instance)):
                     raise ValueError('Command ID is already used for another request')
                 return dict(old)
             # Serialize intent: a second command cannot race start or undo shutdown.
@@ -163,8 +177,8 @@ class Journal:
                     db.execute('INSERT INTO audit(time,actor,action,outcome,revision,command_id) VALUES(?,?,?,?,?,?)',
                                (now(), actor, row['action'], 'escalated', row['revision'], row['id']))
             stamp = now()
-            db.execute('INSERT INTO commands VALUES(?,?,?,?,?,?,?,?,?,NULL)',
-                (command['id'], command['action'], actor, command['mode'], command['revision'], 'requested', 'Queued', stamp, stamp))
+            db.execute('INSERT INTO commands VALUES(?,?,?,?,?,?,?,?,?,?)',
+                (command['id'], command['action'], actor, command['mode'], command['revision'], 'requested', 'Queued', stamp, stamp, instance))
             db.execute('INSERT INTO audit(time,actor,action,outcome,revision,command_id) VALUES(?,?,?,?,?,?)',
                 (stamp, actor, command['action'], 'requested', command['revision'], command['id']))
             db.commit()
@@ -319,10 +333,10 @@ def _ids(ids, kind):
     return list(dict.fromkeys(ids))
 
 
-def _record_ids(kind, ids):
+def _record_ids(kind, ids, *, bulk=False):
     """Validate a selection of ledger order or exit-fill IDs."""
     if kind not in ('orders', 'trades'):
         raise ValueError('Unknown record kind')
-    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_REMOVE_IDS
+    if (not isinstance(ids, list) or not ids or (not bulk and len(ids) > MAX_REMOVE_IDS)
             or any(not isinstance(i, str) or not 1 <= len(i) <= 255 for i in ids)):
         raise ValueError(f'Select between 1 and {MAX_REMOVE_IDS} records')

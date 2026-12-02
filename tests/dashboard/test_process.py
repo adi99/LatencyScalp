@@ -34,20 +34,20 @@ def superseded_during_status(service, current):
     service.status = AsyncMock(side_effect=racing)
 
 
-async def fake_engine(online=True):
+async def fake_engine():
     """An engine control plane that records emergency exits; never a real engine."""
-    from aiohttp import web
+    from src.utils.health_check import ControlPlaneServer
     calls = []
-    async def engine_status(request):
-        return web.json_response({'operating_mode': 'live', 'trading_mode': 'active', 'process_instance': 'engine-1',
-                                  'dashboard_revision': 'rev', 'positions': [{}, {}], 'orders': [{}]})
-    async def emergency(request):
-        calls.append(request.headers.get('Authorization'))
-        return web.json_response({'state': 'requested', 'message': 'Emergency exits requested'})
-    app = web.Application()
-    app.router.add_get('/status', engine_status)
-    app.router.add_post('/emergency_exit', emergency)
-    server = TestServer(app)
+    def engine_status():
+        return {'operating_mode': 'live', 'trading_mode': 'active', 'process_instance': 'engine-1',
+                'dashboard_revision': 'rev', 'positions': [{}, {}], 'orders': [{}]}
+    def emergency():
+        calls.append('emergency')
+        return {'state': 'requested', 'message': 'Emergency exits requested'}
+    plane = ControlPlaneServer(status_provider=engine_status, pause_handler=dict, resume_handler=dict,
+                              kill_handler=dict, auth_token='private-token', emergency_exit_handler=emergency,
+                              operator_target=lambda: ('live', 'engine-1'))
+    server = TestServer(plane.app)
     await server.start_server()
     return server, calls
 
@@ -325,7 +325,43 @@ class TestDashboardRelease:
         assert service.journal.get(item['id'])['message'] == 'Superseded by emergency exit'
 
     @pytest.mark.asyncio
-    async def test_emergency_exit_reaches_the_engine_directly_without_the_supervisor(self, tmp_path):
+    @pytest.mark.parametrize('action,trading_mode', [('pause', 'paused'), ('resume', 'active')])
+    @pytest.mark.parametrize('replacement', [False, True])
+    async def test_pause_resume_confirmation_belongs_to_original_engine(self, tmp_path, action, trading_mode, replacement):
+        service = supervisor(tmp_path)
+        service.status.side_effect = [status(engine_online=True, instance='original'),
+            status(engine_online=True, instance='replacement' if replacement else 'original', trading_mode=trading_mode)]
+        item = service.journal.submit(command(action), 'session:test')
+        await service.tick()
+        service.engine.assert_awaited_once_with('/' + action, 'POST')
+        record = service.journal.get(item['id'])
+        assert record['instance'] == 'original'
+        assert record['state'] == ('needs_attention' if replacement else 'completed')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('instance', ['engine-1', 'replacement'])
+    async def test_supervised_emergency_retains_the_confirmed_instance(self, tmp_path, instance):
+        service = supervisor(tmp_path)
+        service.status.return_value = status(engine_online=True, instance=instance)
+        payload = command('emergency_exit')
+        item = service.journal.submit(payload, 'session:test')
+        with pytest.raises(ValueError, match='another request'):
+            service.journal.submit({**payload, 'instance': 'different-engine'}, 'session:test')
+        await service.tick()
+        assert service.journal.get(item['id'])['instance'] == 'engine-1'
+        if instance == 'engine-1':
+            service.engine.assert_awaited_once_with('/operator/emergency_exit', 'POST',
+                                                    {'mode': 'shadow', 'instance': 'engine-1'})
+        else:
+            service.engine.assert_not_awaited()
+            assert service.journal.get(item['id'])['state'] == 'failed'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('mode,instance,expected', [
+        ('live', 'engine-1', 202), ('shadow', 'engine-1', 409), ('live', 'old-engine', 409),
+        ('live', None, 400),
+    ])
+    async def test_emergency_exit_uses_the_confirmed_target_without_the_supervisor(self, tmp_path, mode, instance, expected):
         engine, calls = await fake_engine()
         journal = Journal(tmp_path/'operator.db')
         try:
@@ -342,12 +378,17 @@ class TestDashboardRelease:
                 assert calls == []
                 assert (await client.post('/api/commands', json=command('emergency_exit', mode='live'))).status == 428
                 await confirm(client, 'login')
-                response = await client.post('/api/commands', json=command('emergency_exit', mode='live'))
-                assert response.status == 202
-                assert (await response.json())['state'] == 'sent_to_engine'
-                assert calls == ['Bearer private-token']
+                payload = command('emergency_exit', mode=mode, instance=instance)
+                response = await client.post('/api/commands', json=payload)
+                assert response.status == expected
+                assert calls == (['emergency'] if expected == 202 else [])
                 actions = {(row['action'], row['outcome']) for row in journal.activity()['items']}
-                assert ('command.emergency_exit.direct', 'accepted') in actions
+                if expected == 202:
+                    assert (await response.json())['state'] == 'sent_to_engine'
+                    assert ('command.emergency_exit.direct', 'accepted') in actions
+                elif expected == 409:
+                    assert 'confirm again' in await response.text()
+                    assert ('command.emergency_exit.direct', 'rejected') in actions
         finally:
             await engine.close()
 

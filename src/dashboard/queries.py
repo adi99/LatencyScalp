@@ -48,19 +48,6 @@ def iso(value):
     return parsed.replace(tzinfo=timezone.utc).isoformat() if parsed.tzinfo is None else parsed.isoformat()
 
 
-LIVE_LEDGER = ('LEDGER_DATABASE_URL', 'sqlite+aiosqlite:///./data/ledger.db')
-SHADOW_LEDGER = ('SHADOW_LEDGER_DATABASE_URL', 'sqlite+aiosqlite:///./data/ledger-shadow.db')
-
-
-def ledger_path(root, setting=LIVE_LEDGER):
-    """A configured SQLite ledger file, relative paths resolved from ``root``."""
-    import os
-    from src.storage.sqlite import sqlite_database_path
-    name, default = setting
-    path = Path(sqlite_database_path(os.getenv(name, default)))
-    return path if path.is_absolute() else Path(root) / path
-
-
 class ActiveLedgerReader:
     """Reads the live or the shadow ledger, whichever the engine is writing.
 
@@ -78,20 +65,12 @@ class ActiveLedgerReader:
         return self.active
 
     @property
-    def path(self):
-        return self.readers[self.active].path
-
-    def connect(self):
-        return self.readers[self.active].connect()
-
-    def page(self, *args, **kwargs):
-        return self.readers[self.active].page(*args, **kwargs)
-
-    def record_ids(self, table):
-        return self.readers[self.active].record_ids(table)
+    def current_reader(self):
+        return self.readers[self.active]
 
     def snapshot(self):
-        return {**self.readers[self.active].snapshot(), 'ledger': self.active}
+        ledger = self.active
+        return {**self.readers[ledger].snapshot(), 'ledger': ledger}
 
 
 class ExitTotals:
@@ -118,6 +97,7 @@ class ExitTotals:
     def _reset(self):
         self.after = 0
         self.mark = None
+        self.removed_at = 0
         self.totals = {mode: {'total': 0, 'accounted': 0, 'value': Decimal(0)} for mode in self.MODES}
         self.recent = {mode: deque(maxlen=self.CANDIDATES) for mode in self.MODES}
 
@@ -129,8 +109,12 @@ class ExitTotals:
     def read(self, db, item):
         with self._lock:
             top = db.execute('SELECT max(rowid) FROM fills').fetchone()[0] or 0
-            if top < self.after or self._mark(db, self.after) != self.mark:
+            removed = 0
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='removed_exit_fills'").fetchone():
+                removed = db.execute('SELECT max(rowid) FROM removed_exit_fills').fetchone()[0] or 0
+            if removed != self.removed_at or top < self.after or self._mark(db, self.after) != self.mark:
                 self._reset()
+            self.removed_at = removed
             if top > self.after:
                 for row in db.execute("""SELECT f.rowid, t.details FROM fills f LEFT JOIN trade_records t
                         ON t.exchange_fill_id=f.exchange_fill_id
@@ -175,29 +159,42 @@ class LedgerReader:
 
     def page(self, table, limit=25, offset=0, search='', mode='all', *, hidden_uri=None,
              show_hidden=False):
-        """A page of orders or exit fills. With ``hidden_uri`` (the operator journal), records the
-        operator hid are left out, or with ``show_hidden`` included and flagged."""
+        """A page of orders or exit fills, with optional visibility settings for orders."""
+        if table == 'trades':
+            hidden_uri = None
         with closing(self.connect()) as db:
             if hidden_uri:
                 db.execute('ATTACH DATABASE ? AS ops', (hidden_uri,))
             return self._page(db, table, limit, offset, search, mode,
                               hidden=bool(hidden_uri), show_hidden=show_hidden)
 
-    def record_ids(self, table):
-        """Every order or exit-fill ID the ledger holds, for hiding them all."""
-        if table not in ('orders', 'trades'):
-            raise ValueError('Unsupported view')
-        query = ("SELECT exchange_fill_id FROM fills WHERE action='sell'" if table == 'trades'
-                 else 'SELECT client_order_id FROM orders')
+    def record_ids(self, table, search='', mode='all', *, hidden_uri=None, hidden_only=False):
+        """All order or exit-fill IDs matching the history view, across pages."""
+        source, key, clause, args = self._history_filter(table, search, mode, hidden_only if hidden_uri else None)
         with closing(self.connect()) as db:
-            return [row[0] for row in db.execute(query)]
+            if hidden_uri:
+                db.execute('ATTACH DATABASE ? AS ops', (hidden_uri,))
+            return [row[0] for row in db.execute(f'SELECT {key} FROM {source} WHERE {clause}', args)]
 
-    def _page(self, db, table, limit=25, offset=0, search='', mode='all', *, hidden=False,
-              show_hidden=False):
+    def exit_trades(self, search='', mode='all', ids=None, *, report=False):
+        """Return selected exit IDs, or a snapshot of the rows for a PDF report."""
+        source, key, clause, args = self._history_filter('trades', search, mode)
+        if ids is not None:
+            clause += f' AND {key} IN (SELECT value FROM json_each(?))'
+            args.append(json.dumps(ids))
+        with closing(self.connect()) as db:
+            if not report:
+                return [row[0] for row in db.execute(f'SELECT {key} FROM {source} WHERE {clause}', args)]
+            rows = db.execute(f'SELECT f.*, t.details AS trade_details FROM {source} WHERE {clause} '
+                              'ORDER BY f.processed_at DESC, f.exchange_fill_id DESC', args)
+            return [self._item(row, True) for row in rows]
+
+    @staticmethod
+    def _history_filter(table, search, mode, hidden_only=None):
         if table not in ('orders', 'trades'):
             raise ValueError('Unsupported view')
-        if not 1 <= limit <= 100 or not 0 <= offset <= 100000 or len(search) > 100:
-            raise ValueError('Invalid pagination or search')
+        if not isinstance(search, str) or len(search) > 100:
+            raise ValueError('Invalid market search')
         if mode not in ('all', 'unknown', *RECORDED_MODES):
             raise ValueError('Invalid operating mode')
         is_trade = table == 'trades'
@@ -206,8 +203,9 @@ class LedgerReader:
         key = 'f.exchange_fill_id' if is_trade else 'f.client_order_id'
         where = ["f.action='sell'"] if is_trade else ['1=1']
         args = []
-        if hidden and not show_hidden:
-            where.append(f'{key} NOT IN (SELECT record_id FROM ops.hidden_records WHERE kind=?)')
+        if hidden_only is not None:
+            operator = 'IN' if hidden_only else 'NOT IN'
+            where.append(f'{key} {operator} (SELECT record_id FROM ops.hidden_records WHERE kind=?)')
             args.append(table)
         if search:
             where.append("instr(lower(f.ticker), lower(?)) > 0")
@@ -216,7 +214,14 @@ class LedgerReader:
             mode_column = f"json_extract({details}, '$.operating_mode')"
             where.append(f'{mode_sql(mode_column)} = ?')
             args.append(mode)
-        clause = ' AND '.join(where)
+        return source, key, ' AND '.join(where), args
+
+    def _page(self, db, table, limit=25, offset=0, search='', mode='all', *, hidden=False,
+              show_hidden=False):
+        if not 1 <= limit <= 100 or not 0 <= offset <= 100000:
+            raise ValueError('Invalid pagination')
+        is_trade = table == 'trades'
+        source, _, clause, args = self._history_filter(table, search, mode, False if hidden and not show_hidden else None)
         total = db.execute(f'SELECT count(*) FROM {source} WHERE {clause}', args).fetchone()[0]
         fields = 'f.*, t.details AS trade_details' if is_trade else 'f.*'
         order = 'f.processed_at DESC, f.exchange_fill_id DESC' if is_trade else 'f.updated_at DESC, f.client_order_id DESC'
@@ -229,8 +234,8 @@ class LedgerReader:
                 (table, json.dumps([item['id'] for item in items])))}
             for item in items:
                 item['hidden'] = item['id'] in hidden_ids
-            result['hidden_total'] = db.execute(
-                'SELECT count(*) FROM ops.hidden_records WHERE kind=?', (table,)).fetchone()[0]
+            _, _, hidden_clause, hidden_args = self._history_filter(table, search, mode, True)
+            result['hidden_total'] = db.execute(f'SELECT count(*) FROM {source} WHERE {hidden_clause}', hidden_args).fetchone()[0]
         return result
 
     @staticmethod

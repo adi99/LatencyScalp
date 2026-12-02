@@ -6,72 +6,80 @@ Quick comparison of cloud hosting options and advanced self-managed deployment.
 
 | Provider | VPS location to choose | Deployment Method | Setup Steps |
 |----------|------------------------|-------------------|-------------|
-| **Vultr** | **Chicago, IL** | Startup script (runs on first boot) | 1. Add startup script<br>2. Create VPS in Chicago<br>3. Wait 5 min |
-| **Liquid Web** | **Lansing, MI** | Install command | 1. Create VPS in Lansing<br>2. SSH in<br>3. Run curl command |
-| **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Install command | 1. Create VPS in Ashburn or Buffalo<br>2. SSH or browser console<br>3. Run curl command |
-| **Hostinger** | **Boston, MA** (its nearest US location) | Docker Manager (`compose_url`) | 1. Click button<br>2. Choose Boston in VPS Setup<br>3. Check logs |
+| **Vultr** | **Chicago, IL** | HTTPS deploy page | 1. Open the deploy page<br>2. Enter a Vultr API key and confirm the charge<br>3. Click **Deploy to Chicago** |
+| **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | SSH launchers for Windows, macOS, and Linux | 1. Buy a self-managed VPS<br>2. Install using your SSH login<br>3. Open the dashboard |
+| **Hostinger** | **Boston, MA** | Deploy on Hostinger button with Docker Manager | 1. Choose a VPS plan and region<br>2. Click **Deploy** in Docker Manager<br>3. Check the `app` logs |
 
 **Location matters:** Kalshi does not publish where its servers are; they are believed to be in Chicago or AWS us-east-2 (Ohio). Choose the location above for each provider, then compare the measured latency under **Analytics → Advanced** after a few hours of paper trading.
 
-**Recommended:** Vultr Chicago or Liquid Web Lansing for live trading; hosting.com and Hostinger for paper trading.
+For live trading, the guide recommends Vultr Chicago. For paper trading, use hosting.com or Hostinger.
 
 ## Automated Deployment
 
-### Vultr (Recommended - Chicago)
+### Vultr Chicago
 
-**How it works:** a Vultr startup script runs once as root on the server's first boot.
+The deploy page shows Vultr’s current base price and provisions a **Chicago Cloud Compute** instance with **Ubuntu 24.04 x64**, **2 vCPU**, and **4 GB RAM**. LatencyScalp installs on first boot. The trading engine stays stopped until you start it from the dashboard.
 
-1. Click [Deploy on Vultr](https://www.vultr.com/) and sign in
-2. **Orchestration → Scripts → Add Startup Script**, type *Boot*, and paste the **contents** of [deploy/vultr/startup.sh](../deploy/vultr/startup.sh) (the script itself, not its URL). Save it as `latencyscalp`.
-3. **Deploy → Cloud Compute**:
-   - **Location:** Chicago, IL
-   - **Image:** Ubuntu 24.04 x64
-   - **Plan:** 2+ vCPU, 4+ GB RAM
-   - **Server Settings:** choose the `latencyscalp` startup script
-4. Deploy and wait ~5 minutes
-5. Click **View Console** to see your URL and setup code (install log: `/var/log/latencyscalp-install.log`)
+#### Host the deploy page
 
-**Technical details:**
-- Reads the server's public IP from Vultr's metadata service (169.254.169.254)
-- Downloads and runs `deploy/install.sh`, the same installer as the other providers
+Use a Linux host with a fixed public IPv4, Python 3, Docker, and Docker Compose. Make TCP ports `80` and `443` available to Caddy and allow inbound traffic on both. Run this from the repository checkout.
 
-### Hostinger (Easiest - Boston)
+```sh
+bash deploy/vultr/start-https.sh YOUR_PUBLIC_IPV4
+```
 
-**How it works:** the button opens Hostinger's Docker VPS checkout with this project's compose file preloaded; Docker Manager on the new VPS then starts it.
+The launcher prints a free `sslip.io` URL for the deploy page. Once HTTPS works and the page displays Vultr’s price, use that URL as the README badge target. [Hosting and badge setup](../deploy/vultr/README.md#publish-a-github-readme-button)
 
-1. Click [![Deploy on Hostinger](https://assets.hostinger.com/vps/deploy.svg)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) and choose a plan
-2. After checkout, in the VPS **Setup** step, choose the **Boston** location yourself. The button has no location option ([Hostinger docs](https://www.hostinger.com/support/deploy-on-hostinger-button/)), and changing it later means reinstalling the VPS, which erases it ([Hostinger docs](https://www.hostinger.com/support/10289743-how-to-transfer-your-vps-to-a-different-location-in-hostinger/))
-3. If Setup asks for an operating system, choose plain **Docker** (Ubuntu 24.04), not Docker with Traefik (see *Ports 80 and 443* below)
-4. Wait a few minutes for the deployment
-5. Go to Docker Manager → latencyscalp → **⋮ → View logs** (the `app` container)
-6. Find your URL and setup code in the startup logs
+#### Deploy LatencyScalp
+
+1. Open the HTTPS deploy page and allowlist the deploy host’s outbound IP in your Vultr API settings. [Vultr API access control](https://docs.vultr.com/platform/other/api/manage-api-access-control)
+2. Enter your Vultr API key, review the price, confirm the charge, and click **Deploy to Chicago**. Vultr bills the account associated with your API key.
+3. In the [Vultr Console](https://my.vultr.com/), open **View Console** for the new instance to find the dashboard URL and one-time setup code. The install log is at `/var/log/latencyscalp-install.log` on the VPS.
+
+### Hostinger Boston
+
+Hostinger’s button opens Docker VPS checkout with the public [LatencyScalp Compose file](../deploy/docker-compose.yml). After checkout, Hostinger prepares Docker and preloads the file in Docker Manager. The flow requires a Hostinger VPS account and uses Hostinger’s checkout and Docker Manager. [Hostinger deploy button](https://www.hostinger.com/support/deploy-on-hostinger-button/)
+
+1. Click [![Deploy on Hostinger](https://assets.hostinger.com/vps/deploy.svg)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml), select a VPS plan, and complete checkout.
+2. Choose **Boston** when Hostinger asks for the VPS location. Select **Docker** on Ubuntu 24.04 if prompted for a template. Changing the location later requires reinstalling the VPS, which erases its data. [Hostinger VPS location guide](https://www.hostinger.com/support/10289743-how-to-transfer-your-vps-to-a-different-location-in-hostinger/)
+3. Open **Docker Manager**, review the preloaded Compose file, and click **Deploy**. If you already have a Hostinger VPS with Docker Manager, use **Compose → Compose from URL** and paste the [raw Compose URL](https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml). [Hostinger Docker Manager deployment guide](https://www.hostinger.com/support/12040815-how-to-deploy-your-first-container-with-hostinger-docker-manager/)
+4. In Docker Manager, open the project’s `app` container logs. Open the dashboard HTTPS URL, enter the one-time setup code, and create the admin account. The default hostname uses `sslip.io`, and the trading engine stays stopped until you start it.
 
 **Ports 80 and 443:** the compose file's Caddy proxy publishes both, to serve the dashboard over HTTPS and get its certificate. If anything else already listens there (the Docker with Traefik template, a Traefik or Nginx Proxy Manager project, or a catalog app with automatic SSL), the deploy fails with "port already in use" ([Hostinger docs](https://www.hostinger.com/support/12040867-troubleshooting-common-docker-manager-issues/)). Use a VPS with nothing else on those ports, or remove the other proxy project first.
 
 **Firewall:** Hostinger's managed VPS firewall is off until you activate it. Once active, it drops all traffic that no rule accepts, so add accept rules for TCP **80** and **443** ([Hostinger docs](https://www.hostinger.com/support/8172641-how-to-use-a-managed-vps-firewall-at-hostinger/)).
 
-**Technical details:**
-- The `compose_url` parameter points Hostinger at [deploy/docker-compose.yml](../deploy/docker-compose.yml); it is the only setup the link carries
-- The badge is Hostinger's official one, `https://assets.hostinger.com/vps/deploy.svg`
-- Runs on an ordinary Hostinger VPS managed through Docker Manager
-- Detects the public IP through public IP services (no metadata endpoint)
+#### Optional Hostinger referral code
 
-## Manual Deployment
+To associate eligible purchases with your referral account, append `&REFERRALCODE=YOUR_CODE` to the button URL. Replace `YOUR_CODE` with your Hostinger referral code and disclose the referral near the button. The current button uses only `compose_url`. [Hostinger referral option](https://www.hostinger.com/support/deploy-on-hostinger-button/#referral-program-option)
 
-### Liquid Web (Michigan) or hosting.com
+## Install on an Existing VPS
 
-Both providers require manual installation via shell script.
+### hosting.com
 
-1. Create a self-managed VPS with no control panel (cPanel, Plesk and InterWorx use ports 80 and 443):
-   - **Liquid Web:** Cloud VPS in **Lansing, MI**, Ubuntu 24.04 (or AlmaLinux 9 if Ubuntu is not offered)
-   - **hosting.com:** Self Managed Linux in **Ashburn, VA** or **Buffalo, NY**, Ubuntu 24.04, no cPanel
-   - **Specs:** 2+ vCPU, 4+ GB RAM
-2. SSH into server or use web console
-3. Run as root:
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/install.sh | sudo bash
-   ```
-4. Copy the printed URL and setup code
+Complete [hosting.com VPS checkout](https://hosting.com/hosting/vps-hosting/unmanaged/linux/) for a self-managed Ubuntu 24.04 server with at least 2 vCPU and 4 GB RAM. Choose a server without a control panel so ports `80` and `443` are available. After hosting.com provisions the VPS, use the SSH installer below.
+
+#### SSH launcher for Windows, macOS, or Linux
+
+1. Confirm you can connect to the VPS using OpenSSH and that your SSH user has sudo access or is root. The launcher uses your existing SSH settings and keys.
+2. Clone the repository and open the launcher for your OS from the `deploy/hosting.com` folder. Keep its files together so each launcher can use the shared `remote-install.sh` script.
+
+   | Platform | Launcher |
+   | --- | --- |
+   | Windows | Double-click [Install-LatencyScalp.cmd](../deploy/hosting.com/Install-LatencyScalp.cmd) in File Explorer. |
+   | macOS | Double-click [Install-LatencyScalp.command](../deploy/hosting.com/Install-LatencyScalp.command) in Finder. If it lacks execute permission, run `chmod +x deploy/hosting.com/Install-LatencyScalp.command` from the repository root. |
+   | Linux | Open [Install-LatencyScalp.desktop](../deploy/hosting.com/Install-LatencyScalp.desktop) in your file manager. If the file manager requires it, allow launching the trusted shortcut. You can also run `bash deploy/hosting.com/Install-LatencyScalp.command` from the repository root. |
+
+3. Enter your SSH alias or `user@host`. Leave the port blank to use your SSH configuration, or enter a port to override it. Click **Install LatencyScalp** on Windows or press Enter at the port prompt on macOS and Linux.
+4. Complete any host verification, authentication, and sudo prompts in the terminal. Use the printed dashboard URL and one-time setup code when the installer finishes.
+
+#### Manual install
+
+From SSH or the server console, run the same installer:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/install.sh | sudo bash
+```
 
 **What install.sh does:**
 - Checks system (x86_64, Ubuntu/Debian/RHEL, ports 80/443 free)

@@ -1,2 +1,3 @@
 *.sh text eol=lf
 deploy/** text eol=lf
+deploy/hosting.com/*.cmd text eol=crlf

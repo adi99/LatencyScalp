@@ -1,0 +1,47 @@
+name: latencyscalp-vultr-deploy
+
+services:
+  deploy:
+    image: node:22-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392
+    user: node
+    working_dir: /app
+    command: [node, server.mjs]
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      PORT: "8787"
+      DEPLOY_BIND_HOST: "0.0.0.0"
+      DEPLOY_ORIGIN: https://${DEPLOY_HOSTNAME:?Run bash deploy/vultr/start-https.sh with your public IPv4}
+      VULTR_REFERRAL_URL: ${VULTR_REFERRAL_URL:-}
+    volumes:
+      - ./server.mjs:/app/server.mjs:ro
+      - ./startup.sh:/app/startup.sh:ro
+      - ./public:/app/public:ro
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8787/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  proxy:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    depends_on:
+      deploy:
+        condition: service_healthy
+    environment:
+      DEPLOY_HOSTNAME: ${DEPLOY_HOSTNAME:?Run bash deploy/vultr/start-https.sh with your public IPv4}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  caddy-data: {}
+  caddy-config: {}

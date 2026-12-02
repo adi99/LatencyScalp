@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Install LatencyScalp
+Comment=Install LatencyScalp over SSH on an existing VPS
+Exec=bash -c "shortcut=\\${GIO_LAUNCHED_DESKTOP_FILE:-\\${1:?Open the shortcut from the repository folder}}; exec bash \\"\\$(dirname -- \\"\\$shortcut\\")/Install-LatencyScalp.command\\"" latencyscalp %k
+TryExec=bash
+Icon=utilities-terminal
+Terminal=true
+Categories=Utility;

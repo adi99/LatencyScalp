@@ -93,38 +93,45 @@ Deploy to a server near Kalshi for lower latency. Access your dashboard over HTT
 
 | Provider | VPS location to choose | What you get | Deploy |
 | --- | --- | --- | --- |
-| **Vultr** | **Chicago, IL** | **$300 free credit** to try it for 30 days (new accounts; add a card or PayPal) | [![Deploy on Vultr](https://img.shields.io/badge/Deploy%20on-Vultr-007BFC?style=for-the-badge)](https://www.vultr.com/) |
-| **Hostinger** | **Boston, MA** (its nearest US location) | **Up to 20% off** for new customers; one click installs LatencyScalp for you; free weekly backups | [![Deploy on Hostinger](https://assets.hostinger.com/vps/deploy.svg)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) |
-| **Liquid Web** | **Lansing, MI** | Monthly billing with no long-term contract; full root access | [![Deploy on Liquid Web](https://img.shields.io/badge/Deploy%20on-Liquid%20Web-0B5FFF?style=for-the-badge)](https://www.liquidweb.com/vps-hosting/) |
-| **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Monthly or longer terms; full root access | [![Deploy on hosting.com](https://img.shields.io/badge/Deploy%20on-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/) |
+| **Vultr** | **Chicago, IL** | Deploy page for an Ubuntu 24.04 VPS with 2 vCPU and 4 GB RAM | [![Vultr Chicago setup](https://img.shields.io/badge/Vultr%20Chicago-Setup-007BFC?style=for-the-badge)](#vultr-chicago) |
+| **Hostinger** | **Boston, MA** | Docker VPS checkout with the LatencyScalp Compose file preloaded | [![Deploy on Hostinger](https://assets.hostinger.com/vps/deploy.svg)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) |
+| **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Windows, macOS, and Linux SSH installers for an existing self-managed VPS | [![Register and buy a VPS on hosting.com](https://img.shields.io/badge/Register%20%26%20Buy%20VPS-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/hosting/vps-hosting/unmanaged/linux/) [![hosting.com installer](https://img.shields.io/badge/hosting.com-Installer-E4002B?style=for-the-badge)](#hostingcom) |
 
-Use at least 2 vCPU and 4 GB RAM on any provider. Vultr and Liquid Web are the closest to Kalshi, for live trading.
+Use at least 2 vCPU and 4 GB RAM on any provider.
 
 > **Affiliate disclosure:** the hosting links above may be affiliate links. If you sign up through them, the maintainer may earn a commission at no extra cost to you. The choice of providers is based on location, one-click installation and price.
 
 ### Deployment Steps
 
-**Vultr Chicago (recommended for live trading):**
-1. Click "Deploy on Vultr" button above
-2. Create Cloud Compute instance in **Chicago, IL** with Ubuntu 24.04
-3. Add [startup script](https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/vultr/startup.sh) during setup
-4. After ~5 minutes, click **View Console** to see your URL and setup code
+#### Vultr Chicago
 
-**Hostinger Boston (easiest setup - good for testing):**
-1. Click "Deploy on Hostinger" button above
-2. After checkout, in the VPS **Setup** step, choose the **Boston** location yourself: the button cannot preselect it, and changing the location later means reinstalling the VPS, which erases it
-3. If Setup asks for an operating system, choose plain **Docker** (Ubuntu 24.04), not Docker with Traefik: LatencyScalp brings its own HTTPS proxy on ports 80 and 443, and a second proxy there makes the deploy fail with "port already in use"
-4. Find your URL and setup code in Docker Manager → latencyscalp → **⋮ → View logs**
+The **Deploy to Chicago** page creates a VPS through Vultr and installs LatencyScalp on first boot. To host the page, run this from the repository checkout on a Linux server with a public IPv4, Python 3, Docker Compose, and ports `80` and `443` available.
 
-If you turn on Hostinger's VPS firewall, add accept rules for TCP ports **80** and **443**: once active, it drops all traffic that no rule allows.
-
-**Liquid Web Michigan / hosting.com:**
-1. Create a self-managed Ubuntu 24.04 VPS with no control panel, in **Lansing, MI** on Liquid Web (AlmaLinux 9 also works) or **Ashburn, VA** / **Buffalo, NY** on hosting.com
-2. Run as root:
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/install.sh | sudo bash
+bash deploy/vultr/start-https.sh YOUR_PUBLIC_IPV4
 ```
-3. Copy the printed URL and setup code
+
+Open the printed `sslip.io` HTTPS URL. Allowlist the deploy host’s outbound IP in Vultr, enter your Vultr API key, review the price, and click **Deploy to Chicago** after confirming the charge. Once installation finishes, open **View Console** for the new instance to find the dashboard URL and one-time setup code. [Vultr deploy page guide](deploy/vultr/README.md#use-a-free-sslipio-hostname)
+
+#### Hostinger Boston
+
+1. Click **Deploy on Hostinger**, choose a VPS plan, and complete checkout. Select **Boston** when Hostinger asks for the VPS location. If prompted for a template, choose **Docker** on Ubuntu 24.04. LatencyScalp’s HTTPS proxy needs TCP ports `80` and `443`. [Hostinger deploy button](https://www.hostinger.com/support/deploy-on-hostinger-button/)
+2. Open **Docker Manager**. Review the preloaded LatencyScalp Compose file and click **Deploy**. [Docker Manager deployment guide](https://www.hostinger.com/support/12040815-how-to-deploy-your-first-container-with-hostinger-docker-manager/)
+3. Open the `app` container logs in Docker Manager for the dashboard URL and one-time setup code. Use the code to create an admin account. The trading engine stays stopped until you start it.
+
+Hostinger handles checkout and Docker setup without a Hostinger API key or a separate deploy service. The dashboard uses an `sslip.io` hostname by default. For firewall setup or adding a referral code to the button, see the [Hostinger VPS guide](docs/VPS.md#hostinger-boston).
+
+#### hosting.com
+
+Click **Register & Buy VPS** above and complete checkout for a self-managed Ubuntu 24.04 VPS without a control panel. Once hosting.com provisions it, confirm your SSH access, clone this repository, and open the launcher for your computer.
+
+| Platform | Launcher |
+| --- | --- |
+| Windows | Double-click [Install-LatencyScalp.cmd](deploy/hosting.com/Install-LatencyScalp.cmd) in File Explorer. |
+| macOS | Double-click [Install-LatencyScalp.command](deploy/hosting.com/Install-LatencyScalp.command) in Finder. |
+| Linux | Open [Install-LatencyScalp.desktop](deploy/hosting.com/Install-LatencyScalp.desktop) in your file manager. |
+
+Enter your usual SSH alias or `user@host` and complete any SSH and sudo prompts. When installation finishes, the terminal shows the dashboard URL and one-time setup code. [Launcher requirements and manual install](docs/VPS.md#hostingcom)
 
 **Initial setup:**
 1. Open the secure URL (format: `https://<ip-with-dashes>.sslip.io`)

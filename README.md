@@ -93,11 +93,9 @@ Deploy to a server near Kalshi for lower latency. Access your dashboard over HTT
 
 | Provider | VPS location to choose | What you get | Deploy |
 | --- | --- | --- | --- |
-| **Vultr** | **Chicago, IL** | Deploy page for an Ubuntu 24.04 VPS with 2 vCPU and 4 GB RAM | [![Sign up for Vultr](https://img.shields.io/badge/Sign%20Up-Vultr-007BFC?style=for-the-badge)](https://www.vultr.com/register/) [![Vultr Chicago deploy setup](https://img.shields.io/badge/Deploy%20Setup-Vultr%20Chicago-007BFC?style=for-the-badge)][vultr-deploy] |
+| **Vultr** | **Chicago, IL** | Local CLI launcher for an Ubuntu 24.04 VPS with 2 vCPU and 4 GB RAM | [![Sign up for Vultr](https://img.shields.io/badge/Sign%20Up-Vultr-007BFC?style=for-the-badge)](https://www.vultr.com/register/) [![Vultr Chicago CLI install](https://img.shields.io/badge/Deploy%20with%20CLI-Vultr%20Chicago-007BFC?style=for-the-badge)](#vultr-chicago) |
 | **Hostinger** | **Boston, MA** | Docker VPS checkout with the LatencyScalp Compose file preloaded | [![Deploy on Hostinger](https://assets.hostinger.com/vps/deploy.svg)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) |
 | **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Windows, macOS, and Linux SSH installers for an existing self-managed VPS | [![Register and buy a VPS on hosting.com](https://img.shields.io/badge/Register%20%26%20Buy%20VPS-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/hosting/vps-hosting/unmanaged/linux/)<br>[![Download Windows installer](https://img.shields.io/badge/Download-Windows-E4002B?style=for-the-badge)][hosting-windows] [![Download macOS installer](https://img.shields.io/badge/Download-macOS-E4002B?style=for-the-badge)][hosting-macos] [![Download Linux installer](https://img.shields.io/badge/Download-Linux-E4002B?style=for-the-badge)][hosting-linux]<br>[Launcher instructions](#hostingcom) |
-
-[vultr-deploy]: #vultr-chicago
 
 [hosting-windows]: https://github.com/adi99/LatencyScalp/releases/download/hosting-launchers/LatencyScalp-hosting-windows.zip
 [hosting-macos]: https://github.com/adi99/LatencyScalp/releases/download/hosting-launchers/LatencyScalp-hosting-macos.zip
@@ -111,19 +109,15 @@ Use at least 2 vCPU and 4 GB RAM on any provider.
 
 #### Vultr Chicago
 
-Use **Sign Up** to create a Vultr account. The deploy form runs on your computer or a server that hosts it. To run it locally, start the service from the repository checkout with Node.js 22 or later.
+Use **Sign Up** to create a Vultr account. Install Node.js 22 or later and Vultr CLI, then configure the CLI with your own Vultr API key. If the key has an IP allowlist, add your computer’s public outbound IP. [Vultr CLI setup](deploy/vultr/README.md#set-up-once)
 
-```sh
-node deploy/vultr/server.mjs
-```
+| Platform | Vultr launcher |
+| --- | --- |
+| Windows | Open [Deploy-LatencyScalp.cmd](deploy/vultr/Deploy-LatencyScalp.cmd). |
+| macOS | Open [Deploy-LatencyScalp.command](deploy/vultr/Deploy-LatencyScalp.command). |
+| Linux | Open [Deploy-LatencyScalp.desktop](deploy/vultr/Deploy-LatencyScalp.desktop). |
 
-For a shared HTTPS form, run the launcher on a Linux server with a public IPv4, Python 3, Docker Compose, and ports `80` and `443` available.
-
-```sh
-bash deploy/vultr/start-https.sh YOUR_PUBLIC_IPV4
-```
-
-Once the service is running, open `http://127.0.0.1:8787/` on the same computer or use the printed `sslip.io` HTTPS URL for a hosted form. Allowlist the deploy host’s outbound IP in Vultr, enter your Vultr API key, review the price, and click **Deploy to Chicago** after confirming the charge. Once installation finishes, open **View Console** for the new instance to find the dashboard URL and one-time setup code. [Vultr deploy page guide](deploy/vultr/README.md#use-a-free-sslipio-hostname)
+Run the launcher from your checkout, review Vultr’s current price, then type `DEPLOY` to create the billable Chicago VPS. LatencyScalp installs on first boot. Open **View Console** for the new instance to find the dashboard URL and setup code. [Full deployment guide](docs/VPS.md#vultr-chicago)
 
 #### Hostinger Boston
 

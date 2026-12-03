@@ -42,7 +42,7 @@ test("Kalshi bankroll graph and daily balances remain scoped and fit mobile", as
     bankroll_history: {start: '2026-07-21', end: '2026-10-18', points}}));
   await page.getByLabel('Performance mode scope').selectOption('live');
   const section = page.getByRole('region', {name: 'Kalshi bankroll history'});
-  await expect(section.getByLabel('Kalshi live bankroll')).toContainText('$130.00');
+  await expect(section.getByLabel('Kalshi live bankroll').locator('.bankroll-value')).toHaveText('$110.00');
   await expect(section.getByRole('img')).toHaveCount(1);
   await section.getByText('Daily balances (3 days)').first().click();
   await expect(section.getByRole('cell', {name: '2026-10-18', exact: true}).first()).toBeVisible();
@@ -68,13 +68,13 @@ test("Overview keeps live P&L separate from all-mode accounting on desktop and m
   await page.getByLabel('Performance mode scope').selectOption('live');
   await expect(page.getByLabel('Realized exit P&L', {exact: true})).toContainText('$2.50');
   await expect(page.getByLabel('Daily ledger P&L')).toContainText('no mode breakdown');
-  await expect(page.getByLabel('Account equity', {exact: true})).toContainText('LIVE Kalshi account');
+  await expect(page.getByLabel('Available cash', {exact: true})).toContainText('$1,234.56');
   await page.screenshot({path: 'test-results/pnl-desktop.png', fullPage: true});
   await page.setViewportSize({width: 390, height: 844});
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.getByLabel('Performance mode scope').selectOption('shadow');
   await expect(page.getByLabel('Realized exit P&L', {exact: true})).toContainText('$50.00');
-  await expect(page.getByLabel('Account equity', {exact: true})).not.toContainText('$1,234.56');
+  await expect(page.getByLabel('Available cash', {exact: true})).not.toContainText('$1,234.56');
   await page.screenshot({path: 'test-results/pnl-mobile.png', fullPage: true});
   expect(state.commands).toHaveLength(0);
 });

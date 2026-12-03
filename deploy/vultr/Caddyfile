@@ -1,3 +1,0 @@
-{$DEPLOY_HOSTNAME} {
-	reverse_proxy deploy:8787
-}

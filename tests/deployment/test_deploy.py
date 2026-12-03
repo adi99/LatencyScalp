@@ -88,12 +88,18 @@ def test_the_vultr_startup_script_hands_over_to_the_shared_installer():
     assert syntax.returncode == 0, syntax.stderr
 
 
-def test_the_readme_buttons_preload_the_compose_file_and_disclose_affiliates():
+def test_the_readme_links_supported_installers_and_discloses_affiliates():
     readme = (ROOT / 'README.md').read_text(encoding='utf-8')
     assert ('https://www.hostinger.com/docker-hosting?compose_url='
             'https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml') in readme
-    assert 'Deploy on Vultr' in readme and 'Affiliate disclosure' in readme
-    assert 'Deploy on Liquid Web' in readme and 'Deploy on hosting.com' in readme
+    assert '](#vultr-chicago)' in readme and 'Affiliate disclosure' in readme
+    for extension in ('cmd', 'command', 'desktop'):
+        launcher = f'deploy/vultr/Deploy-LatencyScalp.{extension}'
+        assert f']({launcher})' in readme
+        assert (ROOT / launcher).is_file()
+    for platform in ('windows', 'macos', 'linux'):
+        assert (f'[hosting-{platform}]: https://github.com/adi99/LatencyScalp/releases/download/'
+                f'hosting-launchers/LatencyScalp-hosting-{platform}') in readme
     assert ('curl -fsSL https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/install.sh | sudo bash'
             in readme)
 

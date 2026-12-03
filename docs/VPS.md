@@ -6,7 +6,7 @@ Quick comparison of cloud hosting options and advanced self-managed deployment.
 
 | Provider | VPS location to choose | Deployment Method | Setup Steps |
 |----------|------------------------|-------------------|-------------|
-| **Vultr** | **Chicago, IL** | HTTPS deploy page | 1. Open the deploy page<br>2. Enter a Vultr API key and confirm the charge<br>3. Click **Deploy to Chicago** |
+| **Vultr** | **Chicago, IL** | Local Vultr CLI launcher | 1. Set up Vultr CLI<br>2. Open the launcher and confirm the price<br>3. Get your dashboard setup code |
 | **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | SSH launchers for Windows, macOS, and Linux | 1. Buy a self-managed VPS<br>2. Install using your SSH login<br>3. Open the dashboard |
 | **Hostinger** | **Boston, MA** | Deploy on Hostinger button with Docker Manager | 1. Choose a VPS plan and region<br>2. Click **Deploy** in Docker Manager<br>3. Check the `app` logs |
 
@@ -18,22 +18,10 @@ For live trading, the guide recommends Vultr Chicago. For paper trading, use hos
 
 ### Vultr Chicago
 
-The deploy page shows Vultr’s current base price and provisions a **Chicago Cloud Compute** instance with **Ubuntu 24.04 x64**, **2 vCPU**, and **4 GB RAM**. LatencyScalp installs on first boot. The trading engine stays stopped until you start it from the dashboard.
+The launcher calls Vultr from your computer. It orders one **Chicago Cloud Compute** VPS with **Ubuntu 24.04 x64**, **2 vCPU**, and **4 GB RAM**. LatencyScalp installs on first boot, and the trading engine stays stopped until you start it from the dashboard.
 
-#### Host the deploy page
-
-Use a Linux host with a fixed public IPv4, Python 3, Docker, and Docker Compose. Make TCP ports `80` and `443` available to Caddy and allow inbound traffic on both. Run this from the repository checkout.
-
-```sh
-bash deploy/vultr/start-https.sh YOUR_PUBLIC_IPV4
-```
-
-The launcher prints a free `sslip.io` URL for the deploy page. Once HTTPS works and the page displays Vultr’s price, use that URL as the README badge target. [Hosting and badge setup](../deploy/vultr/README.md#publish-a-github-readme-button)
-
-#### Deploy LatencyScalp
-
-1. Open the HTTPS deploy page and allowlist the deploy host’s outbound IP in your Vultr API settings. [Vultr API access control](https://docs.vultr.com/platform/other/api/manage-api-access-control)
-2. Enter your Vultr API key, review the price, confirm the charge, and click **Deploy to Chicago**. Vultr bills the account associated with your API key.
+1. Install Node.js 22 or later and Vultr CLI. Configure the CLI with your API key. If the key has an IP allowlist, allow your computer’s public outbound IP. [Setup instructions](../deploy/vultr/README.md#set-up-once)
+2. Open the launcher for [Windows](../deploy/vultr/Deploy-LatencyScalp.cmd), [macOS](../deploy/vultr/Deploy-LatencyScalp.command), or [Linux](../deploy/vultr/Deploy-LatencyScalp.desktop) from your checkout, or run `node deploy/vultr/deploy.mjs` in a terminal. Review the base price and type `DEPLOY` to confirm the order. Vultr bills the account associated with your API key.
 3. In the [Vultr Console](https://my.vultr.com/), open **View Console** for the new instance to find the dashboard URL and one-time setup code. The install log is at `/var/log/latencyscalp-install.log` on the VPS.
 
 ### Hostinger Boston

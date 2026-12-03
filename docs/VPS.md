@@ -62,13 +62,13 @@ Complete [hosting.com VPS checkout](https://hosting.com/hosting/vps-hosting/unma
 #### SSH launcher for Windows, macOS, or Linux
 
 1. Confirm you can connect to the VPS using OpenSSH and that your SSH user has sudo access or is root. The launcher uses your existing SSH settings and keys.
-2. Clone the repository and open the launcher for your OS from the `deploy/hosting.com` folder. Keep its files together so each launcher can use the shared `remote-install.sh` script.
+2. Download the installer for your OS. Extract the whole archive and keep its files together. Open the launcher from the extracted folder.
 
-   | Platform | Launcher |
+   | Download | Launcher |
    | --- | --- |
-   | Windows | Double-click [Install-LatencyScalp.cmd](../deploy/hosting.com/Install-LatencyScalp.cmd) in File Explorer. |
-   | macOS | Double-click [Install-LatencyScalp.command](../deploy/hosting.com/Install-LatencyScalp.command) in Finder. If it lacks execute permission, run `chmod +x deploy/hosting.com/Install-LatencyScalp.command` from the repository root. |
-   | Linux | Open [Install-LatencyScalp.desktop](../deploy/hosting.com/Install-LatencyScalp.desktop) in your file manager. If the file manager requires it, allow launching the trusted shortcut. You can also run `bash deploy/hosting.com/Install-LatencyScalp.command` from the repository root. |
+   | [Windows ZIP](https://github.com/adi99/LatencyScalp/releases/download/hosting-launchers/LatencyScalp-hosting-windows.zip) | Double-click `Install-LatencyScalp.cmd` in File Explorer. If Windows PowerShell blocks the downloaded unsigned script, review `Install-LatencyScalp.ps1` and its source before choosing **Unblock** in that file's **Properties**. [Microsoft instructions](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_signing#run-unsigned-scripts-using-the-remotesigned-policy) |
+   | [macOS ZIP](https://github.com/adi99/LatencyScalp/releases/download/hosting-launchers/LatencyScalp-hosting-macos.zip) | Double-click `Install-LatencyScalp.command` in Finder. If macOS blocks the launcher, review the source before deciding whether to approve it in **Privacy & Security**. [Apple instructions](https://support.apple.com/en-us/102445) |
+   | [Linux tar.gz](https://github.com/adi99/LatencyScalp/releases/download/hosting-launchers/LatencyScalp-hosting-linux.tar.gz) | Open `Install-LatencyScalp.desktop` in your file manager and approve the shortcut if prompted. If your desktop opens it as text, open a terminal in the extracted folder and run `bash ./Install-LatencyScalp.command`. |
 
 3. Enter your SSH alias or `user@host`. Leave the port blank to use your SSH configuration, or enter a port to override it. Click **Install LatencyScalp** on Windows or press Enter at the port prompt on macOS and Linux.
 4. Complete any host verification, authentication, and sudo prompts in the terminal. Use the printed dashboard URL and one-time setup code when the installer finishes.

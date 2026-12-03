@@ -95,9 +95,13 @@ Deploy to a server near Kalshi for lower latency. Access your dashboard over HTT
 | --- | --- | --- | --- |
 | **Vultr** | **Chicago, IL** | Deploy page for an Ubuntu 24.04 VPS with 2 vCPU and 4 GB RAM | [![Sign up for Vultr](https://img.shields.io/badge/Sign%20Up-Vultr-007BFC?style=for-the-badge)](https://www.vultr.com/register/) [![Vultr Chicago deploy setup](https://img.shields.io/badge/Deploy%20Setup-Vultr%20Chicago-007BFC?style=for-the-badge)][vultr-deploy] |
 | **Hostinger** | **Boston, MA** | Docker VPS checkout with the LatencyScalp Compose file preloaded | [![Deploy on Hostinger](https://assets.hostinger.com/vps/deploy.svg)](https://www.hostinger.com/docker-hosting?compose_url=https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/docker-compose.yml) |
-| **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Windows, macOS, and Linux SSH installers for an existing self-managed VPS | [![Register and buy a VPS on hosting.com](https://img.shields.io/badge/Register%20%26%20Buy%20VPS-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/hosting/vps-hosting/unmanaged/linux/)<br>[![Windows installer](https://img.shields.io/badge/Install-Windows-E4002B?style=for-the-badge)](deploy/hosting.com/Install-LatencyScalp.cmd) [![macOS installer](https://img.shields.io/badge/Install-macOS-E4002B?style=for-the-badge)](deploy/hosting.com/Install-LatencyScalp.command) [![Linux installer](https://img.shields.io/badge/Install-Linux-E4002B?style=for-the-badge)](deploy/hosting.com/Install-LatencyScalp.desktop)<br>[Launcher instructions](#hostingcom) |
+| **hosting.com** | **Ashburn, VA** or **Buffalo, NY** | Windows, macOS, and Linux SSH installers for an existing self-managed VPS | [![Register and buy a VPS on hosting.com](https://img.shields.io/badge/Register%20%26%20Buy%20VPS-hosting.com-E4002B?style=for-the-badge)](https://hosting.com/hosting/vps-hosting/unmanaged/linux/)<br>[![Download Windows installer](https://img.shields.io/badge/Download-Windows-E4002B?style=for-the-badge)][hosting-windows] [![Download macOS installer](https://img.shields.io/badge/Download-macOS-E4002B?style=for-the-badge)][hosting-macos] [![Download Linux installer](https://img.shields.io/badge/Download-Linux-E4002B?style=for-the-badge)][hosting-linux]<br>[Launcher instructions](#hostingcom) |
 
 [vultr-deploy]: #vultr-chicago
+
+[hosting-windows]: https://github.com/adi99/LatencyScalp/releases/download/hosting-launchers/LatencyScalp-hosting-windows.zip
+[hosting-macos]: https://github.com/adi99/LatencyScalp/releases/download/hosting-launchers/LatencyScalp-hosting-macos.zip
+[hosting-linux]: https://github.com/adi99/LatencyScalp/releases/download/hosting-launchers/LatencyScalp-hosting-linux.tar.gz
 
 Use at least 2 vCPU and 4 GB RAM on any provider.
 
@@ -131,13 +135,13 @@ Hostinger handles checkout and Docker setup without a Hostinger API key or a sep
 
 #### hosting.com
 
-Click **Register & Buy VPS** above and complete checkout for a self-managed Ubuntu 24.04 VPS without a control panel. Once hosting.com provisions it, confirm your SSH access, clone this repository, and open the launcher for your computer.
+Click **Register & Buy VPS** above and complete checkout for a self-managed Ubuntu 24.04 VPS without a control panel. Once hosting.com provisions it, confirm your SSH access. Download the installer for your computer, extract the entire archive, and open the launcher from the extracted folder.
 
 | Platform | Launcher |
 | --- | --- |
-| Windows | Double-click [Install-LatencyScalp.cmd](deploy/hosting.com/Install-LatencyScalp.cmd) in File Explorer. |
-| macOS | Double-click [Install-LatencyScalp.command](deploy/hosting.com/Install-LatencyScalp.command) in Finder. |
-| Linux | Open [Install-LatencyScalp.desktop](deploy/hosting.com/Install-LatencyScalp.desktop) in your file manager. |
+| [Windows][hosting-windows] | Double-click `Install-LatencyScalp.cmd` in File Explorer. |
+| [macOS][hosting-macos] | Double-click `Install-LatencyScalp.command` in Finder. |
+| [Linux][hosting-linux] | Open `Install-LatencyScalp.desktop` in your file manager. |
 
 Enter your usual SSH alias or `user@host` and complete any SSH and sudo prompts. When installation finishes, the terminal shows the dashboard URL and one-time setup code. [Launcher requirements and manual install](docs/VPS.md#hostingcom)
 

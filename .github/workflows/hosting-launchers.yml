@@ -1,0 +1,44 @@
+name: Hosting.com launcher downloads
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/hosting.com/**'
+      - '.github/workflows/hosting-launchers.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hosting-launcher-downloads
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Package the Windows, macOS, and Linux launchers
+        run: python3 deploy/hosting.com/package_launchers.py "$RUNNER_TEMP/hosting-launchers"
+      - name: Publish installer downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=hosting-launchers
+          assets=(
+            "$RUNNER_TEMP/hosting-launchers/LatencyScalp-hosting-windows.zip"
+            "$RUNNER_TEMP/hosting-launchers/LatencyScalp-hosting-macos.zip"
+            "$RUNNER_TEMP/hosting-launchers/LatencyScalp-hosting-linux.tar.gz"
+          )
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --latest=false --title "Hosting.com SSH launchers" \
+              --notes "Download the archive for your computer, extract it, and open the launcher. The launcher connects over SSH to an existing self-managed VPS."
+          fi

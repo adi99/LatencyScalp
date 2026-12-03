@@ -130,16 +130,7 @@ class Supervisor:
                    DASHBOARD_START_PAUSED='true', LATENCYSCALP_PROCESS_INSTANCE=command['id'])
         env['KALSHI_BASE_URL'] = 'https://external-api.kalshi.com/trade-api/v2'
         env['KALSHI_WS_URL'] = 'wss://external-api-ws.kalshi.com/trade-api/ws/v2'
-        stage = command['mode']
-        if command['mode'] == 'live':
-            stage = env.get('DEPLOYMENT_STAGE')
-            if stage not in ('tiny_production', 'production'):
-                stage = 'production'
-            # Without a valid measured baseline, live runs at tiny_production
-            # (PRODUCTION_ALLOCATION_FRACTION) to collect one; full production
-            # needs the baseline.
-            if stage == 'production' and not self.latency_gate.status()['ready']:
-                stage = 'tiny_production'
+        stage = 'production' if command['mode'] == 'live' else command['mode']
         env['DEPLOYMENT_STAGE'] = stage
         # Keep stderr (tracebacks, interpreter and import errors) so a crash
         # before the runner writes its report can still be diagnosed. Engine
@@ -175,16 +166,6 @@ class Supervisor:
         status = await self.status()
         if command['action'] in ('start', 'resume') and command['revision'] != self.preferences.revision():
             raise RuntimeError('Saved configuration changed; reload before issuing this command')
-        # Starting only brings the engine online with entries paused. The
-        # measured baseline is required when enabling full-production live
-        # entries, not startup. A tiny_production engine this supervisor
-        # launched may trade without one, to collect it; an engine it cannot
-        # identify is treated as full production.
-        if command['action'] == 'resume' and command['mode'] == 'live' and not (
-                self.child_stage == 'tiny_production'
-                and self.child_instance is not None
-                and status['process'].get('instance') == self.child_instance):
-            await asyncio.to_thread(self.latency_gate.require)
         if command['action'] == 'start':
             if (self.root / 'data' / 'vps-maintenance.lock').exists():
                 raise RuntimeError('VPS maintenance is in progress; engine start is blocked')

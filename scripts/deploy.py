@@ -63,19 +63,17 @@ def main() -> None:
         max_alert_to_fill_p95_ms=args.latency_max_p95_ms,
     ) if args.require_latency_evidence or args.latency_budgets else None
     budgets = LatencyBudgets(**json.loads(args.latency_budgets.read_text())) if args.latency_budgets else None
-    if args.stage in ('tiny_production', 'production') and not budgets:
+    if args.stage == 'production' and not budgets:
         parser.error('Production requires --latency-budgets and --clock-evidence')
     if budgets and not args.clock_evidence:
         parser.error('--latency-budgets requires --clock-evidence')
 
-    def env_for(image: str, stage: DeploymentStage) -> dict:
+    def env_for(image: str, stage: DeploymentStage | str) -> dict:
         values = dict(environment)
         values["BOT_IMAGE"] = image
-        values["DEPLOYMENT_STAGE"] = stage.value
-        values["OPERATING_MODE"] = {
-            "replay": "replay", "shadow": "shadow",
-            "tiny_production": "live", "production": "live",
-        }[stage.value]
+        stage_value = stage.value if isinstance(stage, DeploymentStage) else stage
+        values["DEPLOYMENT_STAGE"] = stage_value
+        values["OPERATING_MODE"] = stage_value if stage_value in ("replay", "shadow") else "live"
         return values
 
     target = DeploymentStage(args.stage)
@@ -97,7 +95,7 @@ def main() -> None:
         time.sleep(max(args.health_interval, 0))
         return snapshot
 
-    def rollback(image: str, stage: DeploymentStage) -> None:
+    def rollback(image: str, stage: DeploymentStage | str) -> None:
         _run_compose(args.compose_file, env_for(image, stage), "up", "-d", "--wait")
 
     state = manager.promote(

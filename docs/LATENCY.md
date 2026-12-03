@@ -26,22 +26,21 @@ The bot tracks timing from alert receipt through decision, order request, respon
 
 `ENTRY_SUBMISSION_CONCURRENCY` (default: 2) allows parallel entries for different markets. Use `1` for baseline measurements.
 
-## Validation Before Live Trading
+## Measuring Live Execution
 
 1. Run the tests (`python -m pytest`)
-2. Run shadow mode with real feeds
-3. Run `tiny_production` live (1% allocation) to collect evidence
-4. Measure latency and validate before promoting to full production
+2. Collect execution evidence during a live run using the configured entry sizing mode
+3. Measure latency and validate it against the opportunity window
 
 ### Baseline Collection (Dashboard)
 
-**Home** shows the **Live latency gate** with two capture buttons:
+**Home** shows the **Live latency baseline** with two capture buttons:
 - **Capture measured baseline**: From running live engine (needs 20+ signal samples)
 - **Capture from last recorded run**: From ledger after engine stopped
 
 Baseline saved to `data/latency-baseline.json`, valid for 24 hours.
 
-**Without baseline:** Live starts at `tiny_production` (1% allocation) automatically to collect baseline data.
+Dashboard-managed live runs can collect evidence before a baseline exists. Deployment CLI promotion to production requires calibrated budgets and fresh clock evidence.
 
 ### Calibrated Budgets
 

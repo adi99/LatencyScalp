@@ -39,9 +39,9 @@ Closing the dashboard leaves supervisor and engine running. Neither service auto
 
 ## Latency Baseline
 
-**Without baseline:** Live starts at `tiny_production` (1% allocation) to collect evidence.
+Live starts paused and uses quarter-Kelly sizing against available Kalshi cash by default. Choose **Fixed cash percentage** in **Setup → Settings** to size entries from **Cash per entry (%)**. The **Available cash** card reflects pending buy reservations. **Kalshi cash history** shows the exchange-reported cash balance by day. Resume once engine readiness checks pass. Capture a measured baseline to assess live execution or qualify a deployment CLI promotion.
 
-**Full production requires:**
+**Baseline requirements:**
 - 20+ execution samples
 - Positive markouts
 - 24-hour validity

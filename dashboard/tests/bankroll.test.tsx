@@ -14,7 +14,8 @@ const points = [
 it('shows the Kalshi balance with dated coverage and gaps instead of connecting missing days', () => {
   render(<Bankroll scope="live" snapshot={{engine_online: false, bankroll_history: {start: '2026-07-21', end: '2026-10-18', points}} as Snapshot} />);
   const kalshi = screen.getByLabelText('Kalshi live bankroll');
-  expect(within(kalshi).getByText('$120.00', {selector: 'strong'})).toBeTruthy();
+  expect(within(kalshi).getByText('$110.00', {selector: 'strong'})).toBeTruthy();
+  expect(within(kalshi).queryByText('$120.00')).toBeNull();
   expect(within(kalshi).getByText(/2 of 90 days recorded/)).toBeTruthy();
   expect(within(kalshi).getByText(/Engine offline/)).toBeTruthy();
   // A 3-day gap: the two days are not joined (two separate subpaths, no shaded area).
@@ -49,18 +50,18 @@ const live = [
 describe("equity curve", () => {
   it("marks deposits and withdrawals the fills do not explain", () => {
     const { data, markers, flows } = liveCurve(live);
-    expect(data.map(d => d.value)).toEqual([100, 302, 305]);
+    expect(data.map(d => d.value)).toEqual([90, 290, 285]);
     expect(markers).toEqual([{ index: 1, tone: "up", label: expect.stringContaining("+$200.00 not explained by recorded fills") }]);
     expect(flows).toHaveLength(1);
-    expect(data[1].detail).toContain("Deposit $200.00");
+    expect(data[1].detail).toContain("Unexplained change +$200.00");
   });
 
   it("draws the live curve with a transfer marker and lists transfers", () => {
     const { container } = render(<Bankroll scope="live" snapshot={{ engine_online: true,
       bankroll_history: { start: "2026-07-20", end: "2026-10-17", points: live } } as Snapshot} />);
     expect(container.querySelectorAll(".viz-marker-up")).toHaveLength(1);
-    expect(screen.getByText("Cash transfers (1)")).toBeTruthy();
-    expect(screen.getByText(/of which \+\$0.00 is a transfer|Change since 2026-10-16: \+\$3.00/)).toBeTruthy();
+    expect(screen.getByText("Unexplained cash changes (1)")).toBeTruthy();
+    expect(screen.getByText('Change since 2026-10-16: -$5.00')).toBeTruthy();
   });
 
   it("builds paper equity from the starting balance, realized P&L and today's unrealized P&L", () => {

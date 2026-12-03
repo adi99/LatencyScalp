@@ -452,11 +452,16 @@ class PaperBankroll:
     limits follow results as they follow the account in live trading.
     """
 
-    def __init__(self, ledger, position_manager, *, starting_balance: float):
+    def __init__(self, ledger, position_manager, *, starting_balance: float, fill_lock):
         self.ledger, self.position_manager = ledger, position_manager
         self.starting_balance = float(starting_balance)
+        self.fill_lock = fill_lock
 
     async def refresh(self) -> Dict[str, Any]:
+        async with self.fill_lock:
+            return await self._refresh_locked()
+
+    async def _refresh_locked(self) -> Dict[str, Any]:
         realized = float(await self.ledger.realized_pnl_total())
         equity = max(0.0, self.starting_balance + realized)
         positions = await self.position_manager.get_all_positions(include_cost_basis=True)
@@ -467,7 +472,7 @@ class PaperBankroll:
                 cost = float(position.get("entry_price") or 0) * float(position.get("size") or 0)
             open_cost += float(cost) / 100
         cash = {"kalshi": max(0.0, equity - open_cost)}
-        self.position_manager.set_bankroll(equity)
+        self.position_manager.set_bankroll(cash['kalshi'], exposure_limit=equity)
         setter = getattr(self.position_manager, "set_venue_cash", None)
         if setter is not None:
             setter(cash)

@@ -33,6 +33,7 @@ class TestDashboardProduct:
         {'SPORTS_TO_MONITOR': []}, {'SPORTS_TO_MONITOR': ['golf']},
         {'SECRET_PROVIDER': 'plaintext'}, {'OPERATING_MODE': 'live'},
         {'MIN_EDGE_THRESHOLD': '0.1'}, [], None,
+        {'MAX_ENTRY_BANKROLL_FRACTION': 0}, {'MAX_ENTRY_BANKROLL_FRACTION': 1.01},
         {'BETFAIR_ODDS_VERIFICATION_MODE': 'bypass'},
         {'PINNODDS_REST_VERIFICATION_ENABLED': True},
     ])
@@ -41,7 +42,8 @@ class TestDashboardProduct:
 
     def test_atomic_revision_and_secret_isolation(self, tmp_path, monkeypatch):
         store = Preferences(tmp_path / 'settings.json', vault=Vault())
-        saved = store.save({'SPORTS_TO_MONITOR': ['soccer'], 'MAX_DAILY_LOSS': 125}, '')
+        saved = store.save({'SPORTS_TO_MONITOR': ['soccer'], 'MAX_DAILY_LOSS': 125,
+                            'MAX_ENTRY_BANKROLL_FRACTION': .02}, '')
         before = store.path.read_bytes()
         with pytest.raises(ValueError): store.save({'MAX_DAILY_LOSS': 200}, '')
         assert store.path.read_bytes() == before
@@ -49,6 +51,7 @@ class TestDashboardProduct:
         assert 'secret-never-in-json' not in store.path.read_text()
         assert 'secret-never-in-json' not in json.dumps(store.public())
         assert store.public()['credentials']['pinnodds'] is True
+        assert store.public()['fields']['MAX_ENTRY_BANKROLL_FRACTION']['percent'] is True
         assert store.credential('pinnodds')['PINNODDS_API_KEY'] == 'secret-never-in-json'
         monkeypatch.setattr('src.dashboard.preferences.Preferences', lambda: store)
         monkeypatch.setenv('MAX_DAILY_LOSS', '500')
@@ -56,6 +59,7 @@ class TestDashboardProduct:
         revision, credentials = load_startup_preferences()
         import os
         assert os.environ['MAX_DAILY_LOSS'] == '125'
+        assert os.environ['MAX_ENTRY_BANKROLL_FRACTION'] == '0.02'
         assert os.environ['SPORTS_TO_MONITOR'] == 'soccer'
         assert revision == saved['revision']
         assert credentials['PINNODDS_API_KEY'] == 'secret-never-in-json'
@@ -449,8 +453,8 @@ class TestDashboardPositionExit:
                 audit=await (await client.get('/api/activity')).json()
                 assert any(r['action']=='position.exit' and r['outcome']=='accepted' for r in audit['items'])
 
-    @pytest.mark.parametrize('baseline_ready,stage', [(True, 'production'), (False, 'tiny_production')])
-    def test_production_start_uses_production_endpoint_pair_and_keeps_risk_limits(self, tmp_path,monkeypatch,baseline_ready,stage):
+    @pytest.mark.parametrize('baseline_ready', [True, False])
+    def test_production_start_uses_production_endpoint_pair_and_keeps_risk_limits(self, tmp_path,monkeypatch,baseline_ready):
         from tests.dashboard.process_helpers import supervisor, command
         service=supervisor(tmp_path)
         popen=Mock();monkeypatch.setattr('src.dashboard.supervisor.subprocess.Popen',popen)
@@ -460,9 +464,8 @@ class TestDashboardPositionExit:
         monkeypatch.setenv('MAX_DAILY_LOSS','25')
         service.launch(command(mode='live'))
         env=popen.call_args.kwargs['env']
-        # Without a valid baseline, live collects one at the tiny stage.
-        assert env['OPERATING_MODE']=='live' and env['DEPLOYMENT_STAGE']==stage
-        assert service.child_stage==stage
+        assert env['OPERATING_MODE']=='live' and env['DEPLOYMENT_STAGE']=='production'
+        assert service.child_stage=='production'
         assert env['KALSHI_BASE_URL']=='https://external-api.kalshi.com/trade-api/v2'
         assert env['KALSHI_WS_URL']=='wss://external-api-ws.kalshi.com/trade-api/ws/v2'
         assert env['MAX_DAILY_LOSS']=='25' and env['DASHBOARD_START_PAUSED']=='true'

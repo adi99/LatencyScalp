@@ -17,8 +17,8 @@ export function PnlSummary({snapshot: s, scope, onScope, fresh}: {snapshot: Snap
   const quoted = fresh && s?.engine_online ? positions.filter(p => p.quote_status === "Fresh") : [];
   const valued = quoted.filter(p => p.unrealized_pnl != null);
   const unrealized = valued.length ? valued.reduce((sum, p) => sum + Number(p.unrealized_pnl), 0) : null;
-  const equity = s?.account_equity;
-  const equityInScope = equity && (scope === "all" || scope === equity.mode);
+  const cash = s?.account_equity;
+  const cashInScope = cash && (scope === "all" || scope === cash.mode);
   return <section aria-label="P&L accounting and scope" className="pnl-summary">
     <div className="panel pnl-scope">
       <label>Performance mode scope <select aria-label="Performance mode scope" value={scope} onChange={e => onScope(e.target.value)}>
@@ -42,10 +42,10 @@ export function PnlSummary({snapshot: s, scope, onScope, fresh}: {snapshot: Snap
         <p>{s?.ledger_available ? `${quoted.length} of ${positions.length} positions have fresh quotes; ${valued.length} valued` : "Position coverage unavailable"}</p>
         <Fine>{scopeLabel(scope)} · Available bids less remaining cost, entry fees and estimated exit fees. Unvalued positions excluded; estimates are not guaranteed proceeds.{!fresh || !s?.engine_online ? " Engine valuation unavailable or stale." : ""}</Fine>
       </article>
-      <article className="stat" aria-label="Account equity">
-        <h3>Account equity</h3><strong>{money(equityInScope ? equity.value : null)}</strong>
-        <p>{equityInScope ? `${equity.mode.toUpperCase()} Kalshi account · Kalshi-reported cash and holdings` : "No Kalshi-reported account value for this scope"}</p>
-        <Fine>{equityInScope ? `Account snapshot: ${utc(equity.as_of)}. Reconciliation: ${equity.reconciliation_status}. Includes the whole Kalshi account, not only bot positions.${!fresh || !s?.engine_online ? " Connection stale; last reported value." : ""}` : "Simulation bankroll and local risk equity are not account equity."}</Fine>
+      <article className="stat" aria-label="Available cash">
+        <h3>Available cash</h3><strong>{money(cashInScope ? cash.value : null)}</strong>
+        <p>{cashInScope ? "LIVE Kalshi account · Cash available to trade" : "Live Kalshi cash is unavailable for this scope"}</p>
+        <Fine>{cashInScope ? `Balance read ${utc(cash.as_of)}. Reconciliation is ${cash.reconciliation_status}. Pending buys reserve cash. Open contracts are tracked under Positions.${!fresh || !s?.engine_online ? " Connection stale. Showing the last reported value." : ""}` : "Live cash appears after the engine reads the account balance."}</Fine>
       </article>
     </div>
   </section>;

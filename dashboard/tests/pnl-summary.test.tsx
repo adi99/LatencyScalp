@@ -32,6 +32,7 @@ it("labels the all-mode daily total and account timestamp, and removes stale val
   expect(screen.getByText("$123.45")).toBeTruthy();
   expect(screen.getByText(/not live-only performance/)).toBeTruthy();
   expect(screen.getByText(/LIVE Kalshi account/)).toBeTruthy();
+  expect(within(screen.getByLabelText('Available cash')).getByText('$999.00')).toBeTruthy();
   expect(screen.getByText(/2026-10-18 12:00:00 UTC/)).toBeTruthy();
   expect(within(screen.getByLabelText("Estimated unrealized P&L")).getByText("—")).toBeTruthy();
   expect(screen.getByText("0 of 3 positions have fresh quotes; 0 valued")).toBeTruthy();

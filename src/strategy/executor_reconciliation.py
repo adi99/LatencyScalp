@@ -315,35 +315,28 @@ class ReconciliationMixin:
                 logger.exception("Reconciliation operator alert callback failed")
 
     def _update_bankroll(self, balance: Any) -> Optional[float]:
-        """Set the sizing bankroll to the accounts' equity; return it in dollars.
-
-        Equity is the Kalshi account's cash plus the marked value of open
-        positions. Its cash is recorded too, so no order spends more than the
-        account (and the market's exchange shard) holds.
-        With order submission enabled (live) it is authoritative, even
-        at zero, which stops new entries. Without it (shadow, replay) an
-        unfunded account keeps MAX_TOTAL_EXPOSURE as a paper bankroll so
-        decisions can still be sized. An unreadable balance changes nothing.
-        """
+        """Use cash for sizing and keep marked exposure in the portfolio risk ceiling."""
         if not isinstance(balance, dict):
             return None
+        cash = self._venue_cash_dollars(balance)
+        if cash is None:
+            return None
         try:
-            equity_cents = Decimal(str(balance["balance"])) + Decimal(str(balance["portfolio_value"]))
+            holdings = Decimal(str(balance['portfolio_value']))
         except (KeyError, InvalidOperation, ValueError, TypeError):
             return None
-        if not equity_cents.is_finite() or equity_cents < 0:
+        if not holdings.is_finite() or holdings < 0:
             return None
-        if equity_cents == 0 and not self.submissions_enabled:
+        dollars = cash['kalshi']
+        exposure_limit = dollars + float(holdings) / 100
+        if exposure_limit == 0 and not self.submissions_enabled:
             return None
         setter = getattr(self.position_manager, "set_bankroll", None)
         if setter is None:
             return None
-        multiplier = float(self._config_value("DEPLOYMENT_ALLOCATION_MULTIPLIER", 1.0))
-        dollars = float(equity_cents) / 100 * multiplier
-        setter(dollars)
+        setter(dollars, exposure_limit=exposure_limit)
         cash_setter = getattr(self.position_manager, "set_venue_cash", None)
-        cash = self._venue_cash_dollars(balance)
-        if cash_setter is not None and cash is not None:
+        if cash_setter is not None:
             cash_setter(cash)
         if 'shard_cash_dollars' in balance:
             self.position_manager.set_shard_cash(balance['shard_cash_dollars'])
@@ -618,14 +611,24 @@ class ReconciliationMixin:
             discrepancies.append(equity_error)
 
         classifications = {row["classification"] for row in discrepancies}
-        if "unsafe_divergence" in classifications:
-            status = "unsafe_divergence"
-        elif "recoverable_drift" in classifications:
-            status = "recoverable_drift"
-        elif "expected_lag" in classifications:
-            status = "expected_lag"
-        else:
-            status = "completed"
+        # Recheck under the fill lock. A newer fill can arrive during the REST
+        # reads or the ledger awaits above. Rebasing cash would erase its delta.
+        async with self._fill_state_lock():
+            as_of = snapshot['as_of_timestamp']
+            caught_up = (snapshot['caught_up'] and self._latest_user_event_ts <= as_of
+                         and as_of >= getattr(self, '_cash_snapshot_as_of', 0))
+            bankroll_updated = caught_up and self._update_bankroll(snapshot['balance']) is not None
+            if bankroll_updated:
+                self.account_balance = snapshot['balance']
+                self._cash_snapshot_as_of = as_of
+            if "unsafe_divergence" in classifications:
+                status = "unsafe_divergence"
+            elif not caught_up or "expected_lag" in classifications:
+                status = "expected_lag"
+            elif "recoverable_drift" in classifications:
+                status = "recoverable_drift"
+            else:
+                status = "completed"
         summary = {
             "timestamp": datetime.now(timezone.utc),
             "status": status,
@@ -640,17 +643,15 @@ class ReconciliationMixin:
                 datetime.fromtimestamp(snapshot["required_timestamp"], timezone.utc).isoformat()
                 if snapshot["required_timestamp"] > 0 else None
             ),
-            "user_data_caught_up": snapshot["caught_up"],
+            "user_data_caught_up": caught_up,
             "equity": equity,
             "discrepancy_count": len(discrepancies),
             "discrepancies": discrepancies,
             "submissions_enabled": True,
         }
-        self.account_balance = snapshot["balance"]
-        summary['venue_bankroll'] = venue_bankroll(
-            self.account_balance, self._config_value('OPERATING_MODE', 'unknown'),
-            summary['user_data_as_of'])
-        self._update_bankroll(self.account_balance)
+        summary['venue_bankroll'] = (venue_bankroll(
+            snapshot['balance'], self._config_value('OPERATING_MODE', 'unknown'),
+            summary['user_data_as_of']) if bankroll_updated else [])
         self.last_reconciliation = summary
         await self.ledger.record_reconciliation(summary, discrepancies)
         if status == "unsafe_divergence":

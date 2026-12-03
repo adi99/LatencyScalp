@@ -27,10 +27,9 @@ Rotate an API key as follows:
 
 1. Create a replacement in the same environment with the minimum required access.
 2. Store it as a new secret-manager version or new mount, preserving the old version.
-3. Run replay and shadow gates with the candidate, then authenticate and reconcile a
+3. Run the replay check with the candidate, then authenticate and reconcile a
    standby using the new key.
-4. Promote through tiny production. Drain/pause the existing writer before
-   switching the production mount atomically and restarting it.
+4. Drain/pause the existing writer before switching the production mount atomically and restarting it.
 5. Confirm authentication, feed health, and a zero-discrepancy reconciliation before
    revoking the old key. Roll the mount back to the previous version on any failure.
 
@@ -48,22 +47,25 @@ python -m pip install --require-hashes -r requirements.lock
 The Kalshi SDK is deliberately fixed at `3.30.0` (`kalshi-python-async`). To upgrade it,
 change the exact version
 in `requirements.txt`, regenerate `requirements.lock` with the documented `uv pip
-compile` command in its header, run all tests plus replay/shadow qualification, and
+compile` command in its header, run all tests and replay qualification, and
 review the generated client diff before merging.
 
 Build and publish an image, then promote the exact registry digest—not a tag:
 
 ```sh
 python scripts/deploy.py replay registry.example/latencyscalp@sha256:<64-hex-digest>
-python scripts/deploy.py shadow registry.example/latencyscalp@sha256:<64-hex-digest>
-python scripts/deploy.py tiny_production registry.example/latencyscalp@sha256:<64-hex-digest>
+python scripts/deploy.py production registry.example/latencyscalp@sha256:<64-hex-digest> --latency-budgets latency-budgets.json --clock-evidence clock-sync.json
 ```
 
-Promotion is strictly `replay -> shadow -> tiny_production -> production`.
+Promotion can go directly from `replay` to `production`. An optional `shadow`
+stage between them lets you test paper trading. Production latency checks use live
+execution evidence.
 Each step runs migrations and requires consecutive healthy status responses. Replay
 requires `smoke_ok`; later stages require readiness and a completed/recoverable,
 zero-discrepancy reconciliation. Failure automatically redeploys the last-known-good
-image and stage and records the rejected digest in `.deploy/state.json`.
+image and stage and records the rejected digest in `.deploy/state.json`. An older
+rollout record can advance directly to production. For a direct launch with an old
+explicit live stage, update `DEPLOYMENT_STAGE` to `production`.
 
 CI verifies hashed dependencies and digest-pinned bases, runs the migration and startup
 smoke tests, then enforces the unit and coverage gates. Back up the ledger before a

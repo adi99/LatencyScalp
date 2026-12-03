@@ -6,6 +6,7 @@ import json
 import os
 import time
 from contextlib import suppress
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -480,19 +481,22 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
                     p['quote_status'] = 'Fresh'
                     if p['entry_fees'] is not None:
                         p['unrealized_pnl'] = str(Decimal(p['quantity']) * Decimal(str(p['bid'])) / 100 - Decimal(p['cost']) - Decimal(str(p['entry_fees'])) - Decimal(str(mark['exit_fee'])))
+            venue_cash = status.get('risk', {}).get('venue_cash') or {}
             for row in data.get('venue_exposure', []):
-                cash = (status.get('risk', {}).get('venue_cash') or {}).get(row['venue'], {})
+                cash = venue_cash.get(row['venue'], {})
                 row['available_cash'] = str(cash['available']) if cash.get('available') is not None else None
                 row['cash_observed_at'] = cash.get('observed_at')
             data['uncertain_order_count'] = status.get('risk', {}).get('uncertain_orders')
             reconciliation = status.get('reconciliation') or {}
-            equity = (reconciliation.get('equity') or {}).get('account_equity_cents')
-            if equity is not None and status.get('operating_mode') == 'live':
-                value = Decimal(str(equity)) / 100
+            cash = venue_cash.get('kalshi', {})
+            if cash.get('available') is not None and status.get('operating_mode') == 'live':
+                value = Decimal(str(cash['available']))
                 if value.is_finite() and value >= 0:
+                    observed = cash.get('observed_at')
                     data['account_equity'] = {
                         'value': str(value), 'mode': status['operating_mode'],
-                        'as_of': reconciliation.get('user_data_as_of'),
+                        'as_of': (datetime.fromtimestamp(observed, timezone.utc).isoformat()
+                                  if observed is not None else reconciliation.get('user_data_as_of')),
                         'reconciliation_status': reconciliation.get('status', 'unknown'),
                     }
         except Exception:

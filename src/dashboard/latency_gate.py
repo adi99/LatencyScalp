@@ -1,4 +1,4 @@
-"""Local measured baseline for supervised live starts and resumes."""
+"""Measured latency baseline for live execution assessment."""
 import hashlib
 import json
 import time
@@ -147,12 +147,7 @@ class DashboardLatencyGate:
             return {'ready': True, 'reasons': [], 'captured_at': captured,
                     'baseline_run_id': budgets.baseline_run_id}
         except FileNotFoundError:
-            reason = 'No measured baseline saved. Start live at the tiny stage to collect one, then capture it below.'
+            reason = 'No measured baseline saved. Capture one after a live run has enough execution evidence.'
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             reason = str(exc) if isinstance(exc, ValueError) else 'Baseline evidence is unreadable or invalid; recapture it'
         return {'ready': False, 'reasons': [reason]}
-
-    def require(self):
-        result = self.status()
-        if not result['ready']:
-            raise RuntimeError('Live latency gate: ' + '; '.join(result['reasons']))

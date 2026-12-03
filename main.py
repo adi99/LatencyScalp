@@ -346,45 +346,41 @@ class LatencyBot:
             on_half_open=self._on_circuit_half_open
         )
         
-        allocation = Config.DEPLOYMENT_ALLOCATION_MULTIPLIER
         self.portfolio_risk = PortfolioRiskEngine(
             PortfolioRiskLimits(
-                max_event_exposure=Config.MAX_EVENT_EXPOSURE * allocation,
-                max_sport_exposure=Config.MAX_SPORT_EXPOSURE * allocation,
-                max_league_exposure=Config.MAX_LEAGUE_EXPOSURE * allocation,
-                max_start_bucket_exposure=Config.MAX_START_BUCKET_EXPOSURE * allocation,
-                max_correlated_exposure=Config.EFFECTIVE_MAX_CORRELATED_EXPOSURE,
-                max_liquidity_adjusted_loss=Config.MAX_LIQUIDITY_ADJUSTED_LOSS * allocation,
-                max_settlement_exposure=Config.MAX_SETTLEMENT_EXPOSURE * allocation,
-                max_unresolved_exposure=Config.MAX_UNRESOLVED_EXPOSURE * allocation,
-                max_turnover=Config.EFFECTIVE_MAX_TURNOVER_DOLLARS,
-                max_fee_budget=Config.MAX_FEE_BUDGET_DOLLARS * allocation,
+                max_event_exposure=Config.MAX_EVENT_EXPOSURE,
+                max_sport_exposure=Config.MAX_SPORT_EXPOSURE,
+                max_league_exposure=Config.MAX_LEAGUE_EXPOSURE,
+                max_start_bucket_exposure=Config.MAX_START_BUCKET_EXPOSURE,
+                max_correlated_exposure=Config.MAX_CORRELATED_EXPOSURE,
+                max_liquidity_adjusted_loss=Config.MAX_LIQUIDITY_ADJUSTED_LOSS,
+                max_settlement_exposure=Config.MAX_SETTLEMENT_EXPOSURE,
+                max_unresolved_exposure=Config.MAX_UNRESOLVED_EXPOSURE,
+                max_turnover=Config.MAX_TURNOVER_DOLLARS,
+                max_fee_budget=Config.MAX_FEE_BUDGET_DOLLARS,
                 turnover_window_seconds=Config.TURNOVER_WINDOW_SECONDS,
                 volatility_target=Config.VOLATILITY_TARGET,
                 minimum_size_multiplier=Config.MIN_POSITION_SIZE_MULTIPLIER,
-                max_drawdown=Config.MAX_PORTFOLIO_DRAWDOWN * allocation,
+                max_drawdown=Config.MAX_PORTFOLIO_DRAWDOWN,
                 drawdown_floor_multiplier=Config.DRAWDOWN_FLOOR_MULTIPLIER,
                 consecutive_loss_limit=Config.CONSECUTIVE_LOSS_LIMIT,
                 cooldown_seconds=Config.CONSECUTIVE_LOSS_COOLDOWN_SECONDS,
-                default_strategy_budget=Config.DEFAULT_STRATEGY_CAPITAL_BUDGET * allocation,
+                default_strategy_budget=Config.DEFAULT_STRATEGY_CAPITAL_BUDGET,
             ),
-            strategy_budgets={
-                name: budget * allocation
-                for name, budget in Config.STRATEGY_CAPITAL_BUDGETS.items()
-            },
+            strategy_budgets=Config.STRATEGY_CAPITAL_BUDGETS,
         )
-        # The bankroll is the accounts' equity, set on every balance read. When
+        # The bankroll is available cash, updated on every balance read. When
         # orders are sent it starts at zero, so nothing is sized against money
         # that has not been read; shadow and replay start from the paper value.
         self.position_manager = PositionManager(
-            # Quarter Kelly alone sizes each trade; no contract or per-trade
-            # dollar limit. Venue cash and the exposure limits still apply.
-            max_total_exposure=0.0 if Config.SUBMISSIONS_ENABLED else Config.EFFECTIVE_MAX_TOTAL_EXPOSURE,
-            max_correlated_exposure=Config.EFFECTIVE_MAX_CORRELATED_EXPOSURE,
+            max_total_exposure=0.0 if Config.SUBMISSIONS_ENABLED else Config.MAX_TOTAL_EXPOSURE,
+            max_correlated_exposure=Config.MAX_CORRELATED_EXPOSURE,
             portfolio_risk=self.portfolio_risk,
-            kelly_fraction=Config.KELLY_FRACTION,
-            max_urgent_exit_exposure=Config.MAX_URGENT_EXIT_EXPOSURE * allocation,
+            max_urgent_exit_exposure=Config.MAX_URGENT_EXIT_EXPOSURE,
             fee_coefficient=Config.KALSHI_FEE_COEFFICIENT,
+            max_entry_bankroll_fraction=Config.MAX_ENTRY_BANKROLL_FRACTION,
+            fixed_entry_cash_fraction=(Config.FIXED_ENTRY_CASH_FRACTION
+                                       if Config.ENTRY_SIZING_MODE == 'fixed_cash_percent' else None),
         )
         
         # Initialize liquidity filter and fee calculator
@@ -449,7 +445,7 @@ class LatencyBot:
             paper_trading=Config.PAPER_TRADING,
             use_batch=False,  # Set to True to enable batch order execution
             ledger=self.ledger,
-            max_concurrent_orders=Config.EFFECTIVE_MAX_OPEN_ORDER_COUNT,
+            max_concurrent_orders=Config.MAX_OPEN_ORDER_COUNT,
             entry_submission_concurrency=Config.ENTRY_SUBMISSION_CONCURRENCY,
             read_only=Config.INSTANCE_ROLE == "standby",
             submission_guard=(
@@ -530,13 +526,14 @@ class LatencyBot:
             self.kalshi_client.stream_ws.trade_stream = True
             self.kalshi_client.on_trade(self._paper_on_kalshi_trade)
             self.paper_bankroll = PaperBankroll(
-                self.ledger, self.position_manager, starting_balance=Config.EFFECTIVE_MAX_TOTAL_EXPOSURE,
+                self.ledger, self.position_manager, starting_balance=Config.MAX_TOTAL_EXPOSURE,
+                fill_lock=self.executor._fill_state_lock(),
             )
 
         self.kill_switch = KillSwitchManager(
             KillSwitchConfig(
                 enabled=Config.KILL_SWITCH_ENABLED,
-                max_daily_loss=Config.EFFECTIVE_MAX_DAILY_LOSS,
+                max_daily_loss=Config.MAX_DAILY_LOSS,
                 window_seconds=Config.KILL_SWITCH_WINDOW_SECONDS,
                 max_unmapped_events=Config.MAX_UNMAPPED_EVENTS,
                 max_api_errors=Config.MAX_API_ERRORS,
@@ -2072,8 +2069,6 @@ class LatencyBot:
         cohort_bound = observed_cap(evidence)
         if cohort_bound is not None:
             bound = cohort_bound if bound is None else min(bound, cohort_bound)
-        if Config.DEPLOYMENT_STAGE == 'production' and not evidence['qualified']:
-            return None
         result = estimate(ask=ask, bid=bid, fair=fair, size=size, horizon=horizon,
             fill_probability=Config.KALSHI_EXECUTION_FILL_PROBABILITY,
             convergence_probability=Config.EXECUTION_CONVERGENCE_PROBABILITY,
@@ -3065,7 +3060,7 @@ class LatencyBot:
             and row.get("ticker") not in managed
         ]
         daily_pnl = float(getattr(self.position_manager, "daily_pnl", 0.0) or 0.0)
-        daily_loss_utilization = max(0.0, -daily_pnl / abs(Config.EFFECTIVE_MAX_DAILY_LOSS))
+        daily_loss_utilization = max(0.0, -daily_pnl / abs(Config.MAX_DAILY_LOSS))
         pipeline_p95 = self._nearest_percentile(self._pipeline_latencies, 0.95)
         pipeline_p99 = self._nearest_percentile(self._pipeline_latencies, 0.99)
         ack_p95 = self._nearest_percentile(self.executor.order_ack_latencies_ms, 0.95)
@@ -3142,13 +3137,13 @@ class LatencyBot:
         )
         alert(
             portfolio_risk.get("unresolved_exposure", 0)
-            >= Config.MAX_UNRESOLVED_EXPOSURE * Config.DEPLOYMENT_ALLOCATION_MULTIPLIER * 0.8,
+            >= Config.MAX_UNRESOLVED_EXPOSURE * 0.8,
             "unresolved_exposure_utilization",
             portfolio_risk.get("unresolved_exposure"),
         )
         alert(
             portfolio_risk.get("settlement_exposure", 0)
-            >= Config.MAX_SETTLEMENT_EXPOSURE * Config.DEPLOYMENT_ALLOCATION_MULTIPLIER * 0.8,
+            >= Config.MAX_SETTLEMENT_EXPOSURE * 0.8,
             "settlement_exposure_utilization",
             portfolio_risk.get("settlement_exposure"),
         )

@@ -11,7 +11,6 @@ export type OperatingEvidence = {
   positions?: number | null; orders?: number | null;
   process?: {state?: string; lock_held?: boolean; exit_code?: number | null};
   commands?: {id: string; action: string; state: string}[];
-  latency_gate?: {ready: boolean; reasons: string[]};
 };
 type Settings = {revision: string; applied_revision?: string | null; engine_online: boolean;
   invalid_overrides?: string[]};
@@ -89,8 +88,6 @@ export function OperationalStatus({snapshot, connected, navigate}: {
   if (mismatch) add("configuration", `Saved settings are not loaded; Resume requires a matching revision. Running revision: ${revisionName(settings?.applied_revision)}. Saved revision: ${revisionName(settings?.revision)}. Setting-by-setting changes are unavailable. The running strategy retains its loaded settings.`,
     "Resolve open exposure, then use a controlled shutdown and restart to load saved settings. Review Settings before restarting.");
   if (settings?.invalid_overrides?.length) add("configuration_invalid", `Invalid settings: ${settings.invalid_overrides.join(", ")}`, "Replace or reset invalid overrides in Settings before starting.");
-  if (fresh && status?.latency_gate && !status.latency_gate.ready) add("latency_gate", `Full-production live Resume blocked: ${status.latency_gate.reasons.join("; ")}`,
-    "Open Home to review the measured baseline and clock evidence. Paper trading and tiny-stage live runs do not require this gate.");
   if (!engineFresh) add("engine_evidence", "Current engine state is unavailable or stale. A dashboard connection does not confirm engine health.", "Check Home and restore engine status before relying on displayed state. Do not assume the engine stopped.");
   for (const error of snapshot?.provider_errors || []) add(`provider_${error.provider}_${error.code}`, `${error.provider}: ${error.title}. ${error.cause}`, error.action);
   const blockers = rows.filter(row => row.state !== "healthy").length;

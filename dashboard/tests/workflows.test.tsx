@@ -293,6 +293,37 @@ describe("unsaved settings navigation", () => {
     expect(screen.queryByLabelText(/Minimum edge/)).toBeNull();
     expect(settings.values.MIN_EDGE_THRESHOLD).toBe(.09);
   });
+  it("displays the bankroll limit as a percentage and saves its fraction", async () => {
+    settings.values.MAX_ENTRY_BANKROLL_FRACTION = 1;
+    settings.fields.MAX_ENTRY_BANKROLL_FRACTION = {
+      label: "Max bankroll per entry (%)", min: .0001, max: 1, percent: true,
+    };
+    await edit();
+    const limit = screen.getByLabelText(/Max bankroll per entry/) as HTMLInputElement;
+    expect(limit.value).toBe("100");
+    fireEvent.change(limit, { target: { value: "2.5" } });
+    expect(screen.getByText(/100% → 2.5%/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save for next restart" }));
+    await flush();
+    expect(settings.values.MAX_ENTRY_BANKROLL_FRACTION).toBe(.025);
+  });
+  it("switches from default quarter-Kelly to a fixed cash percentage", async () => {
+    settings.values.ENTRY_SIZING_MODE = "quarter_kelly";
+    settings.values.FIXED_ENTRY_CASH_FRACTION = .01;
+    settings.choices.ENTRY_SIZING_MODE = { label: "Entry sizing", options: ["quarter_kelly", "fixed_cash_percent"] };
+    settings.fields.FIXED_ENTRY_CASH_FRACTION = { label: "Cash per entry (%)", min: .0001, max: 1, percent: true };
+    await edit();
+    const sizing = screen.getByLabelText(/^Entry sizing/) as HTMLSelectElement;
+    expect(sizing.value).toBe("quarter_kelly");
+    expect(screen.queryByLabelText(/^Cash per entry/)).toBeNull();
+    fireEvent.change(sizing, { target: { value: "fixed_cash_percent" } });
+    fireEvent.change(screen.getByLabelText(/^Cash per entry/), { target: { value: "3" } });
+    expect(screen.getByText(/Quarter-Kelly → Fixed cash percentage/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save for next restart" }));
+    await flush();
+    expect(settings.values.ENTRY_SIZING_MODE).toBe("fixed_cash_percent");
+    expect(settings.values.FIXED_ENTRY_CASH_FRACTION).toBe(.03);
+  });
 });
 
 describe("four-section navigation", () => {
@@ -356,6 +387,7 @@ describe("latency baseline capture", () => {
     render(<Operations section="controls" />);
     await flush();
     expect(screen.getByText("No measured baseline")).toBeTruthy();
+    expect(button("Resume entries").disabled).toBe(false);
     expect(button("Capture from last recorded run").disabled).toBe(true);
     fireEvent.click(button("Capture measured baseline"));
     await flush();
@@ -389,7 +421,7 @@ describe("latency baseline capture", () => {
     withBaseline({ engine_online: false, mode: "live" }, {});
     render(<Operations section="controls" />);
     await flush();
-    expect(screen.getByRole("heading", { name: "Live latency gate: Ready" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Live latency baseline: Ready" })).toBeTruthy();
     expect(screen.getByText(/Baseline from run run-42, captured/)).toBeTruthy();
   });
 });

@@ -329,8 +329,9 @@ class TestFillRollbackIsolation:
         assert pm._venue_cash_available_unlocked("kalshi") == before
         e.ledger.fail = False
         await e.handle_fill_update(fill)
-        # Buy principal replaces its reservation; sells credit actual proceeds.
-        expected = before - .09 + (2.5 if action == "sell" else 0)
+        # Buys release the estimated fee on the filled quantity and debit the actual fee.
+        # Sells credit the proceeds and debit the actual fee.
+        expected = before - .09 + (2.5 if action == "sell" else 5 * .07 * .5 * .5)
         assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(expected)
         await e.handle_fill_update(fill)
         assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(expected)

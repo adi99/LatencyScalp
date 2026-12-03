@@ -8,8 +8,12 @@ and venue and on later refreshes reads only runs added since.
 import hashlib
 import json
 import threading
+from bisect import bisect_left
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from math import isfinite
+
+from ..utils.timestamps import parse_timestamp
 
 WINDOW_DAYS = 90
 # Runs read per refresh while catching up, about half a second of work. Later
@@ -51,6 +55,7 @@ class BankrollHistory:
 
     def _reset(self):
         self._flows = {}  # (venue, mode, previous as_of, as_of) -> trading cash in that interval
+        self._fills_version = None
         self.after_id = None
         self.cursor_mark = None  # digest of the run at after_id
         self.best = {}  # (day, venue) -> (observed, id, point)
@@ -126,14 +131,21 @@ class BankrollHistory:
         timestamp does not look like a transfer. Trading on the same account
         outside this bot also shows up here.
         """
-        seen = set()
+        version = tuple(db.execute(f'SELECT max(rowid) FROM {table}').fetchone()[0]
+                        if _has_table(db, table) else None for table in ('fills', 'removed_exit_fills'))
+        if version != self._fills_version:
+            self._flows.clear()
+            self._fills_version = version
+        pairs = []
         for previous, point in zip(points, points[1:]):
             if (previous['venue'], previous['mode']) != (point['venue'], point['mode']):
                 continue
             key = (point['venue'], point['mode'], previous.get('as_of'), point.get('as_of'))
-            seen.add(key)
-            if key not in self._flows:
-                self._flows[key] = trading_cash(db, previous.get('as_of'), point.get('as_of'))
+            pairs.append((key, previous, point))
+        missing = [key for key, _, _ in pairs if key not in self._flows]
+        if missing:
+            self._flows.update(_trading_cash_intervals(db, missing))
+        for key, previous, point in pairs:
             traded = self._flows[key]
             try:
                 change = Decimal(point['cash']) - Decimal(previous['cash'])
@@ -145,27 +157,79 @@ class BankrollHistory:
             external = change - traded
             point.update(trading_cash=str(traded), external_flow=str(external),
                          flow=abs(external) >= max(Decimal(1), equity * Decimal('0.005')))
-        for key in set(self._flows) - seen:
+        for key in set(self._flows) - {key for key, _, _ in pairs}:
             del self._flows[key]
 
 
 def trading_cash(db, start, end):
     """Cash the ledger's fills moved between two times: sale proceeds less purchase costs and fees."""
-    if not start or not end:
-        return None
+    key = ('kalshi', 'live', start, end)
+    return _trading_cash_intervals(db, [key])[key]
+
+
+def _has_table(db, table):
+    return db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (table,)).fetchone() is not None
+
+
+def _fill_time(raw_payload, processed_at):
+    """Prefer the exchange's execution timestamp. Compact receipts may only have processing time."""
     try:
-        source = 'fills'
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='removed_exit_fills'").fetchone():
-            source = ("(SELECT action, size, price_cents, fee, processed_at FROM fills UNION ALL "
-                      "SELECT 'sell', size, price_cents, fee, processed_at FROM removed_exit_fills)")
-        rows = db.execute(
-            "SELECT action, sum(CAST(size AS REAL) * CAST(price_cents AS REAL)) / 100, sum(CAST(fee AS REAL)) "
-            f"FROM {source} WHERE julianday(processed_at) > julianday(?) AND julianday(processed_at) <= julianday(?) "
-            "GROUP BY action", (start, end)).fetchall()
+        payload = json.loads(raw_payload) if raw_payload else {}
+    except (TypeError, ValueError):
+        payload = {}
+    if isinstance(payload, dict):
+        msg = payload.get('msg')
+        if isinstance(msg, dict):
+            payload = msg
+        for key in ('ts_ms', 'ts', 'created_time'):
+            value = payload.get(key)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                try:
+                    return parse_timestamp(value).timestamp()
+                except (ValueError, OverflowError, OSError):
+                    continue
+            if isfinite(numeric) and numeric > 0:
+                return numeric / 1000 if key == 'ts_ms' or numeric > 1e12 else numeric
+    return parse_timestamp(processed_at).timestamp()
+
+
+def _trading_cash_intervals(db, keys):
+    """Attribute fills to nonoverlapping balance intervals in a single ledger scan."""
+    result = dict.fromkeys(keys)
+    intervals = []
+    for key in keys:
+        try:
+            start, end = (parse_timestamp(value).timestamp() for value in key[2:])
+        except (ValueError, OverflowError, OSError):
+            continue
+        intervals.append((end, start, key))
+    if not intervals or not _has_table(db, 'fills'):
+        return result
+    intervals.sort()
+    ends = [end for end, _, _ in intervals]
+    columns = {row[1] for row in db.execute('PRAGMA table_info(fills)')}
+    payload = 'raw_payload' if 'raw_payload' in columns else 'NULL'
+    source = f'SELECT action, size, price_cents, fee, processed_at, {payload} FROM fills'
+    if _has_table(db, 'removed_exit_fills'):
+        source += " UNION ALL SELECT 'sell', size, price_cents, fee, processed_at, NULL FROM removed_exit_fills"
+    totals = dict.fromkeys((key for _, _, key in intervals), Decimal(0))
+    try:
+        for action, size, price, fee, processed_at, raw_payload in db.execute(source):
+            try:
+                occurred = _fill_time(raw_payload, processed_at)
+            except (ValueError, OverflowError, OSError):
+                continue
+            index = bisect_left(ends, occurred)
+            if index == len(intervals) or occurred <= intervals[index][1]:
+                continue
+            key = intervals[index][2]
+            notional = Decimal(str(size)) * Decimal(str(price)) / 100
+            totals[key] += (notional if action == 'sell' else -notional) - Decimal(str(fee or 0))
     except Exception:
-        return None
-    total = Decimal(0)
-    for action, notional, fees in rows:
-        notional, fees = Decimal(str(notional or 0)), Decimal(str(fees or 0))
-        total += (notional if action == 'sell' else -notional) - fees
-    return total.quantize(Decimal('0.0001'))
+        return result
+    result.update({key: total.quantize(Decimal('0.0001')) for key, total in totals.items()})
+    return result

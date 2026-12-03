@@ -71,7 +71,6 @@ def test_validate_reports_all_independent_invalid_settings(monkeypatch, tmp_path
         SECRET_PROVIDER="invalid",
         KALSHI_KEY_ACCESS="invalid",
         DEPLOYMENT_STAGE="invalid",
-        PRODUCTION_ALLOCATION_FRACTION=0,
         SUBMISSIONS_ENABLED=True,
         KALSHI_API_KEY_ID=None,
         KALSHI_PRIVATE_KEY_PATH_RAW="present",
@@ -338,24 +337,19 @@ def test_validate_secret_access_and_deployment_stage_guards():
     mismatched = _variant(OPERATING_MODE="shadow", DEPLOYMENT_STAGE="replay")
     assert "DEPLOYMENT_STAGE does not match OPERATING_MODE" in mismatched.validate()
     retired_stage = _variant(OPERATING_MODE="shadow", DEPLOYMENT_STAGE="demo")
-    assert ("DEPLOYMENT_STAGE must be replay, shadow, tiny_production, or production"
+    assert ("DEPLOYMENT_STAGE must be replay, shadow, or production"
             in retired_stage.validate())
 
-    oversized_canary = _variant(
+    retired_live_stage = _variant(
         OPERATING_MODE="live",
         SECRET_PROVIDER="file",
         DEPLOYMENT_STAGE="tiny_production",
-        PRODUCTION_ALLOCATION_FRACTION=0.02,
     )
-    assert any("tiny_production allocation" in error for error in oversized_canary.validate())
+    assert "DEPLOYMENT_STAGE must be replay, shadow, or production" in retired_live_stage.validate()
 
 
-def test_tiny_production_effective_limits_are_bounded():
-    assert config.Config.DEPLOYMENT_ALLOCATION_MULTIPLIER in {0.01, 1.0}
-    assert config.Config.EFFECTIVE_MAX_TOTAL_EXPOSURE >= 1
-
-
-def test_print_config_redacts_secrets(capsys):
+def test_print_config_redacts_secrets(capsys, monkeypatch):
+    monkeypatch.setenv("KELLY_FRACTION", "1.0")
     printable = _variant(
         KALSHI_API_KEY_ID="abcdefgh-secret",
         KALSHI_PRIVATE_KEY_PATH="C:/sensitive/private.pem",

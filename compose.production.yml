@@ -11,6 +11,7 @@ services:
     environment:
       OPERATING_MODE: ${OPERATING_MODE:?Set by deployment controller}
       DEPLOYMENT_STAGE: ${DEPLOYMENT_STAGE:?Set by deployment controller}
+      # Only older images read this value when the rollout controller rolls back.
       PRODUCTION_ALLOCATION_FRACTION: ${PRODUCTION_ALLOCATION_FRACTION:-0.01}
       SECRET_PROVIDER: file
       KALSHI_PROD_API_KEY_ID_FILE: /run/secrets/kalshi_prod_api_key_id

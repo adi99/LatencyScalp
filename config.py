@@ -49,7 +49,7 @@ def _secret_value(name: str, default: Optional[str] = None) -> Optional[str]:
 # Settings fixed in code: Config never reads them from the environment. Edit their
 # values in Config to change them.
 FIXED_IN_CODE = (
-    "KELLY_FRACTION", "MAX_CORRELATED_EXPOSURE", "BETFAIR_ODDS_MIN_EDGE", "CONTRACT_RULES_FILE",
+    "MAX_CORRELATED_EXPOSURE", "BETFAIR_ODDS_MIN_EDGE", "CONTRACT_RULES_FILE",
     "VERIFIED_PRICE_MAX_AGE_SECONDS", "SHADOW_LATENCY_PERCENTILE", "SHADOW_KALSHI_LATENCY_MS",
 )
 
@@ -323,11 +323,9 @@ class Config:
     # CRITICAL: Set conservatively! Round-trip fees at 50¢ = 8% of cost
     # Recommended: Start at 5-8% minimum edge, adjust based on results
     MIN_EDGE_THRESHOLD = float(os.getenv("MIN_EDGE_THRESHOLD", "0.05"))  # 5% minimum edge
-    # Fraction of full Kelly used to size entries (settlement Kelly; see
-    # PositionManager), against the bankroll: the accounts' equity read from
-    # the exchanges (see ReconciliationMixin._update_bankroll).
-    # Fixed in code (not read from the environment): quarter Kelly. Edit here to change it.
-    KELLY_FRACTION = 0.25
+    ENTRY_SIZING_MODE = os.getenv("ENTRY_SIZING_MODE", "quarter_kelly").strip().lower()
+    FIXED_ENTRY_CASH_FRACTION = float(os.getenv("FIXED_ENTRY_CASH_FRACTION", "0.01"))
+    MAX_ENTRY_BANKROLL_FRACTION = float(os.getenv("MAX_ENTRY_BANKROLL_FRACTION", "1.0"))
     # Largest entry relative to the contracts resting at the current bid, so
     # stop-loss and timeout exits, which sell only the visible bid, can get out.
     MAX_ENTRY_TO_BID_DEPTH_RATIO = float(os.getenv("MAX_ENTRY_TO_BID_DEPTH_RATIO", "0.5"))
@@ -582,37 +580,10 @@ class Config:
     CONTROL_PLANE_TOKEN = _secret_value("CONTROL_PLANE_TOKEN", "")
     DEPLOYMENT_STAGE = os.getenv(
         "DEPLOYMENT_STAGE",
-        {"replay": "replay", "shadow": "shadow", "live": "tiny_production"}.get(
+        {"replay": "replay", "shadow": "shadow", "live": "production"}.get(
             OPERATING_MODE, "shadow"
         ),
     ).strip().lower()
-    PRODUCTION_ALLOCATION_FRACTION = float(
-        os.getenv("PRODUCTION_ALLOCATION_FRACTION", "0.01")
-    )
-    DEPLOYMENT_ALLOCATION_MULTIPLIER = (
-        PRODUCTION_ALLOCATION_FRACTION if DEPLOYMENT_STAGE == "tiny_production" else 1.0
-    )
-    EFFECTIVE_MAX_TOTAL_EXPOSURE = max(
-        1.0, MAX_TOTAL_EXPOSURE * DEPLOYMENT_ALLOCATION_MULTIPLIER
-    )
-    EFFECTIVE_MAX_CORRELATED_EXPOSURE = max(
-        1.0, MAX_CORRELATED_EXPOSURE * DEPLOYMENT_ALLOCATION_MULTIPLIER
-    )
-    EFFECTIVE_MAX_DAILY_LOSS = max(
-        1.0, MAX_DAILY_LOSS * DEPLOYMENT_ALLOCATION_MULTIPLIER
-    )
-    EFFECTIVE_MAX_OPEN_ORDER_NOTIONAL = max(
-        1.0, MAX_OPEN_ORDER_NOTIONAL * DEPLOYMENT_ALLOCATION_MULTIPLIER
-    )
-    EFFECTIVE_MAX_OPEN_ORDER_COUNT = max(
-        1, int(MAX_OPEN_ORDER_COUNT * DEPLOYMENT_ALLOCATION_MULTIPLIER)
-    )
-    EFFECTIVE_MAX_CONTRACTS_PER_MINUTE = max(
-        1, int(MAX_CONTRACTS_PER_MINUTE * DEPLOYMENT_ALLOCATION_MULTIPLIER)
-    )
-    EFFECTIVE_MAX_TURNOVER_DOLLARS = max(
-        1.0, MAX_TURNOVER_DOLLARS * DEPLOYMENT_ALLOCATION_MULTIPLIER
-    )
     MIN_DISK_FREE_BYTES = int(os.getenv("MIN_DISK_FREE_BYTES", str(1024 ** 3)))
     WRITER_LEASE_KEY = os.getenv("WRITER_LEASE_KEY", "").strip() or None
     WRITER_LEASE_TTL_SECONDS = float(os.getenv("WRITER_LEASE_TTL_SECONDS", "15"))
@@ -949,8 +920,12 @@ class Config:
         
         # Position sizes (must be positive)
         
-        if not 0 < cls.KELLY_FRACTION <= 1:
-            errors.append(f"KELLY_FRACTION must be in (0, 1], got {cls.KELLY_FRACTION}")
+        if cls.ENTRY_SIZING_MODE not in {"quarter_kelly", "fixed_cash_percent"}:
+            errors.append("ENTRY_SIZING_MODE must be quarter_kelly or fixed_cash_percent")
+        if not 0.0001 <= cls.FIXED_ENTRY_CASH_FRACTION <= 1.0:
+            errors.append("FIXED_ENTRY_CASH_FRACTION must be between 0.0001 and 1 (0.01% to 100%)")
+        if not 0.0001 <= cls.MAX_ENTRY_BANKROLL_FRACTION <= 1.0:
+            errors.append("MAX_ENTRY_BANKROLL_FRACTION must be between 0.0001 and 1 (0.01% to 100%)")
         if not 0 < cls.MAX_ENTRY_TO_BID_DEPTH_RATIO < float("inf"):
             errors.append(
                 f"MAX_ENTRY_TO_BID_DEPTH_RATIO must be finite and positive, got {cls.MAX_ENTRY_TO_BID_DEPTH_RATIO}"
@@ -1153,21 +1128,14 @@ class Config:
             errors.append("Live trading requires CONTROL_PLANE_ENABLED=true")
         stage_modes = {
             "replay": "replay", "shadow": "shadow",
-            "tiny_production": "live", "production": "live",
+            "production": "live",
         }
         if cls.DEPLOYMENT_STAGE not in stage_modes:
             errors.append(
-                "DEPLOYMENT_STAGE must be replay, shadow, tiny_production, or production"
+                "DEPLOYMENT_STAGE must be replay, shadow, or production"
             )
         elif stage_modes[cls.DEPLOYMENT_STAGE] != cls.OPERATING_MODE:
             errors.append("DEPLOYMENT_STAGE does not match OPERATING_MODE")
-        if not 0 < cls.PRODUCTION_ALLOCATION_FRACTION <= 1:
-            errors.append("PRODUCTION_ALLOCATION_FRACTION must be greater than 0 and at most 1")
-        if (
-            cls.DEPLOYMENT_STAGE == "tiny_production"
-            and cls.PRODUCTION_ALLOCATION_FRACTION > 0.01
-        ):
-            errors.append("tiny_production allocation must not exceed 1%")
         if cls.OPERATING_MODE == "replay" and not cls.REPLAY_CAPTURE_SESSION_ID:
             errors.append("Replay mode requires REPLAY_CAPTURE_SESSION_ID")
         if cls.OPERATING_MODE == "replay" and not cls.REPLAY_STRATEGY_FACTORY:
@@ -1420,7 +1388,7 @@ class Config:
         print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")
         print(f"Pinnodds Plan: {cls.PINNODDS_PLAN} ({cls.PINNODDS_PLAN_SOURCE})")
         print(f"Min Edge Threshold: {cls.MIN_EDGE_THRESHOLD * 100}%")
-        print(f"Max Total Exposure: ${cls.EFFECTIVE_MAX_TOTAL_EXPOSURE}")
+        print(f"Max Total Exposure: ${cls.MAX_TOTAL_EXPOSURE}")
         print(f"Sports Monitored: {', '.join(cls.SPORTS_TO_MONITOR)}")
         print(f"Operating Mode: {cls.OPERATING_MODE.upper()} ({cls.INSTANCE_ROLE})")
         print(f"Deployment Stage: {cls.DEPLOYMENT_STAGE}")

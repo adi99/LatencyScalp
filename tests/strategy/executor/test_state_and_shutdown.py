@@ -243,12 +243,10 @@ TICKER = "KXNBA-26SEP28-LALBOS-LAL"
 
 # --- Executor._update_bankroll ------------------------------------------------
 
-def _bare_executor_account_bankroll(*, submissions_enabled, multiplier=1.0):
+def _bare_executor_account_bankroll(*, submissions_enabled):
     executor = make_executor()
     executor.position_manager = PositionManager(1000, 1000)
     executor.submissions_enabled = submissions_enabled
-    executor._config_value = lambda name, default: (
-        multiplier if name == "DEPLOYMENT_ALLOCATION_MULTIPLIER" else default)
     return executor
 
 
@@ -299,19 +297,16 @@ class TestAccountBankroll:
         assert levels == [logging.INFO, logging.DEBUG, logging.INFO]
 
     @pytest.mark.parametrize("submissions_enabled", [True, False])
-    def test_equity_is_cash_plus_open_positions_in_dollars(self, submissions_enabled):
+    def test_cash_sizes_entries_and_holdings_only_affect_the_exposure_ceiling(self, submissions_enabled):
         executor = _bare_executor_account_bankroll(submissions_enabled=submissions_enabled)
         # Cents, as Kalshi and the venue router report them: $80 cash + $25 positions.
-        assert executor._update_bankroll({"balance": 8000, "portfolio_value": 2500}) == 105.0
-        assert executor.position_manager.bankroll == 105.0
-
-    def test_deployment_allocation_scales_the_equity(self):
-        executor = _bare_executor_account_bankroll(submissions_enabled=True, multiplier=.1)
-        assert executor._update_bankroll({"balance": 10_000, "portfolio_value": 0}) == pytest.approx(10.0)
+        assert executor._update_bankroll({"balance": 8000, "portfolio_value": 2500}) == 80.0
+        assert executor.position_manager.bankroll == 80.0
+        assert executor.position_manager.max_total_exposure == 105.0
 
     def test_empty_account_stops_entries_when_orders_are_sent(self):
         executor = _bare_executor_account_bankroll(submissions_enabled=True)
-        assert executor._update_bankroll({"balance": 0, "portfolio_value": 0}) == 0.0
+        assert executor._update_bankroll({"balance": 0, "portfolio_value": 10000}) == 0.0
         assert executor.position_manager.bankroll == 0.0
 
     def test_empty_account_keeps_the_paper_bankroll_in_shadow(self):
@@ -356,7 +351,7 @@ class TestAccountBankroll:
 
     @pytest.mark.asyncio
     async def test_no_order_spends_more_than_the_account_holds(self):
-        pm = PositionManager(1000, 1000)   # quarter Kelly alone: 70 contracts at 52c
+        pm = PositionManager(1000, 1000, fixed_entry_cash_fraction=1.0)
         pm.set_venue_cash({"kalshi": 10.0})
         assert await pm.calculate_position_size(TICKER, .07, 52) == int(10 / _per_contract(52)) == 18
         pm.set_venue_cash({"kalshi": 0.0})
@@ -368,7 +363,7 @@ class TestAccountBankroll:
 
     @pytest.mark.asyncio
     async def test_spending_since_the_read_comes_off_the_cash(self):
-        pm = PositionManager(1000, 1000)
+        pm = PositionManager(1000, 1000, fixed_entry_cash_fraction=1.0)
         pm.set_venue_cash({"kalshi": 10.0})
         await pm.add_position("KXNFL-26SEP28-KCBUF-KC", "yes", 10, 50, .1)   # $5 filled on Kalshi
         await pm.reserve_pending_order(client_order_id="k2", ticker="KXNHL-26SEP28-BOSNYR-BOS", side="yes",
@@ -377,7 +372,7 @@ class TestAccountBankroll:
 
     @pytest.mark.asyncio
     async def test_positions_held_at_the_read_are_not_counted_twice(self):
-        pm = PositionManager(1000, 1000)
+        pm = PositionManager(1000, 1000, fixed_entry_cash_fraction=1.0)
         await pm.add_position("KXNFL-26SEP28-KCBUF-KC", "yes", 10, 50, .1)
         pm.set_venue_cash({"kalshi": 10.0})       # cash already excludes that position
         assert await pm.calculate_position_size(TICKER, .07, 52) == 18
@@ -386,7 +381,7 @@ class TestAccountBankroll:
     @pytest.mark.parametrize("exit_price", [40, 60])
     async def test_cash_uses_actual_partial_exit_proceeds_and_all_fees(self, exit_price):
         ticker, venue = TICKER, "kalshi"
-        pm = PositionManager(1000, 1000)
+        pm = PositionManager(1000, 1000, fixed_entry_cash_fraction=1.0)
         pm.set_venue_cash({"kalshi": 10.0})
         await pm.add_position(ticker, "yes", 10, 50, .1, entry_fee=.18)
         await pm.deduct_fees_from_daily_pnl(.18, ticker=ticker)
@@ -405,21 +400,21 @@ class TestAccountBankroll:
 
     @pytest.mark.asyncio
     async def test_balance_refresh_keeps_unsent_buy_cash_reserved(self):
-        pm = PositionManager(1000, 1000)
+        pm = PositionManager(1000, 1000, fixed_entry_cash_fraction=1.0)
         pm.set_venue_cash({"kalshi": 10.0})
         await pm.reserve_pending_order(client_order_id="queued", ticker=TICKER, side="yes",
                                        action="buy", size=10, price=50, edge=.1)
         pm.set_venue_cash({"kalshi": 10.0})
-        assert pm._venue_cash_available_unlocked("kalshi") == 5
+        assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(4.825)
         await pm.add_position(TICKER, "yes", 4, 49, .1)
         await pm.release_pending_order("queued", filled_size=4)
-        assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(5.04)
+        assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(4.935)
         await pm.release_pending_order("queued")
         assert pm._venue_cash_available_unlocked("kalshi") == pytest.approx(8.04)
 
     @pytest.mark.asyncio
     async def test_reservations_respect_the_account_cash(self):
-        pm = PositionManager(1000, 1000)
+        pm = PositionManager(1000, 1000, fixed_entry_cash_fraction=1.0)
         pm.set_venue_cash({"kalshi": 5.0})
         approved = await pm.reserve_pending_order(client_order_id="p1", ticker=TICKER, side="yes",
                                                   action="buy", size=100, price=52, edge=.07)

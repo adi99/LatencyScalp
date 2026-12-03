@@ -26,6 +26,8 @@ SPORTSMELD_CUSTOM_FIELDS = {
 FIELDS = {
     'KALSHI_SUBACCOUNT': ('Kalshi subaccount (0 = primary; 1–63 requires group ID)', 0, 0, 63, True),
     'MIN_EDGE_THRESHOLD': ('Minimum net edge (%)', .05, 0, 1, False),
+    'MAX_ENTRY_BANKROLL_FRACTION': ('Max bankroll per entry (%)', 1.0, .0001, 1, False),
+    'FIXED_ENTRY_CASH_FRACTION': ('Cash per entry (%)', .01, .0001, 1, False),
     'MAX_TOTAL_EXPOSURE': ('Paper trading starting balance ($)', 1000, 1, 1000000, True),
     'MAX_DAILY_LOSS': ('Daily loss limit ($)', 500, .01, 1000000, False),
     'MAX_EVENT_EXPOSURE': ('Event exposure limit ($)', 300, .01, 1000000, False),
@@ -40,7 +42,8 @@ FIELDS = {
     'PINNODDS_ENTRY_MAX_AGE_SECONDS': ('Oldest Pinnacle price an entry may use (seconds)', 5, .5, 15, False),
 }
 # Stored as fractions, shown and entered as percentages in the UI.
-PERCENT_FIELDS = {'MIN_EDGE_THRESHOLD', 'MAX_ENTRY_TO_BID_DEPTH_RATIO'}
+PERCENT_FIELDS = {'MIN_EDGE_THRESHOLD', 'MAX_ENTRY_TO_BID_DEPTH_RATIO', 'MAX_ENTRY_BANKROLL_FRACTION',
+                  'FIXED_ENTRY_CASH_FRACTION'}
 # Connections the engine needs to trade live. Each entry is a group: any one
 # connection in a group satisfies it.
 REQUIRED_CONNECTIONS = [['pinnodds'], ['sportsmeld'], ['kalshi_production']]
@@ -67,6 +70,7 @@ SETTING_CONNECTION_FIELDS = {'SPORTSMELD_PLAN', *SPORTSMELD_CUSTOM_FIELDS}
 # Kalshi keys are RSA key files.
 KEY_FILE_FIELDS = {'KALSHI_PROD_PRIVATE_KEY'}
 CHOICES = {
+    'ENTRY_SIZING_MODE': ('Entry sizing', 'quarter_kelly', ['quarter_kelly', 'fixed_cash_percent']),
     'SECRET_PROVIDER': ('Credential provider (production requires file or keyring)', 'environment', ['environment', 'file', 'keyring']),
     'BETFAIR_ODDS_VERIFICATION_MODE': ('Betfair verification', 'observe', ['off', 'observe', 'enforce']),
     'PINNODDS_REST_VERIFICATION_ENABLED': ('Pinnodds REST verification', '', ['', 'true', 'false']),

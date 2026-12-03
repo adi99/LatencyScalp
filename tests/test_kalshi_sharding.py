@@ -118,6 +118,9 @@ async def test_reservations_isolate_shards_and_restore_identity():
                                              risk_context={'estimated_fee_per_contract': .02})
     assert await reserve('a', 'A') == 1
     assert await pm.shard_reservations_funded('A')
+    cash = await pm.cash_evidence()
+    assert cash['kalshi']['available'] == pytest.approx(999.48)
+    assert cash['kalshi:3']['available'] == pytest.approx(.48)
     assert await reserve('b', 'B') == 0
     assert await reserve('c', 'C') == 10
     state = await pm.export_reservation('a')
@@ -196,3 +199,20 @@ async def test_cash_refresh_prevents_submission_of_unfunded_reserved_entry():
     request = executor.order_queue.get_nowait()
     pm.set_shard_cash({3: 0, 0: 1000})
     assert await executor._entry_submission_reason(request) == 'exchange_shard_unfunded'
+
+
+@pytest.mark.asyncio
+async def test_cash_refresh_rechecks_fixed_percentage_even_when_shard_can_fund_order():
+    client = SimpleNamespace(resolve_exchange_index=AsyncMock(return_value=3), restore_order_route=lambda row: None)
+    pm = PositionManager(1000, 1000, fixed_entry_cash_fraction=.10)
+    pm.set_venue_cash({'kalshi': 100})
+    pm.set_shard_cash({3: 100})
+    executor = make_executor(kalshi_client=client, position_manager=pm, submissions_enabled=True)
+    cid = await executor.execute_trade('GAME', 'yes', 'buy', 50, 19, .2, sizing_edge=.2)
+    assert cid
+    request = executor.order_queue.get_nowait()
+    assert await executor._entry_submission_reason(request, submitting=False) is None
+    pm.set_venue_cash({'kalshi': 50})
+    pm.set_shard_cash({3: 50})
+    assert await pm.shard_reservations_funded('GAME')
+    assert await executor._entry_submission_reason(request) == 'entry_cash_budget_exceeded'

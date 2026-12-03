@@ -125,7 +125,7 @@ class TestReviewRegressions:
             await monitor.stop()
         assert not monitor._maker_cancel_tasks
 
-    def test_production_requires_comparable_evidence_and_keeps_loss_cap(self, monkeypatch):
+    def test_live_execution_model_can_collect_evidence_and_keeps_loss_cap(self):
         import main
         from src.strategy.execution_quality import ExecutionQualityEngine
         quality = ExecutionQualityEngine()
@@ -134,21 +134,18 @@ class TestReviewRegressions:
         bot.orderbook_manager = SimpleNamespace(get_depth=lambda *a: 1000)
         bot.fee_calculator = SimpleNamespace(calculate_profit_after_fees=lambda **k: k['edge'] * k['size'])
         bot._pinnacle_reference_age = lambda event: .5
-        monkeypatch.setattr(main.Config, 'DEPLOYMENT_STAGE', 'tiny_production')
         value = bot._execution_value('TEST', .95, 50, 49, 10, {'sport_id': 4})
         assert value['net_per_share'] > 0
         cohort = value['execution_cohort']
-        monkeypatch.setattr(main.Config, 'DEPLOYMENT_STAGE', 'production')
-        assert bot._execution_value('TEST', .95, 50, 49, 10, {'sport_id': 4}) is None
+        assert not value['cohort_qualified']
         for i in range(20):
             quality.record_realized_exit(exit_row(str(i), execution_cohort=cohort))
         assert bot._execution_value('TEST', .95, 50, 49, 10, {'sport_id': 4})['cohort_qualified']
-        assert bot._execution_value('TEST', .95, 50, 49, 10, {'sport_id': 5}) is None
+        assert not bot._execution_value('TEST', .95, 50, 49, 10, {'sport_id': 5})['cohort_qualified']
         quality.realized_exits.clear()
         for i in range(20):
             quality.record_realized_exit(exit_row(str(i), net_pnl_dollars=-1, execution_cohort=cohort))
         quality.record_realized_exit(exit_row('partial', quantity=1, position_closed=False))
-        monkeypatch.setattr(main.Config, 'DEPLOYMENT_STAGE', 'tiny_production')
         assert bot._execution_value('TEST', .95, 50, 49, 10, {'sport_id': 4})['net_per_share'] <= -.1
 
     def test_restored_evidence_expires_and_does_not_qualify_current_run(self):

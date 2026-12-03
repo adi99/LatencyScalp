@@ -33,9 +33,11 @@ class PositionManager:
         max_correlated_exposure: float,
         portfolio_risk=None,
         bankroll: Optional[float] = None,
-        kelly_fraction: float = 0.25,
         fee_coefficient: float = 0.07,
         max_urgent_exit_exposure: float = 100.0,
+        *,
+        max_entry_bankroll_fraction: float = 1.0,
+        fixed_entry_cash_fraction: Optional[float] = None,
     ):
         """
         Initialize position manager.
@@ -43,18 +45,26 @@ class PositionManager:
         Args:
             max_total_exposure: Maximum total exposure in dollars
             max_correlated_exposure: Maximum exposure to correlated events
-            bankroll: Capital Kelly sizing is a fraction of; defaults to
-                max_total_exposure. Replaced by the accounts' equity on each
-                balance read (set_bankroll)
-            kelly_fraction: Fraction of full Kelly staked (0.25: quarter Kelly)
+            bankroll: Cash available for sizing before a venue balance is known
             fee_coefficient: Kalshi taker fee coefficient (fee = c x P x (1 - P)
                 per contract), used to keep an order and its entry fee within
                 the account's cash
+            max_entry_bankroll_fraction: Fee-inclusive cap for quarter-Kelly buys
+            fixed_entry_cash_fraction: Fee-inclusive share of cash to use instead of quarter-Kelly
         """
         self.max_total_exposure = max_total_exposure
         self.max_correlated_exposure = max_correlated_exposure
         self.bankroll = max_total_exposure if bankroll is None else bankroll
-        self.kelly_fraction = kelly_fraction
+        if isinstance(max_entry_bankroll_fraction, bool) or not 0.0001 <= max_entry_bankroll_fraction <= 1.0:
+            raise ValueError('Invalid maximum bankroll fraction per entry')
+        if fixed_entry_cash_fraction is not None and (
+            isinstance(fixed_entry_cash_fraction, bool) or not 0.0001 <= fixed_entry_cash_fraction <= 1.0
+        ):
+            raise ValueError('Invalid fixed cash fraction per entry')
+        self.use_quarter_kelly = fixed_entry_cash_fraction is None
+        self.entry_cash_fraction = Decimal(str(
+            max_entry_bankroll_fraction if self.use_quarter_kelly else fixed_entry_cash_fraction
+        ))
         if not math.isfinite(max_urgent_exit_exposure) or max_urgent_exit_exposure <= 0:
             raise ValueError('Invalid urgent exit exposure cap')
         self.max_urgent_exit_exposure = max_urgent_exit_exposure
@@ -169,22 +179,32 @@ class PositionManager:
     def _venue(ticker: Optional[str]) -> str:
         return "kalshi"
 
-    def _venue_pending_cents_unlocked(self, venue: str) -> Decimal:
-        """Principal reserved for pending buys on one venue, in cents."""
+    def _entry_cost(self, ticker, price, size, risk_context) -> Decimal:
+        """Fee-inclusive buy cost in dollars for the actual remaining quantity."""
+        unit_price = Decimal(str(price)) / 100
+        count = Decimal(str(size))
+        if self.order_fee is not None:
+            fee = Decimal(str(self.order_fee(ticker, price, size)))
+        else:
+            per_contract = (risk_context or {}).get('estimated_fee_per_contract')
+            if per_contract is None:
+                per_contract = Decimal(str(self.fee_coefficient)) * unit_price * (1 - unit_price)
+            fee = Decimal(str(per_contract)) * count
+        return unit_price * count + fee
+
+    def _venue_pending_cents_unlocked(self, venue: str, *, exclude=None) -> Decimal:
+        """Principal and fees reserved for pending buys, in cents."""
         return sum((
-            (Decimal(str(order['price'])) +
-             (Decimal(str((order.get('risk_context') or {}).get('estimated_fee_per_contract', 0))) * 100
-              if venue.startswith('kalshi:') else 0)) * Decimal(str(order['size']))
-            for order in self.pending_orders.values()
-            if order.get('action') == "buy" and (
+            self._entry_cost(order['ticker'], order['price'], order['size'], order.get('risk_context')) * 100
+            for order_id, order in self.pending_orders.items()
+            if order_id != exclude and order.get('action') == "buy" and (
                 self._venue(order.get('ticker')) == venue or self._cash_bucket(order.get('ticker')) == venue)
         ), Decimal("0"))
 
     def set_venue_cash(self, cash_dollars: Mapping[str, float]) -> None:
         """Record each venue's cash so no order spends more than its venue holds.
 
-        Sizing is against the combined equity, but an order is paid from one
-        venue's cash. Actual cash movements since the read are applied, and
+        Actual cash movements since the read are applied, and
         pending buys remain reserved even when a new balance arrives.
         """
         for venue, cash in cash_dollars.items():
@@ -242,14 +262,27 @@ class PositionManager:
             available = cash + self._venue_cash_flow.get(bucket, Decimal('0')) - flow_at_read
             return available >= self._venue_pending_cents_unlocked(bucket) / 100
 
-    def _venue_cash_available_unlocked(self, venue: str) -> Optional[float]:
+    async def entry_cash_budget_covers(self, client_order_id: str) -> bool:
+        """Recheck the saved percentage against current cash without counting this order twice."""
+        async with self._global_lock:
+            order = self.pending_orders.get(client_order_id)
+            if order is None:
+                return False
+            ticker = order['ticker']
+            cash = self._venue_cash_available_unlocked(self._venue(ticker), exclude=client_order_id)
+            if cash is None:
+                cash = self.bankroll
+            budget = Decimal(str(cash)) * self.entry_cash_fraction
+            return self._entry_cost(ticker, order['price'], order['size'], order.get('risk_context')) <= budget
+
+    def _venue_cash_available_unlocked(self, venue: str, *, exclude=None) -> Optional[float]:
         """Dollars a new order on ``venue`` may spend; None when no read yet."""
         known = self._venue_cash.get(venue)
         if known is None:
             return 0.0 if venue.startswith('kalshi:') else None
         cash, flow_at_read = known
         flow_since = self._venue_cash_flow.get(venue, Decimal("0")) - flow_at_read
-        pending = self._venue_pending_cents_unlocked(venue) / 100
+        pending = self._venue_pending_cents_unlocked(venue, exclude=exclude) / 100
         return float(max(Decimal("0"), cash + flow_since - pending))
 
     def _record_venue_cash_flow_unlocked(self, ticker: str, dollars: Decimal) -> None:
@@ -323,23 +356,26 @@ class PositionManager:
         # The (1 - p) denominator prices the worst case as losing the whole
         # premium. Scalps normally exit near MAX_LOSS_CENTS, but a score or
         # injury can gap the price through the stop. Combined with
-        # ``kelly_fraction`` this sizing is a heuristic bound, not a derived
-        # optimum. It is sized against the bankroll, not remaining capacity,
-        # so unrelated positions do not shrink new trades; capacity only caps.
-        kelly = (edge / (1.0 - cost_per_contract)) * self.kelly_fraction
-        kelly_contracts = self._whole((kelly * self.bankroll) / cost_per_contract)
-        size = kelly_contracts
-        venue_cash = self._venue_cash_available_unlocked(self._cash_bucket(ticker))
-        if venue_cash is not None:
-            # The order and its entry fee are paid from this venue's cash.
-            size = self._cash_affordable_size(ticker, price, size, venue_cash)
+        # quarter Kelly this sizing is a heuristic bound, not a derived
+        # optimum. The cash balance sets the sizing base; exposure caps the result.
+        venue = self._venue(ticker)
+        account_cash = self._venue_cash_available_unlocked(venue)
+        bankroll = self.bankroll if account_cash is None else account_cash
+        size = int(available_capital / cost_per_contract)
+        if self.use_quarter_kelly:
+            kelly = (edge / (1.0 - cost_per_contract)) / 4
+            size = min(size, self._whole(kelly * bankroll / cost_per_contract))
         if requested_size is not None:
             size = min(size, requested_size)
 
-        exposure_limited_size = int(available_capital / cost_per_contract)
-        return max(0, min(size, exposure_limited_size))
+        # Apply the single-order budget and cash cap to the same fee-inclusive cost.
+        budget = Decimal(str(bankroll)) * self.entry_cash_fraction
+        bucket = self._cash_bucket(ticker)
+        if bucket != venue:
+            budget = min(budget, Decimal(str(self._venue_cash_available_unlocked(bucket))))
+        return self._cash_affordable_size(ticker, price, size, budget)
     
-    def _cash_affordable_size(self, ticker: str, price: int, size: int, cash: float) -> int:
+    def _cash_affordable_size(self, ticker: str, price: int, size: int, cash: Decimal | float) -> int:
         """Largest size up to ``size`` whose cost plus entry fee fits in ``cash``.
 
         With ``order_fee`` the fee is the market's own, rounded up per order
@@ -355,8 +391,7 @@ class PositionManager:
             return min(size, self._whole(float(cash_dec) / (p + self.fee_coefficient * p * (1 - p))))
 
         def fits(count: int) -> bool:
-            fee = Decimal(str(self.order_fee(ticker, price, count)))
-            return Decimal(price) * count / 100 + fee <= cash_dec
+            return self._entry_cost(ticker, price, count, None) <= cash_dec
 
         if fits(size):
             return size
@@ -370,27 +405,22 @@ class PositionManager:
                 high = mid - 1
         return low
 
-    def set_bankroll(self, dollars: float) -> None:
-        """Size against, and cap total exposure at, the accounts' equity.
-
-        Called with the Kalshi account's cash plus open-position value after
-        each balance read, so the bankroll follows deposits, withdrawals and
-        P&L without being configured. Exposure includes open positions at
-        cost, so equity (not cash alone) is the matching limit.
-        """
+    def set_bankroll(self, dollars: float, *, exposure_limit: Optional[float] = None) -> None:
+        """Record cash for sizing and the separate ceiling for portfolio exposure."""
         if isinstance(dollars, bool) or not isinstance(dollars, (int, float)) or not math.isfinite(dollars):
             raise ValueError(f"Invalid bankroll: {dollars!r}")
+        if exposure_limit is not None and (not math.isfinite(exposure_limit) or exposure_limit < 0):
+            raise ValueError(f"Invalid exposure limit: {exposure_limit!r}")
         dollars = max(0.0, float(dollars))
         previous = self._account_bankroll
-        # Marks move equity a little on every read; log the first value and
-        # material changes only.
+        # Log the first balance and material cash changes.
         material = previous is None or abs(dollars - previous) >= 0.05 * max(previous, 1.0)
         (logger.info if material else logger.debug)(
             "Bankroll set to $%.2f from account balances", dollars,
         )
         self._account_bankroll = dollars
         self.bankroll = dollars
-        self.max_total_exposure = dollars
+        self.max_total_exposure = dollars if exposure_limit is None else exposure_limit
 
     @staticmethod
     def _whole(contracts: float) -> int:

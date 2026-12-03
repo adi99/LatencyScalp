@@ -8,7 +8,7 @@
 Automated sports arbitrage bot that exploits latency differences between Pinnacle odds movements and Kalshi market updates. When Pinnacle's odds shift, the bot buys on Kalshi before it reprices, then exits for profit.
 
 > [!CAUTION]
-> Real-money trading involves risk. Start in shadow (paper trading) mode and validate the strategy before going live.
+> Live mode trades real money. Shadow mode is available for optional paper trading.
 
 ## How It Works
 
@@ -54,7 +54,7 @@ Access the dashboard at **http://127.0.0.1:8080**
 **First-time setup:**
 1. Create admin username and password (12+ characters)
 2. Go to **Setup → Connections** and add your API keys
-3. Start in **shadow mode** (paper trading) to test without risk
+3. Choose **Production (real money)** or **Paper trading**, then start the engine paused
 4. Click **Resume** when all feeds are ready
 5. Optional: add **Telegram alerts** in **Setup → Connections** (click **Find my chat** to fill in the chat ID) so problems reach your phone ([how it works](dashboard/OPERATIONS.md#telegram))
 
@@ -149,7 +149,7 @@ Enter your usual SSH alias or `user@host` and complete any SSH and sudo prompts.
 1. Open the secure URL (format: `https://<ip-with-dashes>.sslip.io`)
 2. Enter setup code and create admin password
 3. Add API keys in **Setup → Connections**
-4. Start in shadow mode
+4. Choose **Production (real money)** or **Paper trading**, then start the engine paused
 
 ### Management
 

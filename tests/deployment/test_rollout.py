@@ -48,7 +48,7 @@ class TestDeploymentRollout:
         assert healthy_snapshot(_healthy(), DeploymentStage.SHADOW)
         assert healthy_snapshot(
             {"ready": True, "reconciliation": {"status": "recoverable_drift"}},
-            DeploymentStage.TINY_PRODUCTION,
+            DeploymentStage.PRODUCTION,
         )
         for snapshot in (
             {"ready": False, "reconciliation": {"status": "completed"}},
@@ -72,9 +72,9 @@ class TestDeploymentRollout:
         assert state.stage == "replay"
         assert events.count("migrate") == 1
 
-        with pytest.raises(ValueError, match="one stage"):
+        with pytest.raises(ValueError, match="calibrated"):
             manager.promote(
-                DeploymentStage.TINY_PRODUCTION, IMAGE_B, migrate=lambda: None,
+                DeploymentStage.PRODUCTION, IMAGE_B, migrate=lambda: None,
                 deploy=lambda *_: None, probe=_healthy, rollback=lambda *_: None,
             )
         with pytest.raises(ValueError, match="pinned"):
@@ -114,6 +114,24 @@ class TestDeploymentRollout:
 
 
 class TestLatencyDeploymentGates:
+    def test_production_can_follow_replay_without_paper_trading(self, tmp_path, monkeypatch):
+        monkeypatch.setattr('src.deployment.latency_gates.time.time', lambda: 1000)
+        sample = evidence()
+        budgets = LatencyBudgets.calibrate(sample, now=1000)
+        manager = RolloutManager(tmp_path / 'state.json', required_healthy_checks=1)
+        manager.promote(DeploymentStage.REPLAY, IMAGE_A, migrate=Mock(), deploy=Mock(),
+                        probe=lambda: {'smoke_ok': True}, rollback=Mock())
+        deploy, rollback = Mock(), Mock()
+
+        state = manager.promote(DeploymentStage.PRODUCTION, IMAGE_B,
+                                migrate=Mock(), deploy=deploy, probe=lambda: sample, rollback=rollback,
+                                latency_policy=LatencyValidationPolicy(), latency_budgets=budgets)
+
+        assert state.stage == 'production'
+        assert manager.load() == state
+        deploy.assert_called_once_with(IMAGE_B, DeploymentStage.PRODUCTION)
+        rollback.assert_not_called()
+
     def test_calibration_uses_measurements_with_opportunity_headroom(self):
         sample = evidence()
         policy = LatencyBudgets.calibrate(sample, now=1000)
@@ -170,24 +188,26 @@ class TestLatencyDeploymentGates:
         manager._write(RolloutState(stage='shadow', image='old'))
         deploy = Mock()
         with pytest.raises(ValueError, match='calibrated'):
-            manager.promote(DeploymentStage.TINY_PRODUCTION, 'image@sha256:' + 'a' * 64,
+            manager.promote(DeploymentStage.PRODUCTION, 'image@sha256:' + 'a' * 64,
                             migrate=Mock(), deploy=deploy, probe=Mock(), rollback=Mock())
         deploy.assert_not_called()
 
-    def test_budget_failure_triggers_existing_rollback(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("previous_stage", [DeploymentStage.SHADOW, "tiny_production"])
+    def test_budget_failure_triggers_existing_rollback(self, tmp_path, monkeypatch, previous_stage):
         monkeypatch.setattr('src.deployment.latency_gates.time.time', lambda: 1000)
         sample = evidence()
         budgets = LatencyBudgets.calibrate(sample, now=1000)
         manager = RolloutManager(tmp_path / 'state.json', required_healthy_checks=1)
         from src.deployment.rollout import RolloutState
-        manager._write(RolloutState(stage='shadow', image='old'))
+        manager._write(RolloutState(stage=previous_stage, image='old'))
         sample['execution_quality']['cancellation_latency_ms']['p95'] = 10000
         rollback = Mock()
         with pytest.raises(RollbackTriggered, match='cancellation'):
-            manager.promote(DeploymentStage.TINY_PRODUCTION, 'image@sha256:' + 'a' * 64,
+            manager.promote(DeploymentStage.PRODUCTION, 'image@sha256:' + 'a' * 64,
                             migrate=Mock(), deploy=Mock(), probe=lambda: sample, rollback=rollback,
                             latency_policy=LatencyValidationPolicy(), latency_budgets=budgets)
-        rollback.assert_called_once_with('old', DeploymentStage.SHADOW)
+        rollback.assert_called_once_with('old', previous_stage)
+        assert manager.load().stage == previous_stage
 
     def test_release_stops_on_failed_frontend_check(self, tmp_path, monkeypatch):
         from scripts import build_local_release as release
@@ -375,14 +395,14 @@ class TestLatencyEvidence:
         policy = LatencyValidationPolicy(min_signals=1, min_fill_samples=1, max_alert_to_fill_p95_ms=15)
         live = report([fill()])
         live['mode'] = 'live'
-        assert policy.accepts(live, DeploymentStage.TINY_PRODUCTION)
+        assert policy.accepts(live, DeploymentStage.PRODUCTION)
         for key, value in [('incomplete_signals', 1), ('dropped_events', 1), ('mode', 'shadow')]:
             bad = {**live, key: value}
-            assert not policy.accepts(bad, DeploymentStage.TINY_PRODUCTION)
+            assert not policy.accepts(bad, DeploymentStage.PRODUCTION)
         shadow = report([event('shadow_order')])
         shadow['mode'] = 'shadow'
         assert policy.accepts(shadow, DeploymentStage.SHADOW)
-        assert not policy.accepts(shadow, DeploymentStage.TINY_PRODUCTION)
+        assert not policy.accepts(shadow, DeploymentStage.PRODUCTION)
 
     def test_rollout_rolls_back_when_latency_evidence_missing(self, tmp_path):
         manager = RolloutManager(tmp_path / 'state.json', required_healthy_checks=1)

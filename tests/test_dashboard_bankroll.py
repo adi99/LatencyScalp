@@ -88,6 +88,26 @@ def test_trading_cash_counts_purchases_sales_and_fees_in_the_interval(tmp_path):
     assert trading_cash(db, None, '2026-10-16T23:00:00Z') is None
 
 
+def test_late_fill_is_attributed_to_its_exchange_time_and_updates_cached_history(tmp_path):
+    _path, db = _ledger(tmp_path)
+    db.row_factory = sqlite3.Row
+    db.execute('ALTER TABLE fills ADD COLUMN raw_payload TEXT')
+    times = ['2026-10-16T12:00:00Z', '2026-10-17T12:00:00Z', '2026-10-18T12:00:00Z']
+    for at, cash in zip(times, ('100', '80', '80')):
+        point = {'venue': 'kalshi', 'mode': 'live', 'cash': cash, 'equity': '100', 'as_of': at}
+        db.execute('INSERT INTO reconciliation_runs(started_at, summary) VALUES (?, ?)',
+                   (at, json.dumps({'venue_bankroll': [point]})))
+    now = datetime.fromisoformat(times[-1])
+    history = BankrollHistory()
+    assert history.read(db, now)['points'][1]['flow'] is True
+    payload = {'msg': {'ts_ms': int(datetime.fromisoformat(times[1]).timestamp() * 1000) - 10}}
+    db.execute('INSERT INTO fills VALUES (?, ?, ?, ?, ?, ?, ?)',
+               ('late', 'buy', 40, 50, 0, '2026-10-17T12:00:03Z', json.dumps(payload)))
+    first, second = history.read(db, now)['points'][1:]
+    assert first['flow'] is False and Decimal(first['trading_cash']) == -20
+    assert second['flow'] is False and Decimal(second['trading_cash']) == 0
+
+
 def test_cash_changes_the_fills_do_not_explain_are_marked_as_transfers(tmp_path):
     import json
     path, db = _ledger(tmp_path)

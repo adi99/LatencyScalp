@@ -392,6 +392,9 @@ class _PositionManager_executor_real_fills:
     async def urgent_entry_block_reason(self, ticker):
         return None
 
+    async def entry_cash_budget_covers(self, client_order_id):
+        return client_order_id == 'entry-1'
+
     def __init__(self):
         self.added = []
         self.released = []

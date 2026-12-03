@@ -7,7 +7,7 @@ from src.utils.liquidity_filter import FeeCalculator
 
 
 def _manager(cash, multiplier=1.0):
-    pm = PositionManager(max_total_exposure=1000.0, max_correlated_exposure=1000.0, kelly_fraction=1.0)
+    pm = PositionManager(max_total_exposure=1000.0, max_correlated_exposure=1000.0)
     calculator = FeeCalculator(fee_lookup=lambda _ticker: MarketFee('quadratic', multiplier))
     pm.order_fee = lambda ticker, price, size: calculator.order_fee(size, price, ticker=ticker)
     pm.set_venue_cash({pm._cash_bucket('TEST'): cash})
@@ -38,6 +38,9 @@ def test_affordable_size_never_grows_and_handles_no_cash():
 @pytest.mark.asyncio
 async def test_sizing_spends_at_most_the_shard_cash():
     pm = _manager(10.0, multiplier=2.0)
+    pm.set_venue_cash({'kalshi': 1000.0})
+    pm.register_market_shard('TEST', 1)
+    pm.set_shard_cash({1: 10.0})
     size = await pm.calculate_position_size(ticker='TEST', edge=0.4, price=50)
     calculator = FeeCalculator(fee_lookup=lambda _ticker: MarketFee('quadratic', 2.0))
     assert size == 18

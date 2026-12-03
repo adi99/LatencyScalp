@@ -14,8 +14,6 @@ type Command = {
 };
 type Status = {
   latency_gate?: { ready: boolean; reasons: string[]; captured_at?: number; baseline_run_id?: string };
-  // Stage of the engine the supervisor launched; null when it cannot tell.
-  deployment_stage?: string | null;
   supervisor_online: boolean;
   alert_delivery?: {configured: boolean; channels?: string[]; pending: number; error: string | null};
   engine_online: boolean;
@@ -217,7 +215,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
       if (!response.ok) throw Error((await response.text()) || "The baseline was not captured.");
       const result = await response.json();
       setMessage(result.ready
-        ? "Measured latency baseline saved. Full-production Resume is allowed while it stays valid."
+        ? "Measured latency baseline saved."
         : `Baseline not saved: ${(result.reasons || []).join("; ") || "no reason was given"}.`);
       await load();
     } catch (e) {
@@ -323,9 +321,6 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
   const allCommandsSelected =
     removableCommands.length > 0 && removableCommands.every((c) => selectedCommands.has(c.id));
   const allAuditSelected = audit.length > 0 && audit.every((row) => selectedAudit.has(row.id));
-  // A tiny-stage live engine collects the baseline, so only full production needs it.
-  const gateBlocksResume = status?.mode === "live" && !status.latency_gate?.ready
-    && status.deployment_stage !== "tiny_production";
   return (
     <div className="product">
       {showControls && <>
@@ -403,10 +398,6 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
             </select>
           </label>
         </div>
-        <p className="product-help">
-          {mode === "live" && status?.latency_gate && !status.latency_gate.ready &&
-            " No valid latency baseline: live starts at the tiny stage (PRODUCTION_ALLOCATION_FRACTION, 1% by default) so it can collect one. Capture it under Live latency gate below, then restart for full production."}
-        </p>
         {!!startBlockers.length && <section className="notice warning" aria-label="Why Start is disabled">
           <strong>Start engine paused is unavailable</strong>
           <ul>{startBlockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>
@@ -432,8 +423,8 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
             Pause entries
           </button>
           <button
-            disabled={busy || !!retry || !status?.supervisor_online || !status?.engine_online || !!active || gateBlocksResume}
-            title={engineControlsReason || (gateBlocksResume ? 'Full-production Resume requires a passing measured latency baseline.' : '')}
+            disabled={busy || !!retry || !status?.supervisor_online || !status?.engine_online || !!active}
+            title={engineControlsReason}
             onClick={() => issue("resume")}
           >
             Resume entries
@@ -472,14 +463,14 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
           </div>
         )}
         {message && <p role="status">{message}</p>}
-        <section className="latency-gate" aria-label="Live latency gate">
+        <section className="latency-gate" aria-label="Live latency baseline">
           <h3>
-            Live latency gate:{" "}
-            {!status?.latency_gate ? "Unknown" : status.latency_gate.ready ? "Ready" : "Blocked"}
+            Live latency baseline:{" "}
+            {!status?.latency_gate ? "Unknown" : status.latency_gate.ready ? "Ready" : "Unavailable"}
           </h3>
           <p>
             {!status?.latency_gate
-              ? "The supervisor has not reported latency readiness."
+              ? "Baseline status is unavailable."
               : status.latency_gate.ready
                 ? `Baseline from run ${status.latency_gate.baseline_run_id ?? "unknown"}` +
                   (status.latency_gate.captured_at
@@ -492,7 +483,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
               disabled={busy || !!retry || !status?.engine_online || status?.mode !== "live"}
               title={status?.engine_online && status.mode === "live"
                 ? "Measure the running live engine"
-                : "Needs a running live engine (a tiny-stage live run counts)"}
+                : "Needs a running live engine"}
               onClick={() => captureBaseline("engine")}
             >
               Capture measured baseline
@@ -510,12 +501,11 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
           <details className="fine-print">
             <summary>What a baseline needs</summary>
             <small>
-              Full-production live Resume needs a baseline measured on this machine: at least 20
+              A measured baseline needs at least 20
               signals and 20 fill samples with reconciled orders, 20 fully closed positions with
               positive net results after both fees, and current clock evidence in
-              data/clock-sync.json. Paper trading cannot qualify; collect it from a tiny-stage live
-              run. It is tied to the saved settings and expires after 24 hours. Paper trading and
-              tiny-stage Resume never need it.
+              data/clock-sync.json. Use a live run to capture it. The baseline is tied to the saved
+              settings and expires after 24 hours.
             </small>
           </details>
         </section>
@@ -544,7 +534,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
               <ul>
                 <li>It starts with new entries paused.</li>
                 <li>Trading begins only when you press Resume entries.</li>
-                <li>Starting does not require a latency baseline; Production Resume still does.</li>
+                <li>Live entries size against available cash using the saved sizing mode and risk limits.</li>
                 <li>Saved settings and credentials apply to this start.</li>
               </ul>
             </div>

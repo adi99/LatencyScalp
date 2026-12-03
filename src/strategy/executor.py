@@ -229,10 +229,10 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # When orders were sent, for the dashboard's per-minute order rate.
         self.order_submission_times = deque(maxlen=1000)
         self.hard_risk = HardRiskController(HardRiskLimits(
-            max_open_order_notional=Decimal(str(self._config_value("EFFECTIVE_MAX_OPEN_ORDER_NOTIONAL", 500))),
-            max_open_order_count=int(self._config_value("EFFECTIVE_MAX_OPEN_ORDER_COUNT", 10)),
-            max_contracts_per_minute=int(self._config_value("EFFECTIVE_MAX_CONTRACTS_PER_MINUTE", 250)),
-            max_turnover=Decimal(str(self._config_value("EFFECTIVE_MAX_TURNOVER_DOLLARS", 5000))),
+            max_open_order_notional=Decimal(str(self._config_value("MAX_OPEN_ORDER_NOTIONAL", 500))),
+            max_open_order_count=int(self._config_value("MAX_OPEN_ORDER_COUNT", 10)),
+            max_contracts_per_minute=int(self._config_value("MAX_CONTRACTS_PER_MINUTE", 250)),
+            max_turnover=Decimal(str(self._config_value("MAX_TURNOVER_DOLLARS", 5000))),
             turnover_window_seconds=float(self._config_value("TURNOVER_WINDOW_SECONDS", 86400)),
         ))
         self.reconciliation_interval_seconds = float(self._config_value(
@@ -1313,13 +1313,16 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         if metadata.get('exchange_index') is not None:
             if reservation.get('exchange_index') != metadata['exchange_index']:
                 return 'entry_reservation_shard_mismatch'
-            if not await self.position_manager.shard_reservations_funded(metadata['ticker']):
-                return 'exchange_shard_unfunded'
         if any(order_request.get(key) != metadata.get(key) for key in ("ticker", "side", "action")):
             return "entry_intent_mismatch"
         if size != metadata["quantity"] or order_request.get("price") != metadata["price"]:
             return "entry_intent_mismatch"
         async with self._fill_state_lock():
+            if (metadata.get('exchange_index') is not None
+                    and not await self.position_manager.shard_reservations_funded(metadata['ticker'])):
+                return 'exchange_shard_unfunded'
+            if not await self.position_manager.entry_cash_budget_covers(client_order_id):
+                return 'entry_cash_budget_exceeded'
             current_pending = await self.position_manager.get_pending_orders()
             reason = self.hard_risk.reject_reason(
                 size=size, price_cents=metadata['price'],

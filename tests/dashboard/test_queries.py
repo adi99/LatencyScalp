@@ -183,14 +183,15 @@ class TestDashboard:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('mode', ['replay', 'live', 'shadow'])
-    async def test_dashboard_equity_and_marks_retain_engine_mode(self, reader, mode):
+    async def test_dashboard_available_cash_excludes_holdings_and_respects_engine_mode(self, reader, mode):
         from aiohttp import web
         import time
         async def status(request):
             return web.json_response({'operating_mode': mode,
+                'risk': {'venue_cash': {'kalshi': {'available': 42.5, 'observed_at': 1792324800}}},
                 'position_marks': {'TEST-BASKETBALL:yes': {'observed_at': time.time(), 'quantity': 2, 'bid_cents': 60, 'exit_fee': '.02'}},
                 'reconciliation': {'status': 'completed', 'user_data_as_of': '2026-10-18T12:00:00Z',
-                                   'equity': {'account_equity_cents': '12345'}}})
+                                   'equity': {'account_equity_cents': '12345', 'cash_cents': '5000'}}})
         engine = web.Application()
         engine.router.add_get('/status', status)
         async with TestServer(engine) as control:
@@ -203,8 +204,8 @@ class TestDashboard:
                 if mode != 'live':
                     assert 'account_equity' not in data
                 else:
-                    assert data['account_equity'] == {'value': '123.45', 'mode': mode,
-                        'as_of': '2026-10-18T12:00:00Z', 'reconciliation_status': 'completed'}
+                    assert data['account_equity'] == {'value': '42.5', 'mode': mode,
+                        'as_of': '2026-10-18T12:00:00+00:00', 'reconciliation_status': 'completed'}
 
     @pytest.mark.asyncio
     async def test_live_edges_are_passed_through_shape_checked_and_bounded(self, reader):

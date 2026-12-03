@@ -29,9 +29,9 @@ def _manager(**kwargs):
     return PositionManager(1000, 300, **kwargs)
 
 
-def _kelly(edge, price, bankroll=1000, fraction=.25):
+def _kelly(edge, price, bankroll=1000):
     p = price / 100
-    return math.floor(fraction * edge / (1 - p) * bankroll / p + 1e-9)
+    return math.floor(.25 * edge / (1 - p) * bankroll / p + 1e-9)
 
 
 def _fee_bot(monkeypatch, fee=.02):
@@ -70,10 +70,9 @@ class TestKellySizing:
     async def test_impossible_prices_size_to_zero(self, price):
         assert await _manager().calculate_position_size(TICKER, EDGE, price) == 0
 
-    @pytest.mark.asyncio
-    async def test_kelly_fraction_is_configurable(self):
-        half = _manager(kelly_fraction=.5)
-        assert await half.calculate_position_size(TICKER, EDGE, PRICE) == _kelly(EDGE, PRICE, fraction=.5) == 140
+    def test_quarter_kelly_cannot_be_overridden(self):
+        with pytest.raises(TypeError, match="kelly_fraction"):
+            _manager(kelly_fraction=.5)
 
     @pytest.mark.asyncio
     async def test_unrelated_exposure_does_not_shrink_new_trades(self):
@@ -93,6 +92,45 @@ class TestKellySizing:
         assert await _manager(bankroll=500).calculate_position_size(TICKER, EDGE, PRICE) == 35
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('fraction,expected', [(0.01, 19), (0.02, 38), (0.10, 70)])
+    async def test_entry_bankroll_cap_limits_the_fee_inclusive_quarter_kelly_size(self, fraction, expected):
+        from src.utils.liquidity_filter import FeeCalculator
+        fees = FeeCalculator()
+        pm = _manager(max_entry_bankroll_fraction=fraction)
+        pm.order_fee = lambda ticker, price, size: fees.order_fee(size, price, ticker=ticker)
+        assert await pm.calculate_position_size(TICKER, EDGE, 50) == expected
+        assert await pm.reserve_pending_order(
+            client_order_id='c1', ticker=TICKER, side='yes', action='buy', size=100, price=50, edge=EDGE,
+        ) == expected
+
+    @pytest.mark.asyncio
+    async def test_entry_budget_updates_with_account_equity(self):
+        pm = _manager(max_entry_bankroll_fraction=0.01)
+        assert await pm.calculate_position_size(TICKER, EDGE, 50) == 19
+        pm.set_bankroll(500)
+        assert await pm.calculate_position_size(TICKER, EDGE, 50) == 9
+
+    @pytest.mark.asyncio
+    async def test_fixed_entry_percentage_uses_available_cash_instead_of_kelly(self):
+        pm = _manager(max_entry_bankroll_fraction=.01, fixed_entry_cash_fraction=.05)
+        pm.set_bankroll(400, exposure_limit=1000)
+        pm.set_venue_cash({'kalshi': 400})
+        # 5% of $400 is $20 including fees. Quarter-Kelly at a 5c edge would spend $10.
+        approved = await pm.reserve_pending_order(
+            client_order_id='c1', ticker=TICKER, side='yes', action='buy', size=100, price=50, edge=.05,
+        )
+        assert approved == 38
+        # The next budget is 5% of the cash left after reserving principal and fees.
+        assert await pm.calculate_position_size(TICKER, .05, 50) == 36
+
+    @pytest.mark.asyncio
+    async def test_quarter_kelly_uses_spendable_cash(self):
+        pm = _manager()
+        pm.set_bankroll(400, exposure_limit=1000)
+        pm.set_venue_cash({'kalshi': 400})
+        assert await pm.calculate_position_size(TICKER, EDGE, 50) == 28
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("price", [60, 90])
     async def test_no_per_trade_dollar_limit(self, price):
         # Kelly at 90c and a 7c edge stakes 17.5% of $1000: 194 contracts ($175).
@@ -107,16 +145,22 @@ class TestKellySizing:
         )
         assert approved == 70
 
-    def test_bot_passes_the_sizing_settings(self, monkeypatch):
+    @pytest.mark.parametrize('mode,fixed', [('quarter_kelly', None), ('fixed_cash_percent', .03)])
+    def test_bot_passes_the_sizing_settings(self, monkeypatch, mode, fixed):
         from tests.main.startup_helpers import _replace_components
         _replace_components(monkeypatch)
         monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
         monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
-        for name, value in (("KELLY_FRACTION", .1), ("KALSHI_FEE_COEFFICIENT", .07)):
-            monkeypatch.setattr(main.Config, name, value)
+        monkeypatch.setattr(main.Config, "KALSHI_FEE_COEFFICIENT", .07)
+        monkeypatch.setattr(main.Config, "MAX_ENTRY_BANKROLL_FRACTION", .02)
+        monkeypatch.setattr(main.Config, "ENTRY_SIZING_MODE", mode)
+        monkeypatch.setattr(main.Config, "FIXED_ENTRY_CASH_FRACTION", .03)
         main.LatencyBot()
         kwargs = main.PositionManager.call_args.kwargs
-        assert (kwargs["kelly_fraction"], kwargs["fee_coefficient"]) == (.1, .07)
+        assert kwargs["fee_coefficient"] == .07
+        assert kwargs["max_entry_bankroll_fraction"] == .02
+        assert kwargs["fixed_entry_cash_fraction"] == fixed
+        assert "kelly_fraction" not in kwargs
         assert "risk_per_trade" not in kwargs and "max_trade_dollars" not in kwargs
 
     @pytest.mark.parametrize("submissions_enabled,expected", [(True, 0.0), (False, 1000.0)])
@@ -128,22 +172,13 @@ class TestKellySizing:
         monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
         monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
         monkeypatch.setattr(main.Config, "SUBMISSIONS_ENABLED", submissions_enabled)
-        monkeypatch.setattr(main.Config, "EFFECTIVE_MAX_TOTAL_EXPOSURE", 1000.0)
+        monkeypatch.setattr(main.Config, "MAX_TOTAL_EXPOSURE", 1000.0)
         main.LatencyBot()
         assert main.PositionManager.call_args.kwargs["max_total_exposure"] == expected
 
-    @pytest.mark.parametrize("name,value,message", [
-        ("KELLY_FRACTION", 0.0, "KELLY_FRACTION must be in (0, 1], got 0.0"),
-        ("KELLY_FRACTION", 1.5, "KELLY_FRACTION must be in (0, 1], got 1.5"),
-    ])
-    def test_sizing_settings_are_validated(self, name, value, message):
-        errors = type("TestConfig", (config.Config,), {name: value}).validate()
-        assert any(message in error for error in errors)
-
     def test_sizing_defaults(self):
         c = config.Config
-        assert c.KELLY_FRACTION == .25
-        for removed in ("RISK_PER_TRADE_PCT", "STOP_SLIPPAGE_CENTS", "MAX_TRADE_DOLLARS",
+        for removed in ("KELLY_FRACTION", "RISK_PER_TRADE_PCT", "STOP_SLIPPAGE_CENTS", "MAX_TRADE_DOLLARS",
                         "EFFECTIVE_MAX_TRADE_DOLLARS", "MAX_POSITION_SIZE"):
             assert not hasattr(c, removed)
 

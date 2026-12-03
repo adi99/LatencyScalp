@@ -8,7 +8,7 @@ import pytest
 
 import config
 from config import Config
-from src.shadow.paper_exchange import PaperExchange, PaperTradingClient
+from src.shadow.paper_exchange import PaperBankroll, PaperExchange, PaperTradingClient
 from src.strategy.exit_monitor import PositionExitMonitor
 from src.strategy.position_manager import PositionManager
 from src.utils.liquidity_filter import FeeCalculator
@@ -29,6 +29,21 @@ async def _resting(book, size=4):
 
 class TestPaperExchange:
     """Shadow mode's paper exchange: live order handling, simulated matching. No exchange is contacted."""
+
+    @pytest.mark.asyncio
+    async def test_paper_cash_refresh_waits_for_fill_accounting(self):
+        positions = PositionManager(100, 100)
+        await positions.add_position(KX, 'yes', 100, 50, .1)
+        ledger = SimpleNamespace(realized_pnl_total=AsyncMock(return_value=0))
+        lock = asyncio.Lock()
+        bankroll = PaperBankroll(ledger, positions, starting_balance=100, fill_lock=lock)
+        async with lock:
+            await positions.close_position(KX, 40, side='yes')
+            refresh = asyncio.create_task(bankroll.refresh())
+            await asyncio.sleep(0)
+            ledger.realized_pnl_total.assert_not_awaited()
+            ledger.realized_pnl_total.return_value = -10
+        assert (await refresh)['venue_cash'] == {'kalshi': 90}
 
     @pytest.mark.asyncio
     async def test_a_taker_buy_walks_the_levels_within_its_limit_and_cancels_the_rest(self):
@@ -188,7 +203,6 @@ class TestPaperExchange:
         from src.storage.ledger import TransactionalLedger
         from src.strategy.executor import TradeExecutor
         from src.strategy.position_manager import PositionManager
-        from src.shadow.paper_exchange import PaperBankroll
 
         ledger = TransactionalLedger("sqlite+aiosqlite:///:memory:")
         await ledger.initialize()
@@ -225,7 +239,8 @@ class TestPaperExchange:
         assert float(realized) == pytest.approx(4 * (57 - 52) / 100 - fees, abs=.011)
         real.create_order.assert_not_awaited()
 
-        bankroll = await PaperBankroll(ledger, positions, starting_balance=1000).refresh()
+        bankroll = await PaperBankroll(ledger, positions, starting_balance=1000,
+                                       fill_lock=executor._fill_state_lock()).refresh()
         assert bankroll["equity"] == pytest.approx(1000 + float(realized))
         await executor.ledger.close()
 

@@ -38,7 +38,24 @@ Before buying, the bot checks:
 - Sufficient depth and volume
 - Exposure room within limits
 
-**Sizing:** Quarter-Kelly, capped by cash, ask depth, bid depth ratio, and exposure limits.
+## Entry Sizing
+
+Choose a mode under **Setup → Settings → Strategy settings → Entry sizing**.
+
+| Mode | How it sizes a buy |
+| --- | --- |
+| **Quarter-Kelly** (default) | Uses the estimated edge, contract price, and available cash to calculate the starting size. **Max bankroll per entry (%)** sets an additional spending cap. |
+| **Fixed cash percentage** | Uses **Cash per entry (%)** of available cash as the budget for one buy, including its entry fee. |
+
+For example, with **$600 available cash** and **$400 in open contracts**, a **3%** fixed setting budgets **$18** for one buy, including the fee. The engine rounds down to whole contracts. Market depth, cash in the relevant Kalshi exchange shard, and exposure limits may reduce the order or leave too little room for one contract. The entry checks above apply in both modes.
+
+Choose **Save for next restart** to store the change. The new settings apply when the engine next starts. See [Entry sizing settings](CONFIGURATION.md#entry-sizing) for defaults and accepted values.
+
+### Cash on the Dashboard
+
+- **Home → Available cash** shows live Kalshi cash available for entries after the bot accounts for pending buys. It excludes the value of open contracts.
+- **Home → Kalshi cash history** charts the latest Kalshi-reported cash balance for each recorded UTC day. The current **Available cash** figure can be lower when the bot has cash reserved for orders. The chart uses exchange execution timestamps when available and marks movements its recorded fills cannot explain.
+- **Trades → Positions** shows open holdings and exit status. The dashboard reports estimated unrealized P&L separately from cash.
 
 ## Exit Triggers
 

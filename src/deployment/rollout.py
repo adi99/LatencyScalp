@@ -15,11 +15,11 @@ from .latency_gates import LatencyBudgets
 class DeploymentStage(str, Enum):
     REPLAY = "replay"
     SHADOW = "shadow"
-    TINY_PRODUCTION = "tiny_production"
     PRODUCTION = "production"
 
 
 _STAGES = tuple(DeploymentStage)
+_LEGACY_LIVE_STAGE = "tiny_production"
 _DIGEST = re.compile(r"^[a-zA-Z0-9._/-]+@sha256:[a-f0-9]{64}$")
 
 
@@ -58,7 +58,7 @@ class LatencyValidationPolicy:
         if (report.get('evidence_incomplete') or report.get('incomplete_signals') or
                 report.get('dropped_events') or report.get('persistence_failures')):
             return False
-        expected_mode = 'live' if stage in {DeploymentStage.TINY_PRODUCTION, DeploymentStage.PRODUCTION} else stage.value
+        expected_mode = 'live' if stage == DeploymentStage.PRODUCTION else stage.value
         modes = report.get('modes') or [report.get('mode')]
         if modes != [expected_mode]:
             return False
@@ -92,7 +92,7 @@ def healthy_snapshot(snapshot: Dict[str, Any], stage: DeploymentStage) -> bool:
 
 
 class RolloutManager:
-    """Promote only one stage at a time and roll back unhealthy candidates."""
+    """Promote through replay and production with an optional shadow stage."""
 
     def __init__(self, state_path: Path, *, required_healthy_checks: int = 3) -> None:
         if required_healthy_checks <= 0:
@@ -120,7 +120,10 @@ class RolloutManager:
             if target != DeploymentStage.REPLAY:
                 raise ValueError("A new deployment must begin in replay")
             return
-        current_stage = DeploymentStage(current.stage)
+        current_stage = (DeploymentStage.PRODUCTION if current.stage == _LEGACY_LIVE_STAGE
+                         else DeploymentStage(current.stage))
+        if current_stage == DeploymentStage.REPLAY and target == DeploymentStage.PRODUCTION:
+            return
         current_index = _STAGES.index(current_stage)
         if target_index not in {current_index, current_index + 1}:
             raise ValueError("Deployments must advance one stage at a time")
@@ -133,7 +136,7 @@ class RolloutManager:
         migrate: Callable[[], None],
         deploy: Callable[[str, DeploymentStage], None],
         probe: Callable[[], Dict[str, Any]],
-        rollback: Callable[[str, DeploymentStage], None],
+        rollback: Callable[[str, DeploymentStage | str], None],
         latency_policy: Optional[LatencyValidationPolicy] = None,
         latency_budgets: Optional[LatencyBudgets] = None,
     ) -> RolloutState:
@@ -141,7 +144,7 @@ class RolloutManager:
             raise ValueError("candidate image must be pinned as repository@sha256:digest")
         previous = self.load()
         self._validate_transition(previous, target)
-        if target in {DeploymentStage.TINY_PRODUCTION, DeploymentStage.PRODUCTION} and (
+        if target == DeploymentStage.PRODUCTION and (
                 latency_policy is None or latency_budgets is None):
             raise ValueError('Production promotion requires calibrated latency budgets and evidence policy')
         try:
@@ -160,7 +163,10 @@ class RolloutManager:
                         raise RuntimeError('latency budget gate failed: ' + '; '.join(failures))
         except Exception as exc:
             if previous.image and previous.stage:
-                rollback(previous.image, DeploymentStage(previous.stage))
+                # Old images still expect their original stage on rollback.
+                previous_stage = (previous.stage if previous.stage == _LEGACY_LIVE_STAGE
+                                  else DeploymentStage(previous.stage))
+                rollback(previous.image, previous_stage)
             self._write(RolloutState(
                 stage=previous.stage,
                 image=previous.image,

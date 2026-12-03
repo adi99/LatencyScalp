@@ -34,9 +34,7 @@ After 20 fully closed positions with known fees:
 - Estimate capped at observed net return per share minus 1.96 standard errors
 - Evidence can only lower the estimate, never raise it
 
-**Production entries** also need 20 comparable positions (same sport, price age, spread, depth ratio, horizon). Without enough evidence, entries are rejected while exits continue.
-
-Collect evidence at `tiny_production` stage first.
+The engine also calculates a cap from comparable positions based on sport, price age, spread, depth ratio, and horizon. While evidence accumulates, the configured execution model remains in use. Available adverse evidence can reduce or block entries, including before 20 observations.
 
 ## Comparing Hosts
 

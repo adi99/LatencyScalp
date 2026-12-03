@@ -96,7 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/inst
 1. Open the secure URL (format: `https://<ip-with-dashes>.sslip.io`)
 2. Enter setup code and create admin password (12+ characters)
 3. Go to **Setup → Connections** and add API keys
-4. Start in **shadow mode** (paper trading) first
+4. Choose **Production (real money)** or **Paper trading**, then start the engine paused
 5. Click **Resume** when feeds are ready
 
 ## Advanced: Self-Managed Deployment
@@ -192,4 +192,4 @@ The **VPS approved release** GitHub workflow publishes tested images to `ghcr.io
 3. Run workflow, download `releases.json`
 4. Place at `data/releases.json` on desktop
 
-Test any VPS deployment in shadow mode with real feeds before live trading.
+Shadow mode is available for testing a VPS deployment with live feeds and simulated orders.

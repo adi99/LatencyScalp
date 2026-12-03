@@ -706,7 +706,19 @@ export function Product({ page, onDirtyChange }: {
               settings.
             </p>
             <div className="product-grid">
-              {Object.entries(settings.fields).map(([key, field]) => (
+              {settings.choices.ENTRY_SIZING_MODE && <label>
+                {settings.choices.ENTRY_SIZING_MODE.label}
+                <select value={values.ENTRY_SIZING_MODE as string} onChange={(e) => update("ENTRY_SIZING_MODE", e.target.value)}>
+                  {settings.choices.ENTRY_SIZING_MODE.options.map(option => (
+                    <option key={option} value={option}>{settingValue("ENTRY_SIZING_MODE", option, settings.fields)}</option>
+                  ))}
+                </select>
+                {source("ENTRY_SIZING_MODE")}
+              </label>}
+              {Object.entries(settings.fields).filter(([key]) => {
+                const fixed = values.ENTRY_SIZING_MODE === "fixed_cash_percent";
+                return key === "FIXED_ENTRY_CASH_FRACTION" ? fixed : key !== "MAX_ENTRY_BANKROLL_FRACTION" || !fixed;
+              }).map(([key, field]) => (
                 <label key={key}>
                   {field.label}
                   <input
@@ -768,7 +780,7 @@ export function Product({ page, onDirtyChange }: {
               credentials can prevent startup.
             </p>
             <div className="product-grid">
-              {Object.entries(settings.choices).map(([key, choice]) => (
+              {Object.entries(settings.choices).filter(([key]) => key !== "ENTRY_SIZING_MODE").map(([key, choice]) => (
                 <label key={key}>
                   {choice.label}
                   <select

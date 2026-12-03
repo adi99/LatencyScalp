@@ -796,6 +796,20 @@ class TestContinuousReconciliation:
     """Continuous ledger/exchange reconciliation and lag classification."""
 
     @pytest.mark.asyncio
+    async def test_stale_cash_snapshot_cannot_erase_a_fill_debit(self):
+        executor = await _executor_continuous_reconciliation(balance={'balance': 10000, 'portfolio_value': 0})
+        pm = executor.position_manager
+        await executor.run_continuous_reconciliation_once()
+        await pm.add_position('TEST-MARKET', 'yes', 40, 50, .1)
+        executor._latest_user_event_ts = datetime.now(timezone.utc).timestamp()
+        executor.kalshi_client.get_user_data_timestamp.return_value = _as_of(-30)
+        summary = await executor.run_continuous_reconciliation_once()
+        assert summary['status'] == 'expected_lag'
+        assert summary['venue_bankroll'] == []
+        assert (await pm.cash_evidence())['kalshi']['available'] == 80
+        await executor.ledger.close()
+
+    @pytest.mark.asyncio
     async def test_client_exposes_user_data_timestamp_through_rate_limiter(self):
         client = make_kalshi_client()
         client.client = SimpleNamespace(

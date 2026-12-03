@@ -82,6 +82,7 @@ export type Snapshot = {
   bankroll_history?: {start: string; end: string; points: BankrollPoint[]; complete?: boolean};
   pnl_scopes?: Record<string, {exit_count: number; accounted_exits: number; realized_exit_pnl: string | null; recent_exits: Trade[]}>;
   daily_accounting_count?: number | null;
+  // Stable API key for the spendable live cash figure.
   account_equity?: {value: string; mode: string; as_of: string | null; reconciliation_status: string};
   uncertain_order_count?: number | null;
   venue_exposure?: {venue: string; open_cost: string; reserved_principal: string; available_cash: string | null; cash_observed_at: number | null}[];

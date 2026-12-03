@@ -100,8 +100,10 @@ def test_the_readme_links_supported_installers_and_discloses_affiliates():
     for platform in ('windows', 'macos', 'linux'):
         assert (f'[hosting-{platform}]: https://github.com/adi99/LatencyScalp/releases/download/'
                 f'hosting-launchers/LatencyScalp-hosting-{platform}') in readme
+    assert '](docs/VPS.md#hostingcom)' in readme
+    guide = (ROOT / 'docs' / 'VPS.md').read_text(encoding='utf-8')
     assert ('curl -fsSL https://raw.githubusercontent.com/adi99/LatencyScalp/main/deploy/install.sh | sudo bash'
-            in readme)
+            in guide)
 
 
 @pytest.mark.parametrize('name', ['deploy/docker-compose.yml', 'compose.vps.yml', 'compose.production.yml', 'docker-compose.yml'])

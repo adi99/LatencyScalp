@@ -20,6 +20,9 @@ it("distinguishes an active observer waiting for a match from a lost connection"
   view.rerender(<FeedLatency engineOnline observer={{ state: "stopped", reason: "Another consumer took the WebSocket slot." }} />);
   expect(await screen.findByText(/Another consumer took the WebSocket slot/)).toBeTruthy();
   expect(screen.getByText("No matched drops in this window.")).toBeTruthy();
+  view.rerender(<FeedLatency engineOnline={false} observer={{ state: "connected" }} />);
+  expect(screen.getByText("Observer offline")).toBeTruthy();
+  expect(screen.queryByText("Connected", { exact: true })).toBeNull();
 });
 
 it("shows the signed lead and both arrival quotes from the active ledger", async () => {

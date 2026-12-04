@@ -97,7 +97,7 @@ export function FeedLatency({ engineOnline, observer }: {
     };
   }, [engineOnline, observer?.state]);
 
-  const connection = engineOnline === false ? "Engine offline"
+  const connection = engineOnline === false ? "Observer offline"
     : observer ? statusLabels[observer.state] : "Status unavailable";
 
   return <section className="latency-gate feed-latency" aria-label="Feed latency">

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 
 from src.strategy.executor import TradeExecutor
 from src.strategy.exit_monitor import PositionExitMonitor
@@ -15,6 +16,7 @@ from src.strategy.lifecycle import (
     InvalidLifecycleTransition,
 )
 from src.strategy.position_manager import PositionManager
+from src.utils.health_check import ControlPlaneServer
 from tests.factories import make_executor
 from tests.ledger_stub import LedgerStub
 
@@ -173,8 +175,21 @@ class TestExchangeLifecycle:
         executor.resume_entries.assert_called()
         await supervisor.operator_pause()
         assert supervisor.machine.state == ExchangeLifecycleState.PAUSED
-        result = await supervisor.operator_resume()
+        observed_at = datetime.now(timezone.utc)
+        executor.run_continuous_reconciliation_once.return_value = {
+            "status": "completed", "timestamp": observed_at,
+        }
+        control = ControlPlaneServer(
+            status_provider=supervisor.snapshot, pause_handler=supervisor.operator_pause,
+            resume_handler=supervisor.operator_resume, kill_handler=supervisor.operator_kill,
+            auth_token="test-control-token",
+        )
+        async with TestClient(TestServer(control.app)) as client:
+            response = await client.post("/resume", headers={"Authorization": "Bearer test-control-token"})
+            assert response.status == 200
+            result = await response.json()
         assert result["state"] == "TRADING"
+        assert result["recent_transitions"][-2]["details"]["summary"]["timestamp"] == observed_at.isoformat()
         executor.run_continuous_reconciliation_once.assert_awaited_once()
         executor.operator_kill = AsyncMock(return_value={"mode": "exit_only"})
         killed = await supervisor.operator_kill()

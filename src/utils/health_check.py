@@ -171,7 +171,7 @@ class ControlPlaneServer:
         if not self._authorized(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         try:
-            return web.json_response(await self._call(handler))
+            return web.json_response(text=json.dumps(await self._call(handler), default=_json_default))
         except RuntimeError as exc:
             return web.json_response({"error": str(exc)}, status=409)
         except Exception as exc:

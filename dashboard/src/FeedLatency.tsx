@@ -30,7 +30,65 @@ type Report = {
   median_websocket_lead_ms: number | null;
   websocket_first_count: number;
   recent: Comparison[];
+  betfair?: BetfairReport;
 };
+
+type BetfairReport = {
+  sample_count: number;
+  at_alert_count: number;
+  later_count: number;
+  not_usable_count: number;
+  unknown_count: number;
+  later_kalshi_gone_count: number;
+  later_kalshi_unknown_count: number;
+  median_later_delay_ms: number | null;
+  recent: {
+    client_order_id: string;
+    ticker: string;
+    result: "at_alert" | "later" | "not_usable" | "unknown";
+    delay_ms: number | null;
+    limit_cents: number;
+    kalshi_ask_cents: number | null;
+    kalshi_price_available: boolean | null;
+  }[];
+};
+
+function frequency(count: number, total: number) {
+  return total ? `${(100 * count / total).toFixed(1)}% (${count} of ${total})` : "Unavailable";
+}
+
+function BetfairTiming({ summary, hours, limit }: { summary: BetfairReport; hours: number; limit: number }) {
+  const measured = summary.sample_count - summary.unknown_count;
+  const knownLateBooks = summary.later_count - summary.later_kalshi_unknown_count;
+  const timing = { at_alert: "At alert receipt", later: "Later", not_usable: "Unusable within 2 s", unknown: "Unknown" };
+  return <section aria-label="Betfair timing on filled entries">
+    <h4>Betfair timing on filled entries</h4>
+    {!summary.sample_count ? <p>No filled entries with Betfair timing in this window.</p> : <>
+      <p>{measured} of {summary.sample_count} entries measured in the last {hours} hours (up to {limit} entries). Later quotes are sampled within 2 seconds of the Pinnodds alert.</p>
+      <dl className="feed-latency-summary">
+        <div><dt>Usable at alert receipt</dt><dd>{frequency(summary.at_alert_count, measured)}</dd></div>
+        <div><dt>First usable later</dt><dd>{frequency(summary.later_count, measured)}</dd></div>
+        <div><dt>Unusable within 2 s</dt><dd>{frequency(summary.not_usable_count, measured)}</dd></div>
+        <div><dt>Kalshi price gone when Betfair was late</dt><dd>{frequency(summary.later_kalshi_gone_count, knownLateBooks)}</dd></div>
+        <div><dt>Late quotes with no usable Kalshi book</dt><dd>{summary.later_kalshi_unknown_count}</dd></div>
+        <div><dt>Median delay when late</dt><dd>{summary.median_later_delay_ms == null ? "Unavailable" : `${Math.round(summary.median_later_delay_ms)} ms`}</dd></div>
+      </dl>
+      <div className="table-wrap">
+        <table aria-label="Recent Betfair timing">
+          <thead><tr><th scope="col">Market</th><th scope="col">Betfair</th><th scope="col">Order limit</th><th scope="col">Kalshi ask at comparison</th></tr></thead>
+          <tbody>{summary.recent.map((sample) => <tr key={sample.client_order_id}>
+            <td>{sample.ticker}</td>
+            <td>{timing[sample.result]}{sample.result === "later" && sample.delay_ms != null && ` · ${Math.round(sample.delay_ms)} ms`}</td>
+            <td>{sample.limit_cents}¢</td>
+            <td>{sample.kalshi_ask_cents == null
+              ? sample.kalshi_price_available === false ? "No ask" : "Unavailable"
+              : `${sample.kalshi_ask_cents}¢${sample.kalshi_price_available === false ? " · Price gone" : ""}`}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+    </>}
+  </section>;
+}
 
 const statusLabels = {
   disabled: "Disabled",
@@ -135,6 +193,7 @@ export function FeedLatency({ engineOnline, observer }: {
           </table>
         </div>
       </>}
+      {report.betfair && <BetfairTiming summary={report.betfair} hours={report.window_hours} limit={report.sample_limit} />}
     </>}
   </section>;
 }

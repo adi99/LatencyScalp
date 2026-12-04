@@ -367,9 +367,9 @@ def test_print_config_redacts_secrets(capsys, monkeypatch):
 def test_betfair_odds_verification_settings_are_validated():
     assert _variant(BETFAIR_ODDS_VERIFICATION_MODE="off")._validate_betfair_odds() == []
     assert _variant(BETFAIR_ODDS_VERIFICATION_MODE="sometimes")._validate_betfair_odds() == [
-        "BETFAIR_ODDS_VERIFICATION_MODE must be off, observe, or enforce"
+        "BETFAIR_ODDS_VERIFICATION_MODE must be off or observe"
     ]
-    assert _variant(BETFAIR_ODDS_VERIFICATION_MODE="enforce", OPERATING_MODE="replay",
+    assert _variant(BETFAIR_ODDS_VERIFICATION_MODE="observe", OPERATING_MODE="replay",
                     BETFAIR_ODDS_API_KEY=None)._validate_betfair_odds() == []
 
     valid = dict(
@@ -420,11 +420,11 @@ def test_maker_exit_timeout_is_bounded(timeout, valid):
 
 @pytest.mark.parametrize("requested,api_key,expected", [
     (None, None, "off"),
-    ("enforce", None, "enforce"),        # no key: Pinnodds only, whatever is requested
+    ("enforce", None, "off"),
     ("observe", "   ", "off"),       # a blank key is no key
     (None, "real-key", "observe"),   # key present: both sources, observe by default
     ("observe", "real-key", "observe"),
-    (" Enforce ", "real-key", "enforce"),
+    (" Enforce ", "real-key", "observe"),
     ("off", "real-key", "off"),      # explicit off still wins with a key
 ])
 def test_betfair_odds_runs_only_with_an_api_key(requested, api_key, expected):
@@ -436,8 +436,8 @@ def test_print_config_names_the_odds_sources(capsys):
     assert "Odds Sources: Pinnodds only (no BETFAIR_ODDS_API_KEY)" in capsys.readouterr().out
     _variant(BETFAIR_ODDS_VERIFICATION_MODE="off", BETFAIR_ODDS_API_KEY="k").print_config()
     assert "Odds Sources: Pinnodds only\n" in capsys.readouterr().out
-    _variant(BETFAIR_ODDS_VERIFICATION_MODE="enforce", BETFAIR_ODDS_API_KEY="k").print_config()
-    assert "Odds Sources: Pinnodds + betfair-odds (enforce)" in capsys.readouterr().out
+    _variant(BETFAIR_ODDS_VERIFICATION_MODE="observe", BETFAIR_ODDS_API_KEY="k").print_config()
+    assert "Odds Sources: Pinnodds trading; Betfair timing observer" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("rate", [-.01, 1, float("nan"), float("inf")])
@@ -455,17 +455,16 @@ def test_betfair_commission_rate_valid(rate):
 
 @pytest.mark.parametrize("age", [0, -1, float("nan"), float("inf")])
 def test_quote_freshness_limit_must_be_finite_positive(age):
-    errors = _variant(BETFAIR_ODDS_VERIFICATION_MODE="enforce", OPERATING_MODE="shadow",
+    errors = _variant(BETFAIR_ODDS_VERIFICATION_MODE="observe", OPERATING_MODE="shadow",
                       BETFAIR_ODDS_API_KEY="real", BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS=age)._validate_betfair_odds()
     assert "BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS must be finite and positive" in errors
 
 
-def test_explicit_enforce_without_credentials_fails_validation():
+def test_legacy_enforce_without_credentials_disables_observation():
     mode = config._betfair_odds_mode("enforce", None)
-    assert mode == "enforce"
-    errors = _variant(BETFAIR_ODDS_VERIFICATION_MODE=mode, OPERATING_MODE="shadow",
-                      BETFAIR_ODDS_API_KEY=None)._validate_betfair_odds()
-    assert "BETFAIR_ODDS_API_KEY is required when BETFAIR_ODDS_VERIFICATION_MODE is on" in errors
+    assert mode == "off"
+    assert _variant(BETFAIR_ODDS_VERIFICATION_MODE=mode, OPERATING_MODE="shadow",
+                    BETFAIR_ODDS_API_KEY=None)._validate_betfair_odds() == []
 
 
 @pytest.mark.parametrize("limit", [0, -1, 67108865])
@@ -475,28 +474,23 @@ def test_betfair_message_limit_is_bounded(limit):
     assert "BETFAIR_ODDS_MAX_MESSAGE_BYTES must be between 1 and 67108864" in errors
 
 
-@pytest.mark.parametrize("requested,betfair_mode,expected", [
-    (None, "off", True),           # Pinnodds only: verify against REST
-    ("", "observe", True),         # observe never blocks, so REST stays on
-    ("  ", "observe", True),
-    (None, "enforce", False),      # Betfair blocks unconfirmed entries itself
-    ("", "enforce", False),
-    ("true", "enforce", True),     # explicit values win
-    (" TRUE ", "off", True),
-    ("false", "observe", False),
-    ("no", "off", False),
+@pytest.mark.parametrize("requested,plan,expected", [
+    (None, "pro_sse", True),
+    ("", "scale", True),
+    (" TRUE ", "scale", True),
+    ("false", "pro_sse", False),
+    ("no", "scale", False),
+    (None, "stream", False),
+    ("true", "stream", False),
 ])
-def test_rest_verification_defaults_off_only_in_betfair_enforce_mode(requested, betfair_mode, expected):
-    assert config._rest_verification_enabled(requested, betfair_mode) is expected
+def test_rest_verification_follows_the_pinnodds_plan(requested, plan, expected):
+    assert config._rest_verification_enabled(requested, plan) is expected
 
 
-@pytest.mark.parametrize("window", [0, 31])
-def test_betfair_suspension_window_must_be_in_range(window):
-    errors = _variant(
-        BETFAIR_ODDS_VERIFICATION_MODE="observe", OPERATING_MODE="shadow",
-        BETFAIR_ODDS_API_KEY="real", BETFAIR_ODDS_WS_URL="wss://betfair-odds.com/betfair/live/v1/stream",
-        BETFAIR_ODDS_WS_MODE="full", BETFAIR_ODDS_MAX_AGE_SECONDS=45, BETFAIR_ODDS_MIN_LIQUIDITY=20,
-        BETFAIR_ODDS_MAX_SPREAD=0.03, BETFAIR_ODDS_START_TOLERANCE_MINUTES=30, BETFAIR_ODDS_MIN_EDGE=0,
-        BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS=window,
-    )._validate_betfair_odds()
-    assert errors == ["BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS must be finite and in (0, 30]"]
+def test_malformed_betfair_number_only_invalidates_the_observer(monkeypatch):
+    monkeypatch.setenv("BETFAIR_ODDS_MAX_MESSAGE_BYTES", "invalid")
+    limit = config._betfair_number("BETFAIR_ODDS_MAX_MESSAGE_BYTES", "100", int)
+    variant = _variant(BETFAIR_ODDS_VERIFICATION_MODE="observe", OPERATING_MODE="shadow",
+                       BETFAIR_ODDS_API_KEY="real", BETFAIR_ODDS_MAX_MESSAGE_BYTES=limit)
+    assert any("MAX_MESSAGE_BYTES" in error for error in variant._validate_betfair_odds())
+    assert not any("BETFAIR" in error for error in variant.validate())

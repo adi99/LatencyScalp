@@ -98,6 +98,8 @@ def build(window: RateWindow, *, pinnodds: Dict[str, Any], matching: Dict[str, A
         status, note = 'down', 'Not connected to Kalshi'
     elif not books.get('synchronized'):
         status, note = 'warn', 'Order books are resynchronizing'
+    elif books.get('fresh') is False:
+        status, note = 'warn', 'No fresh Kalshi order books'
     elif gaps or (dispatch_p95 is not None and dispatch_p95 >= latency_limit_ms):
         status, note = 'warn', 'Book updates were missed or are queuing'
     else:

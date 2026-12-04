@@ -71,7 +71,7 @@ class ControlPlaneServer:
                 "latency_scalp_order_ack_latency_p95_ms": "Order acknowledgement latency p95",
                 "latency_scalp_order_ack_latency_p99_ms": "Order acknowledgement latency p99",
                 "latency_scalp_state_persistence_failures_total": "Ledger persistence failures",
-                "latency_scalp_disk_free_bytes": "Free bytes on the ledger volume",
+                "latency_scalp_disk_free_bytes": "Free bytes on the ledger volume (-1 if unavailable)",
                 "latency_scalp_active_alerts": "Number of active production alerts",
                 "latency_scalp_kalshi_ws_dispatch_delay_p95_ms": "Kalshi WebSocket receive-to-dispatch delay p95",
                 "latency_scalp_kalshi_ws_dispatch_delay_p99_ms": "Kalshi WebSocket receive-to-dispatch delay p99",

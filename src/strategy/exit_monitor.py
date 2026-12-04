@@ -162,6 +162,13 @@ class PositionExitMonitor:
         fair_cents = fair_prob * 100
         target_info['target_price'] = fair_cents
         target_info['fair_value_status'] = 'verified_price'
+        evidence = target_info.get('price_evidence') or {}
+        deadline = evidence.get('valid_until_monotonic')
+        if evidence.get('verified') is True and type(deadline) in (int, float) and math.isfinite(deadline):
+            target_info['verified_target'] = {
+                'cents': fair_cents,
+                'valid_until_monotonic': deadline,
+            }
         return fair_cents
 
     @staticmethod
@@ -220,6 +227,7 @@ class PositionExitMonitor:
             )
             existing['entry_price'] = entry_price
             existing['target_price'] = pinnacle_fair_price
+            existing.pop('verified_target', None)
             existing['client_order_id'] = client_order_id
             self._persist_exit_state(ticker, side, stop_reference=existing['stop_reference'])
             return

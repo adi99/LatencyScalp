@@ -224,6 +224,10 @@ class TestSingleWriterReplay:
             "kalshi_fill_update", source="kalshi", payload={"id": "fill"},
             wall_time=datetime(2026, 1, 1, tzinfo=timezone.utc), monotonic_ns=30,
         )
+        await recorder.capture(
+            "betfair_entry_timing", source="betfair_observer", payload={"result": "later"},
+            wall_time=datetime(2026, 1, 1, tzinfo=timezone.utc), monotonic_ns=40,
+        )
         # Capture is asynchronous; drain flushes the queue to the ledger.
         assert await recorder.drain() is True
         events = await ledger.list_captured_events("session-1")
@@ -239,6 +243,7 @@ class TestSingleWriterReplay:
         }, clock=clock)
         assert await runner.run(reversed(events)) == 2
         assert observed == [("later", 20), ("fill", 30)]
+        assert clock.monotonic_ns() == 30
         assert all(event["config_version"] == "cfg" for event in events)
         assert all(event["code_commit_sha"] == "abc123" for event in events)
         await ledger.close()

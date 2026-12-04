@@ -412,7 +412,7 @@ stream, within the plan's REST budget."""
         assert bot.pinnodds_health is None
         kwargs = main.PinnoddsSSEClient.call_args.kwargs
         assert kwargs["backfill_enabled"] is False
-        assert kwargs["rest_snapshots_enabled"] is False and kwargs["rest_snapshot_sport_ids"] == []
+        assert kwargs["rest_snapshots_enabled"] is False and not kwargs.get("rest_snapshot_sport_ids")
         # Soccer drops carry their own three-way price; the others get a live board.
         assert sorted(bot.pinnodds_structure_boards) == [2, 3]
         board = bot.pinnodds_structure_boards[2]
@@ -420,18 +420,16 @@ stream, within the plan's REST budget."""
         assert board.min_refresh_gap_seconds == main.Config.PINNODDS_STREAM_BOARD_MIN_GAP_SECONDS
         assert set(map(id, bot.pinnodds_boards)) == set(map(id, bot.pinnodds_structure_boards.values()))
 
-    def test_outcome_counts_come_from_betfair_then_the_live_board(self, monkeypatch):
+    def test_outcome_counts_come_from_pinnodds_live_board(self, monkeypatch):
         from tests.main.orchestration_helpers import _bot
 
         bot = _bot()
-        bot._betfair_outcome_count = Mock(return_value=None)
         board = SimpleNamespace(outcome_count=Mock(return_value=2))
         bot.pinnodds_structure_boards = {2: board}
         assert bot._event_outcome_count({"sport_id": 2, "id": "77"}) == 2
         board.outcome_count.assert_called_once_with("77")
         assert bot._event_outcome_count({"sport_id": 3, "id": "78"}) is None
-        bot._betfair_outcome_count = Mock(return_value=3)
-        assert bot._event_outcome_count({"sport_id": 2, "id": "79"}) == 3
+        assert bot._event_outcome_count({"sport_id": 2, "id": "79"}) == 2
 
     @pytest.mark.asyncio
     async def test_entries_are_blocked_while_the_upstream_is_degraded(self):

@@ -1,10 +1,58 @@
-import sys
-from pathlib import Path
+"""Coverage, verification and CI reporting tools."""
 
+from pathlib import Path
+import sys
+
+import pytest
+
+from scripts import verify_implementation
+from scripts.ci_summary import coverage_percentage, junit_statistics, render_summary
 from scripts.coverage_quality import (
-    _badge_percent, badge_percent_from_svg, badge_svg, component_coverage, main, verify_badge,
+    _badge_percent,
+    badge_percent_from_svg,
+    badge_svg,
+    component_coverage,
+    main,
+    verify_badge,
 )
 
+
+@pytest.fixture
+def verification_files(tmp_path: Path):
+    junit = tmp_path / "junit.xml"
+    coverage = tmp_path / "coverage.xml"
+    junit.write_text(
+        '<testsuites tests="10" failures="1" errors="1" skipped="2">'
+        '<testsuite tests="10" failures="1" errors="1" skipped="2" />'
+        '</testsuites>',
+        encoding="utf-8",
+    )
+    coverage.write_text(
+        '<coverage line-rate="0.5915" />', encoding="utf-8"
+    )
+    return junit, coverage
+
+
+def test_verification_summary_reports_exact_pass_rate(verification_files):
+    junit, coverage = verification_files
+    stats = junit_statistics(junit)
+    assert stats == {
+        "tests": 10, "passed": 6, "failures": 1, "errors": 1,
+        "skipped": 2, "executed": 8, "pass_rate": 75.0,
+    }
+    assert coverage_percentage(coverage) == pytest.approx(59.15)
+    summary = render_summary(junit, coverage)
+    assert "| Test pass rate | 75.00% |" in summary
+    assert "| Line coverage | 59.2% |" in summary
+
+
+def test_verification_summary_handles_missing_reports(tmp_path: Path):
+    summary = render_summary(tmp_path / "missing-junit.xml", tmp_path / "missing-cov.xml")
+    assert "| Test results | unavailable |" in summary
+    assert "| Line coverage | unavailable |" in summary
+
+
+# Coverage quality
 
 def test_component_coverage_groups_normalized_paths(tmp_path: Path):
     report = tmp_path / "coverage.xml"
@@ -100,3 +148,17 @@ def test_main_passes_current_badge(tmp_path, monkeypatch, capsys):
 
     assert main() == 0
     assert "within 0.3 points" in capsys.readouterr().out
+
+
+# Verify implementation
+
+def test_file_and_documentation_checks_work_outside_checkout(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert verify_implementation.check_files()
+    assert verify_implementation.check_documentation()
+
+
+def test_documentation_check_reports_missing_files(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(verify_implementation, "PROJECT_ROOT", tmp_path)
+    assert not verify_implementation.check_documentation()
+    assert "docs/STRATEGY.md missing" in capsys.readouterr().out

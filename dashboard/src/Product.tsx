@@ -774,10 +774,9 @@ export function Product({ page, onDirtyChange }: {
               {source("KALSHI_ORDER_GROUP_ID")}
             </label>
             <p>
-              Enforce requires Betfair confirmation for supported sports.
-              Observe records checks without blocking; off disables them.
-              Automatic REST follows the existing engine policy. Missing
-              credentials can prevent startup.
+              Pinnodds provides the prices used for trading. With a Betfair
+              API key, Observe measures quote timing on filled entries. Off
+              disables the timing observer.
             </p>
             <div className="product-grid">
               {Object.entries(settings.choices).filter(([key]) => !["ENTRY_SIZING_MODE", "PINNODDS_WS_OBSERVER_ENABLED"].includes(key)).map(([key, choice]) => (

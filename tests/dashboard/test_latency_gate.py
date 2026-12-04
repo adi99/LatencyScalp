@@ -1,20 +1,26 @@
 """Latency gate and recorded baselines."""
+
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 import asyncio
 import json
-from unittest.mock import AsyncMock
+import os
 
-import pytest
 from aiohttp.test_utils import TestClient, TestServer
+import pytest
 
+from src.dashboard.feed_latency import report
 from src.dashboard.latency_gate import DashboardLatencyGate, BASELINE_TTL_SECONDS, recorded_snapshot
-from src.dashboard.preferences import Preferences
+from src.dashboard.preferences import Preferences, load_startup_preferences
 from src.dashboard.queries import LedgerReader
+from src.dashboard.server import create_app
 from src.dashboard.supervisor import create_supervisor_app
 from src.storage import TransactionalLedger
 from src.strategy.execution_quality import ExecutionQualityEngine
 from src.strategy.execution_samples import ExecutionSampleRecorder
 from src.strategy.latency_report import build_latency_report
 from tests.dashboard.process_helpers import supervisor, command, status
+from tests.dashboard_session import admin_store, login
 from tests.deployment.rollout_helpers import evidence
 
 
@@ -220,3 +226,85 @@ class TestRecordedBaseline:
                 assert result['ready'] is False and 'Baseline needs at least 20' in result['reasons'][0]
         finally:
             await ledger.close()
+
+
+# Feed latency
+
+def test_settings_save_and_reset_feed_observer(tmp_path, monkeypatch):
+    monkeypatch.setenv('PINNODDS_WS_OBSERVER_ENABLED', 'false')
+    settings = Preferences(tmp_path / 'settings.json')
+    monkeypatch.setattr('src.dashboard.preferences.Preferences', lambda: settings)
+    assert settings.public()['values']['PINNODDS_WS_OBSERVER_ENABLED'] == 'false'
+    revision = settings.save({'PINNODDS_WS_OBSERVER_ENABLED': 'true'}, '')['revision']
+    assert load_startup_preferences()[0] == revision
+    assert os.environ['PINNODDS_WS_OBSERVER_ENABLED'] == 'true'
+    monkeypatch.setenv('PINNODDS_WS_OBSERVER_ENABLED', 'false')
+    settings.save({}, revision, ['PINNODDS_WS_OBSERVER_ENABLED'])
+    assert settings.public()['values']['PINNODDS_WS_OBSERVER_ENABLED'] == 'false'
+
+
+@pytest.mark.asyncio
+async def test_feed_latency_api_requires_login_and_returns_recent_pairs(tmp_path):
+    path = tmp_path / 'ledger.db'
+    ledger = TransactionalLedger('sqlite+aiosqlite:///' + path.as_posix())
+    await ledger.initialize()
+    ledger.configure_capture('session', 'config', 'sha')
+    now = datetime.now(timezone.utc)
+    quote = {'TICKER:yes': {'bid': 40, 'ask': 42}}
+
+    def event(index, lead, when, kind='pinnodds_ws_pair'):
+        payload = {'event_id': '42', 'websocket_lead_ms': lead,
+                   'websocket': {'kalshi_quotes': quote}, 'sse': {'kalshi_quotes': {}}}
+        return {'event_id': str(index), 'event_type': kind, 'source': 'observer',
+                'capture_session_id': 'session', 'config_version': 'config', 'code_commit_sha': 'sha',
+                'wall_time': when, 'monotonic_ns': index, 'payload': payload, 'normalized': payload}
+
+    await ledger.append_captured_events([
+        event(1, 900, now - timedelta(hours=25)),
+        event(2, -10, now - timedelta(hours=1)), event(3, 20, now), event(4, 0, now),
+        event(5, 1000, now, kind='pinnodds_update'),
+    ])
+    cases = [
+        ('at_alert', True, 1, 'buy'), ('later', False, 1, 'buy'),
+        ('later', None, 1, 'buy'), ('later', True, 1, 'buy'),
+        ('not_usable', None, 1, 'buy'), ('unknown', None, 1, 'buy'),
+        ('later', False, 0, 'buy'), ('later', False, 1, 'sell'),
+    ]
+    for index, (timing, available, filled, action) in enumerate(cases, 6):
+        client_id = f'order-{index}'
+        await ledger.record_order({'client_order_id': client_id, 'ticker': 'TICKER',
+                                   'side': 'yes', 'action': action, 'price': 45,
+                                   'size': 2, 'filled_size': filled})
+        payload = {'client_order_id': client_id, 'result': timing,
+                   'delay_ms': index * 10 if timing == 'later' else None,
+                   'kalshi_price_available': available}
+        await ledger.append_captured_events([
+            {**event(index, 0, now, kind='betfair_entry_timing'), 'payload': payload, 'normalized': payload},
+        ])
+    await ledger.close()
+
+    password = 'test-operator-pass'
+    app = create_app(LedgerReader(path), admin_store(password))
+    async with TestClient(TestServer(app)) as client:
+        assert (await client.get('/api/feed-latency')).status == 401
+        assert (await login(client, password)).status == 200
+        response = await client.get('/api/feed-latency')
+        assert response.status == 200
+        result = await response.json()
+    assert result['ledger'] == 'live'
+    assert result['sample_count'] == 3
+    assert result['median_websocket_lead_ms'] == 0
+    assert result['websocket_first_count'] == result['sse_first_count'] == 1
+    assert [row['websocket_lead_ms'] for row in result['recent']] == [0, 20, -10]
+    assert result['recent'][0]['websocket']['kalshi_quotes'] == quote
+    betfair = result['betfair']
+    assert betfair['sample_count'] == 6
+    assert betfair['at_alert_count'] == betfair['unknown_count'] == betfair['not_usable_count'] == 1
+    assert betfair['later_count'] == 3
+    assert betfair['later_kalshi_gone_count'] == betfair['later_kalshi_unknown_count'] == 1
+    assert betfair['median_later_delay_ms'] == 80
+    assert [row['client_order_id'] for row in betfair['recent']] == [f'order-{i}' for i in range(11, 5, -1)]
+
+
+def test_missing_ledger_reports_an_empty_window(tmp_path):
+    assert report(LedgerReader(tmp_path / 'missing.db'))['sample_count'] == 0

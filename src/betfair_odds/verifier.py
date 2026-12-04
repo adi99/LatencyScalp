@@ -1,15 +1,8 @@
-"""Cross-check Pinnacle-derived entries against betfair-odds.
+"""Check whether a Betfair quote supports a Pinnodds entry for timing reports.
 
-betfair-odds relays Betfair exchange prices, a second sharp price source.
-Before a buy, the matching betfair-odds event's no-vig probability for the
-same outcome must also show an edge over the Kalshi ask after the spread and
-estimated round-trip Kalshi fees;
-otherwise betfair-odds contradicts the signal.
-
-Every doubtful step returns an unverified result with a reason rather than a
-guess: unsupported sport, no or several candidate events, no comparable
-market, suspended or thin books, or a stale feed. Whether an unverified
-result blocks the entry is the caller's decision (observe vs enforce).
+The comparison uses the matching Betfair outcome's no-vig probability and
+requires enough edge to cover the Kalshi spread and estimated round-trip fees.
+Results include the reason when an event or price cannot be compared.
 """
 
 from __future__ import annotations
@@ -29,9 +22,6 @@ from src.utils.liquidity_filter import FeeCalculator
 from src.utils.runtime_timing import TimingWindow
 
 # Pinnodds sport ids (src/pinnacle/sports.py) to betfair-odds sport names.
-# Pinnodds sports betfair-odds does not cover (rugby, volleyball) have nothing
-# to verify against: they return unsupported_sport, which is recorded but does
-# not block in enforce mode (see covers_sport and LatencyBot._betfair_enforced).
 BETFAIR_ODDS_SPORTS = {
     1: "soccer",
     2: "tennis",
@@ -44,11 +34,7 @@ BETFAIR_ODDS_SPORTS = {
 
 
 def covers_sport(sport_id: Any) -> bool:
-    """Whether betfair-odds carries this Pinnodds sport at all.
-
-    For sports it does not carry (rugby, volleyball) there is nothing to
-    confirm against, so enforce mode does not apply to them.
-    """
+    """Whether betfair-odds carries this Pinnodds sport."""
     if isinstance(sport_id, bool):
         return False
     try:

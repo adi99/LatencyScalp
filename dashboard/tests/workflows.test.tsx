@@ -84,6 +84,31 @@ it('shows the remaining urgent exit, duration and blocking reason', async () => 
   expect(screen.getByText(/Exit required: 3 remaining/).textContent).toContain('Blocked 10s: No executable bids');
 });
 
+it("updates the position target with incoming verified evidence and labels expired evidence", async () => {
+  render(<App />);
+  await flush();
+  act(() => Socket.latest.onopen?.());
+  const position = {
+    id: 'KXTEST:yes', ticker: 'KXTEST', side: 'yes', venue: 'kalshi',
+    market: 'Test match', sport: 'tennis', mode: 'shadow', quantity: '3',
+    entry_price: '50', target: 58,
+  };
+  const sendPosition = (sequence: number, target: number, target_verified_until?: number) =>
+    act(() => Socket.latest.onmessage?.({data: JSON.stringify({
+      ...snapshot(sequence), engine_online: true, engine_observed_at: Date.now() / 1000,
+      positions: [{...position, target, target_verified_until}], positions_total: 1,
+    })}));
+  sendPosition(2, 58);
+  expect(screen.getByText("58¢")).toBeTruthy();
+  expect(screen.getByText("Saved target")).toBeTruthy();
+  sendPosition(3, 62.25, Date.now() / 1000 + 1);
+  expect(screen.getByText("62.25¢")).toBeTruthy();
+  expect(screen.getByText("Verified", {exact: true})).toBeTruthy();
+  await tick(1100);
+  expect(screen.getByText("62.25¢")).toBeTruthy();
+  expect(screen.getByText("Last verified")).toBeTruthy();
+});
+
 describe("ending a session", () => {
   it.each(["http", "network"])("keeps authentication after a %s failure and permits retry", async (failure) => {
     setSessionKey("logout-test-key");
@@ -213,6 +238,23 @@ describe("history polling", () => {
     await act(async () => calls[1].resolve(new Response(JSON.stringify({ ...page, total: 999 }))));
     expect(document.body.textContent).not.toContain("999");
   });
+});
+
+it("shows the Pinnodds entry drop in trade history and record details", async () => {
+  history = () => json({ ...page, total: 2, items: [
+    { id: "fill-1", ticker: "RECORDED", sport: "basketball", mode: "shadow", quantity: "1", pinnodds_drop_pct: 6.176 },
+    { id: "fill-2", ticker: "OLDER", sport: "basketball", mode: "shadow", quantity: "1", pinnodds_drop_pct: null },
+  ] });
+  render(<App />);
+  await flush();
+  fireEvent.click(screen.getByRole("button", { name: "Trades", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "History", exact: true }));
+  await tick(200);
+  expect(screen.getByRole("columnheader", { name: "Pinnodds drop" })).toBeTruthy();
+  expect(screen.getByText("6.18%")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Details for record fill-2" }));
+  const details = screen.getByRole("dialog", { name: "Record details" });
+  expect(details.textContent).toContain("Pinnodds dropUnavailable");
 });
 
 it.each([true, false])("removes trades from History with optional PDF download (%s)", async (download) => {

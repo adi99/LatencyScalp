@@ -734,7 +734,7 @@ class TestPinnacleAccessDenied:
         async def sleep(seconds):
             delays.append(seconds)
 
-        monkeypatch.setattr(sse.asyncio, "sleep", sleep)
+        monkeypatch.setattr(client, "_wait_for_reconnect", sleep)
         with pytest.raises(RuntimeError, match="Pinnodds live feed refused"):
             await asyncio.wait_for(client.run(["soccer"]), timeout=5)
         assert len(delays) == 7
@@ -756,13 +756,38 @@ class TestPinnacleAccessDenied:
             clock[0] += client.max_reconnect_delay + 1
             raise ConnectionError("Pinnodds SSE stream ended")
 
-        monkeypatch.setattr(sse.asyncio, "sleep", sleep)
+        monkeypatch.setattr(client, "_wait_for_reconnect", sleep)
         monkeypatch.setattr(sse.time, "monotonic", lambda: clock[0])
         client.listen = listen
         with pytest.raises(RuntimeError, match="Pinnodds live feed refused"):
             await asyncio.wait_for(client.run(["soccer"]), timeout=5)
         assert len(delays) == 4
         assert all(cap / 2 <= delay <= cap for delay, cap in zip(delays, [1, 2, 1, 2]))
+
+    @pytest.mark.asyncio
+    async def test_close_interrupts_rate_limited_reconnect(self, monkeypatch):
+        response = _Response(429, '{"retry_after_s": 120}')
+        response.headers = {}
+        client = _client(monkeypatch, [response])
+        reconnecting = asyncio.Event()
+        original_wait = client._wait_for_reconnect
+
+        async def wait(delay):
+            assert delay > 100
+            reconnecting.set()
+            await original_wait(delay)
+
+        monkeypatch.setattr(client, "_wait_for_reconnect", wait)
+        task = asyncio.create_task(client.run(["soccer"]))
+        try:
+            await asyncio.wait_for(reconnecting.wait(), timeout=2)
+            await client.close()
+            await asyncio.wait_for(task, timeout=2)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert not client.connected
 
     @pytest.mark.asyncio
     async def test_stream_read_timeout_is_the_idle_limit(self, monkeypatch):

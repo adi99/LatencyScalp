@@ -9,6 +9,7 @@ from ..utils.fixed_point import quantity, contract_sum
 from typing import Callable, Dict, List, Mapping, Optional, Any
 from datetime import datetime, timezone
 from ..utils.logger import get_logger
+from .entry_drop import valid_drop_percent
 
 logger = get_logger(__name__)
 
@@ -688,6 +689,10 @@ class PositionManager:
                     and math.isfinite(matched_at) and matched_at > 0):
                 # Confirmation/reconciliation must never grant a new hold window.
                 now = datetime.fromtimestamp(min(matched_at, now.timestamp()), timezone.utc)
+            lot = {'size': size, 'entry_time': now}
+            drop = valid_drop_percent((risk_context or {}).get('pinnodds_drop_pct'))
+            if drop is not None:
+                lot['pinnodds_drop_pct'] = drop
             if position_key not in self.positions:
                 self._position_accounting[position_key] = _PositionAccounting(fill_cost)
                 self.positions[position_key] = {
@@ -697,7 +702,7 @@ class PositionManager:
                     'entry_price': float(price),
                     'entry_edge': edge,
                     'entry_time': now,
-                    'lots': [{'size': size, 'entry_time': now}],
+                    'lots': [lot],
                     'realized_pnl': 0.0,
                     'pinnacle_target_price': pinnacle_target_price,
                     'client_order_id': client_order_id,
@@ -722,7 +727,7 @@ class PositionManager:
                 pos['entry_price'] = float(basis.cost_cents / Decimal(str(total_size)))
                 # Each add keeps its own entry time so the hold-time limit
                 # applies per lot rather than from the first entry.
-                pos.setdefault('lots', []).append({'size': size, 'entry_time': now})
+                pos.setdefault('lots', []).append(lot)
                 pos['lots'].sort(key=lambda lot: lot['entry_time'])
                 pos['entry_time'] = pos['lots'][0]['entry_time']
                 
@@ -937,7 +942,11 @@ class PositionManager:
                 lot_size = 0
             if lot_time is None or lot_size <= 0:
                 return [{'size': size, 'entry_time': entry_time}]
-            restored.append({'size': lot_size, 'entry_time': lot_time})
+            restored_lot = {'size': lot_size, 'entry_time': lot_time}
+            drop = valid_drop_percent(lot.get('pinnodds_drop_pct'))
+            if drop is not None:
+                restored_lot['pinnodds_drop_pct'] = drop
+            restored.append(restored_lot)
         if contract_sum(*(lot['size'] for lot in restored)) != size:
             return [{'size': size, 'entry_time': entry_time}]
         return restored
@@ -1136,6 +1145,7 @@ class PositionManager:
 
                 side = position.get('side', 'yes')
                 position_key = self._position_key(ticker, side)
+                previous = self.positions.get(position_key) or {}
                 if position.get('total_cost_cents') is None:
                     raise ValueError(f"Missing exact total_cost_cents for {ticker} {side}")
                 cost_cents = Decimal(str(position['total_cost_cents']))
@@ -1149,6 +1159,14 @@ class PositionManager:
                     self._parse_entry_time(position.get('entry_time'))
                     or datetime.now(timezone.utc)
                 )
+                lots = position.get('lots')
+                if lots is None and size == previous.get('size') and (
+                    not position.get('position_id') or position['position_id'] == previous.get('position_id')
+                ):
+                    # Exchange position snapshots omit entry lots. They can
+                    # corroborate the quantity of the already reconciled lots.
+                    lots = previous.get('lots')
+                    entry_time = previous.get('entry_time') or entry_time
                 replacements[position_key] = {
                     'ticker': ticker,
                     'side': side,
@@ -1157,7 +1175,7 @@ class PositionManager:
                     'entry_price': float(cost_cents / Decimal(str(size))),
                     'entry_edge': float(position.get('entry_edge') or 0.0),
                     'entry_time': entry_time,
-                    'lots': self._restore_lots(position.get('lots'), size, entry_time),
+                    'lots': self._restore_lots(lots, size, entry_time),
                     'realized_pnl': float(realized_pnl),
                     'pinnacle_target_price': position.get('pinnacle_target_price'),
                     'client_order_id': position.get('client_order_id'),
@@ -1168,7 +1186,6 @@ class PositionManager:
                 # Exchange snapshots carry no exit state: keep what this
                 # process saved for the same position, so a restart or
                 # reconciliation does not change its stop or target.
-                previous = self.positions.get(position_key) or {}
                 for field in ('pinnacle_target_price', 'position_id', 'lifetime_entry_quantity',
                               'entry_fees_known', *EXIT_STATE_FIELDS):
                     if field == 'urgent_exit' and field in position:

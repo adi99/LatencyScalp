@@ -143,6 +143,7 @@ class PinnoddsSSEClient:
         self.connect_timeout_seconds = connect_timeout_seconds
         self.bootstrap_max_age_seconds = min(bootstrap_max_age_seconds, source_max_age_seconds)
         self._stream_retry_at = 0.0
+        self._stop_event = asyncio.Event()
         # The latest Pinnodds failure per operation ("stream", "snapshot",
         # "health", ...), explained for the dashboard.
         self.errors = errors if errors is not None else ProviderErrorLog("pinnodds")
@@ -157,6 +158,7 @@ class PinnoddsSSEClient:
         self.limit_present_count = 0
         self.limit_missing_count = 0
         self.raw_drop_observer = None
+        self.alert_receipt_observer = None
         self._source_max_age_seconds = source_max_age_seconds
         self.stale_source_count = 0
         self._source_updates = {}
@@ -450,6 +452,11 @@ class PinnoddsSSEClient:
             return
         self.last_data_at = received_at
 
+        if self.alert_receipt_observer is not None:
+            try:
+                self.alert_receipt_observer(received_at, received_monotonic_ns)
+            except Exception:
+                logger.exception("Could not observe Pinnodds alert receipt for Betfair timing")
         items = payload if isinstance(payload, list) else [payload]
         if self.raw_drop_observer is not None:
             for item in items:
@@ -1066,7 +1073,7 @@ class PinnoddsSSEClient:
         previous = self._event_books.get(str(event_id))
         previous_count = (previous.get('outcome_count') if previous
                           and not self._raw_identity_changed(previous, data, sport_id) else None)
-        # The existing provider reads complete, fresh Betfair/board caches.
+        # The existing provider reads complete, fresh Pinnodds sport boards.
         # Use that structural evidence for nullable draws on ambiguous sports,
         # while preserving any three-way evidence already held for this game.
         periods = data.get('periods')
@@ -1759,14 +1766,19 @@ class PinnoddsSSEClient:
 
     async def run(self, sports: list):
         """Maintain the Pinnodds SSE connection with auto-reconnect."""
+        self._stop_event.clear()
         await self.subscribe(sports)
+        if self._stop_event.is_set():
+            return
         self.running = True
         delay = self.reconnect_delay
 
-        while self.running:
+        while self.running and not self._stop_event.is_set():
             connected_at = None
             try:
                 await self.connect()
+                if self._stop_event.is_set():
+                    break
                 connected_at = time.monotonic()
                 if self._disconnected_at is not None:
                     # Recover what the stream sent while this client was away.
@@ -1807,13 +1819,21 @@ class PinnoddsSSEClient:
                     delay = self.reconnect_delay
                 wait = max(random.uniform(delay / 2, delay), self._stream_retry_at - time.monotonic())
                 logger.info("Reconnecting to Pinnodds SSE in %s seconds...", wait)
-                await asyncio.sleep(wait)
+                await self._wait_for_reconnect(wait)
                 delay = min(max(delay * 2, self.reconnect_delay), self.max_reconnect_delay)
+
+    async def _wait_for_reconnect(self, delay: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+        except TimeoutError:
+            pass
 
     async def close(self):
         """Close Pinnodds SSE connection gracefully and stop callbacks."""
         logger.info("Closing Pinnodds SSE connection...")
 
+        self._stop_event.set()
+        self.running = False
         async with self.connection_lock:
             self.running = False
             self.connected = False

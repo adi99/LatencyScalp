@@ -29,7 +29,8 @@ class TestMainInitialization:
         monkeypatch.setattr(main.Config, "OPERATING_MODE", "live")
         monkeypatch.setattr(main.Config, "SUBMISSIONS_ENABLED", True)
         monkeypatch.setattr(main.Config, "WRITER_LEASE_KEY", "scope")
-        monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "enforce")
+        monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "observe")
+        monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", "offline-betfair")
         monkeypatch.setattr(main.Config, "SPORTS_TO_MONITOR", ["tennis", "ice_hockey", "rugby"])
 
         bot = main.LatencyBot()
@@ -90,21 +91,18 @@ class TestMainInitialization:
             main.LatencyBot()
         assert exc_info.value.code == 1
 
-    @pytest.mark.parametrize("key,enabled", [("offline-betfair", False), (None, True)])
-    def test_betfair_key_selects_pinnodds_rest_policy(self, monkeypatch, key, enabled):
+    @pytest.mark.parametrize("key", ["offline-betfair", None])
+    @pytest.mark.parametrize("plan", ["pro_sse", "stream"])
+    def test_pinnodds_rest_snapshots_follow_plan_regardless_of_betfair(self, monkeypatch, key, plan):
         _replace_components(monkeypatch)
         monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
         monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
         monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", key)
-        monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "enforce" if key else "off")
-        # Per-event snapshots exist only on Pro + SSE and Scale (Stream uses live boards).
-        monkeypatch.setattr(main.Config, "PINNODDS_PLAN", "pro_sse")
+        monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", config._betfair_odds_mode("enforce", key))
+        monkeypatch.setattr(main.Config, "PINNODDS_PLAN", plan)
         bot = main.LatencyBot()
-        assert main.PinnoddsSSEClient.call_args.kwargs["rest_snapshots_enabled"] is enabled
+        assert main.PinnoddsSSEClient.call_args.kwargs["rest_snapshots_enabled"] is (plan == "pro_sse")
         assert main.PinnoddsSSEClient.call_args.kwargs["outcome_count_provider"] == bot._event_outcome_count
-        # Rugby (7), volleyball (14) and esports (11) keep Pinnodds REST structure:
-        # betfair-odds has no data for them.
-        assert main.PinnoddsSSEClient.call_args.kwargs["rest_snapshot_sport_ids"] == [7, 14, 11]
 
 
 # --- main.py: operator commands ---------------------------------------------

@@ -32,4 +32,16 @@ def exit_evidence(monitor, position, orders):
     result = {'exit_state': state, 'uncertain_orders': uncertain}
     if urgent:
         result['urgent_exit_status'] = urgent
+    target = getattr(monitor, 'position_targets', {}).get(key, {})
+    verified = target.get('verified_target')
+    if verified:
+        entry_time = position.get('entry_time')
+        remaining = verified['valid_until_monotonic'] - time.monotonic()
+        if target.get('fair_value_status') != 'verified_price':
+            remaining = min(remaining, 0)
+        result['verified_target'] = {
+            'cents': verified['cents'], 'valid_until': time.time() + remaining,
+            'position_id': position.get('position_id') or position.get('client_order_id'),
+            'entry_time': entry_time.isoformat() if hasattr(entry_time, 'isoformat') else entry_time,
+        }
     return result

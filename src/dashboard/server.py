@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import os
 import time
 from contextlib import suppress
@@ -473,6 +474,17 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
                 p['exit_state'] = control.get('exit_state', 'Unavailable (not reported by the engine)')
                 p['uncertain_orders'] = control.get('uncertain_orders')
                 p['urgent_exit_status'] = control.get('urgent_exit_status')
+                target = control.get('verified_target')
+                if isinstance(target, dict) and p['mode'] in ('unknown', status.get('operating_mode')):
+                    position_id = p.get('position_id')
+                    same_position = position_id == target.get('position_id') and (
+                        position_id is not None or (p.get('entry_time') and p['entry_time'] == target.get('entry_time'))
+                    )
+                    price, valid_until = target.get('cents'), target.get('valid_until')
+                    if (same_position and type(price) in (int, float) and 0 < price < 100
+                            and type(valid_until) in (int, float) and math.isfinite(valid_until)):
+                        p['target'] = price
+                        p['target_verified_until'] = valid_until
                 mark = status.get('position_marks', {}).get(p['id'])
                 if (mark and p['mode'] == status.get('operating_mode') and p['mode'] != 'unknown'
                         and 0 <= time.time() - mark['observed_at'] <= 3

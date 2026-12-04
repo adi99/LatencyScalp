@@ -7,6 +7,7 @@ from decimal import Decimal
 from ..utils.fixed_point import contract_sum
 from typing import Optional, List, Dict, Any
 from ..utils.logger import get_logger
+from .entry_drop import lot_drop_percent
 
 # Shares the executor's logger so log records keep their existing name.
 logger = get_logger("src.strategy.executor")
@@ -394,6 +395,7 @@ class FillProcessingMixin:
                 trade['sport'] = (metadata.get('execution_context') or {}).get('sport')
                 if action == 'sell' and state.get('position_before'):
                     before = state['position_before']
+                    trade['pinnodds_drop_pct'] = lot_drop_percent(before.get('lots'), applied_size)
                     trade['sport'] = (before.get('risk_context') or {}).get('sport') or trade['sport']
                     # Age of the Pinnacle price the position was entered on;
                     # Analytics groups exit P&L by it.

@@ -34,7 +34,7 @@ Pinnacle odds drop → Match to Kalshi market → Calculate edge → Buy at ask 
 | **[Pinnodds](https://pinnodds.com/)** | Live Pinnacle odds stream | **3-day free trial** with the live stream (ask Pinnodds to switch it on), then Pro + SSE $149/mo (required for live trading) |
 | **[SportsMeld](https://sportsmeld.arbitragex.pro/)** | Match Pinnacle games to Kalshi markets | 30-day free trial, then paid |
 | **[Kalshi](https://kalshi.com/)** | Trading exchange API access | Free (funded account for live trading) |
-| **[betfair-odds.com](https://betfair-odds.com/)** | Optional price verification | **3-day free trial** of Pro (on request), a free tier (100 requests/day), or Pro from $99/mo |
+| **[betfair-odds.com](https://betfair-odds.com/)** | Optional quote timing comparison | **3-day free trial** of Pro (on request), a free tier (100 requests/day), or Pro from $99/mo |
 
 > **Note:** Pinnodds Pro + SSE or Scale plan required for full functionality. Stream plan ($99/mo) has limited REST requests.
 

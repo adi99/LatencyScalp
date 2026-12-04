@@ -13,7 +13,6 @@ import config
 import main
 from config import Config
 from main import LatencyBot
-from src.betfair_odds.verifier import VerificationResult
 from src.matching.market_index import StaleCloseTimeError
 from src.matching.normalizer import PinnacleNormalizer
 from src.matching.pipeline import MarketMappingPipeline
@@ -38,7 +37,6 @@ def real_price_bot(monkeypatch):
     bot = _bot()
     del bot._verified_price
     bot._contract_rules_check = Mock(return_value={'verified': True, 'betfair_compatible': True})
-    bot._betfair_odds_check = AsyncMock(return_value=None)
     bot._fresh_fair_prob = AsyncMock(return_value=.6)
     monkeypatch.setattr(main.Config, 'pinnodds_rest_verification_for', lambda *args: True)
     return bot
@@ -52,21 +50,21 @@ def snapshot():
 
 class TestCurrentPriceEvidence:
     @pytest.mark.asyncio
-    async def test_recent_alert_and_incident_confirmation_are_not_current_prices(self, monkeypatch):
+    async def test_stale_pinnodds_alert_cannot_be_rescued_by_betfair(self, monkeypatch):
         bot = real_price_bot(monkeypatch)
         monkeypatch.setattr(main.Config, 'pinnodds_rest_verification_for', lambda *args: False)
-        incident = VerificationResult(True, 'verified_suspension', verification_kind='incident')
-        bot._betfair_odds_check.return_value = incident
-        fair, proof = await bot._verified_price(EVENT, 'HOME', .7, ask=50)
+        bot.betfair_odds_verifier = Mock()
+        fair, proof = await bot._verified_price(EVENT, 'HOME', .7)
         assert fair is None and proof['status'] == 'recent_alert'
         assert proof['verified'] is False
+        bot.betfair_odds_verifier.verify.assert_not_called()
         bot.pinnodds_feed.verify_rest_event.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_fresh_rest_price_is_used_and_concurrent_requests_share_one_observation(self, monkeypatch):
         bot = real_price_bot(monkeypatch)
         bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value=snapshot())
-        results = await asyncio.gather(*(bot._verified_price(EVENT, 'HOME', .7, ask=50) for _ in range(4)))
+        results = await asyncio.gather(*(bot._verified_price(EVENT, 'HOME', .7) for _ in range(4)))
         assert all(fair == .6 and proof['source'] == 'pinnodds_rest' for fair, proof in results)
         bot.pinnodds_feed.verify_rest_event.assert_awaited_once()
 
@@ -76,14 +74,14 @@ class TestCurrentPriceEvidence:
         old = snapshot()
         old['observation_monotonic'] -= 10
         bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value=old)
-        fair, proof = await bot._verified_price(EVENT, 'HOME', .7, ask=50)
+        fair, proof = await bot._verified_price(EVENT, 'HOME', .7)
         assert fair is None and not proof['verified']
 
     @pytest.mark.asyncio
     async def test_failed_observation_is_unavailable_not_an_alert_fallback(self, monkeypatch):
         bot = real_price_bot(monkeypatch)
         bot.pinnodds_feed.verify_rest_event = AsyncMock(side_effect=RuntimeError('provider unavailable'))
-        fair, proof = await bot._verified_price(EVENT, 'HOME', .7, ask=50)
+        fair, proof = await bot._verified_price(EVENT, 'HOME', .7)
         assert fair is None and not proof['verified']
         assert not bot._verified_price_tasks
 
@@ -93,7 +91,7 @@ class TestCurrentPriceEvidence:
     async def test_price_observation_cannot_change_the_reviewed_contract_scope(self, monkeypatch, change):
         bot = real_price_bot(monkeypatch)
         bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value={**snapshot(), **change})
-        assert (await bot._verified_price(EVENT, 'HOME', .7, ask=50))[0] is None
+        assert (await bot._verified_price(EVENT, 'HOME', .7))[0] is None
 
     @pytest.mark.asyncio
     async def test_exit_observation_never_waits_for_rest_io(self, monkeypatch):
@@ -103,22 +101,24 @@ class TestCurrentPriceEvidence:
             await release.wait()
             return snapshot()
         bot.pinnodds_feed.verify_rest_event = AsyncMock(side_effect=observe)
-        fair, proof = await bot._verified_price(EVENT, 'HOME', .7, ask=50, stage='exit')
+        fair, proof = await bot._verified_price(EVENT, 'HOME', .7, stage='exit')
         assert fair is None
         release.set()
         await asyncio.gather(*bot._reevaluation_tasks)
-        fair, proof = await bot._verified_price(EVENT, 'HOME', .7, ask=50, stage='exit')
+        fair, proof = await bot._verified_price(EVENT, 'HOME', .7, stage='exit')
         assert fair == .6 and proof['verified']
 
     @pytest.mark.asyncio
-    async def test_price_confirmation_requires_compatible_independent_source_rules(self, monkeypatch):
+    async def test_fresh_pinnodds_sse_is_used_when_rest_is_off(self, monkeypatch):
         bot = real_price_bot(monkeypatch)
-        monkeypatch.setattr(main.Config, 'pinnodds_rest_verification_for', lambda *args: False)
-        price = VerificationResult(True, 'verified', verification_kind='price', betfair_odds_prob=.6, quote_age_seconds=.1)
-        bot._betfair_odds_check.return_value = price
-        assert (await bot._verified_price(EVENT, 'HOME', .7, ask=50))[0] == .6
-        bot._contract_rules_check.return_value = {'verified': True, 'betfair_compatible': False}
-        assert (await bot._verified_price(EVENT, 'HOME', .7, ask=50))[0] is None
+        monkeypatch.setattr(main.Config, 'pinnodds_rest_verification_for', lambda: False)
+        bot.betfair_odds_verifier = Mock()
+        fresh = {**EVENT, 'source_updated_at': time.time()}
+        fair, proof = await bot._verified_price(fresh, 'HOME', .7)
+        assert fair == .7 and proof['source'] == 'pinnodds_sse'
+        assert (await bot._verified_price({**fresh, 'source': 'pinnodds_rest_snapshot'}, 'HOME', .7))[0] is None
+        bot.betfair_odds_verifier.verify.assert_not_called()
+        bot.pinnodds_feed.verify_rest_event.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_unverified_old_target_cannot_trigger_convergence_but_can_take_profit(self):

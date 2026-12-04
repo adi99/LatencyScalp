@@ -21,9 +21,11 @@ export type Position = {
   quantity: string;
   cost: string;
   entry_price: string;
+  pinnodds_drop_pct?: number | null;
   entry_fees: string | null;
   entry_time: string | null;
   target: number | null;
+  target_verified_until?: number;
   bid: number | null;
   unrealized_pnl: string | null;
   quote_status: string;
@@ -60,6 +62,7 @@ export type Trade = {
   time: string;
   quantity: string;
   exit_price: string;
+  pinnodds_drop_pct?: number | null;
   entry_cost: string | null;
   entry_fees: string | null;
   exit_fees: string;

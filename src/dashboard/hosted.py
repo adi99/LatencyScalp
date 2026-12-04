@@ -28,28 +28,32 @@ IP_SERVICES = ('https://api.ipify.org', 'https://ipv4.icanhazip.com', 'https://c
 HOSTNAME = re.compile(r'(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}')
 
 
+def _public_ipv4(value):
+    try:
+        address = ipaddress.IPv4Address(value.strip())
+    except ValueError:
+        return None
+    return str(address) if address.is_global and not address.is_multicast else None
+
+
 def detect_public_ip(fetch=None):
-    """The server's public IPv4 address: PUBLIC_IP, else the first service that answers."""
+    """The server's public IPv4 address from PUBLIC_IP or a valid service response."""
     configured = os.getenv('PUBLIC_IP', '').strip()
-    candidates = [configured] if configured else []
-    if not candidates:
-        def default_fetch(url):
-            with urllib.request.urlopen(url, timeout=5) as response:
-                return response.read(64).decode('ascii', 'replace')
-        fetch = fetch or default_fetch
-        for url in IP_SERVICES:
-            try:
-                candidates.append(fetch(url).strip())
-                break
-            except Exception:
-                continue
-    for value in candidates:
+    if configured:
+        return _public_ipv4(configured)
+
+    def default_fetch(url):
+        with urllib.request.urlopen(url, timeout=5) as response:
+            return response.read(64).decode('ascii', 'replace')
+
+    fetch = fetch or default_fetch
+    for url in IP_SERVICES:
         try:
-            address = ipaddress.IPv4Address(value)
-        except ValueError:
+            address = _public_ipv4(fetch(url))
+        except Exception:
             continue
-        if address.is_global:
-            return str(address)
+        if address:
+            return address
     return None
 
 

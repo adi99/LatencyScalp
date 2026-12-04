@@ -45,7 +45,11 @@ def readiness(status):
         'Wait for reconciliation; investigate ledger/exchange discrepancies before resuming.')
     for venue in ('kalshi',):
         books = status.get('book_evidence', {}).get(venue, {})
-        add('books_' + venue, 'unknown' if not books.get('markets') else ('blocked' if books.get('stale') else 'healthy'),
+        markets, stale = books.get('markets'), books.get('stale')
+        state = 'unknown' if not markets or stale is None else (
+            'blocked' if stale >= markets else 'degraded' if stale else 'healthy'
+        )
+        add('books_' + venue, state,
             books.get('oldest_confirmed_at'),
             f"{venue}: {books.get('stale', 'unknown')} stale/unsynchronized of {books.get('markets', 'unknown')} books",
             'Reconnect the venue feed and receive snapshots. Affected markets remain blocked by the per-order freshness guard.')

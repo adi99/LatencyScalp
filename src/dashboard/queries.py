@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import threading
+from src.strategy.entry_drop import lot_drop_percent, valid_drop_percent
 
 
 def obj(value):
@@ -249,6 +250,7 @@ class LedgerReader:
         if is_trade:
             close = d.get('exit_accounting') or {}
             return {**common, 'id': row['exchange_fill_id'], 'time': iso(row['processed_at']),
+                'pinnodds_drop_pct': valid_drop_percent(d.get('pinnodds_drop_pct')),
                 'quantity': money(row['size']), 'exit_price': money(row['price_cents']),
                 'entry_cost': close.get('entry_cost'), 'entry_fees': close.get('entry_fees'),
                 'exit_fees': money(row['fee']), 'net_pnl': close.get('net_pnl'),
@@ -290,12 +292,14 @@ class LedgerReader:
                 d = obj(row['details'])
                 risk = d.get('risk_context') or {}
                 positions.append({'id': row['position_key'], 'ticker': row['ticker'], 'side': row['side'],
+                    'position_id': d.get('position_id') or d.get('client_order_id'),
                     'game_id': str(risk.get('pinnacle_event_id') or risk.get('event_id') or '') or None,
                     'game_id_source': 'pinnacle' if risk.get('pinnacle_event_id') else 'event',
                     'outcome': risk.get('pinnacle_role') or risk.get('outcome'),
                     'exit_state': 'Unavailable (engine evidence required)',
                     'venue': 'kalshi', 'market': row['ticker'],
                     'quantity': money(row['size']), 'cost': money(Decimal(str(row['cost_cents'])) / 100),
+                    'pinnodds_drop_pct': lot_drop_percent(d.get('lots'), row['size']),
                     'entry_price': money(Decimal(str(row['cost_cents'])) / Decimal(str(row['size']))),
                     'entry_fees': d.get('remaining_entry_fees'), 'entry_time': d.get('entry_time'),
                     'target': d.get('pinnacle_target_price'), 'sport': risk.get('sport', 'Unknown'),

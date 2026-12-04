@@ -33,20 +33,28 @@ def health():
 def drain():
     """Do not stop the supervisor while its independent engine resolves exposure."""
     try:
-        status = request('/status')
+        request('/drain', {})
     except Exception:
         from .process import locked
-        with socket.socket() as sock:
-            sock.settimeout(1)
-            if not locked(ROOT / 'data' / 'engine.lock') and sock.connect_ex(('127.0.0.1', 9090)) != 0:
-                return
-        raise
-    if status['engine_online']:
-        request('/commands', {'id': str(uuid.uuid4()), 'action': 'shutdown',
-            'mode': status['mode'], 'revision': status.get('revision') or ''})
+        # A reachable supervisor can still be launching an engine whose process
+        # lock and control port do not exist yet.
+        for port in (9091, 9090):
+            with socket.socket() as sock:
+                sock.settimeout(1)
+                if sock.connect_ex(('127.0.0.1', port)) == 0:
+                    raise
+        if locked(ROOT / 'data' / 'engine.lock'):
+            raise
+        return
+
     while True:
         status = request('/status')
-        if not status['engine_online'] and not status['process']['lock_held'] and not status['control_port_occupied']:
+        active = any(command['state'] in ('requested', 'running') for command in status['commands'])
+        if status['engine_online']:
+            if not active and not (status.get('shutdown_requested') or status.get('emergency_exit_requested')):
+                request('/commands', {'id': str(uuid.uuid4()), 'action': 'shutdown',
+                    'mode': status['mode'], 'revision': status.get('revision') or ''})
+        elif not active and not status['process']['lock_held'] and not status['control_port_occupied']:
             return
         time.sleep(2)
 

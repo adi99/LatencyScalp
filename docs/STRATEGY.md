@@ -32,7 +32,7 @@ Near 50¢, Kalshi must lag Pinnacle by ~10¢ to clear the threshold.
 Before buying, the bot checks:
 - Verified match and fresh WebSocket book (<2s old)
 - Net edge ≥ 5¢ per contract after fees
-- Current verified price (Pinnodds REST or Betfair, <1s old)
+- Current Pinnodds price (REST verification when enabled, otherwise SSE, at most 1s old)
 - Contract rule review (see [CONTRACT_RULES.md](CONTRACT_RULES.md))
 - Price age <5s (`PINNODDS_ENTRY_MAX_AGE_SECONDS`)
 - Sufficient depth and volume

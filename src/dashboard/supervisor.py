@@ -33,6 +33,7 @@ class Supervisor:
         self.preferences = preferences or Preferences()
         self.latency_gate = DashboardLatencyGate(root, self.preferences)
         self.launcher = launcher or self.launch
+        self.draining = False
         self.child = None
         self.child_instance = None
         self.child_stage = None
@@ -165,6 +166,8 @@ class Supervisor:
     async def dispatch(self, command):
         self.update(command['id'], 'running', 'Checking engine state')
         status = await self.status()
+        if self.draining and command['action'] in ('start', 'resume'):
+            raise RuntimeError('The container is shutting down')
         if command['action'] in ('start', 'resume') and command['revision'] != self.preferences.revision():
             raise RuntimeError('Saved configuration changed; reload before issuing this command')
         if command['action'] == 'start':
@@ -267,9 +270,16 @@ def create_supervisor_app(supervisor):
     app = web.Application(middlewares=[auth], client_max_size=4096)
     async def status(request):
         return web.json_response(await supervisor.status())
+
+    async def begin_drain(request):
+        supervisor.draining = True
+        return web.json_response({'draining': True})
+
     async def submit(request):
         try:
             data = await request.json()
+            if supervisor.draining and data.get('action') in ('start', 'resume'):
+                raise web.HTTPServiceUnavailable(text='The container is shutting down')
             if data.get('mode') == 'live' and data.get('action') == 'start' and data.pop('confirmation', None) != 'START LIVE':
                 raise ValueError('Live start requires START LIVE confirmation')
             else:
@@ -334,6 +344,7 @@ def create_supervisor_app(supervisor):
         # Deliberately leave the independent engine alive.
     app.cleanup_ctx.append(worker)
     app.router.add_get('/status', status)
+    app.router.add_post('/drain', begin_drain)
     app.router.add_post('/commands', submit)
     app.router.add_post('/latency-baseline', capture_baseline)
     return app

@@ -1,5 +1,6 @@
 """Exit rules: targets, stops, profit exits and fees."""
 import asyncio
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -15,6 +16,32 @@ from tests.strategy.exit_monitor.exit_rules_helpers import _monitor, _position
 
 
 class TestLiveExitTargets:
+    @pytest.mark.asyncio
+    async def test_dashboard_keeps_the_last_verified_target_when_source_is_unavailable(self):
+        from src.dashboard.exposure import exit_evidence
+
+        monitor, _ = _monitor(53, 54, entry_price=52, target_price=58)
+        position = {**_position(52), 'position_id': 'entry-1'}
+        target = monitor.position_targets["TEST:yes"]
+        assert 'verified_target' not in exit_evidence(monitor, position, [])
+
+        async def verified(*_):
+            target['price_evidence'] = {'verified': True, 'valid_until_monotonic': time.monotonic() + 1}
+            return .7025
+
+        monitor.fair_value_provider = verified
+        await monitor._check_exit_conditions(position)
+        evidence = exit_evidence(monitor, position, [])['verified_target']
+        assert evidence['cents'] == pytest.approx(70.25)
+        assert evidence['position_id'] == 'entry-1'
+        assert evidence['valid_until'] > time.time()
+
+        monitor.fair_value_provider = AsyncMock(return_value=None)
+        await monitor._check_exit_conditions(position)
+        evidence = exit_evidence(monitor, position, [])['verified_target']
+        assert evidence['cents'] == pytest.approx(70.25)
+        assert evidence['valid_until'] <= time.time()
+
     @pytest.mark.asyncio
     async def test_pinnacle_reversal_exits_before_stop_loss_and_min_hold(self):
         # Entered at 52 expecting 60; Pinnacle now says 45. The bid has not yet

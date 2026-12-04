@@ -60,27 +60,23 @@ def ignored_fixed_settings() -> List[str]:
 
 
 def _betfair_odds_mode(requested: Optional[str], api_key: Optional[str]) -> str:
-    """Effective betfair-odds verification mode.
-
-    Explicit enforce is preserved so missing credentials fail validation.
-    Otherwise, without an API key the bot runs on Pinnodds alone. With a key, both sources are used in the requested mode
-    (observe by default).
-    """
-    if (requested or "").strip().lower() == "enforce":
-        return "enforce"
+    """Legacy enforce settings become read-only observations."""
     if not (api_key or "").strip():
         return "off"
-    return (requested or "observe").strip().lower()
+    mode = (requested or "").strip().lower() or "observe"
+    return "observe" if mode == "enforce" else mode
 
 
-def _rest_verification_enabled(requested: Optional[str], betfair_mode: str, plan: str = "") -> bool:
-    """Pinnodds REST entry verification: on by default, off when betfair-odds enforces.
+def _betfair_number(name, default, parse=float):
+    try:
+        value = parse(os.getenv(name, default))
+    except ValueError:
+        value = -1
+    return value if isinstance(value, int) or math.isfinite(value) else -1
 
-    In enforce mode the betfair-odds stream blocks entries it cannot confirm
-    against a fresh price, from its local cache without a network wait on the
-    buy path. Observe mode never blocks, so REST stays on there. An explicit
-    true/false wins, except on the Stream plan: it is never used there.
-    """
+
+def _rest_verification_enabled(requested: Optional[str], plan: str = "") -> bool:
+    """Use REST on eligible plans unless explicitly disabled."""
     if plan == "stream":
         # The Stream plan is an SSE product: 100 REST requests a day, most of
         # them kept for /health. A REST check on every entry would run out and
@@ -89,7 +85,7 @@ def _rest_verification_enabled(requested: Optional[str], betfair_mode: str, plan
     requested = (requested or "").strip().lower()
     if requested:
         return requested == "true"
-    return betfair_mode != "enforce"
+    return True
 
 
 def _secret_file(name: str) -> Optional[str]:
@@ -270,20 +266,16 @@ class Config:
     # day are matched and their order books followed.
     KALSHI_MARKET_INDEX_REFRESH_SECONDS = float(os.getenv("KALSHI_MARKET_INDEX_REFRESH_SECONDS", "600"))
 
-    # betfair-odds exchange cross-check of Pinnacle prices before entries.
+    # Betfair timing measurements run independently of Pinnodds trading.
     # Docs: https://betfair-odds.com/docs
     BETFAIR_ODDS_API_KEY = (_secret_value("BETFAIR_ODDS_API_KEY") or "").strip() or None
-    # off: disabled; observe: record every check, never block; enforce:
-    # require affirmative verification with fresh quotes.
-    # No API key always means off: Pinnodds only.
+    # A key enables the timing observer unless explicitly disabled.
     BETFAIR_ODDS_VERIFICATION_MODE = _betfair_odds_mode(
         os.getenv("BETFAIR_ODDS_VERIFICATION_MODE"), BETFAIR_ODDS_API_KEY
     )
-    # Defaults to off only in betfair-odds enforce mode; see _rest_verification_enabled
-    # and pinnodds_rest_verification_for (sports betfair-odds does not carry).
     PINNODDS_REST_VERIFICATION_REQUESTED = os.getenv("PINNODDS_REST_VERIFICATION_ENABLED")
     PINNODDS_REST_VERIFICATION_ENABLED = _rest_verification_enabled(
-        PINNODDS_REST_VERIFICATION_REQUESTED, BETFAIR_ODDS_VERIFICATION_MODE, PINNODDS_PLAN,
+        PINNODDS_REST_VERIFICATION_REQUESTED, PINNODDS_PLAN,
     )
     # In-play only: the live-only stream, the low-latency one (one socket per plan).
     BETFAIR_ODDS_WS_URL = os.getenv(
@@ -291,24 +283,22 @@ class Config:
     ).rstrip("/")
     # full: updates carry whole events, team names included. delta: smaller
     # frames with head/new fields providing event identity.
-    BETFAIR_ODDS_MAX_MESSAGE_BYTES = int(os.getenv("BETFAIR_ODDS_MAX_MESSAGE_BYTES", "8388608"))
+    BETFAIR_ODDS_MAX_MESSAGE_BYTES = _betfair_number("BETFAIR_ODDS_MAX_MESSAGE_BYTES", "8388608", int)
     BETFAIR_ODDS_WS_MODE = os.getenv("BETFAIR_ODDS_WS_MODE", "delta").strip().lower()
     # Books are trusted while the socket delivered a frame this recently. The
     # server pings every 30 s, and flags a feed stale on its own threshold.
-    BETFAIR_ODDS_SUSPENSION_CONFIRMATION = os.getenv("BETFAIR_ODDS_SUSPENSION_CONFIRMATION", "true").lower() == "true"
-    BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS = float(os.getenv("BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS", "3"))
-    BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS = float(os.getenv("BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS", "5"))
-    BETFAIR_ODDS_MAX_AGE_SECONDS = float(os.getenv("BETFAIR_ODDS_MAX_AGE_SECONDS", "45"))
+    BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS = _betfair_number("BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS", "5")
+    BETFAIR_ODDS_MAX_AGE_SECONDS = _betfair_number("BETFAIR_ODDS_MAX_AGE_SECONDS", "45")
     # Quotes exclude commission; set the effective net-winnings rate explicitly.
-    BETFAIR_ODDS_COMMISSION_RATE = float(os.getenv("BETFAIR_ODDS_COMMISSION_RATE", "0"))
+    BETFAIR_ODDS_COMMISSION_RATE = _betfair_number("BETFAIR_ODDS_COMMISSION_RATE", "0")
     # Require at least break-even after spread and round-trip Kalshi fees by default.
     # Fixed in code (not read from the environment); edit here to change it.
     BETFAIR_ODDS_MIN_EDGE = 0.02
     # Minimum stake at both the best back and lay of every runner.
-    BETFAIR_ODDS_MIN_LIQUIDITY = float(os.getenv("BETFAIR_ODDS_MIN_LIQUIDITY", "20"))
+    BETFAIR_ODDS_MIN_LIQUIDITY = _betfair_number("BETFAIR_ODDS_MIN_LIQUIDITY", "20")
     # Maximum back/lay gap per runner, in probability points.
-    BETFAIR_ODDS_MAX_SPREAD = float(os.getenv("BETFAIR_ODDS_MAX_SPREAD", "0.03"))
-    BETFAIR_ODDS_START_TOLERANCE_MINUTES = float(os.getenv("BETFAIR_ODDS_START_TOLERANCE_MINUTES", "30"))
+    BETFAIR_ODDS_MAX_SPREAD = _betfair_number("BETFAIR_ODDS_MAX_SPREAD", "0.03")
+    BETFAIR_ODDS_START_TOLERANCE_MINUTES = _betfair_number("BETFAIR_ODDS_START_TOLERANCE_MINUTES", "30")
 
     # Pinnodds feed circuit breaker
     # Maximum concurrent callback tasks before dropping events to prevent memory exhaustion
@@ -632,20 +622,9 @@ class Config:
     ORDERBOOK_STALENESS_SECONDS = float(os.getenv("ORDERBOOK_STALENESS_SECONDS", "2.0"))
     
     @classmethod
-    def pinnodds_rest_verification_for(cls, betfair_covers_sport: bool) -> bool:
-        """Whether an entry needs Pinnodds REST verification.
-
-        Enforce mode turns REST verification off by default because betfair-odds
-        confirms entries instead. For sports betfair-odds does not carry, it
-        cannot, so REST verification stays on for them unless explicitly
-        disabled. An explicit true/false applies to every sport.
-        """
-        if cls.PINNODDS_PLAN == "stream":
-            return False
-        explicit = (cls.PINNODDS_REST_VERIFICATION_REQUESTED or "").strip()
-        return cls.PINNODDS_REST_VERIFICATION_ENABLED or (
-            not explicit and cls.BETFAIR_ODDS_VERIFICATION_MODE == "enforce" and not betfair_covers_sport
-        )
+    def pinnodds_rest_verification_for(cls) -> bool:
+        """Whether the active plan and settings use Pinnodds REST verification."""
+        return cls.PINNODDS_PLAN != "stream" and cls.PINNODDS_REST_VERIFICATION_ENABLED
 
     @classmethod
     def apply_pinnodds_plan_detection(cls, detection) -> tuple[list[str], list[str]]:
@@ -677,7 +656,7 @@ class Config:
         cls.PINNODDS_PLAN_SOURCE = "detected"
         # REST verification depends on the plan (never on Stream).
         cls.PINNODDS_REST_VERIFICATION_ENABLED = _rest_verification_enabled(
-            cls.PINNODDS_REST_VERIFICATION_REQUESTED, cls.BETFAIR_ODDS_VERIFICATION_MODE, cls.PINNODDS_PLAN,
+            cls.PINNODDS_REST_VERIFICATION_REQUESTED, cls.PINNODDS_PLAN,
         )
         return [], warnings
 
@@ -777,15 +756,20 @@ class Config:
         errors = []
         if not 0 <= cls.BETFAIR_ODDS_COMMISSION_RATE < 1:
             errors.append("BETFAIR_ODDS_COMMISSION_RATE must be between 0 (inclusive) and 1 (exclusive)")
-        if cls.BETFAIR_ODDS_VERIFICATION_MODE not in {"off", "observe", "enforce"}:
-            return ["BETFAIR_ODDS_VERIFICATION_MODE must be off, observe, or enforce"]
+        if cls.BETFAIR_ODDS_VERIFICATION_MODE not in {"off", "observe"}:
+            return ["BETFAIR_ODDS_VERIFICATION_MODE must be off or observe"]
         if cls.BETFAIR_ODDS_VERIFICATION_MODE == "off" or cls.OPERATING_MODE == "replay":
             return errors
         if not cls.BETFAIR_ODDS_API_KEY:
             errors.append("BETFAIR_ODDS_API_KEY is required when BETFAIR_ODDS_VERIFICATION_MODE is on")
         elif _looks_like_placeholder(cls.BETFAIR_ODDS_API_KEY):
             errors.append("BETFAIR_ODDS_API_KEY still contains an example placeholder")
-        if urlparse(cls.BETFAIR_ODDS_WS_URL).scheme not in {"ws", "wss"}:
+        try:
+            endpoint = urlparse(cls.BETFAIR_ODDS_WS_URL)
+            valid_endpoint = endpoint.scheme in {"ws", "wss"} and bool(endpoint.hostname)
+        except ValueError:
+            valid_endpoint = False
+        if not valid_endpoint:
             errors.append("BETFAIR_ODDS_WS_URL must be a WS(S) URL")
         if not 0 < cls.BETFAIR_ODDS_MAX_MESSAGE_BYTES <= 67108864:
             errors.append("BETFAIR_ODDS_MAX_MESSAGE_BYTES must be between 1 and 67108864")
@@ -793,10 +777,8 @@ class Config:
             errors.append("BETFAIR_ODDS_WS_MODE must be full or delta")
         for name in ("BETFAIR_ODDS_MAX_AGE_SECONDS", "BETFAIR_ODDS_MIN_LIQUIDITY",
                      "BETFAIR_ODDS_MAX_SPREAD", "BETFAIR_ODDS_START_TOLERANCE_MINUTES"):
-            if getattr(cls, name) <= 0:
+            if not 0 < getattr(cls, name) < float("inf"):
                 errors.append(f"{name} must be positive")
-        if not 0 < cls.BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS <= 30:
-            errors.append("BETFAIR_ODDS_SUSPENSION_WINDOW_SECONDS must be finite and in (0, 30]")
         if not 0 < cls.BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS < float("inf"):
             errors.append("BETFAIR_ODDS_MAX_QUOTE_AGE_SECONDS must be finite and positive")
         if not -1 < cls.BETFAIR_ODDS_MIN_EDGE < 1:
@@ -889,7 +871,6 @@ class Config:
             errors.append("SPORTSMELD_BATCH_INTERVAL_SECONDS must be non-negative")
         if cls.KALSHI_MARKET_INDEX_REFRESH_SECONDS < 60:
             errors.append("KALSHI_MARKET_INDEX_REFRESH_SECONDS must be at least 60")
-        errors.extend(cls._validate_betfair_odds())
         errors.extend(cls._validate_pinnacle_limits())
 
         if cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS <= 0:
@@ -1383,7 +1364,7 @@ class Config:
         if cls.BETFAIR_ODDS_VERIFICATION_MODE == "off":
             sources = "Pinnodds only" + ("" if cls.BETFAIR_ODDS_API_KEY else " (no BETFAIR_ODDS_API_KEY)")
         else:
-            sources = f"Pinnodds + betfair-odds ({cls.BETFAIR_ODDS_VERIFICATION_MODE})"
+            sources = "Pinnodds trading; Betfair timing observer"
         print(f"Odds Sources: {sources}")
         print("Pinnodds Transport: SSE")
         print(f"Pinnodds SSE URL: {cls.PINNODDS_SSE_URL}")

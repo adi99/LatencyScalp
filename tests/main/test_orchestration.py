@@ -583,6 +583,69 @@ class TestMainOrchestration:
         unhealthy = await bot._control_plane_status()
         assert "writer_lease_unhealthy" in unhealthy["not_ready_reasons"]
 
+    @pytest.mark.asyncio
+    async def test_ready_requires_at_least_one_fresh_kalshi_book(self):
+        bot = _bot()
+        too_old = main.Config.ORDERBOOK_STALENESS_SECONDS + 1
+        bot.orderbook_manager.snapshot_received = {"HOME": True, "AWAY": True}
+        ages = {"HOME": too_old, "AWAY": None}
+        bot.orderbook_manager.get_age_seconds = ages.get
+
+        status = await bot._control_plane_status()
+
+        assert status["feeds"]["books_synchronized"]
+        assert not status["ready"]
+        assert status["not_ready_reasons"] == ["books_stale"]
+        assert status["book_evidence"]["kalshi"]["stale"] == 2
+        kalshi = next(row for row in status["health_row"] if row["key"] == "kalshi")
+        assert kalshi["status"] == "warn"
+        assert kalshi["note"] == "No fresh Kalshi order books"
+
+        ages["HOME"] = main.Config.ORDERBOOK_STALENESS_SECONDS
+        status = await bot._control_plane_status()
+        assert status["ready"]
+        assert status["book_evidence"]["kalshi"]["stale"] == 1
+
+        bot.orderbook_manager.snapshot_received = {"HOME": False, "AWAY": False}
+        status = await bot._control_plane_status()
+        assert not status["ready"]
+        assert status["not_ready_reasons"] == ["books_unsynchronized"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("target", ["ledger", "logs"])
+    async def test_control_plane_checks_disk_space_on_both_storage_paths(self, monkeypatch, tmp_path, target):
+        directories = {"ledger": tmp_path / "data", "logs": tmp_path / "logs"}
+        for directory in directories.values():
+            directory.mkdir()
+        monkeypatch.setattr(main.Config, "LEDGER_DATABASE_URL",
+                            "sqlite+aiosqlite:///" + (directories["ledger"] / "shadow.db").as_posix())
+        monkeypatch.setattr(main.Config, "LOG_FILE", str(directories["logs"] / "bot.log"))
+        monkeypatch.setattr(main.Config, "MIN_DISK_FREE_BYTES", 100)
+
+        def disk_usage(directory):
+            assert directory in directories.values()
+            return SimpleNamespace(free=50 if directory == directories[target] else 100)
+
+        disk = Mock(side_effect=disk_usage)
+        monkeypatch.setattr(main.shutil, "disk_usage", disk)
+        bot = _bot()
+        status = await bot._control_plane_status()
+        assert {call.args[0] for call in disk.call_args_list} == set(directories.values())
+        alerts = {item["code"]: item["details"] for item in status["alerts"]}
+        assert alerts["disk_space_exhaustion"] == {
+            target: {"directory": str(directories[target]), "free_bytes": 50},
+        }
+        assert status["metric_values"]["latency_scalp_disk_free_bytes"] == (50 if target == "ledger" else 100)
+
+        disk.side_effect = [OSError("unmounted"), SimpleNamespace(free=100)]
+        status = await bot._control_plane_status()
+        alerts = {item["code"]: item["details"] for item in status["alerts"]}
+        assert "disk_space_exhaustion" not in alerts
+        assert alerts["disk_space_check_failed"] == {
+            "ledger": {"directory": str(directories["ledger"]), "error": "OSError"},
+        }
+        assert status["metric_values"]["latency_scalp_disk_free_bytes"] == -1
+
     def test_request_shutdown_before_event_loop_and_duplicate_request(self):
         bot = _bot()
         bot.request_shutdown()
@@ -645,6 +708,36 @@ class TestMainOrchestration:
         leased.writer_lease.start.assert_awaited_once()
         leased.control_plane.start.assert_awaited_once()
         await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("phase", ["markets", "warmup"])
+    async def test_shutdown_during_startup_keeps_exit_tracking_and_skips_pinnodds(self, monkeypatch, phase):
+        bot = _bot()
+        bot.shutdown = AsyncMock()
+        bot.load_kalshi_markets = AsyncMock()
+        bot._cache_cleanup_loop = AsyncMock()
+        bot._stats_logging_loop = AsyncMock()
+        bot._kill_switch_loop = AsyncMock()
+        bot.event_loop_lag = SimpleNamespace(run=AsyncMock())
+        bot._restore_exit_monitor_state = AsyncMock()
+        bot._start_pinnodds_ws_observer = Mock()
+        bot.market_warmup = SimpleNamespace(start=AsyncMock())
+        monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "writer")
+
+        async def request_shutdown():
+            bot.request_shutdown()
+            await bot._signal_close_task
+
+        startup_step = bot.load_kalshi_markets if phase == "markets" else bot.market_warmup.start
+        startup_step.side_effect = request_shutdown
+
+        await bot.run()
+        startup_step.assert_awaited_once()
+        bot.executor.start.assert_awaited_once()
+        bot._restore_exit_monitor_state.assert_awaited_once()
+        bot._start_pinnodds_ws_observer.assert_not_called()
+        bot.pinnodds_feed.run.assert_not_awaited()
+        bot.shutdown.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("failure", [main.LeaseUnavailable("held"), RuntimeError("boom"), KeyboardInterrupt()])
@@ -827,34 +920,17 @@ class TestMainOrchestration:
 RUGBY, VOLLEYBALL, BASKETBALL = 7, 14, 3
 
 
-# --- Pinnodds REST structure for uncovered sports -------------------------
+# --- Pinnodds Optional sport-specific Pinnodds snapshots -------------------------
 
-def _betfair_client(client):
-    """Betfair-configured feed: REST only for sports betfair-odds lacks."""
+def _selective_snapshot_client(client):
+    """Configure per-sport snapshots independently of Betfair."""
     client.rest_snapshots_enabled = False
     client.rest_snapshot_sport_ids = frozenset({RUGBY, VOLLEYBALL})
-    client._outcome_count_provider = lambda _event: None   # betfair-odds has no data
+    client._outcome_count_provider = lambda _event: None
     return client
 
 
-# --- REST entry verification default -------------------------------------
-
-def _config(mode, requested=None, plan="pro_sse"):
-    enabled = config._rest_verification_enabled(requested, mode, plan)
-    return type("TestConfig", (config.Config,), {
-        "PINNODDS_PLAN": plan,
-        "BETFAIR_ODDS_VERIFICATION_MODE": mode,
-        "PINNODDS_REST_VERIFICATION_REQUESTED": requested,
-        "PINNODDS_REST_VERIFICATION_ENABLED": enabled,
-    })
-
-
-class TestBetfairUncoveredSports:
-    """Sports betfair-odds does not carry (rugby, volleyball) run on Pinnodds SSE and REST.
-
-Enforce mode keeps blocking unconfirmed entries in the sports betfair-odds
-does carry; for the others there is nothing to confirm against."""
-
+class TestPinnoddsRestStructure:
     @pytest.mark.parametrize("sport,expected", [
         (1, True), (6, True), ("3", True),
         (RUGBY, False), (VOLLEYBALL, False), (None, False), ("KXNFL", False), (True, False),
@@ -864,7 +940,7 @@ does carry; for the others there is nothing to confirm against."""
 
     @pytest.mark.asyncio
     async def test_uncovered_sport_bootstraps_structure_from_pinnodds_rest(self, client):
-        client = _betfair_client(client)
+        client = _selective_snapshot_client(client)
         await client._process_sse_data(json.dumps(drop(sport_id=RUGBY)))
         await drain(client)
         client.session.get.assert_awaited_once()
@@ -873,7 +949,7 @@ does carry; for the others there is nothing to confirm against."""
 
     @pytest.mark.asyncio
     async def test_covered_sport_stays_off_pinnodds_rest(self, client):
-        client = _betfair_client(client)
+        client = _selective_snapshot_client(client)
         await client._process_sse_data(json.dumps(drop(sport_id=BASKETBALL)))
         await drain(client)
         client.session.get.assert_not_awaited()
@@ -885,7 +961,7 @@ does carry; for the others there is nothing to confirm against."""
 
     @pytest.mark.asyncio
     async def test_rest_policy_follows_the_events_own_sport(self, client):
-        client = _betfair_client(client)
+        client = _selective_snapshot_client(client)
         assert client._rest_snapshots_for(RUGBY) and client._rest_snapshots_for(VOLLEYBALL)
         assert not client._rest_snapshots_for(BASKETBALL) and not client._rest_snapshots_for(None)
         assert client._event_sport_id("missing") is None
@@ -894,63 +970,18 @@ does carry; for the others there is nothing to confirm against."""
         with pytest.raises(ValueError):          # the fake board only lists event 123...
             await client._fetch_moneyline_snapshot("9")
         client.session.get.assert_awaited_once()  # ...but REST was requested for volleyball
-        client.rest_snapshots_enabled = True                               # no Betfair: every sport
+        client.rest_snapshots_enabled = True
         assert client._rest_snapshots_for(BASKETBALL)
 
-    @pytest.mark.parametrize("mode,requested,covered,expected", [
-        ("enforce", None, True, False),     # betfair-odds confirms covered sports
-        ("enforce", None, False, True),     # nothing to confirm against: Pinnodds REST instead
-        ("enforce", "", False, True),
-        ("enforce", "false", False, False), # explicit values apply to every sport
-        ("enforce", "true", True, True),
-        ("observe", None, True, True),
-        ("off", None, False, True),
-    ])
-    def test_rest_verification_covers_sports_betfair_odds_cannot(self, mode, requested, covered, expected):
-        assert _config(mode, requested).pinnodds_rest_verification_for(covered) is expected
-
-    @pytest.mark.parametrize("mode", ["enforce", "observe", "off"])
-    @pytest.mark.parametrize("requested", [None, "", "true", "false"])
-    @pytest.mark.parametrize("covered", [True, False])
-    def test_rest_verification_is_never_used_on_the_stream_plan(self, mode, requested, covered):
-        stream = _config(mode, requested, plan="stream")
-        assert stream.PINNODDS_REST_VERIFICATION_ENABLED is False
-        assert stream.pinnodds_rest_verification_for(covered) is False
-
-    # --- enforcement and refresh policy in the bot ---------------------------
-
-    @pytest.mark.parametrize("sport,expected", [
-        (RUGBY, True), (str(VOLLEYBALL), True), (BASKETBALL, False),
-        (None, False), ("KXRUGBY", False), (True, False),   # unknown never counts as uncovered
-    ])
-    def test_only_a_known_uncovered_sport_is_exempt(self, sport, expected):
-        assert main.LatencyBot._betfair_uncovered_sport(sport) is expected
-
-    @pytest.mark.parametrize("mode,sport,enforced", [
-        ("enforce", BASKETBALL, True), ("enforce", None, True),
-        ("enforce", RUGBY, False), ("enforce", VOLLEYBALL, False),
-        ("observe", BASKETBALL, False), ("off", BASKETBALL, False),
-    ])
-    def test_enforcement_applies_only_where_betfair_odds_can_confirm(self, monkeypatch, mode, sport, enforced):
-        monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", mode)
-        assert main.LatencyBot._betfair_enforced(sport) is enforced
-
-    @pytest.mark.parametrize("key,sport,allowed", [
-        (None, BASKETBALL, True), (None, None, True),
-        ("betfair", RUGBY, True), ("betfair", BASKETBALL, False), ("betfair", None, False),
-    ])
-    def test_stale_refresh_policy(self, monkeypatch, key, sport, allowed):
-        monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", key)
-        assert main.LatencyBot._pinnodds_refresh_allowed(sport) is allowed
-
     @pytest.mark.asyncio
-    async def test_uncovered_sport_refreshes_a_stale_signal_from_pinnodds_rest(self, monkeypatch):
+    @pytest.mark.parametrize("sport", [RUGBY, BASKETBALL])
+    async def test_betfair_key_does_not_disable_pinnodds_refresh(self, monkeypatch, sport):
         monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", "betfair")
         bot = _bot()
         bot.pinnodds_feed.get_latest_pipeline_event = Mock(return_value=None)
         bot.pinnodds_feed.get_fresh_pipeline_event = AsyncMock(return_value=None)
         opportunity = SimpleNamespace(ticker="HOME", execution={
-            "pinnacle_event_id": "event", "team_code": "H", "risk_context": {"sport": str(RUGBY)}})
+            "pinnacle_event_id": "event", "team_code": "H", "risk_context": {"sport": str(sport)}})
         assert await bot._resolve_fresh_pinnacle_price(opportunity, "yes") is None
         bot.pinnodds_feed.get_fresh_pipeline_event.assert_awaited_once()
 
@@ -969,14 +1000,15 @@ def test_the_engine_reports_a_health_row_and_never_fails_status_for_it():
     bot.executor.order_ack_latencies_ms = [40, 60, 80]
     bot.executor.trading_mode = lambda: 'active'
     rows = bot._health_row(now=datetime.now().timestamp(), stream_age=1.0, pinnodds_connected=True, kalshi_connected=True,
-                           books_synchronized=True, gap_count=0, dispatch={'delay_p95_ms': 2.0},
+                           books_synchronized=True, books_fresh=True, gap_count=0, dispatch={'delay_p95_ms': 2.0},
                            recent_rejections=0, auth_error_count=0)
     by_key = {r['key']: r for r in rows}
     assert by_key['orders']['rate']['value'] == 1 and by_key['orders']['latency']['value_ms'] == 80
     assert by_key['matching']['note'] == '1 games waiting for a match'
     bot.mapping_pipeline.matcher = SimpleNamespace(get_stats=lambda: 1 / 0)
     assert bot._health_row(now=0, stream_age=None, pinnodds_connected=False, kalshi_connected=False,
-                           books_synchronized=False, gap_count=0, dispatch={}, recent_rejections=0, auth_error_count=0) == []
+                           books_synchronized=False, books_fresh=False, gap_count=0, dispatch={},
+                           recent_rejections=0, auth_error_count=0) == []
 
 
 def books(bid, ask, *, ready=True, age=0.5):

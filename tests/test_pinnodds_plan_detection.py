@@ -112,7 +112,7 @@ def _config(plan="stream", requested_rest=None):
         "PINNODDS_PLAN": plan, "PINNODDS_PLAN_SOURCE": "configured",
         "PINNODDS_REST_VERIFICATION_REQUESTED": requested_rest,
         "BETFAIR_ODDS_VERIFICATION_MODE": "off",
-        "PINNODDS_REST_VERIFICATION_ENABLED": config._rest_verification_enabled(requested_rest, "off", plan),
+        "PINNODDS_REST_VERIFICATION_ENABLED": config._rest_verification_enabled(requested_rest, plan),
     })
 
 

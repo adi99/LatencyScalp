@@ -62,6 +62,8 @@ const cash = (v: unknown) =>
       }).format(Number(v));
 const cents = (v: unknown) =>
   v == null ? "—" : `${Number(v).toFixed(2).replace(/\.00$/, "")}¢`;
+const dropPercent = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(2)}%` : "—";
 const num = (v: unknown) =>
   v == null
     ? "—"
@@ -292,6 +294,7 @@ function Positions({
               "Market",
               "Side / size",
               "Entry → bid",
+              "Pinnodds drop",
               "Target",
               "Unrealized",
               "Time held",
@@ -317,7 +320,14 @@ function Positions({
                 {cents(p.entry_price)} <span className="muted">→</span>{" "}
                 {cents(p.bid)}
               </td>
-              <td>{cents(p.target)}</td>
+              <td className="numeric">{dropPercent(p.pinnodds_drop_pct)}</td>
+              <td>
+                {cents(p.target)}
+                {p.target != null && <small>{
+                  p.target_verified_until == null ? "Saved target"
+                    : evidenceFresh && p.target_verified_until * 1000 > now ? "Verified" : "Last verified"
+                }</small>}
+              </td>
               <td>
                 <Money value={p.unrealized_pnl} />
               </td>
@@ -1188,6 +1198,7 @@ export function App() {
                               "Market / time",
                               "Contracts",
                               "Exit price",
+                              "Pinnodds drop",
                               "Fees¹",
                               "Net P&L",
                               "Exit reason",
@@ -1263,6 +1274,7 @@ export function App() {
                               <>
                                 <td>{num(trade.quantity)}</td>
                                 <td>{cents(trade.exit_price)}</td>
+                                <td className="numeric">{dropPercent(trade.pinnodds_drop_pct)}</td>
                                 <td>
                                   {trade.entry_fees == null
                                     ? "—"
@@ -1299,7 +1311,7 @@ export function App() {
                 <div className="pagination">
                   <small>
                     {tab === "Trade history"
-                      ? "One row per executed exit fill. ¹ Entry allocation + exit fee; — means unavailable."
+                      ? "One row per executed exit fill. Pinnodds drop is the contract-weighted entry odds drop. ¹ Entry allocation + exit fee. — means unavailable."
                       : "Order acceptance does not imply a fill."}
                   </small>
                   <div>
@@ -1419,14 +1431,16 @@ export function App() {
             <Market ticker={selected.ticker} sport={selected.sport} market={selected.market} />
             <dl>
               {Object.entries(selected)
-                .filter(([k]) => k !== "exit_token")
+                .filter(([k]) => !["exit_token", "target_verified_until", "position_id"].includes(k))
                 .map(([k, v]) => (
                   <React.Fragment key={k}>
-                    <dt>{human(k)}</dt>
+                    <dt>{k === "pinnodds_drop_pct" ? "Pinnodds drop" : human(k)}</dt>
                     <dd>
                       {v == null
                         ? "Unavailable"
-                        : typeof v === "boolean"
+                        : k === "pinnodds_drop_pct"
+                          ? dropPercent(v)
+                          : typeof v === "boolean"
                           ? v
                             ? "Yes"
                             : "No"

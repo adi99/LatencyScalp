@@ -92,7 +92,7 @@ class ReplayRunner:
         ordered = sorted(events, key=lambda event: int(event["sequence"]))
         previous_monotonic = -1
         for event in ordered:
-            if event["event_type"] == "pinnodds_ws_pair":
+            if event["event_type"] in ("pinnodds_ws_pair", "betfair_entry_timing"):
                 continue
             monotonic_ns = int(event["monotonic_ns"])
             if monotonic_ns < previous_monotonic:

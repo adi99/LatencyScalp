@@ -1,5 +1,6 @@
 """Validated local preferences. Secrets are referenced, never stored in this file."""
 import json
+import logging
 import math
 import os
 import uuid
@@ -72,7 +73,7 @@ KEY_FILE_FIELDS = {'KALSHI_PROD_PRIVATE_KEY'}
 CHOICES = {
     'ENTRY_SIZING_MODE': ('Entry sizing', 'quarter_kelly', ['quarter_kelly', 'fixed_cash_percent']),
     'SECRET_PROVIDER': ('Credential provider (production requires file or keyring)', 'environment', ['environment', 'file', 'keyring']),
-    'BETFAIR_ODDS_VERIFICATION_MODE': ('Betfair verification', 'observe', ['off', 'observe', 'enforce']),
+    'BETFAIR_ODDS_VERIFICATION_MODE': ('Betfair timing observer', 'observe', ['off', 'observe']),
     'PINNODDS_REST_VERIFICATION_ENABLED': ('Pinnodds REST verification', '', ['', 'true', 'false']),
     'PINNODDS_WS_OBSERVER_ENABLED': ('Enable Pinnodds WebSocket observer', 'false', ['true', 'false']),
 }
@@ -111,6 +112,8 @@ def validate(values):
                 raise ValueError('Select at least one supported sport')
             result[name] = list(dict.fromkeys(value))
         elif name in CHOICES:
+            if name == 'BETFAIR_ODDS_VERIFICATION_MODE' and value == 'enforce':
+                value = 'observe'
             if not isinstance(value, str) or value not in CHOICES[name][2]:
                 raise ValueError(f'Invalid selection for {name}')
             result[name] = value
@@ -134,8 +137,7 @@ class Preferences:
     def read(self):
         """Strict: an invalid saved value fails here, so the engine never starts with it."""
         data = self._load()
-        validate(data['values'])
-        return data
+        return {**data, 'values': validate(data['values'])}
 
     def revision(self):
         return self._load()['revision']
@@ -333,6 +335,9 @@ class Preferences:
             defaults[name] = os.getenv(name, spec[1])
             if name == 'PINNODDS_WS_OBSERVER_ENABLED':
                 defaults[name] = defaults[name].strip().lower()
+            if name == 'BETFAIR_ODDS_VERIFICATION_MODE':
+                mode = defaults[name].strip().lower()
+                defaults[name] = 'observe' if mode == 'enforce' else mode
             if defaults[name] not in spec[2]:
                 defaults[name] = spec[1]
                 environment_errors.append(name)
@@ -366,7 +371,7 @@ def load_startup_preferences():
             credentials = {}
             # Only connections this version defines; a stored one it no
             # longer uses is never loaded.
-            for name in (data['credentials'].keys() & CONNECTIONS.keys()) - set(ALERT_CONNECTIONS):
+            for name in (data['credentials'].keys() & CONNECTIONS.keys()) - set(ALERT_CONNECTIONS) - {'betfair'}:
                 credentials.update(store.credential(name, data=data) or {})
             break
         except RuntimeError:
@@ -374,6 +379,11 @@ def load_startup_preferences():
             # between the two reads, the next read sees the new reference.
             if attempt:
                 raise
+    try:
+        if data['credentials'].get('betfair'):
+            credentials.update(store.credential('betfair', data=data) or {})
+    except Exception:
+        logging.getLogger(__name__).warning('Saved Betfair credential unavailable for timing observation')
     for name, value in data['values'].items():
         os.environ[name] = ','.join(value) if isinstance(value, list) else str(value)
     return data['revision'], credentials

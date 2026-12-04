@@ -4,8 +4,8 @@ Docs: https://betfair-odds.com/docs
 
 The strategy trades in-play only, so one WebSocket subscribes to the
 ``live`` feed alone, as the Pinnodds SSE stream carries live drops; there is
-no REST polling. The strategy only reads the cache, so verification never
-waits on the network. Books require a complete, revision-consistent snapshot,
+no REST polling. The timing observer reads the cache and runs independently
+of order decisions. Books require a complete, revision-consistent snapshot,
 fresh board-change and snapshot-heartbeat metadata, and a connected socket.
 Individual runner source-update ages are checked separately by the verifier;
 socket activity does not refresh any of these data ages.

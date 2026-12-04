@@ -6,6 +6,9 @@ def verification_cohort(context):
     context = context or {}
     if context.get('verification_cohort') in ('price', 'incident', 'mixed', 'unverified_or_unavailable'):
         return context['verification_cohort']
+    evidence = context.get('price_evidence') or {}
+    if evidence.get('verified') is True and evidence.get('source') in ('pinnodds_rest', 'pinnodds_sse'):
+        return 'price'
     verification = context.get('betfair_odds_verification') or {}
     kind = verification.get('verification_kind')
     return kind if verification.get('verified') and kind in ('price', 'incident') else 'unverified_or_unavailable'

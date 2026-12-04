@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa, ec
 
-from src.dashboard.preferences import Preferences, validate, load_startup_preferences
+from src.dashboard.preferences import Preferences, SERVICE, validate, load_startup_preferences
 from src.dashboard.private_keys import validate_pem
 from src.dashboard.server import create_app
 from src.utils.health_check import ControlPlaneServer
@@ -95,7 +95,15 @@ class TestDashboardProduct:
         assert not store.path.exists()
         saved = store.save({'BETFAIR_ODDS_VERIFICATION_MODE': 'enforce', 'PINNODDS_REST_VERIFICATION_ENABLED': ''}, '')
         assert saved['values']['PINNODDS_REST_VERIFICATION_ENABLED'] == ''
-        assert store.public()['values']['BETFAIR_ODDS_VERIFICATION_MODE'] == 'enforce'
+        assert store.public()['values']['BETFAIR_ODDS_VERIFICATION_MODE'] == 'observe'
+
+    def test_missing_saved_betfair_credential_does_not_block_startup(self, tmp_path, monkeypatch):
+        store = Preferences(tmp_path/'settings.json', vault=Vault())
+        saved = store.save_credential('pinnodds', {'PINNODDS_API_KEY': 'pinnodds-key'}, '')
+        saved = store.save_credential('betfair', {'BETFAIR_ODDS_API_KEY': 'betfair-key'}, saved['revision'])
+        store.vault.delete_password(SERVICE, saved['credentials']['betfair'])
+        monkeypatch.setattr('src.dashboard.preferences.Preferences', lambda: store)
+        assert load_startup_preferences() == (saved['revision'], {'PINNODDS_API_KEY': 'pinnodds-key'})
 
     @pytest.mark.asyncio
     async def test_operator_api_auth_revision_and_engine_failures(self, tmp_path):

@@ -256,15 +256,47 @@ async def test_connection_checks_report_sse_entitlement_without_secret_output(tm
     probe.assert_awaited_once()
 
 
-def test_container_drain_waits_until_engine_is_gone(monkeypatch):
+@pytest.mark.parametrize('starting', [False, True])
+def test_container_drain_waits_until_engine_is_gone(monkeypatch, starting):
     from src.dashboard import container
     active = {**idle(), 'engine_online': True, 'mode': 'shadow', 'revision': 'r'}
-    request = Mock(side_effect=[active, {'state': 'requested'}, active, idle()])
+    queued_start = {**idle(), 'commands': [{'action': 'start', 'state': 'running'}]}
+    initializing = {**queued_start, 'process': {'lock_held': True}}
+    just_online = {**active, 'commands': queued_start['commands']}
+    draining = {**active, 'shutdown_requested': True}
+    responses = [{'draining': True}]
+    if starting:
+        responses.extend([queued_start, initializing, just_online])
+    responses.extend([active, {'state': 'requested'}, draining, idle()])
+    request = Mock(side_effect=responses)
     monkeypatch.setattr(container, 'request', request)
     monkeypatch.setattr(container.time, 'sleep', lambda _: None)
     container.drain()
-    assert request.call_args_list[1].args[1]['action'] == 'shutdown'
-    assert request.call_count == 4
+    assert request.call_args_list[0].args == ('/drain', {})
+    submissions = [call.args[1] for call in request.call_args_list if call.args[0] == '/commands']
+    assert [item['action'] for item in submissions] == ['shutdown']
+    assert request.call_count == len(responses)
+
+
+@pytest.mark.asyncio
+async def test_container_drain_fences_pending_and_new_starts(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+    from src.dashboard.supervisor import create_supervisor_app
+    from tests.dashboard.process_helpers import supervisor, command
+
+    service = supervisor(tmp_path)
+    queued = command()
+    service.journal.submit(queued, 'test')
+    headers = {'Authorization': 'Bearer ' + service.token}
+    app = create_supervisor_app(service)
+    app.cleanup_ctx.clear()  # Dispatch the queued command explicitly.
+    async with TestClient(TestServer(app)) as client:
+        assert (await client.post('/drain', json={})).status == 401
+        assert (await client.post('/drain', headers=headers, json={})).status == 200
+        assert (await client.post('/commands', headers=headers, json=command())).status == 503
+        await service.tick()
+        assert service.journal.get(queued['id'])['state'] == 'failed'
+        service.launcher.assert_not_called()
 
 
 def test_update_state_write_failure_restores_old_image(paths, monkeypatch):

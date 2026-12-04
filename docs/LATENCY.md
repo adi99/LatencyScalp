@@ -22,6 +22,50 @@ The bot tracks timing from alert receipt through decision, order request, respon
 .\.venv\Scripts\python.exe scripts/latency_report.py --database-url "sqlite+aiosqlite:///data/ledger.db" --run-id YOUR_RUN_ID --output latency-report.json
 ```
 
+## Pinnodds WebSocket vs. SSE
+
+Turn on **Enable Pinnodds WebSocket observer** under **Setup → Settings**, save,
+and restart the engine. **Operations → Feed latency** shows the connection
+state, median lead, share of matched drops that arrived first on WebSocket,
+and ten recent comparisons. The summary uses up to 500 matched drops from the
+active ledger over the last 24 hours.
+
+For an environment default, set `PINNODDS_WS_OBSERVER_ENABLED=true` in the
+project's `.env`. With Docker Compose, set it in the Compose project's
+environment and recreate the container. Keep
+`EVENT_CAPTURE_ENABLED=true` (the default). The observer uses the same Pinnodds
+key and monitored sports in shadow and live modes. It requires the
+[Pinnodds WebSocket add-on](https://pinnodds.com/docs). The raw stream
+has its own account slot. If another WebSocket consumer takes that slot, the
+observer stops until the engine restarts.
+
+The observer looks for the same full-game moneyline price drop on both feeds
+within two seconds. Each sample matches the Pinnacle matchup ID, outcome, and
+both decimal odds at three decimal places. Drops measured over multiple ticks
+can go unmatched. Snapshot prices initialize the raw feed's book. The SSE
+stream continues to drive the trading strategy.
+
+Read the comparisons from the active engine's SQLite ledger:
+
+```sql
+SELECT wall_time,
+       json_extract(payload, '$.event_id') AS event_id,
+       json_extract(payload, '$.outcome') AS outcome,
+       json_extract(payload, '$.websocket_lead_ms') AS websocket_lead_ms,
+       payload
+FROM captured_events
+WHERE event_type = 'pinnodds_ws_pair'
+ORDER BY sequence DESC
+LIMIT 100;
+```
+
+A positive lead means the WebSocket arrived first. A negative lead means SSE
+arrived first. The payload includes local receipt times, the raw market
+version and channel, and the Kalshi bid, ask, and depth at each arrival when
+book history is available. An empty quote map means there was no mapped
+Kalshi ticker at comparison time. A null quote means the book history could
+not provide a reliable quote for that ticker and side at that receipt time.
+
 ## Entry Concurrency
 
 `ENTRY_SUBMISSION_CONCURRENCY` (default: 2) allows parallel entries for different markets. Use `1` for baseline measurements.

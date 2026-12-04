@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { modeLabel } from "./modes";
 import { apiFetch } from "./session";
+import { FeedLatency, type ObserverStatus } from "./FeedLatency";
 import { RestartChecklist, type RestartEvidence } from "./SettingsReview";
 
 type Command = {
@@ -17,6 +18,7 @@ type Status = {
   supervisor_online: boolean;
   alert_delivery?: {configured: boolean; channels?: string[]; pending: number; error: string | null};
   engine_online: boolean;
+  pinnodds_ws_observer?: ObserverStatus | null;
   mode: string;
   instance?: string | null;
   trading_mode: string;
@@ -509,6 +511,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
             </small>
           </details>
         </section>
+        <FeedLatency engineOnline={status?.engine_online} observer={status?.pinnodds_ws_observer} />
       </section>
       {confirmLive && (
         <div

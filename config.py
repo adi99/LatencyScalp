@@ -218,6 +218,7 @@ class Config:
         "PINNODDS_SSE_URL",
         "https://pinnodds.com/odds-drop",
     ).rstrip("/")
+    PINNODDS_WS_OBSERVER_ENABLED = os.getenv("PINNODDS_WS_OBSERVER_ENABLED", "false").strip().lower() == "true"
     PINNODDS_DROP_BOOK_COHERENCE_SECONDS = float(
         os.getenv("PINNODDS_DROP_BOOK_COHERENCE_SECONDS", "10")
     )

@@ -156,6 +156,7 @@ class PinnoddsSSEClient:
         # (Pinnacle's max stake; see limits.py and PINNACLE_MIN_LIMIT).
         self.limit_present_count = 0
         self.limit_missing_count = 0
+        self.raw_drop_observer = None
         self._source_max_age_seconds = source_max_age_seconds
         self.stale_source_count = 0
         self._source_updates = {}
@@ -450,11 +451,29 @@ class PinnoddsSSEClient:
         self.last_data_at = received_at
 
         items = payload if isinstance(payload, list) else [payload]
+        if self.raw_drop_observer is not None:
+            for item in items:
+                if isinstance(item, dict):
+                    self._observe_raw_drop(item, received_at, received_monotonic_ns)
         for item in items:
             if not self._validate_message(item):
                 logger.warning("Invalid Pinnodds message structure, skipping: %r", item)
                 continue
             await self._process_item(item, received_at, received_monotonic_ns)
+
+    def _observe_raw_drop(self, item, received_at, received_monotonic_ns):
+        if (item.get("pinnodds_backfill") or item.get("event_type") == "prematch"
+                or item.get("is_live") is False or not self._is_full_game_drop(item)):
+            return
+        market = self._normalize_market(self._first_present(item, "market", "sect", "section"))
+        if market in self.MONEYLINE_MARKETS:
+            try:
+                self.raw_drop_observer(self._drop_key(item), received_at, received_monotonic_ns,
+                                       item.get("alerted"),
+                                       {side: item[side] for side in ("home", "away")
+                                        if isinstance(item.get(side), str)})
+            except Exception:
+                logger.exception("Pinnodds WebSocket observer could not process an SSE drop")
 
     async def _process_item(self, item: Dict[str, Any], received_at: float, received_monotonic_ns: int) -> None:
         """Adapt and dispatch one drop alert (from the stream or a backfill)."""

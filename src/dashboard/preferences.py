@@ -74,6 +74,7 @@ CHOICES = {
     'SECRET_PROVIDER': ('Credential provider (production requires file or keyring)', 'environment', ['environment', 'file', 'keyring']),
     'BETFAIR_ODDS_VERIFICATION_MODE': ('Betfair verification', 'observe', ['off', 'observe', 'enforce']),
     'PINNODDS_REST_VERIFICATION_ENABLED': ('Pinnodds REST verification', '', ['', 'true', 'false']),
+    'PINNODDS_WS_OBSERVER_ENABLED': ('Enable Pinnodds WebSocket observer', 'false', ['true', 'false']),
 }
 
 
@@ -330,6 +331,8 @@ class Preferences:
                 environment_errors.append(name)
         for name, spec in CHOICES.items():
             defaults[name] = os.getenv(name, spec[1])
+            if name == 'PINNODDS_WS_OBSERVER_ENABLED':
+                defaults[name] = defaults[name].strip().lower()
             if defaults[name] not in spec[2]:
                 defaults[name] = spec[1]
                 environment_errors.append(name)

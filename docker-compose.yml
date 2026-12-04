@@ -17,6 +17,7 @@ services:
       KALSHI_PROD_API_KEY_ID_FILE: /run/secrets/kalshi_prod_api_key_id
       KALSHI_PROD_PRIVATE_KEY_FILE: /run/secrets/kalshi_prod_private_key
       PINNODDS_API_KEY_FILE: /run/secrets/pinnodds_api_key
+      PINNODDS_WS_OBSERVER_ENABLED: ${PINNODDS_WS_OBSERVER_ENABLED:-false}
       SPORTSMELD_API_KEY_FILE: /run/secrets/sportsmeld_api_key
       CONTROL_PLANE_TOKEN_FILE: /run/secrets/control_plane_token
       CONTROL_PLANE_HOST: 0.0.0.0

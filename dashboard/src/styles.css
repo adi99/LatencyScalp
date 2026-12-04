@@ -2156,6 +2156,14 @@ td { padding: 11px 14px; }
 .latency-gate { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--c-e6ece6); }
 .latency-gate h3 { font-size: 13px; margin: 0 0 6px; }
 .latency-gate p { margin: 0 0 8px; }
+.product .feed-latency-toggle { display: flex; align-items: center; }
+.feed-latency-summary { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 12px 0; }
+.feed-latency-summary dt { font-size: 11px; color: var(--c-62725e); }
+.feed-latency-summary dd { margin: 4px 0 0; font-weight: 600; }
+.feed-latency td { vertical-align: top; }
+.feed-latency-quotes { list-style: none; padding: 0; margin: 0; }
+.feed-latency-quotes li + li { margin-top: 6px; }
+.feed-latency-quotes span { display: block; }
 
 /* Charts (Charts.tsx). Colours validated on the white card: blue/red pass colourblind
    separation (dE 21.6); the dark theme lightens both on the dark card. */

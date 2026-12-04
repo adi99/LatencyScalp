@@ -1,7 +1,7 @@
 """Dashboard routes for process operations, audit history and historical analytics."""
 import asyncio
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
-from . import analytics
+from . import analytics, feed_latency
 from .operations import validate_command
 from .trade_report import trade_pdf
 from src.storage.trade_history import delete_exit_trades
@@ -59,6 +59,7 @@ def register_release(app, journal, *, supervisor_url, token, preferences=None,
         except web.HTTPException:
             return web.json_response(offline)
         return web.json_response({**offline, 'engine_online': True,
+            'pinnodds_ws_observer': status.get('pinnodds_ws_observer'),
             'mode': status.get('operating_mode', 'unknown'), 'trading_mode': status.get('trading_mode', 'unknown'),
             'instance': status.get('process_instance'), 'revision': status.get('dashboard_revision'),
             'positions': len(status.get('positions') or []), 'orders': len(status.get('orders') or []),
@@ -241,6 +242,15 @@ def register_release(app, journal, *, supervisor_url, token, preferences=None,
         except Exception:
             raise web.HTTPServiceUnavailable(text='Historical analytics unavailable; no results were fabricated') from None
 
+    async def observer_report(request):
+        try:
+            result, ledger = await read_history(feed_latency.report)
+        except web.HTTPException:
+            raise
+        except Exception:
+            raise web.HTTPServiceUnavailable(text='Feed latency comparisons are unavailable.') from None
+        return web.json_response({**result, 'ledger': ledger})
+
     app.router.add_get('/api/operations', operations)
     app.router.add_post('/api/latency-baseline', capture_baseline)
     app.router.add_post('/api/commands', command)
@@ -249,6 +259,8 @@ def register_release(app, journal, *, supervisor_url, token, preferences=None,
     app.router.add_post('/api/records/{kind:orders}/{verb:hide|restore}', records)
     app.router.add_post('/api/records/trades/delete', delete_trades)
     app.router.add_get('/api/analytics', report)
+    app.router.add_get('/api/feed-latency', observer_report)
+
     async def opportunities(request):
         from . import opportunities as evidence
         try:

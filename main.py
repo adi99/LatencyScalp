@@ -28,6 +28,7 @@ from src.utils.provider_errors import ProviderErrorLog
 from src.pinnacle.sport_board import PinnoddsSportBoard, VOLLEYBALL_SPORT_ID, board_runs_on
 from src.pinnacle.sports import resolve_pinnodds_sports
 from src.pinnacle.sse import PinnoddsSSEClient
+from src.pinnacle.ws_observer import PinnoddsWSObserver
 from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier, VerificationResult, covers_sport
 from src.matching.sports import PINNODDS_SPORTS
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
@@ -502,6 +503,8 @@ class LatencyBot:
         )
         self.executor.latency_tracker = self.latency_tracker
         self.kalshi_client.latency_tracker = self.latency_tracker
+        self._pinnodds_ws_observer = None
+        self._pinnodds_ws_observer_task = None
         # Live runs keep their latency-gate inputs in the ledger, so a
         # baseline can be captured after the engine stops.
         self.execution_sample_recorder = None
@@ -798,6 +801,54 @@ class LatencyBot:
         except Exception:
             logger.exception('Could not observe alert receipt book')
         return odds_data
+
+    def _capture_pinnodds_ws_pair(self, pair):
+        """Record both quote observations from the locally received Kalshi history."""
+        try:
+            tickers = [ticker for ticker, event_id in self._ticker_pinnacle_event.items()
+                       if str(event_id) == pair["event_id"]]
+            for feed in ("websocket", "sse"):
+                receipt = pair[feed]
+                quotes = {}
+                for ticker in tickers:
+                    for side in ("yes", "no"):
+                        quote = self.latency_tracker.book_at(ticker, side, receipt)
+                        if quote is not None:
+                            # book_at labels observations for the strategy's SSE path.
+                            quote.pop("observation_basis", None)
+                            quote.pop("observed", None)
+                        quotes[f"{ticker}:{side}"] = quote
+                receipt["kalshi_quotes"] = quotes
+            self.event_recorder.capture_nowait(
+                "pinnodds_ws_pair", source="pinnodds_ws_observer", payload=pair,
+            )
+        except Exception:
+            logger.exception("Could not record Pinnodds WebSocket observer comparison")
+
+    def _start_pinnodds_ws_observer(self, sports):
+        if not Config.PINNODDS_WS_OBSERVER_ENABLED:
+            return
+        if not self.event_recorder.enabled:
+            logger.warning("Pinnodds WebSocket observer requires EVENT_CAPTURE_ENABLED=true")
+            return
+        observer = PinnoddsWSObserver(
+            Config.PINNODDS_API_KEY, resolve_pinnodds_sports(sports), self._capture_pinnodds_ws_pair,
+        )
+        self._pinnodds_ws_observer = observer
+        self.pinnodds_feed.raw_drop_observer = observer.observe_sse
+        self._pinnodds_ws_observer_task = asyncio.create_task(observer.run())
+
+    def _pinnodds_ws_status(self):
+        observer = getattr(self, "_pinnodds_ws_observer", None)
+        if observer is not None:
+            return {"state": observer.state, "reason": observer.reason}
+        if not Config.PINNODDS_WS_OBSERVER_ENABLED:
+            return {"state": "disabled"}
+        if Config.OPERATING_MODE == "replay" or Config.INSTANCE_ROLE == "standby":
+            return {"state": "stopped", "reason": "This engine does not open an observer connection."}
+        if not getattr(getattr(self, "event_recorder", None), "enabled", False):
+            return {"state": "stopped", "reason": "The observer requires event capture."}
+        return {"state": "connecting"}
 
     async def handle_odds_update(self, odds_data: Dict[str, Any]):
         """Handle a real-time Pinnacle event with home/away moneyline odds."""
@@ -3308,6 +3359,7 @@ class LatencyBot:
             "runtime_timing": runtime_timing,
             "diagnostic_logging": diagnostic_logging,
             "provider_errors": self._provider_errors(),
+            "pinnodds_ws_observer": self._pinnodds_ws_status(),
             "feeds": {"kalshi_connected": kalshi_connected, "pinnodds_connected": pinnodds_connected, "pinnodds_age_seconds": None if feed_age == float("inf") else feed_age, "pinnodds_health": pinnodds_health_status, "pinnodds_volleyball_board": (self.pinnodds_sport_board.status() if self.pinnodds_sport_board else None), "books_synchronized": books_synchronized},
             "reconciliation": reconciliation,
             "book_evidence": venue_book_evidence,
@@ -3436,6 +3488,7 @@ class LatencyBot:
             if self.market_warmup:
                 await self.market_warmup.start()
 
+            self._start_pinnodds_ws_observer(sports_to_monitor)
             # Run Pinnodds feed listener/poller
             self._pinnodds_started = True
             self._pinnodds_started_at = time.time()
@@ -3501,6 +3554,13 @@ class LatencyBot:
         # The barrier must precede every await: already-running opportunity
         # callbacks may still try to enqueue trades after their feed is closed.
         self.executor.block_new_entries()
+        observer_task = getattr(self, "_pinnodds_ws_observer_task", None)
+        if observer_task is not None:
+            self._pinnodds_ws_observer.state = "stopped"
+            self._pinnodds_ws_observer.reason = "The engine is shutting down."
+            self.pinnodds_feed.raw_drop_observer = None
+            observer_task.cancel()
+            await asyncio.gather(observer_task, return_exceptions=True)
         if getattr(self, "market_warmup", None):
             await self.market_warmup.stop()
         reevaluations = list(self._reevaluation_tasks)

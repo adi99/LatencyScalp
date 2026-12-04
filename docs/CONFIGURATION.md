@@ -23,6 +23,7 @@ to the corresponding project path before removing the old URL setting.
 | --- | --- | --- |
 | `SPORTS_TO_MONITOR` | 8 major sports | Add `esports` for CS2, Dota 2, LoL, Valorant |
 | `PINNODDS_PLAN` | `stream` | `stream`, `pro_sse`, or `scale` |
+| `PINNODDS_WS_OBSERVER_ENABLED` | `false` | Compare raw WebSocket and SSE receipt times. Requires Pinnodds WebSocket access and event capture. |
 | `PINNODDS_ENTRY_MAX_AGE_SECONDS` | `5` | Maximum Pinnacle price age for entries |
 | `SPORTSMELD_PLAN` | `bettor` | `bettor`, `scout`, or `custom` |
 | `BETFAIR_ODDS_VERIFICATION_MODE` | `observe` | `off`, `observe`, or `enforce` |

@@ -293,6 +293,23 @@ describe("unsaved settings navigation", () => {
     expect(screen.queryByLabelText(/Minimum edge/)).toBeNull();
     expect(settings.values.MIN_EDGE_THRESHOLD).toBe(.09);
   });
+  it("saves the observer toggle for the next engine restart", async () => {
+    settings.values.PINNODDS_WS_OBSERVER_ENABLED = "false";
+    settings.choices.PINNODDS_WS_OBSERVER_ENABLED = {
+      label: "Enable Pinnodds WebSocket observer", options: ["true", "false"],
+    };
+    render(<App />);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Setup", exact: true }));
+    await flush();
+    const toggle = screen.getByRole("checkbox", { name: "Enable Pinnodds WebSocket observer" }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: "Save for next restart" }));
+    await flush();
+    expect(settings.values.PINNODDS_WS_OBSERVER_ENABLED).toBe("true");
+    expect(screen.getByText(/Saved configuration is pending engine restart/)).toBeTruthy();
+  });
   it("displays the bankroll limit as a percentage and saves its fraction", async () => {
     settings.values.MAX_ENTRY_BANKROLL_FRACTION = 1;
     settings.fields.MAX_ENTRY_BANKROLL_FRACTION = {

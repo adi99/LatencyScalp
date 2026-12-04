@@ -13,6 +13,7 @@
 #   PUBLIC_HOSTNAME        your own domain pointing at this server (default: <ip>.sslip.io)
 #   DASHBOARD_SETUP_CODE   your own first-run setup code (default: generated and logged)
 #   LATENCYSCALP_VERSION   image tag (default: stable)
+#   PINNODDS_WS_OBSERVER_ENABLED   raw feed latency comparisons (default: false)
 name: latencyscalp
 
 services:
@@ -43,6 +44,7 @@ services:
       DEPLOYMENT_STAGE: shadow
       DASHBOARD_START_PAUSED: "true"
       ESPORTS_TEAM_ALIASES_FILE: /app/data/esports-team-aliases.json
+      PINNODDS_WS_OBSERVER_ENABLED: ${PINNODDS_WS_OBSERVER_ENABLED:-false}
     volumes:
       - app-data:/app/data
       - app-logs:/app/logs

@@ -780,7 +780,7 @@ export function Product({ page, onDirtyChange }: {
               credentials can prevent startup.
             </p>
             <div className="product-grid">
-              {Object.entries(settings.choices).filter(([key]) => key !== "ENTRY_SIZING_MODE").map(([key, choice]) => (
+              {Object.entries(settings.choices).filter(([key]) => !["ENTRY_SIZING_MODE", "PINNODDS_WS_OBSERVER_ENABLED"].includes(key)).map(([key, choice]) => (
                 <label key={key}>
                   {choice.label}
                   <select
@@ -804,6 +804,19 @@ export function Product({ page, onDirtyChange }: {
               ))}
             </div>
           </section>
+          {settings.choices.PINNODDS_WS_OBSERVER_ENABLED && <section>
+            <h3>Feed latency</h3>
+            <label className="feed-latency-toggle">
+              <input
+                type="checkbox"
+                checked={values.PINNODDS_WS_OBSERVER_ENABLED === "true"}
+                onChange={(e) => update("PINNODDS_WS_OBSERVER_ENABLED", String(e.target.checked))}
+              />{" "}
+              Enable Pinnodds WebSocket observer
+            </label>
+            {source("PINNODDS_WS_OBSERVER_ENABLED")}
+            <p>Compare WebSocket and SSE arrival times in Operations. Requires Pinnodds WebSocket access and event capture.</p>
+          </section>}
           <p>Saved revision: {settings.revision || 'Initial environment'} · Loaded revision: {settings.engine_online ? settings.applied_revision || 'Unavailable' : 'Engine offline'}</p>
           <RestartChecklist evidence={settings.engine_online ? settings.restart : undefined} />
           <SettingsReview saved={settings.values} draft={values} reset={reset} fields={settings.fields} choices={settings.choices} history={settings.history} />

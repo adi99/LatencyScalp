@@ -107,6 +107,7 @@ class Supervisor:
                                    'pending': len(self.alerts.state['pending']),
                                    'error': self.alerts.last_error, 'channel_errors': dict(self.alerts.channel_errors)},
                 'process': process, 'engine_online': engine is not None,
+                'pinnodds_ws_observer': engine.get('pinnodds_ws_observer') if engine else None,
                 # Stage of the engine this supervisor launched; None when it cannot tell.
                 'deployment_stage': (self.child_stage if self.child_instance is not None
                                      and process.get('instance') == self.child_instance else None),

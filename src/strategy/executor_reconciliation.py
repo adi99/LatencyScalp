@@ -394,6 +394,10 @@ class ReconciliationMixin:
 
     async def run_continuous_reconciliation_once(self) -> Dict[str, Any]:
         """Run one live reconciliation cycle and durably classify its result."""
+        if not self.submissions_enabled:
+            # Paper and replay state are ledger-backed, including after a pause.
+            return await self.reconcile_state()
+
         required_methods = (
             "get_orders", "get_positions", "get_fills", "get_balance",
             "get_user_data_timestamp",

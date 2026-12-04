@@ -224,6 +224,9 @@ class TestPaperExchange:
                                      sizing_edge=.1, pinnacle_price=.6, kalshi_price=.52, client_order_id="entry")
         await executor._process_order(executor.order_queue.get_nowait())
         await settle()
+        # Resume runs reconciliation while paper positions may still be open.
+        summary = await executor.run_continuous_reconciliation_once()
+        assert summary["status"] == "completed"
         held = await positions.get_position(KX, "yes")
         assert held["size"] == 4
 

@@ -11,7 +11,7 @@ import asyncio
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from ..utils.logger import get_logger
 
@@ -304,6 +304,7 @@ class ExchangeLifecycleSupervisor:
         auth_failure_threshold: int = 3,
         trading_enabled: bool = True,
         position_manager: Any = None,
+        paper_books_ready: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.client = client
         self.executor = executor
@@ -312,6 +313,7 @@ class ExchangeLifecycleSupervisor:
         self.auth_failure_threshold = auth_failure_threshold
         self.trading_enabled = trading_enabled
         self.position_manager = position_manager
+        self.paper_books_ready = paper_books_ready
         self.task: Optional[asyncio.Task] = None
         self._startup_reconciled = False
         if hasattr(client, "on_api_error"):
@@ -370,15 +372,29 @@ class ExchangeLifecycleSupervisor:
         if self.machine.state == ExchangeLifecycleState.READY and self.trading_enabled:
             self.machine.enable_trading()
 
-    async def poll_once(self) -> None:
+    def _stream_connected(self) -> bool:
         stream = getattr(self.client, "stream_ws", None)
-        connected = bool(
+        return bool(
             getattr(self.client, "connected", False)
             and getattr(stream, "websocket", None)
         )
-        self.machine.record_feed_state(connected)
+
+    async def poll_once(self) -> None:
+        connected = self._stream_connected()
+        if self.paper_books_ready is None:
+            self.machine.record_feed_state(connected)
+        elif not connected:
+            self.machine.pause("exchange_feed_lost")
+            await self._sync_executor()
+            return
+
         if self.machine.state != ExchangeLifecycleState.EXIT_ONLY:
             await self.refresh_exchange_controls()
+            if self.paper_books_ready is not None:
+                if not self._stream_connected():
+                    self.machine.pause("exchange_feed_lost")
+                elif "exchange_feed_lost" in self.machine.pause_reasons and self.paper_books_ready():
+                    self.machine.clear_pause("exchange_feed_lost")
             await self._recover_after_pause()
         await self._sync_executor()
 

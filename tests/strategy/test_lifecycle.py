@@ -26,7 +26,7 @@ def _active(machine):
     machine.enable_trading()
 
 
-def _supervisor(*, connected=True, trading_enabled=True):
+def _supervisor(*, connected=True, trading_enabled=True, paper_books_ready=None):
     client = SimpleNamespace(
         connected=connected, auth_error_count=0,
         stream_ws=SimpleNamespace(websocket=object() if connected else None),
@@ -46,6 +46,7 @@ def _supervisor(*, connected=True, trading_enabled=True):
     return ExchangeLifecycleSupervisor(
         client, executor, poll_interval_seconds=3600,
         auth_failure_threshold=2, trading_enabled=trading_enabled,
+        paper_books_ready=paper_books_ready,
     ), client, executor
 
 
@@ -180,6 +181,42 @@ class TestExchangeLifecycle:
         assert killed["exchange_lifecycle"]["state"] == "EXIT_ONLY"
         await supervisor.stop()
         assert supervisor.machine.state == ExchangeLifecycleState.SHUTTING_DOWN
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operator_paused", [False, True])
+    async def test_paper_feed_recovery_waits_for_fresh_books(self, operator_paused):
+        books_ready = Mock(return_value=False)
+        supervisor, client, executor = _supervisor(paper_books_ready=books_ready)
+        await supervisor.prepare()
+        await supervisor.activate({"status": "completed"})
+        try:
+            if operator_paused:
+                await supervisor.operator_pause()
+            executor.resume_entries.reset_mock()
+            client.stream_ws.websocket = None
+            await supervisor.poll_once()
+            assert supervisor.machine.state == ExchangeLifecycleState.PAUSED
+            assert "exchange_feed_lost" in supervisor.machine.pause_reasons
+            executor.block_new_entries.assert_not_called()
+
+            client.stream_ws.websocket = object()
+            await supervisor.poll_once()
+            assert supervisor.machine.state == ExchangeLifecycleState.PAUSED
+            executor.run_continuous_reconciliation_once.assert_not_awaited()
+            executor.resume_entries.assert_not_called()
+
+            books_ready.return_value = True
+            await supervisor.poll_once()
+            assert "exchange_feed_lost" not in supervisor.machine.pause_reasons
+            if operator_paused:
+                assert supervisor.machine.state == ExchangeLifecycleState.PAUSED
+                executor.resume_entries.assert_not_called()
+                await supervisor.operator_resume()
+            assert supervisor.machine.state == ExchangeLifecycleState.TRADING
+            executor.run_continuous_reconciliation_once.assert_awaited_once()
+            executor.resume_entries.assert_called_once()
+        finally:
+            await supervisor.stop()
 
     @pytest.mark.asyncio
     async def test_supervisor_callbacks_and_feed_loss_fail_closed(self):

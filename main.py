@@ -568,6 +568,7 @@ class LatencyBot:
             auth_failure_threshold=Config.MAX_API_ERRORS,
             trading_enabled=(Config.INSTANCE_ROLE == "writer"),
             position_manager=self.position_manager,
+            paper_books_ready=self._paper_books_ready if Config.PAPER_TRADING else None,
         )
         # Positions that reach their market's settlement are booked at the
         # payout; until then reconciliation treats the market as settling.
@@ -2898,6 +2899,13 @@ class LatencyBot:
             except Exception:
                 continue
         return marks
+
+    def _paper_books_ready(self) -> bool:
+        books = self.orderbook_manager
+        return not any(books.pending_resync.values()) and any(
+            not books.is_stale(ticker, Config.ORDERBOOK_STALENESS_SECONDS)
+            for ticker in books.snapshot_received
+        )
 
     async def _dashboard_resume(self):
         from src.dashboard.preferences import Preferences

@@ -25,7 +25,16 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
 ACCOUNT_PATH = "/panel/api/me"
+
+# pinnodds.com sits behind Cloudflare, which answers urllib's default
+# "Python-urllib/3.x" User-Agent with 403 (error 1010, banned browser
+# signature). Any named client is let through.
+USER_AGENT = "LatencyScalp (+https://github.com/adi99/LatencyScalp)"
 
 
 @dataclass(frozen=True)
@@ -68,8 +77,10 @@ def _plan_from_id(plan_id: str) -> tuple[Optional[str], Optional[bool]]:
         return "pro_sse", True
     if token.startswith("stream"):
         return "stream", True
-    if token.startswith(("full_demo", "demo")):
-        # The 3-day full demo: SSE and 10 requests a second, like Pro + SSE.
+    if token.startswith(("trial_demo", "full_demo", "demo")) or token.endswith("_demo"):
+        # The 3-day full demo ("trial_demo", "Trial · 3-day full demo"): SSE and
+        # 10 requests a second, like Pro + SSE. Checked before "trial", which
+        # alone is the free plan without the stream.
         return "pro_sse", True
     if token.startswith(("trial", "free")):
         return None, False
@@ -124,7 +135,7 @@ def fetch_account(base_url: str, api_key: str, *, timeout_seconds: float = 5.0) 
     """Read ``/panel/api/me`` once (blocking; runs before the event loop starts)."""
     request = urllib.request.Request(
         base_url.rstrip("/") + ACCOUNT_PATH,
-        headers={"x-api-key": api_key, "Accept": "application/json"},
+        headers={"x-api-key": api_key, "Accept": "application/json", "User-Agent": USER_AGENT},
     )
     with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
         return json.loads(response.read().decode("utf-8"))
@@ -140,6 +151,7 @@ def detect_plan(
     """The key's plan, or None when the account endpoint cannot be read."""
     try:
         account = fetch(base_url, api_key, timeout_seconds=timeout_seconds)
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as error:
+        logger.warning("Pinnodds account endpoint %s could not be read: %s", ACCOUNT_PATH, error)
         return None
     return classify_account(account)

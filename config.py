@@ -281,6 +281,8 @@ class Config:
     PINNODDS_REST_VERIFICATION_ENABLED = _rest_verification_enabled(
         PINNODDS_REST_VERIFICATION_REQUESTED, PINNODDS_PLAN,
     )
+    # Read the key's plan from /betfair/v1/me before starting the observer.
+    BETFAIR_ODDS_PLAN_DETECTION = os.getenv("BETFAIR_ODDS_PLAN_DETECTION", "true").strip().lower() != "false"
     # In-play only: the live-only stream, the low-latency one (one socket per plan).
     BETFAIR_ODDS_WS_URL = os.getenv(
         "BETFAIR_ODDS_WS_URL", "wss://betfair-odds.com/betfair/live/v1/stream"

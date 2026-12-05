@@ -24,6 +24,7 @@ from src.pinnacle.limits import pinnacle_stake_limit
 from src.pinnacle.nvp import NvpMoveTracker
 from src.pinnacle.health import PLANS as PINNODDS_PLANS, PinnoddsHealthMonitor, PinnoddsRestBudget
 from src.pinnacle.account import detect_plan
+from src.betfair_odds.account import detect_betfair_plan
 from src.utils.provider_errors import ProviderErrorLog
 from src.pinnacle.sport_board import PinnoddsSportBoard, VOLLEYBALL_SPORT_ID, board_runs_on
 from src.pinnacle.sports import resolve_pinnodds_sports
@@ -266,12 +267,28 @@ class LatencyBot:
         # Betfair measures price timing in the background.
         self.betfair_odds_feed = None
         self.betfair_odds_verifier = None
+        self.betfair_odds_plan = None
         observer_errors = Config._validate_betfair_odds()
         if observer_errors:
             logger.warning("Betfair timing observer unavailable: %s", ", ".join(observer_errors))
-        if (not observer_errors and Config.BETFAIR_ODDS_VERIFICATION_MODE == "observe"
-                and Config.OPERATING_MODE != "replay" and Config.INSTANCE_ROLE != "standby"
-                and self.event_recorder.enabled):
+        observe = (not observer_errors and Config.BETFAIR_ODDS_VERIFICATION_MODE == "observe"
+                   and Config.OPERATING_MODE != "replay" and Config.INSTANCE_ROLE != "standby"
+                   and self.event_recorder.enabled)
+        if observe and Config.BETFAIR_ODDS_PLAN_DETECTION:
+            # A key without WebSocket access cannot feed the observer; say so
+            # once rather than reconnecting into the same refusal.
+            ws_endpoint = urlparse(Config.BETFAIR_ODDS_WS_URL)
+            self.betfair_odds_plan = detect_betfair_plan(
+                f"{'https' if ws_endpoint.scheme == 'wss' else 'http'}://{ws_endpoint.netloc}",
+                Config.BETFAIR_ODDS_API_KEY)
+            if self.betfair_odds_plan is None:
+                logger.warning("Could not read the betfair-odds plan; starting the timing observer anyway")
+            elif self.betfair_odds_plan.usable:
+                logger.info("betfair-odds plan detected: %s", self.betfair_odds_plan.label)
+            else:
+                logger.warning("Betfair timing observer unavailable: %s", self.betfair_odds_plan.reason)
+                observe = False
+        if observe:
             from src.betfair_odds.verifier import BETFAIR_ODDS_SPORTS
             self.betfair_odds_feed = BetfairOddsFeed(
                 api_key=Config.BETFAIR_ODDS_API_KEY, ws_url=Config.BETFAIR_ODDS_WS_URL,
@@ -3274,9 +3291,14 @@ class LatencyBot:
 
     def _betfair_odds_status(self) -> Dict[str, Any]:
         verifier = self.betfair_odds_verifier
+        plan = getattr(self, "betfair_odds_plan", None)
+        plan_status = None if plan is None else {
+            "tier": plan.tier, "label": plan.label, "demo": plan.demo,
+            "usable": plan.usable, "reason": plan.reason, "expires_at_ms": plan.expires_at_ms,
+        }
         if verifier is None:
-            return {"mode": "off"}
-        return {"mode": Config.BETFAIR_ODDS_VERIFICATION_MODE,
+            return {"mode": "off", "plan": plan_status}
+        return {"mode": Config.BETFAIR_ODDS_VERIFICATION_MODE, "plan": plan_status,
                 "feed": self.betfair_odds_feed.get_stats(), **verifier.get_stats()}
     
     async def run(self):

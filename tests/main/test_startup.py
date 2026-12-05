@@ -53,6 +53,39 @@ class TestMainInitialization:
         )
         instances["TradeExecutor"].on_fill_mismatch.assert_called_once()
 
+    @pytest.mark.parametrize("tier,ws_active,starts", [
+        ("trial_demo", None, True),
+        ("scale", True, True),
+        ("trial", False, False),
+    ])
+    def test_betfair_observer_follows_the_key_plan(self, monkeypatch, tier, ws_active, starts):
+        from src.betfair_odds.account import classify_betfair_account
+
+        instances = _replace_components(monkeypatch)
+        monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))
+        monkeypatch.setattr(main.Config, "print_config", classmethod(lambda cls: None))
+        monkeypatch.setattr(main.Config, "INSTANCE_ROLE", "writer")
+        monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "observe")
+        monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", "offline-betfair")
+        monkeypatch.setattr(main.Config, "BETFAIR_ODDS_PLAN_DETECTION", True)
+        body = {"tier": tier, "active": True}
+        if ws_active is not None:
+            body["ws_active"] = ws_active
+        seen = {}
+
+        def detect(base_url, key):
+            seen["base_url"] = base_url
+            return classify_betfair_account(body)
+
+        monkeypatch.setattr(main, "detect_betfair_plan", detect)
+
+        bot = main.LatencyBot()
+
+        assert seen["base_url"] == "https://betfair-odds.com"
+        assert bot.betfair_odds_plan.tier == tier
+        assert (bot.betfair_odds_feed is instances["BetfairOddsFeed"]) is starts
+        assert bot._betfair_odds_status()["plan"]["usable"] is starts
+
     def test_latency_bot_initializes_standby_without_optional_components(self, monkeypatch):
         _replace_components(monkeypatch)
         monkeypatch.setattr(main.Config, "validate", classmethod(lambda cls: []))

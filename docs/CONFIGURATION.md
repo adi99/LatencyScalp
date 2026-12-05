@@ -28,6 +28,7 @@ to the corresponding project path before removing the old URL setting.
 | `PINNODDS_ENTRY_MAX_AGE_SECONDS` | `5` | Maximum Pinnacle price age for entries |
 | `SPORTSMELD_PLAN` | `bettor` | `bettor`, `scout`, or `custom` |
 | `BETFAIR_ODDS_VERIFICATION_MODE` | `observe` with an API key | `off` or `observe`. Legacy `enforce` loads as `observe`. |
+| `BETFAIR_ODDS_PLAN_DETECTION` | `true` | Read the key's plan from betfair-odds `/betfair/v1/me` at engine start. The timing observer starts only with WebSocket access (Pro + WS, Scale, the WS add-on, or the 3-day `trial_demo`). Pinnodds' plan is read the same way, and its 3-day `trial_demo` counts as Pro + SSE. |
 | `DEVIG_METHOD` | `power` | `power`, `multiplicative`, `additive`, `shin` |
 
 ## Entry Thresholds

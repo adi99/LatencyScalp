@@ -102,6 +102,8 @@ def test_fetch_account_sends_the_key_and_parses_json(monkeypatch):
     assert fetch_account("https://pinnodds.example/", "key", timeout_seconds=3)["plan"]["id"] == "stream_30d"
     assert seen["url"] == "https://pinnodds.example/panel/api/me" and seen["timeout"] == 3
     assert seen["headers"]["X-api-key"] == "key"
+    # Cloudflare in front of pinnodds.com refuses urllib's default User-Agent.
+    assert not seen["headers"]["User-agent"].startswith("Python-urllib")
 
 
 # --- applying it to the configuration -----------------------------------------------------------
@@ -208,3 +210,16 @@ def test_engine_skips_detection_when_disabled_replaying_or_without_a_key(engine,
     engine.setattr(main, "detect_plan", lambda *_: pytest.fail("detection must not run"))
     main.LatencyBot()
     assert main.Config.PINNODDS_PLAN_SOURCE == "configured"
+
+
+@pytest.mark.parametrize("plan_id", ["trial_demo", "full_demo", "demo"])
+def test_the_three_day_demo_is_pro_sse_even_without_limits(plan_id):
+    body = {"plan": {"id": plan_id, "label": "Trial · 3-day full demo"}, "status": "active",
+            "plan_expires_at": NOW_MS + 86_400_000}
+    detection = classify_account(body, now_ms=NOW_MS)
+    assert detection.plan == "pro_sse" and detection.sse is True and detection.usable
+
+
+def test_the_free_trial_still_lacks_the_stream():
+    body = {"plan": {"id": "trial", "label": "Trial"}, "status": "active"}
+    assert classify_account(body, now_ms=NOW_MS).sse is False

@@ -41,6 +41,7 @@ import dotenv  # noqa: E402
 
 # Constructing the bot reads the Pinnodds plan over the network; tests opt in.
 os.environ.setdefault("PINNODDS_PLAN_DETECTION", "false")
+os.environ.setdefault("BETFAIR_ODDS_PLAN_DETECTION", "false")
 
 dotenv.load_dotenv = lambda *args, **kwargs: False
 

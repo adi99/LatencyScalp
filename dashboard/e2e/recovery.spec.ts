@@ -202,7 +202,7 @@ test("expired session returns to login when the stream disconnects", async ({ pa
 test("interrupted command retries the identical ID and payload", async ({ page }) => {
   const state = await backend(page);
   // The engine controls are on Home, where the dashboard opens.
-  await page.getByRole("button", { name: "Start engine paused" }).click();
+  await page.getByRole("button", { name: "Start Engine", exact: true }).click();
   await expect(page.getByRole("button", { name: /Retry command/ })).toBeEnabled();
   await page.getByRole("button", { name: /Retry command/ }).click();
   await expect.poll(() => state.commands.length).toBe(2);

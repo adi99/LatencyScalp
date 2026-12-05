@@ -401,7 +401,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
           </label>
         </div>
         {!!startBlockers.length && <section className="notice warning" aria-label="Why Start is disabled">
-          <strong>Start engine paused is unavailable</strong>
+          <strong>Start Engine is unavailable</strong>
           <ul>{startBlockers.map((reason, i) => <li key={i}>{reason}</li>)}</ul>
         </section>}
         {engineControlsReason && <p role="status">{engineControlsReason}</p>}
@@ -415,7 +415,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
               mode === "live" ? prepareLiveStart() : issue("start")
             }
           >
-            Start engine paused
+            Start Engine
           </button>
           <button
             disabled={busy || !!retry || !status?.supervisor_online || !status?.engine_online || !!active}

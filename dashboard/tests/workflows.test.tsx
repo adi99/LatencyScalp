@@ -147,9 +147,9 @@ describe("live confirmation", () => {
     latencyGate = { ready: false, reasons: ['No measured baseline saved'] };
     render(<Operations />);
     await flush();
-    expect((screen.getByRole('button', { name: 'Start engine paused' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: 'Start Engine' }) as HTMLButtonElement).disabled).toBe(false);
     fireEvent.change(screen.getByLabelText('Mode for next start'), { target: { value: 'live' } });
-    expect((screen.getByRole('button', { name: 'Start engine paused' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: 'Start Engine' }) as HTMLButtonElement).disabled).toBe(false);
     expect(requests).toHaveLength(0);
   });
   it("names the Kalshi account in the production confirmation without baseline evidence", async () => {
@@ -157,8 +157,8 @@ describe("live confirmation", () => {
     render(<Operations />);
     await flush();
     fireEvent.change(screen.getByLabelText('Mode for next start'), {target: {value: 'live'}});
-    expect((screen.getByRole('button', {name: 'Start engine paused'}) as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.click(screen.getByRole('button', {name: 'Start engine paused'}));
+    expect((screen.getByRole('button', {name: 'Start Engine'}) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole('button', {name: 'Start Engine'}));
     await flush();
     expect(screen.getByRole('alertdialog').textContent).toContain('your Kalshi production account');
     expect(screen.getByText(/No reachable engine: Pause, Resume/)).toBeTruthy();
@@ -184,7 +184,7 @@ describe("live confirmation", () => {
     render(<Operations />);
     await flush();
     fireEvent.change(screen.getByLabelText("Mode for next start"), { target: { value: "live" } });
-    fireEvent.click(screen.getByRole("button", { name: "Start engine paused" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start Engine" }));
     await flush();
   }
   it("requires confirmation again after a settings change", async () => {
@@ -391,7 +391,7 @@ describe("four-section navigation", () => {
     await flush();
     for (const name of ["Home", "Trades", "Analytics", "Setup"]) expect(screen.getByRole("button", { name, exact: true })).toBeTruthy();
     for (const name of ["Overview", "Operations", "Active positions", "Opportunities"]) expect(screen.queryByRole("button", { name, exact: true })).toBeNull();
-    expect(screen.getByRole("button", { name: "Start engine paused" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Start Engine" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Active positions" })).toBeTruthy();
     // Command history moved to Setup → Activity log.
     expect(screen.queryByRole("heading", { name: "Command history" })).toBeNull();
@@ -418,7 +418,7 @@ describe("four-section navigation", () => {
     await flush();
     expect(screen.getByRole("heading", { name: "Command history" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Audit history" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Start engine paused" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Start Engine" })).toBeNull();
   });
 });
 

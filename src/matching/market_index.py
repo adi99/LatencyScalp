@@ -11,14 +11,14 @@ import asyncio
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Tuple, Optional, Any, TypedDict
+from typing import Dict, Iterable, List, Tuple, Optional, Any, TypedDict
 from zoneinfo import ZoneInfo
 from collections import defaultdict
 
 from src.utils.fee_schedule import MarketFee
 from src.utils.logger import get_logger
 from src.utils.timestamps import parse_timestamp
-from .sports import HEAD_TO_HEAD_SERIES, sport_for_series
+from .sports import HEAD_TO_HEAD_SERIES, series_sports, sport_for_series
 from .ticker_utils import (
     extract_ticker_suffix,
     parse_event_start_time_et,
@@ -136,14 +136,26 @@ class KalshiMarketIndex:
     fast O(1) lookups during live trading.
     """
     
-    def __init__(self, kalshi_client):
+    def __init__(
+        self,
+        kalshi_client,
+        sports: Optional[Iterable[str]] = None,
+        horizon_hours: float = 0.0,
+    ):
         """
         Initialize the market index.
         
         Args:
             kalshi_client: Authenticated Kalshi API client
+            sports: SPORTS_TO_MONITOR names whose series are indexed; None
+                indexes every supported series
+            horizon_hours: Index only games starting within this many hours;
+                games already started stay while Kalshi lists them open.
+                0 indexes every open game.
         """
         self.client = kalshi_client
+        self.sports: Optional[frozenset] = None if sports is None else series_sports(sports)
+        self.horizon = timedelta(hours=horizon_hours) if horizon_hours > 0 else None
         
         # Event ticker -> all markets for that game
         # Key: event_ticker (e.g., "KXNBAGAME-26MAY11GSWMEM")
@@ -177,6 +189,8 @@ class KalshiMarketIndex:
             "markets_by_series": {},  # series_ticker -> count
             "series_with_zero_markets": [],
             "invalid_markets_filtered": 0,
+            # Open markets left out because their game starts past the horizon
+            "markets_beyond_horizon": 0,
             "last_build_timestamp": None,
             "pagination_stats": {
                 "total_pages_fetched": 0,
@@ -304,10 +318,11 @@ class KalshiMarketIndex:
         self.metrics["markets_by_series"] = {}
         self.metrics["series_with_zero_markets"] = []
         self.metrics["invalid_markets_filtered"] = 0
+        self.metrics["markets_beyond_horizon"] = 0
         self.metrics["pagination_stats"]["total_pages_fetched"] = 0
         self.metrics["pagination_stats"]["series_with_pagination"] = []
 
-        for series_ticker in SUPPORTED_SERIES:
+        for series_ticker in self.indexed_series():
             try:
                 seen_tickers: set[str] = set()
                 markets = await self._fetch_all_markets_for_series(
@@ -349,6 +364,24 @@ class KalshiMarketIndex:
             "fixtures": self._build_fixtures(event_lookup, market_metadata),
         }
     
+    def indexed_series(self) -> List[str]:
+        """Supported series of the monitored sports, in fetch order."""
+        if self.sports is None:
+            return list(SUPPORTED_SERIES)
+        return [series for series in SUPPORTED_SERIES if sport_for_series(series) in self.sports]
+
+    def _beyond_horizon(self, start_time_utc: Optional[datetime], now: datetime) -> bool:
+        """True when a game is scheduled to start after the horizon.
+
+        A game whose start cannot be read is kept: leaving it out could hide
+        a game that is on today.
+        """
+        return (
+            self.horizon is not None
+            and start_time_utc is not None
+            and start_time_utc > now + self.horizon
+        )
+
     def _carry_over_series(
         self,
         series_ticker: str,
@@ -521,7 +554,8 @@ class KalshiMarketIndex:
             Number of markets successfully processed
         """
         processed_count = 0
-        
+        now = datetime.now(timezone.utc)
+
         for market in markets:
             try:
                 ticker = market["ticker"]
@@ -541,6 +575,10 @@ class KalshiMarketIndex:
                 start_time_utc, start_time_exact = self._estimate_start_time(
                     event_ticker, market.get("expected_expiration_time")
                 )
+                if self._beyond_horizon(start_time_utc, now):
+                    # Listed early; a later rebuild indexes it once it is near.
+                    self.metrics["markets_beyond_horizon"] += 1
+                    continue
 
                 # Prefer the scheduled game date encoded in the event ticker (YYMMMDD).
                 # close_time is days after the game, so it is only a last resort.
@@ -696,6 +734,11 @@ class KalshiMarketIndex:
         total_markets = len(self.market_metadata)
         logger.info(f"\nTotal Markets Indexed: {total_markets}")
         logger.info(f"Invalid Markets Filtered: {self.metrics['invalid_markets_filtered']}")
+        if self.horizon is not None:
+            logger.info(
+                f"Markets Starting After {self.horizon.total_seconds() / 3600:g}h "
+                f"(not indexed yet): {self.metrics['markets_beyond_horizon']}"
+            )
         
         # Top series by market count
         sorted_series = sorted(
@@ -756,7 +799,7 @@ class KalshiMarketIndex:
             return 0
 
         updated = 0
-        for series_ticker in SUPPORTED_SERIES:
+        for series_ticker in self.indexed_series():
             try:
                 markets = await self._fetch_all_markets_for_series(
                     series_ticker, set(), refresh=True

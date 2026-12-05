@@ -17,7 +17,7 @@ Pinnodds alert → Normalizer → Matcher.lookup() → assignment (from memory)
 
 ## Pipeline
 
-1. **Market Index** (`market_index.py`): Builds in-memory index of Kalshi markets at startup, refreshes every 600s. Only game-winner series with 2-3 participant markets.
+1. **Market Index** (`market_index.py`): Builds in-memory index of Kalshi markets at startup, refreshes every 600s. Only game-winner series with 2-3 participant markets, only for the sports in `SPORTS_TO_MONITOR`, and only games starting within `KALSHI_MARKET_HORIZON_HOURS` (default 24). Championship futures and college basketball (hundreds of thinly traded games a day) are not followed. Each rebuild subscribes the order books of games that came into range.
 
 2. **Normalizer** (`normalizer.py`): Validates Pinnodds message, keeps full-game moneylines only, converts times, removes vig.
 

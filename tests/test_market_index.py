@@ -597,3 +597,87 @@ class TestMarketIndexPaginationDedup:
 
         assert len(markets) == 1
         assert seen == {"KXMLBGAME-26SEP302200CHCSD-CHC"}
+
+
+class TestIndexScope:
+    """The index follows only monitored sports and games starting soon."""
+
+    @staticmethod
+    def game(series: str, starts_in: timedelta, *, timed: bool = True):
+        start = datetime.now(timezone.utc) + starts_in
+        token = start.astimezone(market_index_module.ET).strftime("%y%b%d%H%M" if timed else "%y%b%d").upper()
+        event = f"{series}-{token}AB"
+        end = (start + EXPECTED_GAME_DURATION).strftime("%Y-%m-%dT%H:%M:%SZ")
+        close = (start + timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return [market(f"{event}-{side}", event, f"Team {side}", close_time=close, expected_expiration=end)
+                for side in ("A", "B")]
+
+    class Client:
+        def __init__(self, rows_by_series):
+            self.rows_by_series = rows_by_series
+            self.requested = []
+
+        async def get_markets(self, series_ticker=None, **kwargs):
+            self.requested.append(series_ticker)
+            return {"markets": self.rows_by_series.get(series_ticker, []), "cursor": None}
+
+    @pytest.mark.asyncio
+    async def test_only_monitored_sports_are_fetched(self, monkeypatch):
+        monkeypatch.setattr(market_index_module, "SUPPORTED_SERIES",
+                            ["KXMLBGAME", "KXEPLGAME", "KXCS2GAME", "KXDOTA2GAME"])
+        client = self.Client({})
+        index = KalshiMarketIndex(client, sports=["soccer", "esports"])
+
+        await index.build_index()
+
+        assert client.requested == ["KXEPLGAME", "KXCS2GAME", "KXDOTA2GAME"]
+
+    def test_every_supported_series_without_a_sport_filter(self):
+        index = KalshiMarketIndex(object())
+        assert index.indexed_series() == list(market_index_module.SUPPORTED_SERIES)
+
+    @pytest.mark.asyncio
+    async def test_games_past_the_horizon_wait_for_a_later_rebuild(self, monkeypatch):
+        monkeypatch.setattr(market_index_module, "SUPPORTED_SERIES", ["KXMLBGAME"])
+        started = self.game("KXMLBGAME", timedelta(hours=-2))
+        tonight = self.game("KXMLBGAME", timedelta(hours=6))
+        next_week = self.game("KXMLBGAME", timedelta(days=7))
+        index = KalshiMarketIndex(self.Client({"KXMLBGAME": started + tonight + next_week}),
+                                  horizon_hours=24)
+
+        await index.build_index()
+
+        assert set(index.market_metadata) == {row["ticker"] for row in started + tonight}
+        assert index.metrics["markets_beyond_horizon"] == 2
+        assert index.metrics["markets_by_series"] == {"KXMLBGAME": 4}
+
+    @pytest.mark.asyncio
+    async def test_untimed_tickers_use_the_expected_expiration(self, monkeypatch):
+        monkeypatch.setattr(market_index_module, "SUPPORTED_SERIES", ["KXEPLGAME"])
+        soon = self.game("KXEPLGAME", timedelta(hours=3), timed=False)
+        later = self.game("KXEPLGAME", timedelta(days=10), timed=False)
+        index = KalshiMarketIndex(self.Client({"KXEPLGAME": soon + later}), horizon_hours=24)
+
+        await index.build_index()
+
+        assert set(index.market_metadata) == {row["ticker"] for row in soon}
+
+    @pytest.mark.asyncio
+    async def test_a_zero_horizon_indexes_every_open_game(self, monkeypatch):
+        monkeypatch.setattr(market_index_module, "SUPPORTED_SERIES", ["KXMLBGAME"])
+        rows = self.game("KXMLBGAME", timedelta(days=30))
+        index = KalshiMarketIndex(self.Client({"KXMLBGAME": rows}), horizon_hours=0)
+
+        await index.build_index()
+
+        assert len(index.market_metadata) == 2
+
+
+def test_futures_and_college_basketball_are_not_followed():
+    from src.matching.sports import HEAD_TO_HEAD_SERIES, series_sports
+
+    assert not {"KXNBA", "KXWNBA", "KXNHL", "KXMLB"} & set(HEAD_TO_HEAD_SERIES)
+    assert not {"KXCBB", "KXCBBGAME", "KXNCAAMBGAME", "KXNCAAWBGAME"} & set(HEAD_TO_HEAD_SERIES)
+    assert series_sports(["Soccer", "esports", ""]) == {
+        "soccer", "esports_cs2", "esports_dota2", "esports_lol", "esports_valorant",
+    }

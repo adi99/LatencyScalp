@@ -265,6 +265,10 @@ class Config:
     # How often the Kalshi market index is rebuilt, so games listed during the
     # day are matched and their order books followed.
     KALSHI_MARKET_INDEX_REFRESH_SECONDS = float(os.getenv("KALSHI_MARKET_INDEX_REFRESH_SECONDS", "600"))
+    # Follow only Kalshi games starting within this many hours (0 = every open
+    # game). Each followed market is a live order book; games listed days or
+    # weeks ahead rarely trade but still stream every book update.
+    KALSHI_MARKET_HORIZON_HOURS = float(os.getenv("KALSHI_MARKET_HORIZON_HOURS", "24"))
 
     # Betfair timing measurements run independently of Pinnodds trading.
     # Docs: https://betfair-odds.com/docs
@@ -872,6 +876,8 @@ class Config:
             errors.append("SPORTSMELD_BATCH_INTERVAL_SECONDS must be non-negative")
         if cls.KALSHI_MARKET_INDEX_REFRESH_SECONDS < 60:
             errors.append("KALSHI_MARKET_INDEX_REFRESH_SECONDS must be at least 60")
+        if not 0 <= cls.KALSHI_MARKET_HORIZON_HOURS <= 720:
+            errors.append("KALSHI_MARKET_HORIZON_HOURS must be from 0 (no limit) to 720")
         errors.extend(cls._validate_pinnacle_limits())
 
         if cls.PINNODDS_DROP_BOOK_COHERENCE_SECONDS <= 0:

@@ -14,6 +14,7 @@ DESCRIPTIONS = {
     'MAX_LOSS_CENTS': 'Adverse price movement that triggers the stop-loss exit policy.',
     'PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS': 'How long a REST verification request may wait.',
     'PINNODDS_ENTRY_MAX_AGE_SECONDS': 'Rejects entry decisions based on older Pinnacle prices.',
+    'KALSHI_MARKET_HORIZON_HOURS': 'Follows Kalshi order books only for games starting within this many hours; 0 follows every open game. Fewer books keep the price feed current.',
     'KALSHI_SUBACCOUNT': 'Account routing identifier. Changing accounts requires resolving existing exposure.',
 }
 

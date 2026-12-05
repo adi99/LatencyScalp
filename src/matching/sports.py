@@ -8,7 +8,7 @@ id, so the title is read from the league name and each title is its own sport.
 """
 
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 
 # Pinnodds dropping-odds sport_id -> SportsMeld sport. Pinnodds sports that no
 # matcher supports (MMA, boxing, golf) are left out and filtered by the
@@ -59,17 +59,22 @@ LOCALLY_MATCHED_SPORTS = frozenset(ESPORTS_TITLES)
 
 # Kalshi series that list head-to-head game winners, by sport. Spread, total,
 # prop, map and futures series are deliberately absent: only a match-winner
-# market can be priced from a Pinnacle moneyline.
+# market can be priced from a Pinnacle moneyline. KXNBA, KXWNBA, KXNHL and KXMLB
+# are championship futures ("Will Washington win the 2027 Pro Basketball
+# Finals?"), not games, so they are not listed either. College basketball
+# (KXCBB, KXCBBGAME, KXNCAAMBGAME, KXNCAAWBGAME) is left out too: it lists
+# hundreds of games a day, each thinly traded (about 2,600 contracts a market
+# against 20,000+ for tennis), so its order books cost more to follow than
+# they are likely to earn.
 _HEAD_TO_HEAD_SERIES_BY_SPORT: Dict[str, tuple] = {
     "american_football": (
         "KXNFL", "KXNFLGAME", "KXCFB", "KXCFBGAME", "KXNCAAFGAME", "KXUFLGAME",
     ),
     "basketball": (
-        "KXNBA", "KXNBAGAME", "KXWNBA", "KXWNBAGAME", "KXEUROLEAGUEGAME",
-        "KXCBB", "KXCBBGAME", "KXNCAAMBGAME", "KXNCAAWBGAME",
+        "KXNBAGAME", "KXWNBAGAME", "KXEUROLEAGUEGAME",
     ),
-    "baseball": ("KXMLB", "KXMLBGAME", "KXNPBGAME", "KXKBOGAME"),
-    "ice_hockey": ("KXNHL", "KXNHLGAME", "KXAHLGAME", "KXKHLGAME", "KXIIHFGAME"),
+    "baseball": ("KXMLBGAME", "KXNPBGAME", "KXKBOGAME"),
+    "ice_hockey": ("KXNHLGAME", "KXAHLGAME", "KXKHLGAME", "KXIIHFGAME"),
     "soccer": (
         "KXEPLGAME", "KXUCLGAME", "KXUEFAGAME", "KXLALIGAGAME",
         "KXBUNDESLIGAGAME", "KXSERIEAGAME", "KXLIGUE1GAME", "KXMLSGAME",
@@ -101,6 +106,22 @@ HEAD_TO_HEAD_SERIES: Dict[str, str] = {
 def sport_for_series(series_ticker: Optional[str]) -> Optional[str]:
     """Return the sport for a Kalshi game-winner series, if any."""
     return HEAD_TO_HEAD_SERIES.get((series_ticker or "").upper())
+
+
+def series_sports(monitored: Iterable[str]) -> frozenset:
+    """Kalshi series sports for SPORTS_TO_MONITOR names.
+
+    Every name is a series sport except ``esports``, which stands for each
+    esports title.
+    """
+    sports = set()
+    for name in monitored:
+        name = str(name).strip().lower()
+        if name == ESPORTS:
+            sports.update(ESPORTS_TITLES)
+        elif name:
+            sports.add(name)
+    return frozenset(sports)
 
 
 def esports_title(league: Any) -> Optional[str]:

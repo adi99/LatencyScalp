@@ -23,7 +23,7 @@ Usage:
 
 import asyncio
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, Optional, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, TYPE_CHECKING
 
 from src.matching.esports_matcher import TeamAliases
 from src.matching.market_index import KalshiMarketIndex
@@ -77,6 +77,12 @@ class PipelineConfig:
     # Operator JSON of esports team names that are the same team; None for none
     esports_team_aliases_file: Optional[str] = None
 
+    # SPORTS_TO_MONITOR names whose Kalshi series are indexed; None for all
+    sports: Optional[Tuple[str, ...]] = None
+
+    # Index only games starting within this many hours; 0 for every open game
+    market_horizon_hours: float = 0.0
+
 
 class MarketMappingPipeline:
     """
@@ -121,7 +127,11 @@ class MarketMappingPipeline:
         self.config = config or PipelineConfig()
 
         # Stage 1: Market Index
-        self.market_index = KalshiMarketIndex(kalshi_client)
+        self.market_index = KalshiMarketIndex(
+            kalshi_client,
+            sports=self.config.sports,
+            horizon_hours=self.config.market_horizon_hours,
+        )
 
         # Stage 2: Normalizer. Events are labelled with their SportsMeld sport;
         # sports SportsMeld cannot match are filtered out here.

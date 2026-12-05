@@ -311,6 +311,10 @@ class LatencyBot:
             index_refresh_seconds=Config.KALSHI_MARKET_INDEX_REFRESH_SECONDS,
             volume_refresh_seconds=Config.MARKET_VOLUME_REFRESH_SECONDS,
             esports_team_aliases_file=Config.ESPORTS_TEAM_ALIASES_FILE,
+            # Only monitored sports' Kalshi books: an unmonitored sport's
+            # markets get no Pinnacle alerts, so they could never be entered.
+            sports=tuple(self.pinnodds_sports),
+            market_horizon_hours=Config.KALSHI_MARKET_HORIZON_HOURS,
         )
         self.mapping_pipeline = MarketMappingPipeline(
             kalshi_client=self.kalshi_client,

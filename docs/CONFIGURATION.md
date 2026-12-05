@@ -21,7 +21,8 @@ to the corresponding project path before removing the old URL setting.
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `SPORTS_TO_MONITOR` | 8 major sports | Add `esports` for CS2, Dota 2, LoL, Valorant |
+| `SPORTS_TO_MONITOR` | 8 major sports | Add `esports` for CS2, Dota 2, LoL, Valorant. Kalshi order books are followed only for these sports. |
+| `KALSHI_MARKET_HORIZON_HOURS` | `24` | Follow Kalshi games starting within this many hours; games already in progress stay followed. Each followed market streams every book update, so games listed days ahead add load without trading. The index rebuild (every 10 minutes) adds games as they come into range. `0` follows every open game. Dashboard: **Setup → Settings**. |
 | `PINNODDS_PLAN` | `stream` | `stream`, `pro_sse`, or `scale` |
 | `PINNODDS_WS_OBSERVER_ENABLED` | `false` | Compare raw WebSocket and SSE receipt times. Requires Pinnodds WebSocket access and event capture. |
 | `PINNODDS_ENTRY_MAX_AGE_SECONDS` | `5` | Maximum Pinnacle price age for entries |

@@ -41,6 +41,7 @@ FIELDS = {
     'URGENT_EXIT_ALERT_SECONDS': ('Unresolved urgent exit alert after (seconds)', 5, .1, 86400, False),
     'PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS': ('REST verification timeout (seconds)', 1, .1, 30, False),
     'PINNODDS_ENTRY_MAX_AGE_SECONDS': ('Oldest Pinnacle price an entry may use (seconds)', 5, .5, 15, False),
+    'KALSHI_MARKET_HORIZON_HOURS': ('Follow Kalshi games starting within (hours, 0 = all)', 24, 0, 720, False),
 }
 # Stored as fractions, shown and entered as percentages in the UI.
 PERCENT_FIELDS = {'MIN_EDGE_THRESHOLD', 'MAX_ENTRY_TO_BID_DEPTH_RATIO', 'MAX_ENTRY_BANKROLL_FRACTION',

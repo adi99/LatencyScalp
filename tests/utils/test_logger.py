@@ -215,3 +215,42 @@ class TestAsyncDiagnostics:
     def test_sampling_window_requires_finite_positive_value(self, value):
         with pytest.raises(ValueError):
             DiagnosticDispatcher(sample_window=value)
+
+
+
+def test_module_loggers_reach_the_engine_log_file(tmp_path):
+    """src.* module loggers write to the engine's log file, once, not only stdout."""
+    import src.utils.logger as logger_module
+
+    log_file = tmp_path / "bot.log"
+    package = logging.getLogger(logger_module.PACKAGE_LOGGER)
+    before = list(package.handlers)
+    dispatcher = DiagnosticDispatcher()  # private queue: no contention with other tests
+    module_logger = logging.getLogger("src.kalshi.test_routing_module")
+    module_logger.setLevel(logging.INFO)
+    try:
+        logger_module._attach_package_log_file(str(log_file), dispatcher)
+        logger_module._attach_package_log_file(str(log_file), dispatcher)  # no second sink
+        module_logger.warning("Kalshi WebSocket Stream closed (code 1006)")
+        assert dispatcher.drain(timeout=10)
+        lines = [line for line in log_file.read_text(encoding="utf-8").splitlines()
+                 if "Stream closed (code 1006)" in line]
+        assert len(lines) == 1 and "src.kalshi.test_routing_module - WARNING" in lines[0]
+    finally:
+        for handler in package.handlers[len(before):]:
+            package.removeHandler(handler)
+            for sink in getattr(handler, "sinks", ()):
+                sink.close()
+        logger_module._package_log_files.discard(str(log_file.resolve()))
+        dispatcher.close()
+
+
+def test_a_logger_with_a_file_attaches_it_to_the_package(tmp_path, monkeypatch):
+    import src.utils.logger as logger_module
+
+    attached = []
+    monkeypatch.setattr(logger_module, "_attach_package_log_file",
+                        lambda path, dispatcher: attached.append(path))
+    logger_module.get_logger("test_attach_main_with_file", log_file=str(tmp_path / "bot.log"))
+    logger_module.get_logger("test_attach_module_without_file")
+    assert attached == [str(tmp_path / "bot.log")]

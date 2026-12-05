@@ -441,8 +441,10 @@ class KalshiWebSocket:
             retired = self._retire_socket(socket)
             if retired and not cancelled:
                 code = getattr(socket, "close_code", None)
+                reason = getattr(socket, "close_reason", None)
                 stats = self.dispatch_stats.snapshot()
-                detail = (f"Stream closed (code {code}, {queue.qsize()} messages queued, "
+                detail = (f"Stream closed (code {code}"
+                          f"{f', reason {reason!r}' if reason else ''}, {queue.qsize()} messages queued, "
                           f"dispatch p95 {stats['delay_p95_ms']:.1f} ms)")
                 self._error_log().record("websocket_stream", None, detail=detail)
                 logger.warning("Kalshi WebSocket %s", detail)

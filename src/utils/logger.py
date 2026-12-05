@@ -187,6 +187,9 @@ class _DiagnosticQueueHandler(logging.Handler):
 
 _dispatcher = None
 _dispatcher_lock = threading.Lock()
+# Log files already attached to the project package logger ("src").
+_package_log_files: set[str] = set()
+PACKAGE_LOGGER = "src"
 
 
 def _get_dispatcher():
@@ -264,5 +267,27 @@ def get_logger(name: str, log_file: Optional[str] = None, level: str = "INFO") -
         for sink in sinks:
             sink.handleError = dispatcher.sink_error
         logger.addHandler(_DiagnosticQueueHandler(dispatcher, sinks))
+        if log_file:
+            _attach_package_log_file(log_file, dispatcher)
     
     return logger
+
+
+def _attach_package_log_file(log_file: str, dispatcher: "DiagnosticDispatcher") -> None:
+    """Send every ``src.*`` module's records to ``log_file`` as well.
+
+    Module loggers (``get_logger(__name__)``) only write to stdout, and the
+    supervised engine runs with stdout discarded, so without this the Kalshi
+    client, feeds, matcher and storage never reached the log file. Their
+    records propagate to the package logger, which writes them once here.
+    """
+    key = str(Path(log_file).resolve())
+    with _dispatcher_lock:
+        if key in _package_log_files:
+            return
+        _package_log_files.add(key)
+    file_handler = logging.FileHandler(log_file, encoding="utf-8", delay=True)
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(_CorrelationFormatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+    file_handler.handleError = dispatcher.sink_error
+    logging.getLogger(PACKAGE_LOGGER).addHandler(_DiagnosticQueueHandler(dispatcher, [file_handler]))

@@ -51,10 +51,12 @@ class FlakyStream:
         self.failures = failures
         self.subscribed_tickers = {"A"}
         self.connects = 0
+        self.listens = 0
         self.resubscribed = []
         self.websocket = None
 
     async def listen(self):
+        self.listens += 1
         raise ConnectionError("dropped")
 
     async def connect(self):
@@ -85,6 +87,45 @@ class TestKalshiAuthAndReconnect:
     """Kalshi signing (RSA and Ed25519) and streaming WebSocket reconnects.
 
 https://docs.kalshi.com/getting_started/quick_start_websockets"""
+
+    @pytest.mark.asyncio
+    async def test_dispatch_yields_during_a_backlog_without_reordering_messages(self, monkeypatch):
+        websocket = make_kalshi_websocket()
+        seen = []
+
+        async def handle(message):
+            seen.append(message["seq"])
+
+        monkeypatch.setattr(websocket, "_handle_message", handle)
+        queue = asyncio.Queue()
+        for seq in range(100):
+            queue.put_nowait((0, json.dumps({"seq": seq})))
+        queue.put_nowait(None)
+
+        dispatcher = asyncio.create_task(websocket._dispatch_loop(queue))
+        await asyncio.sleep(0)
+        after_first_turn = len(seen)
+        await dispatcher
+
+        assert 0 < after_first_turn < 100
+        assert seen == list(range(100))
+
+    @pytest.mark.parametrize("capture_orderbooks", [True, False])
+    def test_orderbook_recording_is_independent_of_stream_callbacks(self, capture_orderbooks):
+        recorder = Mock()
+        client = make_kalshi_client(event_recorder=recorder, capture_orderbooks=capture_orderbooks)
+        callback = Mock()
+        client.on_orderbook_update(callback)
+        update = {"type": "orderbook_delta", "seq": 2, "msg": {"market_ticker": "TEST"}}
+        client._handle_orderbook_update(update)
+        callback.assert_called_once_with(update)
+        if capture_orderbooks:
+            assert recorder.capture_nowait.call_args.kwargs["event_type"] == "kalshi_orderbook_delta"
+        else:
+            recorder.capture_nowait.assert_not_called()
+
+        client._handle_order_update({"msg": {"order_id": "test-order"}})
+        assert recorder.capture_nowait.call_args.kwargs["event_type"] == "kalshi_order_update"
 
     @pytest.fixture(scope="module")
     def rsa_key(self):
@@ -143,6 +184,23 @@ https://docs.kalshi.com/getting_started/quick_start_websockets"""
         assert delays[7] == STREAM_RECONNECT_BASE_SECONDS  # reset by the successful reconnect
         assert max(delays) == STREAM_RECONNECT_MAX_SECONDS
         assert stream.resubscribed == [["A"]]  # subscriptions replayed on reconnect
+        assert stream.listens == 2  # Never listen on a failed connection attempt.
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_does_not_restart_an_active_reconnect_worker(self, monkeypatch):
+        client = _client(FlakyStream(failures=1))
+        client.stream_ws_task = Mock()
+        client.stream_ws_task.done.return_value = False
+        client.last_activity = float("-inf")
+        client._reconnect = AsyncMock()
+
+        async def sleep(_seconds):
+            client.connected = False
+
+        monkeypatch.setattr(client_module.asyncio, "sleep", sleep)
+        await client._heartbeat_loop()
+
+        client._reconnect.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_reconnect_never_gives_up_after_its_quick_attempts(self, monkeypatch):

@@ -27,12 +27,15 @@ a manual ``VACUUM`` with the engine stopped (dashboard/OPERATIONS.md).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections import Counter
 from datetime import datetime, time as day_time, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from sqlalchemy import text
+
+from .sqlite import ledger_read_connection
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +90,7 @@ class LedgerRetention:
 
     async def _first_key_at(self, table: str, key: str, column: str, at: datetime) -> int:
         """First key whose time is at or after ``at``; one past the last key if none."""
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             # Separate statements: SQLite answers a lone min() or max() from
             # the key index, but scans the table for both in one statement.
             low = (await connection.execute(text(f"SELECT min({key}) FROM {table}"))).scalar()
@@ -119,7 +122,7 @@ class LedgerRetention:
         low = self.next_run_id
         deleted = 0
         while low < cutoff_id:
-            async with self.engine.connect() as connection:
+            async with ledger_read_connection(self.engine) as connection:
                 row = (await connection.execute(text(
                     "SELECT id, started_at FROM reconciliation_runs WHERE id >= :low AND id < :cutoff "
                     "ORDER BY id LIMIT 1"), {"low": low, "cutoff": cutoff_id})).first()
@@ -130,7 +133,7 @@ class LedgerRetention:
                 "reconciliation_runs", "id", "started_at", _midnight(started) + timedelta(days=1)))
             # A clock that stepped back can break the time order; always advance.
             day_end = max(day_end, row[0] + 1)
-            async with self.engine.connect() as connection:
+            async with ledger_read_connection(self.engine) as connection:
                 keep = (await connection.execute(text(
                     "SELECT max(id) FROM reconciliation_runs WHERE id >= :low AND id < :end"),
                     {"low": row[0], "end": day_end})).scalar()
@@ -158,17 +161,25 @@ class LedgerRetention:
         cutoff = _stamp(before)
         deleted = 0
         while True:
-            async with self.engine.begin() as connection:
-                await self.ledger._assert_fence(connection)
-                rows = (await connection.execute(text(
-                    f"SELECT sequence, capture_session_id, wall_time FROM captured_events INDEXED BY {index} "
+            async with ledger_read_connection(self.engine) as connection:
+                keys = (await connection.scalars(text(
+                    f"SELECT sequence FROM captured_events INDEXED BY {index} "
                     f"WHERE wall_time < :cutoff AND event_type {clause} ({ANALYTICS_EVENT_TYPES_SQL}) "
                     "ORDER BY wall_time, sequence LIMIT :limit"),
                     {"cutoff": cutoff, "limit": self.batch_rows})).all()
-                if not rows:
-                    break
+            if not keys:
+                break
+            async with self.engine.begin() as connection:
+                await self.ledger._assert_fence(connection)
+                # Count only rows this transaction actually deletes. Another
+                # maintenance pass could have removed candidates after the scan.
+                rows = (await connection.execute(text(
+                    "DELETE FROM captured_events WHERE sequence IN (SELECT value FROM json_each(:keys)) "
+                    f"AND wall_time < :cutoff AND event_type {clause} ({ANALYTICS_EVENT_TYPES_SQL}) "
+                    "RETURNING capture_session_id, wall_time"),
+                    {"cutoff": cutoff, "keys": json.dumps(keys)})).all()
                 trimmed, through = Counter(), {}
-                for _sequence, session, wall_time in rows:
+                for session, wall_time in rows:
                     trimmed[session] += 1
                     through[session] = max(through.get(session, str(wall_time)), str(wall_time))
                 now = _stamp(datetime.now(timezone.utc))
@@ -180,11 +191,8 @@ class LedgerRetention:
                         "trimmed_through = max(trimmed_through, excluded.trimmed_through), "
                         "updated_at = excluded.updated_at"),
                         {"session": session, "count": count, "through": through[session], "now": now})
-                await connection.execute(text(
-                    "DELETE FROM captured_events WHERE sequence IN (SELECT value FROM json_each(:keys))"),
-                    {"keys": "[" + ",".join(str(row[0]) for row in rows) + "]"})
             deleted += len(rows)
-            if len(rows) < self.batch_rows:
+            if len(keys) < self.batch_rows:
                 break
             await self._pause()
         return deleted

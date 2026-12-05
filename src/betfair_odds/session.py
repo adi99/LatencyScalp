@@ -4,6 +4,8 @@ import json
 
 from .protocol import require, number
 
+FRAMES_PER_YIELD = 16
+
 
 class SessionError(ConnectionError):
     def __init__(self, reason):
@@ -17,6 +19,7 @@ async def run_session(feed, socket):
     phase = 'authenticating'
     deadline = loop.time() + feed.auth_timeout
     feed.connection_state = phase
+    data_frames_in_batch = 0
 
     async def send(payload):
         try:
@@ -93,3 +96,9 @@ async def run_session(feed, socket):
             deadline = None
             if feed._session_ready_at is None:
                 feed._session_ready_at = feed.clock()
+        data_frames_in_batch += 1
+        if data_frames_in_batch == FRAMES_PER_YIELD:
+            # A buffered socket can return immediately for consecutive reads.
+            # Let the primary feed and lease timer run between data batches.
+            data_frames_in_batch = 0
+            await asyncio.sleep(0)

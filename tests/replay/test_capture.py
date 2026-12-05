@@ -52,6 +52,16 @@ class TestEventCaptureBackpressure:
                 candidate.unlink()
 
     @pytest.mark.asyncio
+    async def test_session_marks_replay_incomplete_when_orderbook_recording_is_off(self):
+        ledger = _SlowLedger(delay=0)
+        recorder = _recorder(ledger)
+        await recorder.record_session({"KALSHI_ORDERBOOK_CAPTURE_ENABLED": False}, "shadow")
+        assert await recorder.drain() is True
+        assert [event_id for batch in ledger.batches for event_id in batch] == [
+            "session:metadata", "session:orderbook_capture_disabled",
+        ]
+
+    @pytest.mark.asyncio
     async def test_capture_returns_without_waiting_for_the_database(self):
         ledger = _SlowLedger(delay=10)
         recorder = _recorder(ledger)

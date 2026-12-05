@@ -580,6 +580,7 @@ class Config:
     WRITER_LEASE_TTL_SECONDS = float(os.getenv("WRITER_LEASE_TTL_SECONDS", "15"))
     WRITER_LEASE_RENEW_INTERVAL_SECONDS = float(os.getenv("WRITER_LEASE_RENEW_INTERVAL_SECONDS", "5"))
     EVENT_CAPTURE_ENABLED = os.getenv("EVENT_CAPTURE_ENABLED", "true").lower() == "true"
+    KALSHI_ORDERBOOK_CAPTURE_ENABLED = os.getenv("KALSHI_ORDERBOOK_CAPTURE_ENABLED", "true").lower() == "true"
     REPLAY_CAPTURE_SESSION_ID = os.getenv("REPLAY_CAPTURE_SESSION_ID", "").strip() or None
     REPLAY_STRATEGY_FACTORY = os.getenv("REPLAY_STRATEGY_FACTORY", "").strip() or None
     # Ledger retention (src/storage/retention.py): every reconciliation run for

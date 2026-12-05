@@ -21,6 +21,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .ledger import TransactionalLedger, database_now, writer_leases
+from .sqlite import ledger_read_connection
 
 logger = logging.getLogger(__name__)
 
@@ -224,7 +225,7 @@ class DatabaseLeaderLease:
     async def assert_held(self) -> int:
         if not self.state or self.lost:
             raise LeaseUnavailable("Writer lease is not held")
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             now = await self._database_now(connection)
             row = (await connection.execute(select(writer_leases).where(
                 writer_leases.c.lease_key == self.lease_key,
@@ -310,7 +311,7 @@ class DatabaseLeaderLease:
         self.ledger.clear_fencing()
 
     async def inspect(self) -> Optional[Dict[str, Any]]:
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             row = (await connection.execute(select(writer_leases).where(
                 writer_leases.c.lease_key == self.lease_key
             ))).mappings().first()

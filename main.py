@@ -168,6 +168,7 @@ class LatencyBot:
             subaccount=Config.KALSHI_SUBACCOUNT,
             order_group_id=Config.KALSHI_ORDER_GROUP_ID,
             event_recorder=self.event_recorder,
+            capture_orderbooks=Config.KALSHI_ORDERBOOK_CAPTURE_ENABLED,
         )
         
         logger.info("Pinnodds SSE feed enabled")
@@ -2903,7 +2904,7 @@ class LatencyBot:
     def _paper_books_ready(self) -> bool:
         books = self.orderbook_manager
         return not any(books.pending_resync.values()) and any(
-            not books.is_stale(ticker, Config.ORDERBOOK_STALENESS_SECONDS)
+            books.has_current_snapshot(ticker) and not books.is_stale(ticker, Config.ORDERBOOK_STALENESS_SECONDS)
             for ticker in books.snapshot_received
         )
 

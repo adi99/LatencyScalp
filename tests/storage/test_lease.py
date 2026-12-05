@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 from src.storage import DatabaseLeaderLease, LeaseUnavailable
 from src.storage.lease import LeaseFenced
 from src.storage.ledger import TransactionalLedger, writer_leases
+from src.storage.sqlite import ledger_read_connection
 
 
 def url(path):
@@ -35,20 +36,14 @@ async def test_renewal_does_not_wait_behind_the_ledger_connection(tmp_path):
     try:
         await lease.acquire()
 
-        async def hold_ledger_connection():
-            # The ledger's only pooled connection is checked out (callers queue
-            # behind it) without a transaction holding SQLite's write lock.
-            async with ledger.engine.connect():
-                await asyncio.sleep(6)
-
-        holder = asyncio.create_task(hold_ledger_connection())
-        await asyncio.sleep(0.1)
-        renewed = await asyncio.wait_for(lease.renew(), timeout=2)
-        assert renewed.fencing_token == 1 and not lease.lost
-        assert await asyncio.wait_for(lease.assert_held(), timeout=2) == 1
-        holder.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await holder
+        # An actual read pins its WAL snapshot and the ledger's only pooled
+        # connection. The independent lease connection can still renew.
+        async with ledger_read_connection(ledger.engine) as connection:
+            original_expiry = await connection.scalar(select(writer_leases.c.expires_at))
+            renewed = await asyncio.wait_for(lease.renew(), timeout=2)
+            assert renewed.fencing_token == 1 and not lease.lost
+            assert await asyncio.wait_for(lease.assert_held(), timeout=2) == 1
+            assert await connection.scalar(select(writer_leases.c.expires_at)) == original_expiry
     finally:
         await lease.stop()
         await ledger.close()

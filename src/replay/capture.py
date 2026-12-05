@@ -152,6 +152,11 @@ class DeterministicEventRecorder:
             normalized={"mode": mode, "configuration": config_snapshot},
             event_id="session:metadata",
         )
+        if config_snapshot.get("KALSHI_ORDERBOOK_CAPTURE_ENABLED") is False:
+            await self.capture(
+                "capture_incomplete", source="runtime", event_id="session:orderbook_capture_disabled",
+                payload={"reason": "Kalshi order book recording disabled"},
+            )
 
     async def drain(self, timeout: float = 10.0) -> bool:
         """Flush queued events; return True if everything was written.

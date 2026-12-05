@@ -19,7 +19,6 @@ import math
 import time
 import random
 from collections import Counter, OrderedDict
-from copy import deepcopy
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import websockets
@@ -496,26 +495,29 @@ class BetfairOddsFeed:
                     quote_times[str(event_id)] = {key: self.clock() for key in board[str(event_id)]["rows"]}
         elif kind == "delta":
             for event_id, change in (frame.get("events") or {}).items():
-                if event_id in board:
-                    board[event_id] = deepcopy(board[event_id])
-                if event_id in quote_times:
-                    quote_times[event_id] = dict(quote_times[event_id])
-                previous = board.get(str(event_id), {})
-                previous = {**previous, "rows": dict(previous.get("rows", {})),
-                            "_market_status": dict(previous.get("_market_status", {}))}
-                incident_previous = previous if (change or {}).get("new") is not True else {}
-                if (change or {}).get("new") is True or "head" in (change or {}):
+                new_event = change.get("new") is True
+                previous = board.get(event_id, {})
+                if previous and not new_event:
+                    # Deltas replace individual rows and metadata. Only these
+                    # containers are mutated before the new board is published.
+                    candidate = {**previous, "rows": dict(previous["rows"])}
+                    for field in ("_market_status", "_market_in_play"):
+                        if field in previous:
+                            candidate[field] = dict(previous[field])
+                    board[event_id] = candidate
+                incident_previous = previous if not new_event else {}
+                if new_event or "head" in change:
                     previous = {}
-                self._apply_delta(board, str(event_id), change or {})
-                self._record_source_times(board[str(event_id)], previous, change or {})
-                self._record_suspensions(board[str(event_id)], incident_previous, change or {}, feed, str(event_id))
-                if (change or {}).get("new") is True:
-                    quote_times[str(event_id)] = {}
-                times = quote_times.setdefault(str(event_id), {})
-                for row in (change or {}).get("rows") or []:
+                self._apply_delta(board, event_id, change)
+                updated = board[event_id]
+                self._record_source_times(updated, previous, change)
+                self._record_suspensions(updated, incident_previous, change, feed, event_id)
+                times = {} if new_event else dict(quote_times.get(event_id, {}))
+                quote_times[event_id] = times
+                for row in change.get("rows") or []:
                     times[_row_key(row)] = self.clock()
                 for key in list(times):
-                    if key not in board[str(event_id)]["rows"]:
+                    if key not in updated["rows"]:
                         times.pop(key)
         else:
             return

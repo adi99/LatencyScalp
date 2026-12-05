@@ -28,7 +28,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from .retention import ANALYTICS_EVENT_TYPES_SQL
-from .sqlite import sqlite_database_path
+from .sqlite import ledger_read_connection, sqlite_database_path
 
 
 metadata = MetaData()
@@ -336,6 +336,9 @@ class TransactionalLedger:
 
         @event.listens_for(self.engine.sync_engine, "begin")
         def begin_sqlite(connection):
+            if connection.get_execution_options().get("ledger_read"):
+                connection.exec_driver_sql("BEGIN")
+                return
             # Serialize short ledger transactions across processes as well as
             # tasks. Acquire the write lock BEFORE checking the lease or a fill
             # ID, preventing stale read-then-write decisions and lock upgrades.
@@ -451,7 +454,7 @@ class TransactionalLedger:
             failure_injector(step)
 
     async def processed_fill_ids(self) -> set[str]:
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             rows = await connection.execute(self._committed_fill_ids())
             return set(rows.scalars())
 
@@ -461,7 +464,7 @@ class TransactionalLedger:
 
     async def recent_fill_activity(self, since: datetime) -> List[Dict[str, Any]]:
         """Load committed fills used to reconstruct rolling risk windows."""
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             columns = ('exchange_fill_id', 'size', 'price_cents', 'processed_at')
             activity = select(*(fills.c[name] for name in columns)).where(fills.c.processed_at >= since).union_all(
                 select(*(removed_exit_fills.c[name] for name in columns)).where(removed_exit_fills.c.processed_at >= since))
@@ -483,7 +486,7 @@ class TransactionalLedger:
 
     async def load_runtime_state(self) -> Dict[str, Any]:
         """Load the authoritative state used to warm in-memory caches."""
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             position_rows = (await connection.execute(select(position_cost_lots))).mappings().all()
             reservation_rows = (await connection.execute(select(capital_reservations))).mappings().all()
             order_rows = (await connection.execute(select(orders))).mappings().all()
@@ -520,7 +523,7 @@ class TransactionalLedger:
             # One SQLite parameter even when the exchange returned thousands of IDs.
             return select(func.json_each(json.dumps(list(values))).table_valued("value").c.value)
 
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             committed = set((await connection.scalars(select(fills.c.exchange_fill_id).where(
                 fills.c.exchange_fill_id.in_(keys(fill_refs))
             ).union_all(select(removed_exit_fills.c.exchange_fill_id).where(
@@ -543,7 +546,7 @@ class TransactionalLedger:
 
     async def load_reserved_orders(self) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
         """Read reservations with their durable intents, including orphan reservations."""
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             rows = (await connection.execute(select(capital_reservations.c.details, orders.c.details)
                 .select_from(capital_reservations.outerjoin(
                     orders, capital_reservations.c.client_order_id == orders.c.client_order_id,
@@ -587,14 +590,14 @@ class TransactionalLedger:
 
     async def realized_pnl_total(self) -> Decimal:
         """Net realized P&L across every accounting day in this ledger."""
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             total = (await connection.execute(
                 select(func.coalesce(func.sum(daily_accounting.c.net_realized_pnl), 0)))).scalar()
         return Decimal(str(total or 0))
 
     async def fill_counts_by_order(self) -> Dict[str, Decimal]:
         """Contracts filled per exchange order ID, for orders known only from this ledger."""
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             activity = select(fills.c.exchange_order_id, fills.c.size).union_all(
                 select(removed_exit_fills.c.exchange_order_id, removed_exit_fills.c.size)).subquery()
             rows = (await connection.execute(select(activity.c.exchange_order_id, func.sum(activity.c.size))
@@ -621,7 +624,7 @@ class TransactionalLedger:
                         execution_samples.c.observed_at >= since,
                         execution_samples.c.details['mode'].as_string() == 'live')
                  .order_by(execution_samples.c.sequence.desc()).limit(limit))
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             rows = list((await connection.execute(query)).scalars())
         return list(reversed(rows))
 
@@ -632,7 +635,7 @@ class TransactionalLedger:
         query = select(latency_signals).order_by(latency_signals.c.created_at.desc()).limit(limit_signals)
         if run_id is not None:
             query = query.where(latency_signals.c.run_id == run_id)
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             signals = [dict(row) for row in (await connection.execute(query)).mappings()]
             ids = [row['signal_id'] for row in signals]
             events = [row['details'] for row in (await connection.execute(
@@ -845,7 +848,7 @@ class TransactionalLedger:
     async def list_captured_events(
         self, capture_session_id: str, *, after_sequence: int = 0
     ) -> List[Dict[str, Any]]:
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             rows = (await connection.execute(
                 select(captured_events).where(
                     captured_events.c.capture_session_id == capture_session_id,
@@ -860,7 +863,7 @@ class TransactionalLedger:
 
     async def capture_trim(self, capture_session_id: str) -> Optional[Dict[str, Any]]:
         """How many of a session's events ledger retention removed, or None."""
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             row = (await connection.execute(select(capture_retention).where(
                 capture_retention.c.capture_session_id == capture_session_id
             ))).mappings().first()
@@ -1015,7 +1018,7 @@ class TransactionalLedger:
         return run_id
 
     async def pending_outbox(self, limit: int = 100) -> List[Dict[str, Any]]:
-        async with self.engine.connect() as connection:
+        async with ledger_read_connection(self.engine) as connection:
             rows = (await connection.execute(
                 select(outbox).where(outbox.c.status == "pending").order_by(outbox.c.id).limit(limit)
             )).mappings().all()

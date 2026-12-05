@@ -81,7 +81,8 @@ class KalshiAsyncClient(ShardRouting):
                  event_recorder=None,
                  rest_connect_timeout_seconds: float = 1.0,
                  rest_request_timeout_seconds: float = 2.0,
-                 rest_operation_timeout_seconds: float = 5.0):
+                 rest_operation_timeout_seconds: float = 5.0,
+                 *, capture_orderbooks: bool = True):
         """
         Initialize Kalshi async client with persistent connection and rate limiting.
         
@@ -114,6 +115,7 @@ class KalshiAsyncClient(ShardRouting):
         self.order_group_state: Dict[str, Any] = {}
         self.market_shards: Dict[str, int] = {}
         self.event_recorder = event_recorder
+        self.capture_orderbooks = capture_orderbooks
         
         # Load private key
         with open(private_key_path, 'r') as f:
@@ -379,22 +381,28 @@ class KalshiAsyncClient(ShardRouting):
                 logger.error(f"Kalshi streaming WebSocket disconnected: {e}")
                 logger.info("Reconnecting Kalshi streaming WebSocket in %.0f seconds...", delay)
 
-            try:
-                await asyncio.sleep(delay)
-                if not self.connected:
+            while self.connected:
+                try:
+                    await asyncio.sleep(delay)
+                    if not self.connected:
+                        break
+                    await self._connect_and_resubscribe()
+                    delay = STREAM_RECONNECT_BASE_SECONDS
+                    logger.info("Kalshi streaming WebSocket reconnected")
                     break
-                await self._connect_and_resubscribe()
-                delay = STREAM_RECONNECT_BASE_SECONDS
-                logger.info("Kalshi streaming WebSocket reconnected")
-            except asyncio.CancelledError:
-                logger.info("Kalshi streaming WebSocket loop cancelled")
-                break
-            except Exception as reconnect_error:
-                delay = min(delay * 2, STREAM_RECONNECT_MAX_SECONDS)
-                logger.error(
-                    "Kalshi streaming WebSocket reconnect failed: %s; next attempt in %.0f seconds",
-                    reconnect_error, delay,
-                )
+                except asyncio.CancelledError:
+                    logger.info("Kalshi streaming WebSocket loop cancelled")
+                    return
+                except Exception as reconnect_error:
+                    try:
+                        await self.stream_ws.close()
+                    except Exception:
+                        logger.exception("Failed to close the incomplete Kalshi connection")
+                    delay = min(delay * 2, STREAM_RECONNECT_MAX_SECONDS)
+                    logger.error(
+                        "Kalshi streaming WebSocket reconnect failed: %s; next attempt in %.0f seconds",
+                        reconnect_error, delay,
+                    )
     
     async def _heartbeat_loop(self):
         """
@@ -407,21 +415,19 @@ class KalshiAsyncClient(ShardRouting):
             try:
                 await asyncio.sleep(self.heartbeat_interval)
                 
-                # Check if connection is idle
+                # The stream worker owns reconnects, including backoff. Only
+                # recover here if that worker has actually stopped.
                 idle_time = time.monotonic() - self.last_activity
-                
-                if idle_time > self.heartbeat_interval:
-                    if not self.stream_ws.websocket:
-                        raise RuntimeError("Kalshi streaming WebSocket is not connected")
-                    logger.debug("Kalshi heartbeat check passed")
+                if idle_time > self.heartbeat_interval and (
+                    self.stream_ws_task is None or self.stream_ws_task.done()
+                ):
+                    await self._reconnect()
                 
             except asyncio.CancelledError:
                 logger.info("Heartbeat loop cancelled")
                 break
             except Exception as e:
                 logger.error(f"Heartbeat error: {e}")
-                # Try to reconnect
-                await self._reconnect()
     
     async def _reconnect(self):
         """Reconnect if connection is lost."""
@@ -729,8 +735,6 @@ class KalshiAsyncClient(ShardRouting):
             return result
         except Exception as e:
             logger.error(f"Error getting markets: {e}")
-            if "connection" in str(e).lower() or "websocket" in str(e).lower():
-                await self._reconnect()
             raise
     
     async def get_series_fee(self, series_ticker: str) -> Dict[str, Any]:
@@ -1698,7 +1702,7 @@ class KalshiAsyncClient(ShardRouting):
             if ticker in self._snapshot_recovery and self.orderbook_manager.is_ready(ticker):
                 self._snapshot_recovery.pop(ticker, None)
 
-            if self.event_recorder:
+            if self.event_recorder and self.capture_orderbooks:
                 raw_type = str(update.get("type") or "orderbook")
                 event_type = (
                     raw_type if raw_type.startswith("kalshi_")

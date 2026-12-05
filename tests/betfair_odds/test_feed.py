@@ -10,7 +10,7 @@ from src.betfair_odds.feed import (
     _parse_removed_row,
     BetfairOddsFeed,
 )
-from src.betfair_odds.session import SessionError
+from src.betfair_odds.session import SessionError, run_session
 from src.betfair_odds.verifier import BetfairOddsVerifier
 from tests.betfair_wire import FixtureFeed
 from tests.betfair_odds.feed_helpers import _Clock, _Socket, _feed, frame, row
@@ -428,6 +428,44 @@ def ready():
 
 class TestBetfairProtocol:
     """Wire-contract regressions using the production feed without fixture repair."""
+
+    def test_delta_copies_modified_maps_without_copying_untouched_rows(self):
+        feed, _ = ready()
+        snapshot = frame(revision=(11, 0))
+        snapshot["liveMap"]["E"].update(status="OPEN", inPlay=True)
+        snapshot["liveMap"]["E"]["markets"].append(_row(2, back=3.0))
+        feed.apply_frame(snapshot)
+        previous = feed.events("live")["E"]
+        previous_one = previous["rows"][("1.1", 1, 0)]
+        previous_two = previous["rows"][("1.1", 2, 0)]
+
+        delta = frame("delta", (11, 1), price=1.7)
+        delta["events"]["E"].update(status="SUSPENDED", inPlay=False)
+        feed.apply_frame(delta)
+        current = feed.events("live")["E"]
+
+        assert previous["rows"][("1.1", 1, 0)] is previous_one
+        assert previous_one["backOdds"] == 2.0
+        assert previous["_market_status"] == {"1.1": "OPEN"}
+        assert previous["_market_in_play"] == {"1.1": True}
+        assert current["rows"][("1.1", 2, 0)] is previous_two
+        assert current["rows"][("1.1", 1, 0)]["backOdds"] == 1.7
+        assert current["_market_status"] == {"1.1": "SUSPENDED"}
+        assert current["_market_in_play"] == {"1.1": False}
+
+    @pytest.mark.asyncio
+    async def test_buffered_betfair_frames_yield_before_the_session_finishes(self):
+        feed = BetfairOddsFeed(api_key="offline", ws_url="wss://unused.invalid", clock=Clock(), wall_clock=Clock())
+        frames = [frame(), *(frame("delta", (10, seq)) for seq in range(1, 64))]
+        task = asyncio.create_task(run_session(feed, _Socket(frames)))
+
+        await asyncio.sleep(0)
+        frames_in_first_turn = feed.stats["frames"]
+        await task
+
+        assert 0 < frames_in_first_turn < len(frames)
+        assert feed.stats["frames"] == len(frames)
+        assert feed._revisions["live"] == (10, 63)
 
     @pytest.mark.parametrize("revision", [(10, 0), (9, 900)])
     def test_old_or_duplicate_does_not_replace_prices_or_refresh_evidence(self, revision):

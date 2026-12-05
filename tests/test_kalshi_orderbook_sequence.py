@@ -134,6 +134,9 @@ class _FailingWebSocket:
 
         raise WebSocketException("socket dropped")
 
+    async def close(self):
+        pass
+
 
 @pytest.mark.asyncio
 async def test_websocket_snapshot_resync_uses_get_snapshot_action():
@@ -297,11 +300,13 @@ def test_books_from_a_lost_connection_age_out_and_ignore_deltas():
     manager.update_orderbook(_delta(seq=1, ticker="A", price="0.5000", delta="7.00"))
 
     assert manager.is_ready("A")  # last-known levels remain for forced exits
+    assert not manager.has_current_snapshot("A")
     assert manager.get_depth("A", "yes", 50) == 10
     assert manager.get_age_seconds("A") == pytest.approx(5)
     assert manager.is_stale("A", max_age_seconds=2.0)
 
     manager.update_orderbook(_snapshot(seq=4, ticker="A"))
+    assert manager.has_current_snapshot("A")
     assert manager.get_age_seconds("A") == pytest.approx(0)
     manager.update_orderbook(_delta(seq=5, ticker="A", price="0.5000", delta="7.00"))
     assert manager.get_depth("A", "yes", 50) == 17
@@ -320,6 +325,60 @@ async def test_listen_exit_notifies_disconnect_listeners():
         await websocket.listen()
 
     assert notified == [True]
+    assert websocket.websocket is None and not websocket.running
+
+
+@pytest.mark.asyncio
+async def test_disconnect_discards_buffered_books_but_delivers_private_events_in_order():
+    class ClosedAfterBurst:
+        close_code = 1011
+
+        async def __aiter__(self):
+            for message_type in ("orderbook_snapshot", "trade", "user_order", "fill"):
+                yield json.dumps({"type": message_type, "msg": {"market_ticker": "A"}})
+
+        async def close(self):
+            pass
+
+    websocket = make_kalshi_websocket()
+    websocket.websocket = ClosedAfterBurst()
+    websocket.running = True
+    handled = []
+    websocket.on_disconnect(lambda: handled.append("disconnect"))
+    for callbacks in (websocket.orderbook_callbacks, websocket.trade_callbacks,
+                      websocket.order_callbacks, websocket.fill_callbacks):
+        callbacks.append(lambda event: handled.append(event["type"]))
+
+    await websocket.listen()
+
+    assert handled == ["disconnect", "user_order", "fill"]
+    assert websocket.websocket is None and not websocket.running
+    assert websocket.errors.active()[0]["where"] == "websocket_stream"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_listener_closes_its_retired_socket():
+    entered = asyncio.Event()
+
+    class WaitingSocket(_FakeWebSocket):
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            entered.set()
+            await asyncio.Future()
+
+    websocket = make_kalshi_websocket()
+    socket = WaitingSocket()
+    websocket.websocket = socket
+    listener = asyncio.create_task(websocket.listen())
+    await entered.wait()
+    listener.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await listener
+
+    assert socket.closed and websocket.websocket is None
 
 
 def _on(sid, message):

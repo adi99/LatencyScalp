@@ -74,6 +74,10 @@ class OrderbookGuard:
         if not orderbook_manager.is_ready(ticker):
             return OrderbookValidation(False, "Orderbook snapshot not received or resync pending")
 
+        current_snapshot = getattr(orderbook_manager, "has_current_snapshot", None)
+        if action == "buy" and current_snapshot is not None and not current_snapshot(ticker):
+            return OrderbookValidation(False, "Orderbook snapshot pending on the current connection")
+
         age = orderbook_manager.get_age_seconds(ticker)
         if age is None or age > self.max_age_seconds:
             age_text = "unknown" if age is None else f"{age:.3f}s"

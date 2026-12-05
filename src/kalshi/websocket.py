@@ -50,7 +50,6 @@ from collections import deque
 from decimal import Decimal, InvalidOperation
 from typing import Callable, Optional, Dict, Any, List
 import websockets
-from websockets.exceptions import WebSocketException
 
 from .auth import KalshiAuth
 from .subscriptions import SubscriptionState
@@ -63,6 +62,7 @@ logger = get_logger(__name__)
 # Received messages waiting for dispatch. A full queue stops reading, so the
 # socket applies backpressure instead of buffering without bound.
 DISPATCH_QUEUE_SIZE = 1000
+DISPATCH_YIELD_INTERVAL = 32
 
 
 class DispatchStats:
@@ -276,8 +276,8 @@ class KalshiWebSocket:
 
     async def connect(self):
         """Establish WebSocket connection with authentication."""
-        # Nothing received on an earlier connection is confirmed by a new one.
-        self._notify_disconnect()
+        if self.websocket is not None:
+            await self.close()
         self.subscriptions.reset_connection()
         try:
             # Generate authentication headers for WebSocket handshake
@@ -288,6 +288,7 @@ class KalshiWebSocket:
             connect_kwargs = {
                 "ping_interval": 20,  # Send ping every 20 seconds
                 "ping_timeout": 10,   # Wait 10 seconds for pong response
+                "close_timeout": 3,  # Bound cleanup when the remote peer is unresponsive.
                 "max_size": 10 * 1024 * 1024,  # 10MB max message size
                 "additional_headers": auth_headers,
             }
@@ -412,36 +413,52 @@ class KalshiWebSocket:
         The websockets library automatically handles ping/pong frames for keepalive,
         so no manual heartbeat implementation is required.
         """
-        if not self.websocket:
+        socket = self.websocket
+        if socket is None:
             raise RuntimeError("WebSocket not connected")
         
         watchdog = asyncio.create_task(self.subscriptions.watch())
         queue: asyncio.Queue = asyncio.Queue(maxsize=DISPATCH_QUEUE_SIZE)
         dispatcher = asyncio.create_task(self._dispatch_loop(queue))
+        received = False
+        cancelled = False
         try:
-            async for message in self.websocket:
+            async for message in socket:
+                if not received:
+                    received = True
+                    self._error_log().clear("websocket_stream")
                 await queue.put((time.monotonic(), message))
                 self.dispatch_stats.note_received(queue.qsize())
 
         except asyncio.CancelledError:
+            cancelled = True
             dispatcher.cancel()
             await asyncio.gather(dispatcher, return_exceptions=True)
             raise
-        except WebSocketException as e:
-            logger.error(f"WebSocket error: {e}")
-            raise
         finally:
-            if not dispatcher.done():
-                # Handle what was already received before announcing the loss.
-                await queue.put(None)
-                await dispatcher
+            # Mark market data unusable before draining. Buffered private
+            # order and fill messages still need to reach their handlers.
+            retired = self._retire_socket(socket)
+            if retired and not cancelled:
+                code = getattr(socket, "close_code", None)
+                stats = self.dispatch_stats.snapshot()
+                detail = (f"Stream closed (code {code}, {queue.qsize()} messages queued, "
+                          f"dispatch p95 {stats['delay_p95_ms']:.1f} ms)")
+                self._error_log().record("websocket_stream", None, detail=detail)
+                logger.warning("Kalshi WebSocket %s", detail)
             watchdog.cancel()
             await asyncio.gather(watchdog, return_exceptions=True)
-            self._notify_disconnect()
-            self.subscriptions.reset_connection(disconnected=True)
+            try:
+                if not dispatcher.done():
+                    await queue.put(None)
+                    await dispatcher
+            finally:
+                if retired:
+                    await socket.close()
 
     async def _dispatch_loop(self, queue: asyncio.Queue):
         """Handle received messages in order, measuring how long each waited."""
+        dispatched_in_batch = 0
         while True:
             item = await queue.get()
             if item is None:
@@ -456,6 +473,12 @@ class KalshiWebSocket:
                 logger.error(f"Failed to parse WebSocket message: {e}")
             except Exception as e:
                 logger.error(f"Error handling message: {e}", exc_info=True)
+            dispatched_in_batch += 1
+            if dispatched_in_batch == DISPATCH_YIELD_INTERVAL:
+                # A populated queue and synchronous handlers can otherwise
+                # monopolize the event loop during a burst of book updates.
+                dispatched_in_batch = 0
+                await asyncio.sleep(0)
 
     async def _handle_message(self, data: Dict[str, Any]):
         """
@@ -474,6 +497,10 @@ class KalshiWebSocket:
             data: Parsed message data
         """
         msg_type = data.get('type')
+        if self.websocket is None and self.subscriptions.reconciling and msg_type in (
+            'orderbook_snapshot', 'orderbook_delta', 'trade', 'ticker', 'error', 'subscribed', 'ok',
+        ):
+            return
         # Handle streaming updates
         if msg_type in ('orderbook_snapshot', 'orderbook_delta'):
             if self.subscriptions.reconciling:
@@ -573,14 +600,21 @@ class KalshiWebSocket:
             except Exception as e:
                 logger.error(f"Error in callback: {e}", exc_info=True)
     
+    def _retire_socket(self, socket) -> bool:
+        """Invalidate this connection once so stale tasks cannot clear a replacement."""
+        if socket is None or self.websocket is not socket:
+            return False
+        self.websocket = None
+        self.running = False
+        self.subscriptions.reset_connection(disconnected=True)
+        self._notify_disconnect()
+        return True
+
     async def close(self):
         """Close WebSocket connection."""
-        self.running = False
-        self._notify_disconnect()
-        self.subscriptions.reset_connection(disconnected=True)
-        if self.websocket:
-            await self.websocket.close()
-            self.websocket = None
+        socket = self.websocket
+        if self._retire_socket(socket):
+            await socket.close()
             logger.info("Kalshi WebSocket connection closed")
 
 
@@ -1132,6 +1166,10 @@ class KalshiOrderbookManager:
 
         age = self.get_age_seconds(ticker)
         return age is None or age > max_age_seconds
+
+    def has_current_snapshot(self, ticker: str) -> bool:
+        """Whether a usable snapshot arrived on the current connection."""
+        return self.is_ready(ticker) and self.book_epoch.get(ticker) == self._epoch
 
     def mark_stream_down(self) -> None:
         """Start a new epoch when the connection carrying the books is lost.

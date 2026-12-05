@@ -1,9 +1,18 @@
 """SQLite URL validation shared by configuration and storage tools."""
 
 from pathlib import Path
+from contextlib import asynccontextmanager
 
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
+
+
+@asynccontextmanager
+async def ledger_read_connection(engine):
+    """Open a consistent read snapshot without asking SQLite for the writer lock."""
+    async with engine.connect() as connection:
+        await connection.execution_options(ledger_read=True)
+        yield connection
 
 
 def project_ledger_path(root: Path, *, paper: bool = False) -> Path:

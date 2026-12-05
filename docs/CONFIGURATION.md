@@ -9,6 +9,7 @@ Dashboard **Setup → Settings** overrides `.env` on next engine start.
 | Setting | Default | Description |
 | --- | --- | --- |
 | `OPERATING_MODE` | `shadow` | `live`, `shadow`, or `replay` |
+| `KALSHI_ORDERBOOK_CAPTURE_ENABLED` | `false` | Record every Kalshi order-book message in the ledger so `replay` mode can rebuild books. In-play markets send around 1,000 messages a second; recording them slows the engine enough to drop the Kalshi WebSocket and adds about 1 KB per message to the ledger. Turn it on only for a short session you intend to replay. |
 | `SECRET_PROVIDER` | `environment` | `environment`, `keyring`, or `file` (live rejects environment) |
 | `INSTANCE_ROLE` | `writer` | `standby` for monitor-only |
 

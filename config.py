@@ -586,7 +586,12 @@ class Config:
     WRITER_LEASE_TTL_SECONDS = float(os.getenv("WRITER_LEASE_TTL_SECONDS", "15"))
     WRITER_LEASE_RENEW_INTERVAL_SECONDS = float(os.getenv("WRITER_LEASE_RENEW_INTERVAL_SECONDS", "5"))
     EVENT_CAPTURE_ENABLED = os.getenv("EVENT_CAPTURE_ENABLED", "true").lower() == "true"
-    KALSHI_ORDERBOOK_CAPTURE_ENABLED = os.getenv("KALSHI_ORDERBOOK_CAPTURE_ENABLED", "true").lower() == "true"
+    # Record every Kalshi order-book message for replay mode. Off by default:
+    # in-play markets send ~1,000 messages a second, and writing each one cost
+    # about 4x the order-book handling on the same event loop (~230 us vs
+    # ~60 us), filled the WebSocket queue, starved keepalives into disconnects
+    # and grew the ledger by ~1 KB a message. Nothing but replay reads them.
+    KALSHI_ORDERBOOK_CAPTURE_ENABLED = os.getenv("KALSHI_ORDERBOOK_CAPTURE_ENABLED", "false").lower() == "true"
     REPLAY_CAPTURE_SESSION_ID = os.getenv("REPLAY_CAPTURE_SESSION_ID", "").strip() or None
     REPLAY_STRATEGY_FACTORY = os.getenv("REPLAY_STRATEGY_FACTORY", "").strip() or None
     # Ledger retention (src/storage/retention.py): every reconciliation run for

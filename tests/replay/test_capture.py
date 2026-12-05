@@ -279,3 +279,22 @@ class TestSingleWriterReplay:
         )
         assert result is None
         executor.kalshi_client.create_order.assert_not_awaited()
+
+
+
+@pytest.mark.parametrize("value,expected", [(None, "False"), ("true", "True")])
+def test_kalshi_orderbook_capture_is_off_by_default(value, expected):
+    """Recording every in-play book update starved the Kalshi stream; replay opts in."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    env = {k: v for k, v in os.environ.items() if k != "KALSHI_ORDERBOOK_CAPTURE_ENABLED"}
+    if value is not None:
+        env["KALSHI_ORDERBOOK_CAPTURE_ENABLED"] = value
+    result = subprocess.run(
+        [sys.executable, "-c", "import config; print(config.Config.KALSHI_ORDERBOOK_CAPTURE_ENABLED)"],
+        cwd=Path(__file__).resolve().parents[2], env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert result.stdout.strip().splitlines()[-1] == expected

@@ -12,6 +12,7 @@ from src.matching.sportsmeld_client import SportsMeldAuthError, SportsMeldError,
 from src.matching.sportsmeld_matcher import (
     MATCHED,
     NO_MATCH,
+    NOT_LISTED_REASONS,
     PENDING,
     sanitize_name,
     DUPLICATE_LISTING,
@@ -125,6 +126,8 @@ class TestSportsmeldMatcher:
         assert state == NO_MATCH
         assert client.event_calls == []
         assert matcher.get_stats()["rejections"] == {"no_kalshi_fixture": 1}
+        event_id = normalized(date="2026-10-05")["event_id"]
+        assert matcher.rejection_reason(event_id) in NOT_LISTED_REASONS
 
     @pytest.mark.asyncio
     async def test_event_sportsmeld_cannot_match_is_rejected(self):
@@ -134,6 +137,7 @@ class TestSportsmeldMatcher:
         assert state == NO_MATCH
         assert matcher.get_stats()["rejections"] == {"no_match": 1}
         assert client.name_calls == []
+        assert matcher.rejection_reason(normalized()["event_id"]) in NOT_LISTED_REASONS
 
     @pytest.mark.asyncio
     async def test_event_matching_two_kalshi_games_is_ambiguous_and_rejected(self):
@@ -145,6 +149,8 @@ class TestSportsmeldMatcher:
 
         assert state == NO_MATCH
         assert matcher.get_stats()["rejections"] == {"ambiguous_event": 1}
+        # A matching problem, not "Kalshi does not list it": still a kill-switch signal.
+        assert matcher.rejection_reason(normalized()["event_id"]) not in NOT_LISTED_REASONS
 
     @pytest.mark.asyncio
     async def test_malformed_clusters_in_a_response_are_ignored(self):

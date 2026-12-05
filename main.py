@@ -964,13 +964,19 @@ class LatencyBot:
 
                 # Track unmapped event
                 self._unmapped_event_count += 1
-                self.kill_switch.record_unmapped_event(event_key=unmapped_event_key)
-                
-                # Log unmapped event as warning
-                logger.warning(
-                    f"⚠️  UNMAPPED EVENT: No Kalshi market found for {home_team} vs {away_team} "
-                    f"(event_id: {event_id})"
-                )
+                if self.mapping_pipeline.not_listed_on_kalshi(odds_data):
+                    # Kalshi does not list this game (most Pinnacle leagues).
+                    # A normal verdict, so it does not feed the kill switch,
+                    # which is there to catch matching itself failing.
+                    logger.debug(
+                        f"Not on Kalshi: {home_team} vs {away_team} (event_id: {event_id})"
+                    )
+                else:
+                    self.kill_switch.record_unmapped_event(event_key=unmapped_event_key)
+                    logger.warning(
+                        f"⚠️  UNMAPPED EVENT: No Kalshi market found for {home_team} vs {away_team} "
+                        f"(event_id: {event_id})"
+                    )
                 await self._capture_rejection(
                     "market_unmapped", event_id=event_id,
                     home_team=home_team, away_team=away_team,

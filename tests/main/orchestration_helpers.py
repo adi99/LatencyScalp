@@ -43,6 +43,7 @@ def _bot():
     bot.mapping_pipeline = SimpleNamespace(
         market_index=index, initialize=AsyncMock(), start=AsyncMock(), stop=AsyncMock(),
         process=AsyncMock(), is_match_pending=Mock(return_value=False), duplicate_of=Mock(return_value=None),
+        not_listed_on_kalshi=Mock(return_value=False),
         get_stats=AsyncMock(return_value={
             "market_index": {"total_markets": 2, "metrics": {"markets_by_series": {"x": 2}}},
             "matcher": {

@@ -129,6 +129,12 @@ class Rejection:
 
 
 DUPLICATE_LISTING = "duplicate_listing"
+NO_KALSHI_FIXTURE = f"no_{KALSHI_SOURCE}_fixture"
+# Verdicts that a game is simply not listed on Kalshi: SportsMeld answered
+# that it has no Kalshi game, or Kalshi lists no followed game in the sport
+# that day. Pinnacle prices many leagues Kalshi never lists, so these are
+# normal and say nothing about whether matching works.
+NOT_LISTED_REASONS = frozenset({"no_match", NO_KALSHI_FIXTURE})
 # Two different Pinnacle games were matched to one venue game. One answer must
 # be wrong and nothing says which, so neither keeps it.
 VENUE_GAME_CONTESTED = "venue_game_contested"
@@ -429,6 +435,11 @@ class SportsMeldMatcher:
         """Return True while an event is queued for SportsMeld resolution."""
         return str(event_id) in self._pending
 
+    def rejection_reason(self, event_id: Any) -> Optional[str]:
+        """Why an event has no venue market, or None when it was not rejected."""
+        rejection = self._no_match.get(str(event_id))
+        return rejection.reason if rejection is not None else None
+
     def duplicate_of(self, event_id: Any) -> Optional[str]:
         """The Pinnacle event holding this listing's venue game, if it is a duplicate listing."""
         rejection = self._no_match.get(str(event_id))
@@ -688,7 +699,7 @@ class SportsMeldMatcher:
         candidates = self._candidate_groups(self._fixtures_for(sport, game_date_et, sendable))
         if not candidates:
             for event in sendable:
-                self._reject(event, f"no_{KALSHI_SOURCE}_fixture")
+                self._reject(event, NO_KALSHI_FIXTURE)
             return None
         if not sendable:
             return None

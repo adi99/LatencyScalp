@@ -30,7 +30,7 @@ from src.matching.market_index import KalshiMarketIndex
 from src.matching.normalizer import PinnacleNormalizer
 from src.matching.sports import PINNODDS_SPORTS
 from src.matching.sportsmeld_client import DEFAULT_BASE_URL, SportsMeldClient
-from src.matching.sportsmeld_matcher import Resolution, SportsMeldMatcher
+from src.matching.sportsmeld_matcher import NOT_LISTED_REASONS, Resolution, SportsMeldMatcher
 from src.matching.ticker_utils import extract_ticker_suffix
 from src.utils.logger import get_logger
 
@@ -300,6 +300,12 @@ class MarketMappingPipeline:
         """Return True while SportsMeld has not yet answered for this event."""
         event_id = pinnacle_event.get("id") or pinnacle_event.get("event_id")
         return event_id is not None and self.matcher.is_pending(event_id)
+
+    def not_listed_on_kalshi(self, pinnacle_event: Dict) -> bool:
+        """True when the event's only problem is that Kalshi does not list its game."""
+        event_id = pinnacle_event.get("id") or pinnacle_event.get("event_id")
+        return (event_id is not None
+                and self.matcher.rejection_reason(event_id) in NOT_LISTED_REASONS)
 
     def duplicate_of(self, pinnacle_event: Dict) -> Optional[str]:
         """The Pinnacle event holding this game's Kalshi market, when this is a duplicate listing."""

@@ -126,7 +126,7 @@ class TestMainOrchestration:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "mode",
-        ["circuit", "unmapped", "pending", "duplicate", "missing_ticker", "metadata", "stale", "closing", "home_guard", "away_guard", "home_price", "away_price", "exception"],
+        ["circuit", "unmapped", "not_listed", "pending", "duplicate", "missing_ticker", "metadata", "stale", "closing", "home_guard", "away_guard", "home_price", "away_price", "exception"],
     )
     async def test_handle_odds_update_rejection_paths(self, monkeypatch, mode):
         bot = _bot()
@@ -140,6 +140,9 @@ class TestMainOrchestration:
             bot.circuit_breaker.call.side_effect = CircuitBreakerOpenError("open")
         elif mode == "unmapped":
             bot.circuit_breaker.call.return_value = None
+        elif mode == "not_listed":
+            bot.circuit_breaker.call.return_value = None
+            bot.mapping_pipeline.not_listed_on_kalshi.return_value = True
         elif mode == "pending":
             bot.circuit_breaker.call.return_value = None
             bot.mapping_pipeline.is_match_pending.return_value = True
@@ -182,6 +185,12 @@ class TestMainOrchestration:
             bot.kill_switch.record_unmapped_event.assert_not_called()
         elif mode == "unmapped":
             assert bot._unmapped_event_count == 1
+            bot.kill_switch.record_unmapped_event.assert_called_once()
+        elif mode == "not_listed":
+            # Kalshi simply does not list the game: counted, but not a kill-switch signal.
+            assert bot._capture_rejection.await_args.args[0] == "market_unmapped"
+            assert bot._unmapped_event_count == 1
+            bot.kill_switch.record_unmapped_event.assert_not_called()
 
     def test_orderbook_validation_and_mark_helpers(self):
         bot = _bot()

@@ -98,11 +98,13 @@ https://docs.kalshi.com/getting_started/quick_start_websockets"""
 
         monkeypatch.setattr(websocket, "_handle_message", handle)
         queue = asyncio.Queue()
+        from src.kalshi.websocket import _DispatchFrame
+
         for seq in range(100):
-            queue.put_nowait((0, json.dumps({"seq": seq})))
+            queue.put_nowait(_DispatchFrame(0, {"seq": seq}))
         queue.put_nowait(None)
 
-        dispatcher = asyncio.create_task(websocket._dispatch_loop(queue))
+        dispatcher = asyncio.create_task(websocket._dispatch_loop(queue, {}, websocket.websocket))
         await asyncio.sleep(0)
         after_first_turn = len(seen)
         await dispatcher

@@ -1086,7 +1086,7 @@ class RefusesEvent:
 def bot_with(subscribed, indexed):
     return SimpleNamespace(
         kalshi_client=SimpleNamespace(
-            stream_ws=SimpleNamespace(subscribed_tickers=set(subscribed)),
+            stream_ws=SimpleNamespace(desired_tickers=set(subscribed)),
             subscribe_orderbook=AsyncMock(),
         ),
         mapping_pipeline=SimpleNamespace(market_index=SimpleNamespace(
@@ -1258,14 +1258,13 @@ class TestMatchingRefreshAndRejections:
         assert matcher.get_stats()["request_splits"] == 0
 
     @pytest.mark.asyncio
-    async def test_markets_added_by_a_rebuild_are_subscribed_in_batches(self):
+    async def test_a_rebuild_registers_new_markets_with_the_stream(self):
         new = [f"KX-{i}" for i in range(150)]
         bot = bot_with(["KX-OLD"], ["KX-OLD", *new])
 
         await main.LatencyBot._subscribe_new_orderbooks(bot)
 
-        batches = [call.args[0] for call in bot.kalshi_client.subscribe_orderbook.await_args_list]
-        assert batches == [new[:100], new[100:]]
+        bot.kalshi_client.subscribe_orderbook.assert_awaited_once_with(new)
 
     @pytest.mark.asyncio
     async def test_a_rebuild_with_no_new_markets_subscribes_nothing(self):

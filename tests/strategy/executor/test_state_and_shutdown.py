@@ -515,8 +515,36 @@ async def test_unblocking_restores_entries_and_status_reports_blocks():
     executor = await _blocked_market_executor()
     executor.block_market("T", "market_deactivated")
     assert (await executor.risk_snapshot())["blocked_markets"] == 1
+    # Finished markets stay blocked for entries but are not an open problem.
+    for ticker, reason in (("S", "market_settled"), ("D", "market_determined"),
+                           ("C", "market_closed"), ("F", "market_finalized")):
+        executor.block_market(ticker, reason)
+        assert executor.market_block_reason(ticker) == reason
+    snapshot = await executor.risk_snapshot()
+    assert snapshot["blocked_markets"] == 1 and snapshot["closed_markets"] == 4
+    for ticker in ("S", "D", "C", "F"):
+        executor.unblock_market(ticker)
+    # A paused market elsewhere on Kalshi is not the bot's concern...
+    executor.block_market("CRICKET", "market_deactivated")
+    executor.followed_market = lambda ticker: ticker == "T"
+    assert (await executor.risk_snapshot())["blocked_markets"] == 1
+    # ...unless the bot holds a position in it.
+    executor.position_manager.positions["CRICKET:yes"] = {"ticker": "CRICKET"}
+    assert (await executor.risk_snapshot())["blocked_markets"] == 2
+    del executor.position_manager.positions["CRICKET:yes"]
+    executor.unblock_market("CRICKET")
+    executor.followed_market = None
     executor.unblock_market("T")
     executor.unblock_market("T")
     assert executor.market_block_reason("T") is None
     assert await _buy(executor, ticker="T") is not None
     await executor.ledger.close()
+
+
+def test_start_paused_reports_paused_until_resumed():
+    executor = _bare_executor()
+    assert executor.trading_mode() == "active"
+    executor.start_paused()
+    assert executor.trading_mode() == "paused"
+    executor.resume_entries()
+    assert executor.trading_mode() == "active"

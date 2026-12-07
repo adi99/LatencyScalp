@@ -24,6 +24,7 @@ logger = get_logger(__name__)
 class Supervisor:
     # Seconds between command-loop passes (create_supervisor_app's worker).
     tick_interval = 1.0
+    entry_start_timeout = 90.0
 
     def __init__(self, journal, token, control_url, *, root=ROOT, launcher=None, preferences=None, ledger=None):
         self.journal, self.token, self.control_url = journal, token, control_url
@@ -176,8 +177,8 @@ class Supervisor:
             if status['control_port_occupied'] or status['process']['lock_held']:
                 raise RuntimeError('An engine is already running; no new process was launched')
             # Checked again after the awaits above, with no await before launch.
-            if not self.update(
-                    command['id'], 'running', 'Starting with entries paused', instance=command['id']):
+            if not self.update(command['id'], 'running', 'Starting engine and waiting for readiness',
+                               instance=command['id']):
                 return
             await asyncio.to_thread(self.launcher, command)
             return
@@ -214,6 +215,57 @@ class Supervisor:
             else:
                 self.update(command['id'], 'needs_attention', 'Engine has not confirmed the requested trading state')
 
+    async def reconcile_start(self, command, status, age):
+        """Enable entries on the confirmed engine once it passes readiness."""
+        command_id = command['id']
+        instance = command['instance']
+        mode = command['mode']
+        label = 'Production' if mode == 'live' else 'Paper'
+        if status['mode'] != mode:
+            self.update(command_id, 'needs_attention', 'Engine mode changed during startup')
+            return
+        if status['trading_mode'] == 'active':
+            self.update(command_id, 'completed', f'{label} engine confirmed active')
+            return
+        if self.draining or status['shutdown_requested'] or status['emergency_exit_requested']:
+            self.update(command_id, 'needs_attention', 'Engine start interrupted by shutdown')
+            return
+        if self.child_instance != instance:
+            # A restarted supervisor cannot know whether the earlier resume
+            # reached the engine. Recover observed state without replaying it.
+            self.update(command_id, 'needs_attention', f'{label} engine is online with entries paused. Review readiness before a safe restart.')
+            return
+        if status['revision'] != command['revision'] or self.preferences.revision() != command['revision']:
+            self.update(command_id, 'needs_attention', 'Saved configuration changed during startup')
+            return
+        blockers = [reason for reason in status['reasons'] if reason != 'trading_paused']
+        if age >= self.entry_start_timeout:
+            # The engine keeps checking and turns entries on itself once ready
+            # (LatencyBot._auto_resume_loop); release the command so the
+            # dashboard is not held on a request in progress meanwhile.
+            detail = ', '.join(blockers) or 'readiness checks'
+            self.update(command_id, 'completed', f'{label} engine is online; entries start automatically '
+                                                 f'when readiness passes (waiting on: {detail})')
+            return
+        if blockers or status['trading_mode'] != 'paused':
+            return
+        if not self.update(command_id, 'running', f'Readiness confirmed; enabling {label.lower()} entries'):
+            return
+        try:
+            await self.engine('/resume', 'POST')
+        except RuntimeError as exc:
+            self.update(command_id, 'needs_attention', str(exc))
+            return
+        except (ClientError, OSError, ValueError, asyncio.TimeoutError):
+            self.update(command_id, 'needs_attention', 'Entry activation delivery is uncertain; inspect engine state')
+            return
+        fresh = await self.status()
+        if (fresh['engine_online'] and fresh['instance'] == instance and fresh['mode'] == mode
+                and fresh['trading_mode'] == 'active'):
+            self.update(command_id, 'completed', f'{label} engine confirmed active')
+        else:
+            self.update(command_id, 'needs_attention', 'Engine has not confirmed active entries')
+
     async def reconcile(self, command):
         status = await self.status()
         process = status['process']
@@ -221,7 +273,7 @@ class Supervisor:
         same = status['instance'] == command['instance'] and command['instance'] is not None
         if command['action'] == 'start':
             if status['engine_online'] and same:
-                self.update(command['id'], 'completed', 'Engine control plane is online; inspect readiness before Resume')
+                await self.reconcile_start(command, status, age)
             elif process['instance'] == command['instance'] and not process['lock_held'] and process['exit_code'] is not None:
                 errors = process.get('startup_errors') or []
                 message = process.get('shutdown_reason') or ('Startup configuration: ' + '; '.join(errors) if errors else 'Engine exited during startup; inspect local engine logs')

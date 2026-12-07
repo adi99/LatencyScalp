@@ -15,6 +15,7 @@ def command(action='start', **changes):
 def status(**changes):
     return {'engine_online': False, 'control_port_occupied': False, 'mode': 'shadow', 'revision': '',
         'instance': None, 'trading_mode': 'paused', 'positions': None, 'orders': None,
+        'reasons': ['trading_paused'], 'shutdown_requested': False, 'emergency_exit_requested': False,
         'process': {'lock_held': False, 'state': 'unknown', 'instance': None, 'exit_code': None}, **changes}
 
 

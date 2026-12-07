@@ -6,7 +6,7 @@ import time
 import logging
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from ..kalshi.async_client import KalshiAsyncClient
 from .position_manager import PositionManager
 from ..utils.logger import get_logger
@@ -67,6 +67,12 @@ class _TaskReentrantLock:
             self._owner = None
             self._lock.release()
         return False
+
+
+# Lifecycle block reasons for markets that finished trading for good.
+FINISHED_MARKET_REASONS = frozenset(
+    f"market_{event}" for event in ("closed", "determined", "settled", "finalized")
+)
 
 
 class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMixin):
@@ -181,6 +187,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self._entry_block_reason: Optional[str] = None
         # Markets closed, settled, or paused by Kalshi: no new entries there.
         self._blocked_markets: Dict[str, str] = {}
+        # Whether the strategy follows a market (set by the engine from its
+        # Kalshi market index). None counts every blocked market.
+        self.followed_market: Optional[Callable[[str], bool]] = None
         self._order_group_triggered = False
         self._stopped = False
         self._active_batch_flush = None
@@ -1770,6 +1779,16 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
     def market_block_reason(self, ticker: Optional[str]) -> Optional[str]:
         return self._blocked_markets.get(ticker) if ticker else None
 
+    def start_paused(self) -> None:
+        """Begin paused, before any entry can be queued.
+
+        The control plane answers status before the exchange lifecycle first
+        syncs the executor; without this it would report "active" for those
+        seconds, and a supervisor waiting for readiness would take that as
+        entries already enabled and never send Resume.
+        """
+        self._operator_paused = True
+
     async def pause_entries(self) -> Dict[str, Any]:
         """Reversibly pause new entries without disrupting exit management."""
         self._operator_paused = True
@@ -1821,14 +1840,32 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         return {"mode": self.trading_mode(), "errors": errors}
 
     async def risk_snapshot(self) -> Dict[str, Any]:
-        snapshot = self.hard_risk.snapshot(await self.position_manager.get_pending_orders())
+        pending = await self.position_manager.get_pending_orders()
+        snapshot = self.hard_risk.snapshot(pending)
+        # The lifecycle feed covers every Kalshi market. Only markets the bot
+        # follows, or holds or has orders in, are its concern.
+        held = {str(item.get("ticker")) for item in pending}
+        held.update(str(pos.get("ticker")) for pos in self.position_manager.positions.values())
+        followed = self.followed_market
+
+        def relevant(ticker: str) -> bool:
+            return followed is None or ticker in held or followed(ticker)
+
+        open_blocks = [t for t, reason in self._blocked_markets.items()
+                       if reason not in FINISHED_MARKET_REASONS and relevant(t)]
         snapshot.update({
             "mode": self.trading_mode(),
             "venue_cash": await self.position_manager.cash_evidence(),
             "observed_at": datetime.now().timestamp(),
             "uncertain_orders": sum(bool(item.get('submission_uncertain')) for item in self.trade_metadata.values()),
             "block_reason": self._entry_block_reason,
-            "blocked_markets": len(self._blocked_markets),
+            # Paused or halted markets that may reopen. Finished markets stay
+            # blocked for entries but are counted apart: the lifecycle feed
+            # covers every Kalshi market, so settlements anywhere on the
+            # exchange would otherwise read as an unresolved account problem.
+            "blocked_markets": len(open_blocks),
+            "closed_markets": sum(reason in FINISHED_MARKET_REASONS
+                                  for reason in self._blocked_markets.values()),
             "order_group_triggered": self._order_group_triggered,
             "execution_quality_suspension_reason": self._execution_quality_suspension_reason,
         })

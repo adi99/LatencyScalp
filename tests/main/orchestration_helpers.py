@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import main
+from src.utils.orderbook_guard import OrderbookValidation
 from tests.factories import make_bot
 from tests.main.startup_helpers import _replace_components
 
@@ -63,7 +64,7 @@ def _bot():
         get_orderbook_snapshot=Mock(return_value={"yes": [[40, 100]], "no": [[50, 100]]}),
         pending_resync={}, snapshot_received={"HOME": True}, sequence_gap_count=0,
     )
-    bot.orderbook_guard = SimpleNamespace(validate=Mock(return_value=SimpleNamespace(ok=True, reason="ok")))
+    bot.orderbook_guard = SimpleNamespace(validate=Mock(return_value=OrderbookValidation(True, "ok")))
     bot.fee_calculator = SimpleNamespace(
         adjust_edge_for_fees=Mock(side_effect=lambda edge, **_: edge),
         calculate_profit_after_fees=Mock(return_value=1.0),

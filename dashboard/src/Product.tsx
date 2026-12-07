@@ -700,8 +700,9 @@ export function Product({ page, onDirtyChange }: {
           <section className="product-card">
             <h2>Strategy settings</h2>
             <p>
-              Changes apply together on engine restart, with new entries paused
-              until you resume. Restarting with new exit settings can affect
+              Changes apply together on engine restart. Entries start after
+              readiness checks pass.
+              Restarting with new exit settings can affect
               recovered positions; finish open exposure before changing these
               settings.
             </p>
@@ -759,8 +760,7 @@ export function Product({ page, onDirtyChange }: {
               If either is missing, the bot uses primary account 0 without an order group.
               Primary-account reconciliation
               and emergency cancellation cover that account's positions and resting orders.
-              Then start Production from Home. Starts remain paused
-              until Resume passes readiness checks.
+              Then start Production from Home. Entries begin after readiness checks pass.
             </p>
             <label>
               Kalshi order group ID

@@ -3,7 +3,7 @@ import asyncio
 import json
 import uuid
 from types import SimpleNamespace
-from unittest.mock import MagicMock, AsyncMock, Mock
+from unittest.mock import MagicMock, AsyncMock, Mock, patch
 
 import pytest
 
@@ -216,6 +216,9 @@ dashboard configuration covers some of them incidentally, while CI has none."""
         assert pause.called == paused
         if paused:
             pause.assert_called_once_with("operator_pause")
+        # The executor reports paused from construction, so a status answered
+        # before run() syncs the lifecycle never claims entries are active.
+        assert instances["TradeExecutor"].start_paused.called == paused
 
     def test_operator_shutdown_records_reason_and_requests_shutdown(self, monkeypatch):
         bot, _, _, recorded = _commandable_bot(monkeypatch)
@@ -512,3 +515,73 @@ class TestMainLatencyIntegration:
         bot.latency_tracker = _tracker()  # a replaced tracker is never served a stale report
         await bot._control_plane_status()
         assert bot.latency_tracker.report.call_count == 1
+
+
+class TestAutomaticResume:
+    """A dashboard start has no Resume control: the engine resumes itself once ready."""
+
+    @staticmethod
+    def _bot(reasons_sequence):
+        mode = {"value": "paused"}
+        statuses = iter(reasons_sequence)
+
+        async def control_plane_status():
+            return {"not_ready_reasons": next(statuses)}
+
+        async def dashboard_resume():
+            mode["value"] = "active"
+
+        bot = SimpleNamespace(
+            _auto_resume_pending=True, _shutdown_requested=False,
+            executor=SimpleNamespace(trading_mode=lambda: mode["value"]),
+            _control_plane_status=control_plane_status,
+            _dashboard_resume=AsyncMock(side_effect=dashboard_resume),
+        )
+        return bot, mode
+
+    @pytest.mark.asyncio
+    async def test_waits_for_every_blocker_then_resumes_once(self):
+        bot, mode = self._bot([
+            ["trading_paused", "kalshi_disconnected", "books_unsynchronized"],
+            ["trading_paused", "pinnodds_health_degraded"],
+            ["trading_paused"],
+        ])
+        await main.LatencyBot._auto_resume_loop(bot, interval=0)
+        bot._dashboard_resume.assert_awaited_once()
+        assert mode["value"] == "active" and bot._auto_resume_pending is False
+
+    @pytest.mark.asyncio
+    async def test_a_refused_resume_is_retried_on_the_next_check(self):
+        bot, mode = self._bot([["trading_paused"], ["trading_paused"]])
+        attempts = []
+
+        async def refused_then_accepted():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("Cannot resume: execution_quality_suspended")
+            mode["value"] = "active"
+
+        bot._dashboard_resume.side_effect = refused_then_accepted
+        await main.LatencyBot._auto_resume_loop(bot, interval=0)
+        assert len(attempts) == 2 and mode["value"] == "active"
+
+    @pytest.mark.asyncio
+    async def test_never_overrides_a_hard_halt_or_a_later_pause(self):
+        bot, mode = self._bot([])
+        mode["value"] = "exit_only"
+        checks = {"n": 0}
+
+        async def sleep(_):
+            checks["n"] += 1
+            if checks["n"] == 3:
+                bot._shutdown_requested = True
+
+        with patch.object(main.asyncio, "sleep", sleep):
+            await main.LatencyBot._auto_resume_loop(bot, interval=0)
+        bot._dashboard_resume.assert_not_awaited()
+
+        bot, mode = self._bot([])
+        mode["value"] = "active"  # resumed already; a later Pause is the operator's
+        await main.LatencyBot._auto_resume_loop(bot, interval=0)
+        assert bot._auto_resume_pending is False
+        bot._dashboard_resume.assert_not_awaited()

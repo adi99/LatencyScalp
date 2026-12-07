@@ -266,9 +266,8 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
       return;
     setBusy(true);
     try {
-      // Only start and resume are checked against the saved configuration.
-      // Other commands record the engine's loaded revision, so an emergency
-      // exit never waits on reading settings.
+      // Start uses the saved configuration. Other controls use the loaded
+      // revision so an emergency exit never waits on reading settings.
       let revision = status?.revision ?? "";
       if (action === "start" && mode === "live") {
         if (!confirmed) throw Error("Review the production confirmation first");
@@ -280,7 +279,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
         }
         revision = confirmed.revision;
         setConfirmLive(null);
-      } else if (action === "start" || action === "resume") {
+      } else if (action === "start") {
         const response = await apiFetch("/api/settings");
         if (!response.ok) throw Error("Cannot read configuration revision");
         revision = (await response.json()).revision;
@@ -315,7 +314,7 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
   ];
   const engineControlsReason = busy ? "A request is in progress."
     : retry ? "Resolve the interrupted request first."
-    : !status?.engine_online ? "No reachable engine: Pause, Resume and Safe shutdown require a running engine."
+    : !status?.engine_online ? "No reachable engine. Pause entries and Safe shutdown require a running engine."
     : !status.supervisor_online ? "Supervisor unavailable; supervised controls cannot be delivered. Emergency exit remains available directly."
     : active ? "A command is queued or running; wait for its outcome." : "";
   const commands = status?.commands || [];
@@ -338,9 +337,8 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
           </span>
         </div>
         <p>
-          The engine runs independently of this dashboard. Starts are always
-          paused. A shutdown request remains in progress until the engine
-          confirms its safe exit.
+          Entries start when readiness checks pass. After a pause, use Safe shutdown
+          and start the engine again.
         </p>
         <div className="operation-facts">
           <span>
@@ -423,13 +421,6 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
             onClick={() => issue("pause")}
           >
             Pause entries
-          </button>
-          <button
-            disabled={busy || !!retry || !status?.supervisor_online || !status?.engine_online || !!active}
-            title={engineControlsReason}
-            onClick={() => issue("resume")}
-          >
-            Resume entries
           </button>
           <button
             disabled={busy || !!retry || !status?.supervisor_online || !status?.engine_online || !!active}
@@ -532,11 +523,10 @@ export function Operations({ section = "all" }: { section?: "all" | "controls" |
               <p>
                 The engine will trade with real money on{" "}
                 <strong>your Kalshi production account</strong>
-                . Orders placed after you resume use real money and can lose it.
+                . Entries start automatically when readiness checks pass, and
+                orders can lose real money.
               </p>
               <ul>
-                <li>It starts with new entries paused.</li>
-                <li>Trading begins only when you press Resume entries.</li>
                 <li>Live entries size against available cash using the saved sizing mode and risk limits.</li>
                 <li>Saved settings and credentials apply to this start.</li>
               </ul>

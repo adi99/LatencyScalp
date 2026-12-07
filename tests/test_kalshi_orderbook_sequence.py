@@ -25,7 +25,7 @@ if importlib.util.find_spec("kalshi_python_async") is None:
     sys.modules["kalshi_python_async"] = kalshi_sdk
     sys.modules["kalshi_python_async.models"] = kalshi_models
 
-from src.kalshi.websocket import KalshiOrderbookManager, KalshiWebSocket
+from src.kalshi.websocket import DISPATCH_QUEUE_SIZE, KalshiOrderbookManager, KalshiWebSocket
 from tests.factories import make_kalshi_client, make_kalshi_websocket
 
 
@@ -181,6 +181,38 @@ async def test_subscribe_orderbook_opts_into_documented_yes_price_scale():
             },
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_subscription_batches_wait_for_dispatch_headroom_after_ack():
+    stream = make_kalshi_websocket()
+    socket = stream.websocket = _FakeWebSocket()
+    tickers = [f"MARKET-{i:03}" for i in range(101)]
+    stream.dispatch_stats.note_received(DISPATCH_QUEUE_SIZE - 1)
+    await stream.subscribe_orderbook(tickers)
+    assert socket.sent == []
+
+    stream.dispatch_stats.note_received(0)
+    await stream.subscriptions.check_deadlines()
+    assert socket.sent[0]["params"]["market_tickers"] == tickers[:100]
+
+    stream.dispatch_stats.note_received(DISPATCH_QUEUE_SIZE - 1)
+    await stream.subscriptions.acknowledge({
+        "id": socket.sent[0]["id"],
+        "type": "subscribed",
+        "msg": {"channel": "orderbook_delta", "sid": 42},
+    })
+    assert len(socket.sent) == 1
+
+    await stream.subscribe_orders()
+    assert socket.sent[1]["params"]["channels"] == ["user_orders"]
+    await stream.subscriptions.check_deadlines()
+    assert len(socket.sent) == 2
+    stream.dispatch_stats.note_received(0)
+    await stream.subscriptions.check_deadlines()
+    assert socket.sent[2]["params"] == {
+        "sids": [42], "market_tickers": tickers[100:], "action": "add_markets",
+    }
 
 
 @pytest.mark.asyncio
@@ -383,6 +415,101 @@ async def test_cancelled_listener_closes_its_retired_socket():
 
 def _on(sid, message):
     return {**message, "sid": sid}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wire_gap", [False, True])
+async def test_book_overload_keeps_reading_and_resyncs_without_losing_private_events(monkeypatch, wire_gap):
+    monkeypatch.setattr("src.kalshi.websocket.DISPATCH_QUEUE_SIZE", 3)
+    dispatcher_entered = asyncio.Event()
+    release_dispatcher = asyncio.Event()
+    reader_reached_pong = asyncio.Event()
+    snapshot_requested = asyncio.Event()
+    private_dispatched = asyncio.Event()
+    recovered_delta = asyncio.Event()
+
+    class BurstSocket(_FakeWebSocket):
+        def __init__(self):
+            super().__init__()
+            self.messages = asyncio.Queue()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            message = await self.messages.get()
+            if message["type"] == "pong":
+                reader_reached_pong.set()
+            return json.dumps(message)
+
+        async def send(self, message):
+            await super().send(message)
+            params = self.sent[-1].get("params", {})
+            if params.get("action") == "get_snapshot" and "A" in params["market_tickers"]:
+                snapshot_requested.set()
+
+    client = make_kalshi_client()
+    stream, books = client.stream_ws, client.orderbook_manager
+    socket = stream.websocket = BurstSocket()
+    stream.channel_sids["orderbook_delta"] = 42
+    stream.desired_tickers.update({"A", "B"})
+    books.update_orderbook(_on(42, _snapshot(1, "A")))
+    books.update_orderbook(_on(42, _snapshot(2, "B")))
+
+    async def block_dispatch(_):
+        dispatcher_entered.set()
+        await release_dispatcher.wait()
+
+    seen = []
+    stream.on_trade(block_dispatch)
+    stream.on_order_update(lambda msg: seen.append(msg["type"]))
+
+    def fill(msg):
+        seen.append(msg["type"])
+        private_dispatched.set()
+
+    stream.on_fill(fill)
+    stream.on_orderbook_update(lambda msg: recovered_delta.set() if msg["seq"] == 53 else None)
+    client.stream_ws_task = asyncio.create_task(stream.listen())
+    try:
+        async with asyncio.timeout(5):
+            socket.messages.put_nowait({"type": "trade"})
+            await dispatcher_entered.wait()
+            socket.messages.put_nowait(_on(42, _delta(3, ticker="A")))
+            socket.messages.put_nowait(_on(42, _delta(4, ticker="B")))
+            socket.messages.put_nowait({"type": "trade"})
+            for seq in range(5, 51):
+                if not wire_gap or seq != 25:
+                    socket.messages.put_nowait(_on(42, _delta(seq, ticker="A")))
+            socket.messages.put_nowait(_on(42, {"type": "ok", "seq": 51}))
+            for kind in ("user_order", "fill", "pong"):
+                socket.messages.put_nowait({"type": kind, "msg": {}})
+
+            await reader_reached_pong.wait()
+            assert seen == []
+            assert not socket.closed
+            assert not books.has_current_snapshot("A")
+            assert not snapshot_requested.is_set()
+            assert stream.dispatch_stats.dropped_market_messages > 40
+
+            release_dispatcher.set()
+            await private_dispatched.wait()
+            assert seen == ["user_order", "fill"]
+            assert books.book_version("A") == 1
+            assert books.book_version("B") == 2
+            assert books.has_current_snapshot("B") is not wire_gap
+            assert books.sequence_gap_count == int(wire_gap)
+            assert books.last_seq["sid:42"] == 51
+            await snapshot_requested.wait()
+
+            socket.messages.put_nowait(_on(42, _snapshot(52, "A")))
+            socket.messages.put_nowait(_on(42, _delta(53, ticker="A")))
+            await recovered_delta.wait()
+            assert books.has_current_snapshot("A")
+            assert books.book_version("A") == 3
+    finally:
+        release_dispatcher.set()
+        await client.close()
 
 
 def test_interleaved_markets_on_one_subscription_are_not_gaps():

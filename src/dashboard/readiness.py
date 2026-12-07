@@ -3,25 +3,35 @@ import time
 import math
 
 
-def book_evidence(manager, max_age_seconds, now=None):
+def book_evidence(manager, max_age_seconds, now=None, *, desired_tickers=None):
     """Summarize confirmed ages without presenting monotonic values as UTC."""
     now = time.time() if now is None else now
-    snapshots = getattr(manager, 'snapshot_received', {})
-    groups = {'kalshi': list(snapshots) if isinstance(snapshots, dict) else []}
-    result = {}
-    for venue, markets in groups.items():
-        ages, stale = [], 0
-        for ticker in markets:
-            age = getattr(manager, 'get_age_seconds', lambda _: None)(ticker)
-            known = isinstance(age, (int, float)) and math.isfinite(age) and age >= 0
-            if known:
-                ages.append(age)
-            if not manager.is_ready(ticker) or not known or age > max_age_seconds:
-                stale += 1
-        result[venue] = {'markets': len(markets), 'stale': stale,
-                         'oldest_confirmed_at': now - max(ages) if ages else None,
-                         'max_age_seconds': max_age_seconds}
-    return result
+    snapshots = manager.snapshot_received
+    markets = snapshots.keys() if desired_tickers is None else desired_tickers
+    current_snapshot = getattr(manager, 'has_current_snapshot', manager.is_ready)
+    received_snapshot = getattr(manager, 'has_received_snapshot', snapshots.get)
+    get_age = getattr(manager, 'get_age_seconds', lambda _: None)
+    ages = []
+    awaiting_first_snapshot = recovering = synchronized = fresh = 0
+    for ticker in markets:
+        if not received_snapshot(ticker):
+            awaiting_first_snapshot += 1
+            continue
+        if not current_snapshot(ticker):
+            recovering += 1
+            continue
+        synchronized += 1
+        age = get_age(ticker)
+        if isinstance(age, (int, float)) and math.isfinite(age) and age >= 0:
+            ages.append(age)
+            fresh += age <= max_age_seconds
+    return {'kalshi': {
+        'markets': len(markets), 'stale': len(markets) - fresh,
+        'awaiting_first_snapshot': awaiting_first_snapshot, 'recovering': recovering,
+        'synchronized': synchronized, 'fresh': fresh,
+        'oldest_confirmed_at': now - max(ages) if ages else None,
+        'max_age_seconds': max_age_seconds,
+    }}
 
 
 def readiness(status):
@@ -49,9 +59,16 @@ def readiness(status):
         state = 'unknown' if not markets or stale is None else (
             'blocked' if stale >= markets else 'degraded' if stale else 'healthy'
         )
+        detail = f"{venue}: {books.get('stale', 'unknown')} stale/unsynchronized of {books.get('markets', 'unknown')} books"
+        if 'awaiting_first_snapshot' in books:
+            detail = (
+                f"{venue}: {books['fresh']} fresh of {markets} books, "
+                f"{books['awaiting_first_snapshot']} awaiting first snapshot, "
+                f"{books['recovering']} recovering, {books['synchronized'] - books['fresh']} stale"
+            )
         add('books_' + venue, state,
             books.get('oldest_confirmed_at'),
-            f"{venue}: {books.get('stale', 'unknown')} stale/unsynchronized of {books.get('markets', 'unknown')} books",
+            detail,
             'Reconnect the venue feed and receive snapshots. Affected markets remain blocked by the per-order freshness guard.')
         cash = risk.get('venue_cash', {}).get(venue, {})
         amount = cash.get('available')

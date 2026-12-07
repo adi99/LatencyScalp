@@ -108,13 +108,83 @@ class TestDashboardRelease:
         service.launcher.assert_called_once_with(item | {'actor': 'session:test', 'state': 'requested', 'message': 'Queued',
             'created_at': service.journal.get(item['id'])['created_at'], 'updated_at': service.journal.get(item['id'])['created_at'], 'instance': None})
         recovered = supervisor(tmp_path)
-        recovered.status.return_value = status(engine_online=True, instance=item['id'])
+        recovered.status.return_value = status(engine_online=True, instance=item['id'], trading_mode='active')
         await recovered.tick()
         recovered.launcher.assert_not_called()
         assert recovered.journal.get(item['id'])['state'] == 'completed'
         recovered.journal.submit(item, 'session:test')
         await recovered.tick()
         recovered.launcher.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('mode,label', [('shadow', 'Paper'), ('live', 'Production')])
+    async def test_start_resumes_once_after_readiness_is_confirmed(self, tmp_path, mode, label):
+        service = supervisor(tmp_path)
+        item = command(mode=mode)
+        service.journal.submit(item, 'session:test')
+        await service.tick()
+        service.child_instance = item['id']
+        online = status(engine_online=True, instance=item['id'], mode=mode)
+        service.status.return_value = {**online, 'reasons': ['trading_paused', 'books_unsynchronized']}
+        await service.tick()
+        service.engine.assert_not_awaited()
+        assert service.journal.get(item['id'])['state'] == 'running'
+        service.status.side_effect = [online, {**online, 'trading_mode': 'active'}]
+        await service.tick()
+        await service.tick()
+        service.engine.assert_awaited_once_with('/resume', 'POST')
+        assert service.journal.get(item['id'])['message'] == f'{label} engine confirmed active'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('guard', ['expired', 'revision', 'restart', 'shutdown'])
+    async def test_paper_start_preserves_pause_when_automatic_resume_is_blocked(self, tmp_path, guard):
+        service = supervisor(tmp_path)
+        item = command()
+        service.journal.submit(item, 'session:test')
+        await service.tick()
+        service.child_instance = None if guard == 'restart' else item['id']
+        if guard == 'expired':
+            service.entry_start_timeout = 0
+        service.status.return_value = status(
+            engine_online=True, instance=item['id'], shutdown_requested=guard == 'shutdown',
+        )
+        if guard == 'revision':
+            service.preferences.save({'MAX_DAILY_LOSS': 25}, item['revision'])
+        await service.tick()
+        service.engine.assert_not_awaited()
+        record = service.journal.get(item['id'])
+        if guard == 'expired':
+            # The engine keeps waiting and resumes itself; the command is released.
+            assert record['state'] == 'completed'
+            assert 'entries start automatically when readiness passes' in record['message']
+        else:
+            assert record['state'] == 'needs_attention'
+
+    @pytest.mark.asyncio
+    async def test_paper_start_never_replays_an_uncertain_resume(self, tmp_path):
+        service = supervisor(tmp_path)
+        item = command()
+        service.journal.submit(item, 'session:test')
+        await service.tick()
+        service.child_instance = item['id']
+        service.status.return_value = status(engine_online=True, instance=item['id'])
+        service.engine.side_effect = asyncio.TimeoutError()
+        await service.tick()
+        await service.tick()
+        service.engine.assert_awaited_once_with('/resume', 'POST')
+        assert service.journal.get(item['id'])['state'] == 'needs_attention'
+
+    @pytest.mark.asyncio
+    async def test_live_start_does_not_resume_an_engine_in_another_mode(self, tmp_path):
+        service = supervisor(tmp_path)
+        item = command(mode='live')
+        service.journal.submit(item, 'session:test')
+        await service.tick()
+        service.child_instance = item['id']
+        service.status.return_value = status(engine_online=True, instance=item['id'], mode='shadow')
+        await service.tick()
+        service.engine.assert_not_awaited()
+        assert service.journal.get(item['id'])['state'] == 'needs_attention'
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('occupied,held', [(True,False),(False,True)])

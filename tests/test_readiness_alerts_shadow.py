@@ -10,11 +10,16 @@ from unittest.mock import Mock
 
 
 def test_book_evidence_reports_oldest_confirmation_and_missing_snapshots():
-    manager = SimpleNamespace(snapshot_received={'fresh': True, 'stale': True, 'missing': False},
-        get_age_seconds=lambda ticker: {'fresh': 1, 'stale': 12, 'missing': None}[ticker],
-        is_ready=lambda ticker: ticker != 'missing')
-    result = book_evidence(manager, 5, now=100)['kalshi']
-    assert result == {'markets': 3, 'stale': 2, 'oldest_confirmed_at': 88, 'max_age_seconds': 5}
+    manager = SimpleNamespace(snapshot_received={'fresh': True, 'stale': True, 'recovering': False},
+        get_age_seconds=lambda ticker: {'fresh': 1, 'stale': 12}[ticker],
+        is_ready=lambda ticker: ticker in {'fresh', 'stale'},
+        has_received_snapshot=lambda ticker: ticker != 'missing')
+    result = book_evidence(manager, 5, now=100, desired_tickers={'fresh', 'stale', 'recovering', 'missing'})['kalshi']
+    assert result == {
+        'markets': 4, 'stale': 3, 'fresh': 1, 'synchronized': 2,
+        'awaiting_first_snapshot': 1, 'recovering': 1,
+        'oldest_confirmed_at': 88, 'max_age_seconds': 5,
+    }
 
 
 @pytest.mark.asyncio

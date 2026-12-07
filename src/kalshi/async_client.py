@@ -192,6 +192,9 @@ class KalshiAsyncClient(ShardRouting):
             self.stream_ws.on_disconnect(self.orderbook_manager.mark_stream_down)
         if hasattr(self.orderbook_manager, "note_sequence_ack"):
             self.stream_ws.on_sequence_ack(self.orderbook_manager.note_sequence_ack)
+        if hasattr(self.orderbook_manager, "invalidate_book_backlog"):
+            self.stream_ws.on_book_overload(self.orderbook_manager.invalidate_book_backlog)
+            self.stream_ws.on_discarded_sequence(self.orderbook_manager.note_discarded_sequence)
         if hasattr(self.stream_ws, "on_snapshot_rejected"):
             self.stream_ws.on_snapshot_rejected(self._handle_snapshot_rejected)
         # Resubscribing on a new connection delivers fresh snapshots, so
@@ -1596,11 +1599,19 @@ class KalshiAsyncClient(ShardRouting):
     async def _send_snapshot_request(self, tickers: List[str], sid: Optional[int]):
         """Send one get_snapshot and track each book until its snapshot arrives."""
         now = time.monotonic()
+        backlogged = getattr(self.stream_ws, "market_subscription_backlogged", False) is True
         for ticker in tickers:
             state = self._snapshot_recovery.setdefault(ticker, {"attempts": 0})
-            state["attempts"] += 1
-            state["deadline"] = now + SNAPSHOT_RESPONSE_TIMEOUT_SECONDS
+            if not backlogged:
+                state["attempts"] += 1
+            state["deadline"] = now + (
+                SNAPSHOT_WATCHDOG_INTERVAL_SECONDS if backlogged else SNAPSHOT_RESPONSE_TIMEOUT_SECONDS
+            )
         self._ensure_snapshot_watchdog()
+        if backlogged:
+            # A snapshot sent into the same overloaded queue can be dropped
+            # again. Preserve the retry budget until there is room to dispatch it.
+            return
         try:
             sent = await self.stream_ws.request_orderbook_snapshot(tickers, sid=sid)
         except Exception as e:
@@ -1636,13 +1647,14 @@ class KalshiAsyncClient(ShardRouting):
         """Retry overdue snapshot requests; rebuild the stream once retries run out."""
         manager = self.orderbook_manager
         desired = getattr(self.stream_ws, "desired_tickers", None)
+        backlogged = getattr(self.stream_ws, "market_subscription_backlogged", False) is True
         now = time.monotonic()
         due: Dict[Any, List[str]] = {}
         exhausted = []
         for ticker, state in list(self._snapshot_recovery.items()):
             if manager.is_ready(ticker) or (desired is not None and ticker not in desired):
                 self._snapshot_recovery.pop(ticker, None)
-            elif now >= state["deadline"]:
+            elif not backlogged and now >= state["deadline"]:
                 if state["attempts"] >= SNAPSHOT_MAX_ATTEMPTS:
                     exhausted.append(ticker)
                 else:

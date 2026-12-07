@@ -65,7 +65,8 @@ class SubscriptionState:
             sid = self.owner.channel_sids.get(channel)
             confirmed = self.confirmed.setdefault(channel, set())
             if sid is None:
-                if channel in self.MARKET_CHANNELS and not desired:
+                if channel in self.MARKET_CHANNELS and (
+                        not desired or self.owner.market_subscription_backlogged):
                     continue
                 tickers = sorted(desired)[:100]
                 params = {'channels': [channel]}
@@ -78,7 +79,7 @@ class SubscriptionState:
             elif channel in self.MARKET_CHANNELS:
                 removing = confirmed - desired
                 adding = desired - confirmed
-                if not removing and not adding:
+                if not removing and (not adding or self.owner.market_subscription_backlogged):
                     continue
                 action = 'delete_markets' if removing else 'add_markets'
                 tickers = sorted(removing or adding)[:100]
@@ -188,6 +189,10 @@ class SubscriptionState:
                 await self._reconcile(uncertain=True)
             elif not self.pending and now - self.last_inventory >= self.inventory_interval:
                 await self._reconcile(uncertain=False)
+            else:
+                # An acknowledgement may arrive while the receive queue is
+                # backlogged. Retry additions after it drains, even with no new ack.
+                await self._drive()
 
     async def watch(self):
         while self.owner.websocket is not None:

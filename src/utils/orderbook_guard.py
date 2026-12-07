@@ -19,6 +19,7 @@ class OrderbookValidation:
     best_ask: Optional[int] = None
     # The book is ready but older than allowed (a known age, not a missing one).
     stale: bool = False
+    snapshot_pending: bool = False
 
 
 class OrderbookGuard:
@@ -72,11 +73,15 @@ class OrderbookGuard:
             return OrderbookValidation(False, f"Invalid side/action: {side}/{action}")
 
         if not orderbook_manager.is_ready(ticker):
-            return OrderbookValidation(False, "Orderbook snapshot not received or resync pending")
+            return OrderbookValidation(
+                False, "Orderbook snapshot not received or resync pending", snapshot_pending=True,
+            )
 
         current_snapshot = getattr(orderbook_manager, "has_current_snapshot", None)
         if action == "buy" and current_snapshot is not None and not current_snapshot(ticker):
-            return OrderbookValidation(False, "Orderbook snapshot pending on the current connection")
+            return OrderbookValidation(
+                False, "Orderbook snapshot pending on the current connection", snapshot_pending=True,
+            )
 
         age = orderbook_manager.get_age_seconds(ticker)
         if age is None or age > self.max_age_seconds:

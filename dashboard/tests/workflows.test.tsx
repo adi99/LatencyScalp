@@ -161,7 +161,8 @@ describe("live confirmation", () => {
     fireEvent.click(screen.getByRole('button', {name: 'Start Engine'}));
     await flush();
     expect(screen.getByRole('alertdialog').textContent).toContain('your Kalshi production account');
-    expect(screen.getByText(/No reachable engine: Pause, Resume/)).toBeTruthy();
+    expect(screen.getByRole('alertdialog').textContent).toContain('Entries start automatically');
+    expect(screen.getByText(/Pause entries and Safe shutdown require a running engine/)).toBeTruthy();
     expect(requests).toHaveLength(0);
   });
   it("does not disable pause or exits when Production is selected for the next start", async () => {
@@ -177,6 +178,7 @@ describe("live confirmation", () => {
     for (const name of ['Pause entries', 'Safe shutdown', 'Emergency exit & shutdown']) {
       expect((screen.getByRole('button', {name, exact: true}) as HTMLButtonElement).disabled).toBe(false);
     }
+    expect(screen.queryByRole('button', {name: 'Resume entries'})).toBeNull();
     expect(screen.getByText(/does not switch the running engine/)).toBeTruthy();
     expect(requests).toHaveLength(0);
   });
@@ -446,7 +448,7 @@ describe("latency baseline capture", () => {
     render(<Operations section="controls" />);
     await flush();
     expect(screen.getByText("No measured baseline")).toBeTruthy();
-    expect(button("Resume entries").disabled).toBe(false);
+    expect(screen.queryByRole("button", { name: "Resume entries" })).toBeNull();
     expect(button("Capture from last recorded run").disabled).toBe(true);
     fireEvent.click(button("Capture measured baseline"));
     await flush();

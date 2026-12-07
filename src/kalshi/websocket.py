@@ -47,6 +47,7 @@ import json
 import time
 import math
 from collections import deque
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Callable, Optional, Dict, Any, List
 import websockets
@@ -59,10 +60,32 @@ from ..utils.provider_errors import ProviderErrorLog, explain_kalshi
 logger = get_logger(__name__)
 
 
-# Received messages waiting for dispatch. A full queue stops reading, so the
-# socket applies backpressure instead of buffering without bound.
+# Limit queued market data. Private events and command replies share the FIFO
+# but can still enter it when market data fills the budget.
 DISPATCH_QUEUE_SIZE = 1000
 DISPATCH_YIELD_INTERVAL = 32
+ORDERBOOK_MESSAGES = ('orderbook_snapshot', 'orderbook_delta')
+PUBLIC_MESSAGES = (*ORDERBOOK_MESSAGES, 'trade', 'ticker')
+
+
+@dataclass
+class _DiscardedSequence:
+    key: str
+    first: int
+    last: int
+    contiguous: bool = True
+
+    def append(self, seq: int) -> None:
+        self.contiguous = self.contiguous and seq == self.last + 1
+        self.last = seq
+
+
+@dataclass
+class _DispatchFrame:
+    received_at: float
+    data: Optional[dict]
+    ticker: Optional[str] = None
+    skipped: list[_DiscardedSequence] = field(default_factory=list)
 
 
 class DispatchStats:
@@ -79,6 +102,7 @@ class DispatchStats:
         self.max_backlog = 0
         self.max_delay_ms = 0.0
         self.dispatched = 0
+        self.dropped_market_messages = 0
 
     def note_received(self, backlog: int) -> None:
         self.backlog = backlog
@@ -98,6 +122,7 @@ class DispatchStats:
 
         return {
             'dispatched': self.dispatched,
+            'dropped_market_messages': self.dropped_market_messages,
             'backlog': self.backlog,
             'max_backlog': self.max_backlog,
             'delay_p50_ms': percentile(.5),
@@ -212,6 +237,8 @@ class KalshiWebSocket:
         self.market_callbacks = []
         self.disconnect_callbacks = []
         self.sequence_ack_callbacks = []
+        self.book_overload_callbacks = []
+        self.discarded_sequence_callbacks = []
         self.snapshot_rejected_callbacks = []
         # Outstanding get_snapshot commands on this connection, by request id.
         self.snapshot_requests: Dict[int, List[str]] = {}
@@ -229,6 +256,11 @@ class KalshiWebSocket:
     @property
     def desired_tickers(self):
         return self.subscriptions.desired.setdefault('orderbook_delta', set())
+
+    @property
+    def market_subscription_backlogged(self) -> bool:
+        # Leave headroom for the next batch of snapshots and live updates.
+        return self.dispatch_stats.backlog >= DISPATCH_QUEUE_SIZE // 2
 
     def on_orderbook_update(self, callback: Callable[[Dict[str, Any]], None]):
         """Register callback for orderbook updates."""
@@ -253,6 +285,14 @@ class KalshiWebSocket:
     def on_sequence_ack(self, callback: Callable[[Dict[str, Any]], None]):
         """Register a callback for command acknowledgements that carry a seq."""
         self.sequence_ack_callbacks.append(callback)
+
+    def on_book_overload(self, callback: Callable[[str], None]):
+        """Register immediate invalidation when a book's queued updates are discarded."""
+        self.book_overload_callbacks.append(callback)
+
+    def on_discarded_sequence(self, callback: Callable[[_DiscardedSequence], None]):
+        """Register sequence advancement for public frames shed locally."""
+        self.discarded_sequence_callbacks.append(callback)
 
     def on_snapshot_rejected(self, callback: Callable[[List[str]], None]):
         """Register callback for get_snapshot commands Kalshi answered with an error."""
@@ -279,6 +319,7 @@ class KalshiWebSocket:
         if self.websocket is not None:
             await self.close()
         self.subscriptions.reset_connection()
+        self.dispatch_stats.note_received(0)
         try:
             # Generate authentication headers for WebSocket handshake
             auth_headers = self.auth.get_headers("GET", "/trade-api/ws/v2")
@@ -418,17 +459,36 @@ class KalshiWebSocket:
             raise RuntimeError("WebSocket not connected")
         
         watchdog = asyncio.create_task(self.subscriptions.watch())
-        queue: asyncio.Queue = asyncio.Queue(maxsize=DISPATCH_QUEUE_SIZE)
-        dispatcher = asyncio.create_task(self._dispatch_loop(queue))
+        queue: asyncio.Queue = asyncio.Queue()
+        queued_books: dict[str, deque[_DispatchFrame]] = {}
+        waiting_for_snapshot: set[str] = set()
+        discarded: dict[str, _DiscardedSequence] = {}
+        dispatcher = asyncio.create_task(self._dispatch_loop(queue, queued_books, socket))
         received = False
+        read_in_batch = 0
         cancelled = False
         try:
             async for message in socket:
                 if not received:
                     received = True
                     self._error_log().clear("websocket_stream")
-                await queue.put((time.monotonic(), message))
-                self.dispatch_stats.note_received(queue.qsize())
+                received_at = time.monotonic()
+                try:
+                    data = json.loads(message)
+                except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                    logger.error("Failed to parse WebSocket message: %s", error)
+                else:
+                    if isinstance(data, dict) and data.get('type') != 'pong' and (
+                        self.websocket is socket or data.get('type') not in PUBLIC_MESSAGES
+                    ):
+                        self._queue_message(
+                            queue, queued_books, waiting_for_snapshot, discarded, received_at, data,
+                        )
+                read_in_batch += 1
+                if read_in_batch == DISPATCH_YIELD_INTERVAL:
+                    # recv() can return immediately when the transport is busy.
+                    read_in_batch = 0
+                    await asyncio.sleep(0)
 
         except asyncio.CancelledError:
             cancelled = True
@@ -452,13 +512,71 @@ class KalshiWebSocket:
             await asyncio.gather(watchdog, return_exceptions=True)
             try:
                 if not dispatcher.done():
-                    await queue.put(None)
+                    queue.put_nowait(None)
                     await dispatcher
             finally:
                 if retired:
                     await socket.close()
 
-    async def _dispatch_loop(self, queue: asyncio.Queue):
+    @staticmethod
+    def _note_discarded_book(
+        spans: dict[str, _DiscardedSequence], ticker: str, data: dict,
+    ) -> None:
+        seq = KalshiOrderbookManager._get_seq(data)
+        if seq is None:
+            return
+        try:
+            key = f"sid:{int(data['sid'])}"
+        except (KeyError, TypeError, ValueError):
+            key = ticker
+        span = spans.get(key)
+        if span is None:
+            spans[key] = _DiscardedSequence(key, seq, seq)
+        else:
+            span.append(seq)
+
+    def _queue_message(
+        self, queue: asyncio.Queue, queued_books: dict[str, deque[_DispatchFrame]],
+        waiting_for_snapshot: set[str], discarded: dict[str, _DiscardedSequence],
+        received_at: float, data: dict,
+    ) -> None:
+        kind = data.get('type')
+        ticker = KalshiOrderbookManager._get_ticker(data) if kind in ORDERBOOK_MESSAGES else None
+        full = queue.qsize() >= DISPATCH_QUEUE_SIZE
+        if ticker is not None and (full or (kind == 'orderbook_delta' and ticker in waiting_for_snapshot)):
+            if ticker not in waiting_for_snapshot:
+                waiting_for_snapshot.add(ticker)
+                for frame in queued_books.pop(ticker, ()):
+                    # Preserve the skipped sequence in place, so other books
+                    # on the same subscription keep their wire ordering.
+                    spans = {}
+                    self._note_discarded_book(spans, ticker, frame.data)
+                    frame.skipped.extend(spans.values())
+                    frame.data = None
+                    self.dispatch_stats.dropped_market_messages += 1
+                for callback in self.book_overload_callbacks:
+                    try:
+                        callback(ticker)
+                    except Exception:
+                        logger.exception("Orderbook overload callback failed for %s", ticker)
+            self._note_discarded_book(discarded, ticker, data)
+            self.dispatch_stats.dropped_market_messages += 1
+            return
+        if full and kind in ('trade', 'ticker'):
+            self.dispatch_stats.dropped_market_messages += 1
+            return
+        if kind == 'orderbook_snapshot' and ticker is not None:
+            waiting_for_snapshot.discard(ticker)
+        frame = _DispatchFrame(received_at, data, ticker, list(discarded.values()))
+        discarded.clear()
+        if ticker is not None:
+            queued_books.setdefault(ticker, deque()).append(frame)
+        queue.put_nowait(frame)
+        self.dispatch_stats.note_received(queue.qsize())
+
+    async def _dispatch_loop(
+        self, queue: asyncio.Queue, queued_books: dict[str, deque[_DispatchFrame]], socket,
+    ) -> None:
         """Handle received messages in order, measuring how long each waited."""
         dispatched_in_batch = 0
         while True:
@@ -466,13 +584,23 @@ class KalshiWebSocket:
             if item is None:
                 self.dispatch_stats.backlog = 0
                 return
-            received_at, message = item
+            if item.data is not None and item.ticker is not None:
+                frames = queued_books[item.ticker]
+                frames.popleft()
+                if not frames:
+                    del queued_books[item.ticker]
             self.dispatch_stats.note_dispatched(
-                (time.monotonic() - received_at) * 1000, queue.qsize())
+                (time.monotonic() - item.received_at) * 1000, queue.qsize())
+            if self.websocket is socket:
+                for span in item.skipped:
+                    for callback in self.discarded_sequence_callbacks:
+                        try:
+                            callback(span)
+                        except Exception:
+                            logger.exception("Discarded sequence callback failed for %s", span.key)
             try:
-                await self._handle_message(json.loads(message))
-            except json.JSONDecodeError as e:
-                logger.error(f"Failed to parse WebSocket message: {e}")
+                if item.data is not None:
+                    await self._handle_message(item.data)
             except Exception as e:
                 logger.error(f"Error handling message: {e}", exc_info=True)
             dispatched_in_batch += 1
@@ -504,7 +632,7 @@ class KalshiWebSocket:
         ):
             return
         # Handle streaming updates
-        if msg_type in ('orderbook_snapshot', 'orderbook_delta'):
+        if msg_type in ORDERBOOK_MESSAGES:
             if self.subscriptions.reconciling:
                 return
             # Orderbook update
@@ -714,6 +842,20 @@ class KalshiOrderbookManager:
         except Exception as e:
             logger.error(f"Orderbook resync callback failed for {ticker}: {e}", exc_info=True)
 
+    def invalidate_book_backlog(self, ticker: str) -> None:
+        """Block entries immediately after locally shedding this book's data."""
+        if not self.pending_resync.get(ticker):
+            self._request_resync(ticker)
+
+    def note_discarded_sequence(self, span: _DiscardedSequence) -> None:
+        """Consume a local discard without treating it as a gap on the wire."""
+        ticker = None if span.key.startswith("sid:") else span.key
+        self._advance_sequence(span.key, span.first, ticker=ticker)
+        if span.contiguous:
+            self.last_seq[span.key] = span.last
+        else:
+            self._advance_sequence(span.key, span.last, ticker=ticker, force_gap=True)
+
     def sid_for(self, ticker: str) -> Optional[int]:
         """Subscription id that last delivered this ticker's book, if known."""
         return self.ticker_sids.get(ticker)
@@ -763,6 +905,7 @@ class KalshiOrderbookManager:
 
     def _advance_sequence(
         self, key: str, seq: int, *, ticker: Optional[str] = None, snapshot: bool = False,
+        force_gap: bool = False,
     ) -> bool:
         """Record ``seq`` on ``key``; on a gap resync its books.
 
@@ -771,7 +914,7 @@ class KalshiOrderbookManager:
         """
         last_seq = self.last_seq.get(key)
         self.last_seq[key] = seq
-        if last_seq is None or seq == last_seq + 1:
+        if not force_gap and (last_seq is None or seq == last_seq + 1):
             return True
 
         affected = sorted(
@@ -782,10 +925,10 @@ class KalshiOrderbookManager:
         if ticker and not snapshot and ticker not in affected:
             affected.append(ticker)
         self.sequence_gap_count += 1
+        gap = "within discarded updates" if force_gap else f"expected {last_seq + 1}, got {seq}"
         logger.warning(
-            f"Orderbook sequence gap on {key}"
-            f"{f' at {ticker}' if ticker else ''}: expected {last_seq + 1}, got {seq}. "
-            f"Discarding {len(affected)} local book(s) and requesting snapshot resync."
+            "Orderbook sequence gap on %s (%s). Resyncing %d local book(s).",
+            key, gap, len(affected),
         )
         for other in affected:
             self._request_resync(other)
@@ -1172,6 +1315,10 @@ class KalshiOrderbookManager:
     def has_current_snapshot(self, ticker: str) -> bool:
         """Whether a usable snapshot arrived on the current connection."""
         return self.is_ready(ticker) and self.book_epoch.get(ticker) == self._epoch
+
+    def has_received_snapshot(self, ticker: str) -> bool:
+        """Whether any valid snapshot was applied, including before a gap or reconnect."""
+        return ticker in self.book_epoch
 
     def mark_stream_down(self) -> None:
         """Start a new epoch when the connection carrying the books is lost.

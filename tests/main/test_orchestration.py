@@ -13,6 +13,8 @@ from main import LatencyBot
 from src.betfair_odds import covers_sport
 from src.matching.market_index import StaleCloseTimeError
 from src.utils.circuit_breaker import CircuitBreakerOpenError
+from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager
+from src.utils.orderbook_guard import OrderbookGuard, OrderbookValidation
 from tests.pinnacle.sse_helpers import client, drain, drop
 from tests.main.orchestration_helpers import _assignment, _bot
 from tests.factories import make_bot
@@ -23,6 +25,48 @@ class TestMainOrchestration:
     def independent_of_saved_betfair_mode(self, monkeypatch):
         monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "off")
         monkeypatch.setattr(main.Config, "BETFAIR_ODDS_API_KEY", None)
+
+    def test_only_previously_ready_books_can_trip_the_staleness_switch(self):
+        bot = _bot()
+        books = bot.orderbook_manager = main.KalshiOrderbookManager()
+        bot.orderbook_guard = OrderbookGuard(
+            max_age_seconds=5, max_spread_dollars=.25, min_depth=1, market_close_buffer_seconds=0,
+        )
+        bot.kill_switch = KillSwitchManager(KillSwitchConfig())
+        health = {"pinnodds_connected": True, "kalshi_connected": True}
+
+        def validate(ticker):
+            return bot._validate_entry_orderbook(ticker=ticker, side="yes", price=None, size=1)
+
+        for _ in range(20):
+            assert not validate("NEW")
+        assert bot.kill_switch.evaluate(health) is None
+
+        def snapshot(ticker, seq):
+            books.handle_snapshot({
+                "type": "orderbook_snapshot", "seq": seq,
+                "msg": {"market_ticker": ticker, "yes_dollars_fp": [["0.40", "10"]],
+                        "no_dollars_fp": [["0.45", "10"]]},
+            })
+
+        snapshot("RECOVERING", 1)
+        snapshot("HEALTHY", 1)
+        assert validate("RECOVERING")
+        books.handle_delta({
+            "type": "orderbook_delta", "seq": 3,
+            "msg": {"market_ticker": "RECOVERING", "side": "yes",
+                    "price_dollars": "0.40", "delta_fp": "1"},
+        })
+        assert not validate("RECOVERING")
+        assert validate("HEALTHY")
+        assert bot._paper_books_ready()
+        assert bot.kill_switch.evaluate(health) is None
+        for _ in range(20):
+            assert not validate("RECOVERING")
+        assert bot.kill_switch.evaluate(health).reason == "stale_orderbook_rate_high"
+
+        snapshot("RECOVERING", 4)
+        assert validate("RECOVERING")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("failure", [None, "missing", "stale", "mapping", "book", "edge", "changed"])
@@ -97,13 +141,15 @@ class TestMainOrchestration:
         bot._on_circuit_open(); bot._on_circuit_close(); bot._on_circuit_half_open()
 
     @pytest.mark.asyncio
-    async def test_load_markets_batches_subscriptions_and_handles_empty_and_error(self, monkeypatch):
+    async def test_load_markets_registers_subscriptions_without_waiting_for_snapshots(self, monkeypatch):
         bot = _bot()
         bot.mapping_pipeline.market_index.market_metadata = {f"T{i}": {} for i in range(101)}
         bot.orderbook_manager.is_ready.return_value = False
-        monkeypatch.setattr(main.asyncio, "sleep", AsyncMock())
+        sleep = AsyncMock()
+        monkeypatch.setattr(main.asyncio, "sleep", sleep)
         await bot.load_kalshi_markets()
-        assert bot.kalshi_client.subscribe_orderbook.await_count == 2
+        bot.kalshi_client.subscribe_orderbook.assert_awaited_once_with([f"T{i}" for i in range(101)])
+        sleep.assert_not_awaited()
 
         bot.mapping_pipeline.market_index.market_metadata = {}
         await bot.load_kalshi_markets()
@@ -194,11 +240,11 @@ class TestMainOrchestration:
 
     def test_orderbook_validation_and_mark_helpers(self):
         bot = _bot()
-        failed = SimpleNamespace(ok=False, reason="snapshot stale")
+        failed = OrderbookValidation(False, "snapshot stale", stale=True)
         bot.orderbook_guard.validate.return_value = failed
         assert not bot._validate_entry_orderbook(ticker="T", side="yes", price=50, size=1)
         bot.kill_switch.record_orderbook_check.assert_called_with(stale=True)
-        bot._record_orderbook_validation("T", SimpleNamespace(ok=False, reason="depth"))
+        bot._record_orderbook_validation("T", OrderbookValidation(False, "depth"))
         bot.kill_switch.record_orderbook_check.assert_called_with(stale=False)
         assert bot._resolve_kill_switch_mark_price(entry_price=50, best_bid=40) == 40
         assert bot._resolve_kill_switch_mark_price(entry_price=3, best_bid=None) == 0

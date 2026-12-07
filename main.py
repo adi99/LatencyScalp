@@ -478,6 +478,9 @@ class LatencyBot:
         # Fee estimates for orders and unreported fill fees use each market's
         # own Kalshi fee structure.
         self.executor.fee_lookup = self.market_index.get_market_fee
+        # Readiness counts paused markets only among those the bot follows
+        # (or holds); the market lifecycle feed covers every Kalshi market.
+        self.executor.followed_market = lambda ticker: ticker in self.market_index.market_metadata
 
         # Initialize exit monitor for latency arbitrage
         self.exit_monitor = PositionExitMonitor(
@@ -608,9 +611,13 @@ class LatencyBot:
             # replayed if the game were matched hours later.
             self.mapping_pipeline.matcher.on_rejected(self._on_match_rejected)
         if getattr(Config, 'DASHBOARD_REVISION', '') or os.getenv('DASHBOARD_START_PAUSED') == 'true':
-            # New local-product configurations always need an explicit resume after
-            # startup reconciliation. Restarting must not silently enable entries.
+            # The supervisor or operator resumes entries through the readiness
+            # checks after the engine has started.
             self.exchange_lifecycle.machine.pause('operator_pause')
+            # Report paused from the first status answer, not only once the
+            # lifecycle syncs the executor during run().
+            self.executor.start_paused()
+            self._auto_resume_pending = True
         
         # Initialize opportunity scorer for trade prioritization
         if Config.SELECTIVE_EXECUTION:
@@ -635,6 +642,10 @@ class LatencyBot:
 
         # Kill switch task
         self.kill_switch_task = None
+        # One-shot: turn entries on once readiness first passes after a
+        # dashboard start (the dashboard has no Resume control).
+        self._auto_resume_pending = False
+        self.auto_resume_task = None
         self.kill_switch_trip = None
         self._pinnodds_started = False
         self._pinnodds_started_at = None
@@ -740,42 +751,12 @@ class LatencyBot:
                 f"{len(stats['market_index']['metrics']['markets_by_series'])} series"
             )
             
-            # PRE-SUBSCRIBE to orderbooks for all indexed markets
-            # This prevents race condition where we try to trade before snapshot arrives
-            logger.info("Pre-subscribing to orderbooks for all markets...")
-            all_tickers = list(self.mapping_pipeline.market_index.market_metadata.keys())
-            
+            all_tickers = list(self.mapping_pipeline.market_index.market_metadata)
             if all_tickers:
-                # Subscribe in batches to avoid overwhelming WebSocket
-                batch_size = 100
-                for i in range(0, len(all_tickers), batch_size):
-                    batch = all_tickers[i:i + batch_size]
-                    await self.kalshi_client.subscribe_orderbook(batch)
-                    logger.info(f"Subscribed to {len(batch)} orderbooks (batch {i//batch_size + 1})")
-                    
-                    # Small delay between batches to avoid rate limiting
-                    if i + batch_size < len(all_tickers):
-                        await asyncio.sleep(0.5)
-                
-                # Wait for snapshots to arrive (2 seconds should be enough)
-                logger.info("Waiting for orderbook snapshots to arrive...")
-                await asyncio.sleep(2.0)
-                
-                # Check how many orderbooks are ready
-                ready_count = sum(
-                    1 for ticker in all_tickers 
-                    if self.orderbook_manager.is_ready(ticker)
-                )
-                logger.info(
-                    f"Orderbook snapshots received: {ready_count}/{len(all_tickers)} "
-                    f"({ready_count/len(all_tickers)*100:.1f}%)"
-                )
-                
-                if ready_count < len(all_tickers) * 0.5:
-                    logger.warning(
-                        f"Only {ready_count}/{len(all_tickers)} orderbooks ready. "
-                        f"Some markets may not be tradeable immediately."
-                    )
+                # The stream paces subscription batches. Each market becomes
+                # eligible once its own snapshot passes the entry guard.
+                await self.kalshi_client.subscribe_orderbook(all_tickers)
+                logger.info("Registered %d Kalshi order books for subscription", len(all_tickers))
             else:
                 logger.warning("No markets found in index, skipping orderbook subscription")
             
@@ -786,20 +767,17 @@ class LatencyBot:
     async def _subscribe_new_orderbooks(self) -> None:
         """Follow the order books of markets an index rebuild added.
 
-        Startup subscribes every indexed market; a market listed later has no
-        book, and so cannot be entered, until it is subscribed here. Tickers
-        whose subscription failed stay unsubscribed and are retried after the
-        next rebuild.
+        Startup registers every indexed market. Newly listed markets join the
+        desired set here and become eligible after their snapshots arrive.
         """
-        subscribed = self.kalshi_client.stream_ws.subscribed_tickers
+        desired = self.kalshi_client.stream_ws.desired_tickers
         new = [
             ticker for ticker in self.mapping_pipeline.market_index.market_metadata
-            if ticker not in subscribed
+            if ticker not in desired
         ]
-        for start in range(0, len(new), 100):
-            await self.kalshi_client.subscribe_orderbook(new[start:start + 100])
         if new:
-            logger.info("Subscribed to %d order books listed since the last index build", len(new))
+            await self.kalshi_client.subscribe_orderbook(new)
+            logger.info("Registered %d new order books for subscription", len(new))
 
     def _annotate_latency_alert(self, odds_data: Dict[str, Any]) -> Dict[str, Any]:
         """Attach local observations without making telemetry a trading gate."""
@@ -1149,15 +1127,10 @@ class LatencyBot:
 
     def _record_orderbook_validation(self, ticker: str, result) -> None:
         """Feed orderbook freshness/readiness failures into kill-switch tracking."""
-        stale_failure = (
-            not result.ok and
-            (
-                "stale" in result.reason.lower()
-                or "snapshot" in result.reason.lower()
-                or "resync" in result.reason.lower()
-            )
-        )
-        self.kill_switch.record_orderbook_check(stale=stale_failure)
+        if result.snapshot_pending and not self.orderbook_manager.has_received_snapshot(ticker):
+            logger.debug("%s: Waiting for the first Kalshi orderbook snapshot", ticker)
+            return
+        self.kill_switch.record_orderbook_check(stale=result.stale or result.snapshot_pending)
         if not result.ok:
             logger.warning(f"{ticker}: Fresh orderbook check failed - {result.reason}")
 
@@ -2870,6 +2843,41 @@ class LatencyBot:
 
         await self.pinnodds_feed.close()
 
+    async def _auto_resume_loop(self, interval: float = 2.0) -> None:
+        """Turn entries on the first time every readiness check passes.
+
+        A dashboard start begins paused and has no Resume control, so the
+        engine resumes itself once nothing but the start pause blocks entries.
+        One-shot: an operator Pause afterwards is not undone, and a hard halt
+        (exit-only) is never overridden. Waits as long as it takes.
+        """
+        waiting_on = None
+        while self._auto_resume_pending and not self._shutdown_requested:
+            if self.executor.trading_mode() == "active":
+                self._auto_resume_pending = False
+                return
+            if self.executor.trading_mode() == "paused":
+                try:
+                    status = await self._control_plane_status()
+                    blockers = sorted(r for r in status["not_ready_reasons"] if r != "trading_paused")
+                    if not blockers:
+                        await self._dashboard_resume()
+                        if self.executor.trading_mode() == "active":
+                            self._auto_resume_pending = False
+                            logger.info("Readiness checks passed; entries resumed automatically")
+                            return
+                        blockers = ["lifecycle_not_trading"]
+                except RuntimeError as error:
+                    blockers = [str(error)]
+                except Exception:
+                    logger.exception("Automatic resume check failed; retrying")
+                    blockers = ["check_failed"]
+                if blockers != waiting_on:
+                    waiting_on = blockers
+                    logger.info("Entries resume automatically once ready; waiting on: %s",
+                                ", ".join(blockers))
+            await asyncio.sleep(interval)
+
     async def _kill_switch_loop(self):
         """Periodically evaluate kill switches."""
         logger.info("Started kill switch monitor")
@@ -2930,7 +2938,7 @@ class LatencyBot:
 
     def _paper_books_ready(self) -> bool:
         books = self.orderbook_manager
-        return not any(books.pending_resync.values()) and any(
+        return any(
             books.has_current_snapshot(ticker) and not books.is_stale(ticker, Config.ORDERBOOK_STALENESS_SECONDS)
             for ticker in books.snapshot_received
         )
@@ -2991,7 +2999,11 @@ class LatencyBot:
         from src.dashboard.settings_evidence import loaded_values
         reconciliation = self.executor.last_reconciliation or {}
         from src.dashboard.readiness import book_evidence
-        venue_book_evidence = book_evidence(self.orderbook_manager, Config.ORDERBOOK_STALENESS_SECONDS, now)
+        kalshi_stream = getattr(self.kalshi_client, "stream_ws", None)
+        venue_book_evidence = book_evidence(
+            self.orderbook_manager, Config.ORDERBOOK_STALENESS_SECONDS, now,
+            desired_tickers=getattr(kalshi_stream, "desired_tickers", None),
+        )
         # Age of the last usable odds update: information, not an alert.
         # Drops arrive only on 5%+ moves, so it grows on a healthy stream
         # whenever no monitored game moves ("a quiet market is not a broken one").
@@ -3003,18 +3015,14 @@ class LatencyBot:
         stream_last = (getattr(self.pinnodds_feed, "last_message_at", None)
                        or self._pinnodds_started_at)
         stream_age = now - stream_last if stream_last else None
-        kalshi_stream = getattr(self.kalshi_client, "stream_ws", None)
         kalshi_connected = bool(
             getattr(self.kalshi_client, "connected", False)
             and getattr(kalshi_stream, "websocket", None)
         )
         pinnodds_connected = bool(getattr(self.pinnodds_feed, "connected", False))
-        pending_resync = getattr(self.orderbook_manager, "pending_resync", {})
-        books_synchronized = any(getattr(self.orderbook_manager, "snapshot_received", {}).values()) and not any(
-            pending_resync.values()
-        )
         kalshi_books = venue_book_evidence["kalshi"]
-        books_fresh = kalshi_books["markets"] > kalshi_books["stale"]
+        books_synchronized = kalshi_books["synchronized"] > 0
+        books_fresh = kalshi_books["fresh"] > 0
         managed = set(self.exit_monitor.position_targets) | set(self.exit_monitor.pending_exit_orders)
         unmanaged = [
             f"{row.get('ticker')}:{row.get('side')}" for row in positions
@@ -3381,6 +3389,9 @@ class LatencyBot:
             self.kill_switch_task = asyncio.create_task(self._kill_switch_loop())
             logger.info("Started kill switch monitor task")
 
+            if self._auto_resume_pending and Config.INSTANCE_ROLE != "standby":
+                self.auto_resume_task = asyncio.create_task(self._auto_resume_loop())
+
             if self.opportunity_scorer:
                 self._opportunity_flush_event = asyncio.Event()
                 self.executor.entry_capacity_callback = self._opportunity_flush_event.set
@@ -3564,6 +3575,11 @@ class LatencyBot:
                 await self.kill_switch_task
             except asyncio.CancelledError:
                 pass
+
+        auto_resume = getattr(self, "auto_resume_task", None)
+        if auto_resume and auto_resume is not asyncio.current_task():
+            auto_resume.cancel()
+            await asyncio.gather(auto_resume, return_exceptions=True)
 
         # Close clients
         await self.kalshi_client.close()

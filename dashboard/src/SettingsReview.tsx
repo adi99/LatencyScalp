@@ -20,7 +20,7 @@ export function RestartChecklist({evidence}: {evidence?: RestartEvidence}) {
       <li>Open positions: <strong>{evidence?.positions ?? 'Unknown'}</strong>. Review exposure and pending exits. Recovered positions use the new exit settings.</li>
       <li>Open orders: <strong>{evidence?.orders ?? 'Unknown'}</strong>. Uncertain orders: <strong>{evidence?.uncertain_orders ?? 'Unknown'}</strong>. Resolve uncertain submissions through reconciliation before restarting.</li>
       <li>Use Safe shutdown on Home. Wait for completed shutdown and a stopped process; acknowledgement alone is insufficient.</li>
-      <li>Start with the saved revision, paused. Check loaded values, feeds, books and reconciliation before Resume.</li>
+      <li>Review the saved settings before starting. Entries begin after feed, order book, and reconciliation checks pass.</li>
     </ul></section>;
 }
 export function SettingsReview({saved, draft, reset, fields, choices, history = []}: {saved: Record<string, unknown>; draft: Record<string, unknown>; reset: string[]; fields: Fields; choices: Record<string, {label: string}>; history?: ConfigHistory[]}) {

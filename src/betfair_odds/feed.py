@@ -193,7 +193,16 @@ class BetfairOddsFeed:
             return None
         return max(0.0, self.clock() - min(stamps))
 
-    def _record_source_times(self, event: dict, previous: dict, change: dict) -> None:
+    def _record_source_times(self, event: dict, previous: dict, change: dict,
+                             touched: Optional[set] = None) -> None:
+        """Record source and confirmation times for the rows ``change`` affects.
+
+        ``touched`` lists the row keys a delta added, replaced or removed. Every
+        other row is then the same object as in ``previous``, so only touched
+        rows are compared. A live board carries hundreds of rows per event and
+        many deltas a second: scanning every row per delta saturated the event
+        loop. Without ``touched`` (snapshots, full updates) every row is compared.
+        """
         # ts describes a changed market, not every row retransmitted in full mode.
         identity = ("team1", "team2", "sport", "openTimestamp")
         if any(previous.get(field) != event.get(field) for field in identity):
@@ -201,12 +210,36 @@ class BetfairOddsFeed:
         old_rows = previous.get("rows", {})
         rows = event["rows"]
         fields = ("backOdds", "layOdds")
-        changed = {key for key, row in rows.items()
-                   if key not in old_rows or any(row.get(f) != old_rows[key].get(f) for f in fields)}
-        times = {key: stamp for key, stamp in previous.get("_source_times", {}).items()
-                 if key in rows and key not in changed}
-        affected = {key[0] for key, row in rows.items() if old_rows.get(key) != row}
-        affected.update(key[0] for key in old_rows if key not in rows)
+        if touched is not None and previous:
+            changed = {key for key in touched if key in rows and (
+                key not in old_rows or any(rows[key].get(f) != old_rows[key].get(f) for f in fields))}
+            # Stored timing maps only hold keys of the rows they were recorded
+            # with, so untouched keys stay valid and touched keys are rechecked.
+            times = dict(previous.get("_source_times", {}))
+            confirmations = dict(previous.get("_confirmation_times", {}))
+            affected = set()
+            for key in touched:
+                current = rows.get(key)
+                if key not in rows:
+                    if key in old_rows:
+                        affected.add(key[0])
+                    times.pop(key, None)
+                    confirmations.pop(key, None)
+                    continue
+                if old_rows.get(key) != current:
+                    affected.add(key[0])
+                    confirmations.pop(key, None)
+                if key in changed:
+                    times.pop(key, None)
+        else:
+            changed = {key for key, row in rows.items()
+                       if key not in old_rows or any(row.get(f) != old_rows[key].get(f) for f in fields)}
+            times = {key: stamp for key, stamp in previous.get("_source_times", {}).items()
+                     if key in rows and key not in changed}
+            affected = {key[0] for key, row in rows.items() if old_rows.get(key) != row}
+            affected.update(key[0] for key in old_rows if key not in rows)
+            confirmations = {key: stamp for key, stamp in previous.get("_confirmation_times", {}).items()
+                             if key in rows and old_rows.get(key) == rows[key]}
         explicit = change.get("marketId")
         supplied = {_row_key(row) for row in change.get("rows", change.get("markets", []))}
         # A delta explicitly contains confirmed rows. Full-mode retransmissions
@@ -217,8 +250,6 @@ class BetfairOddsFeed:
             targets = supplied_markets
         if explicit is not None:
             targets = {str(explicit)}
-        confirmations = {key: stamp for key, stamp in previous.get("_confirmation_times", {}).items()
-                         if key in rows and old_rows.get(key) == rows[key]}
         present_markets = {key[0] for key in rows}
         market_times = {market: dict(stamp) for market, stamp in previous.get("_market_source_times", {}).items()
                         if market in present_markets}
@@ -510,15 +541,20 @@ class BetfairOddsFeed:
                     previous = {}
                 self._apply_delta(board, event_id, change)
                 updated = board[event_id]
-                self._record_source_times(updated, previous, change)
+                removed = [key for text in change.get("removedRows") or []
+                           if (key := _parse_removed_row(text)) is not None]
+                touched = {_row_key(row) for row in change.get("rows") or []}
+                touched.update(removed)
+                self._record_source_times(updated, previous, change, touched)
                 self._record_suspensions(updated, incident_previous, change, feed, event_id)
                 times = {} if new_event else dict(quote_times.get(event_id, {}))
                 quote_times[event_id] = times
                 for row in change.get("rows") or []:
                     times[_row_key(row)] = self.clock()
-                for key in list(times):
+                # Only removed rows can leave a receipt time without its row.
+                for key in removed:
                     if key not in updated["rows"]:
-                        times.pop(key)
+                        times.pop(key, None)
         else:
             return
         for event_id in frame.get("removed") or []:

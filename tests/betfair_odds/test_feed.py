@@ -840,3 +840,78 @@ class TestBetfairLifecycle:
             release.set()
         with pytest.raises(SessionError, match="receive_timeout"):
             await task
+
+
+class TestDeltaSourceTimesTouchOnlyChangedRows:
+    """Deltas compare only the rows they carry, with the same result as a full scan."""
+
+    @staticmethod
+    def _full_scan_feed(clock):
+        feed = _feed(clock=clock, wall_clock=clock)
+        record = feed._record_source_times
+        feed._record_source_times = lambda event, previous, change, touched=None: record(event, previous, change)
+        return feed
+
+    @staticmethod
+    def _delta(rng, now):
+        markets = ["1.1", "1.2", "1.3"]
+        picked = {(rng.randint(1, 4), rng.choice(markets)) for _ in range(rng.randint(0, 3))}
+        change = {"rows": [_row(runner, rng.choice([1.5, 2.0, 2.5]), market) for runner, market in sorted(picked)]}
+        for item in change["rows"]:
+            if rng.random() < 0.3:
+                item["backSize"] = rng.randint(1, 99)
+        if rng.random() < 0.25:
+            change["removedRows"] = [f"{rng.choice(markets)} {rng.randint(1, 4)} 0"]
+        if rng.random() < 0.3:
+            change["marketId"] = rng.choice(markets)
+        choice = rng.random()
+        if choice < 0.6:
+            change["ts"] = (now - rng.randint(0, 5)) * 1000
+        elif choice < 0.7:
+            change["ts"] = None
+        if rng.random() < 0.2:
+            change["status"] = rng.choice(["OPEN", "SUSPENDED"])
+        return change
+
+    @pytest.mark.parametrize("seed", range(25))
+    def test_random_deltas_match_full_scan(self, seed):
+        import random
+        rng = random.Random(seed)
+        clock = _Clock()
+        fast, full = _feed(clock=clock, wall_clock=clock), self._full_scan_feed(clock)
+        snapshot = {"type": "snapshot", "liveMap": {"E": _event(markets=[
+            _row(runner, 2.0, market) for runner in (1, 2, 3) for market in ("1.1", "1.2")])}}
+        for feed in (fast, full):
+            feed._connected = True
+            feed.apply_frame(deepcopy(snapshot))
+        for _ in range(60):
+            clock.now += rng.choice([0, 0.5, 1])
+            change = self._delta(rng, clock.now)
+            for feed in (fast, full):
+                feed.apply_frame({"type": "delta", "events": {"E": deepcopy(change)}})
+            assert fast.events("live") == full.events("live")
+            assert fast._quote_times == full._quote_times
+            rows = list(fast.events("live")["E"]["rows"].values())
+            for name in ("quote_age_seconds", "price_change_age_seconds", "observation_age_seconds"):
+                assert getattr(fast, name)("live", "E", rows) == getattr(full, name)("live", "E", rows)
+
+    def test_large_event_delta_cost_does_not_scale_with_rows(self):
+        import time as _time
+        clock = _Clock()
+        feed = _feed(clock=clock, wall_clock=clock)
+        feed._connected = True
+        markets = [_row(runner, 2.0, f"1.{market}") for market in range(200) for runner in range(1, 4)]
+        feed.apply_frame({"type": "snapshot", "liveMap": {"E": _event(markets=markets)}})
+        record = feed._record_source_times
+        spent = []
+
+        def timed(*args):
+            started = _time.perf_counter()
+            record(*args)
+            spent.append(_time.perf_counter() - started)
+        feed._record_source_times = timed
+        for step in range(200):
+            feed.apply_frame({"type": "delta", "events": {"E": {
+                "rows": [_row(1, 2.0 + step / 1000, "1.7")], "ts": clock.now * 1000}}})
+        # Scanning all 600 rows took ~2 ms per delta; touched rows take ~0.2 ms.
+        assert sorted(spent)[len(spent) // 2] < 0.001

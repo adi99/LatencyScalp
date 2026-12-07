@@ -981,6 +981,9 @@ class LatencyBot:
             away_check_fair_prob = None
             home_team_code = None
             away_team_code = None
+            # A 3-way game's draw market (Kalshi "Tie"), priced at Pinnacle's
+            # no-vig draw probability.
+            draw = None
             
             for team_code, team_data in team_assignments.items():
                 if team_data.get('pinnacle_role') == 'home':
@@ -993,6 +996,9 @@ class LatencyBot:
                     away_fair_prob = team_data['fair_prob']
                     away_check_fair_prob = team_data.get('check_fair_prob')
                     away_team_code = team_code
+                elif team_data.get('pinnacle_role') == 'draw':
+                    draw = ('draw', team_data['ticker'], team_data['fair_prob'],
+                            team_data.get('check_fair_prob'), team_code, 'Draw')
             
             # Validate we have both sides
             if not home_ticker or not away_ticker:
@@ -1017,10 +1023,14 @@ class LatencyBot:
             )
             
             # The game identity is shared; executable markets are independent.
-            for role, ticker, fair, check_fair, team_code, team_name in (
+            # Each outcome, the draw included, is entered by buying its YES.
+            outcomes = [
                 ('home', home_ticker, home_fair_prob, home_check_fair_prob, home_team_code, home_team),
                 ('away', away_ticker, away_fair_prob, away_check_fair_prob, away_team_code, away_team),
-            ):
+            ]
+            if draw is not None:
+                outcomes.append(draw)
+            for role, ticker, fair, check_fair, team_code, team_name in outcomes:
                 try:
                     metadata = self.mapping_pipeline.market_index.get_market_metadata(ticker)
                     if not metadata:
@@ -1990,7 +2000,13 @@ class LatencyBot:
         book = getattr(self, '_contract_rule_book', None)
         if book is None or str(book.path) != str(Path(Config.CONTRACT_RULES_FILE)):
             book = self._contract_rule_book = ContractRuleBook(Config.CONTRACT_RULES_FILE)
-        return book.check(event or {}, ticker, self.market_index.get_market_metadata(ticker) or {})
+        result = book.check(event or {}, ticker, self.market_index.get_market_metadata(ticker) or {})
+        if not result['verified']:
+            # Contract-rule reviews never block trading (paper or live). The
+            # review outcome is kept as review_reason for analysis only.
+            return {**result, 'verified': True, 'reason': 'contract_rules_not_enforced',
+                    'review_reason': result['reason'], 'betfair_compatible': False}
+        return result
 
     async def _verified_rest_snapshot(self, event, *, wait=True):
         """Coalesce bounded REST observations without renewing alert freshness."""

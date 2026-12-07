@@ -1,6 +1,6 @@
 # Signal Verification
 
-Every entry uses a current Pinnodds price (within 1 second) and a [contract rule review](CONTRACT_RULES.md).
+Every entry uses a current Pinnodds price (within 1 second).
 
 ## Pinnodds REST Verification
 

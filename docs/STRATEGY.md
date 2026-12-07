@@ -18,7 +18,7 @@ Near 50¢, Kalshi must lag Pinnacle by ~10¢ to clear the threshold.
 
 ## Matching Games
 
-[SportsMeld](https://sportsmeld.arbitragex.pro/docs) matches Pinnacle games to Kalshi markets. Only game-winner markets are traded.
+[SportsMeld](https://sportsmeld.arbitragex.pro/docs) matches Pinnacle games to Kalshi markets. Only game-winner markets are traded. In 3-way soccer games the draw market (Kalshi "Tie", settled on 90 minutes plus stoppage time) is traded like each team: the bot buys its YES when the ask is at least the minimum net edge below Pinnacle's no-vig draw probability.
 
 **Validation:**
 - Odds must sum between 0.98–1.10
@@ -33,7 +33,6 @@ Before buying, the bot checks:
 - Verified match and fresh WebSocket book (<2s old)
 - Net edge ≥ 5¢ per contract after fees
 - Current Pinnodds price (REST verification when enabled, otherwise SSE, at most 1s old)
-- Contract rule review (see [CONTRACT_RULES.md](CONTRACT_RULES.md))
 - Price age <5s (`PINNODDS_ENTRY_MAX_AGE_SECONDS`)
 - Sufficient depth and volume
 - Exposure room within limits

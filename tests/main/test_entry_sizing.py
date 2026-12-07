@@ -478,7 +478,13 @@ class TestEntryRiskContext:
         bot.circuit_breaker = SimpleNamespace(call=call)
         await bot.handle_odds_update({"id": "e", "home": "H", "away": "A"})
 
-        assert {c.kwargs["outcome_count"] for c in bot._evaluate_opportunity.await_args_list} == {3}
+        calls = {c.kwargs["ticker"]: c.kwargs for c in bot._evaluate_opportunity.await_args_list}
+        assert {c["outcome_count"] for c in calls.values()} == {3}
+        # The draw market is evaluated like each team: its YES against Pinnacle's no-vig draw.
+        assert set(calls) == {"HOME", "AWAY", "TIE"}
+        assert calls["TIE"]["fair_prob"] == .25
+        assert calls["TIE"]["team_code"] == "TIE" and calls["TIE"]["team_name"] == "Draw"
+        assert bot._ticker_pinnacle_role["TIE"] == "draw"
 
     def test_fee_budget_reduces_size_instead_of_rejecting(self):
         engine = PortfolioRiskEngine(limits(max_fee_budget=1))

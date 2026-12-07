@@ -143,16 +143,7 @@ class TestCurrentPriceEvidence:
         assert not entry.verified
 
     @pytest.mark.asyncio
-    async def test_missing_rule_review_blocks_queued_entry_before_pricing(self, monkeypatch):
-        bot = _bot()
-        bot._contract_rules_check.return_value = {'verified': False, 'reason': 'contract_rules_unverified'}
-        metadata = dict(ticker='HOME', side='yes', price=45, quantity=2,
-                        execution_context={'pinnacle_event_id': 'event'})
-        assert await bot._validate_queued_entry(metadata) == 'contract_rules_unverified'
-        bot._verified_price.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_reviewed_rules_and_real_rest_evidence_admit_then_changed_rules_block(self, tmp_path, monkeypatch):
+    async def test_contract_rule_reviews_never_block_entries(self, tmp_path, monkeypatch):
         from tests.test_contract_rules import review
         bot = real_price_bot(monkeypatch)
         del bot._contract_rules_check
@@ -176,8 +167,25 @@ class TestCurrentPriceEvidence:
         assert await bot._validate_queued_entry(order) is None
         assert order['execution_context']['price_evidence']['verified']
         assert order['execution_context']['contract_rules']['verified']
+        assert order['execution_context']['contract_rules']['reason'] == 'contract_rules_compatible'
+        # Reviews never block trading (paper or live): changed rules, no review
+        # and a review finding different payout rules all trade; the review
+        # outcome is kept as review_reason.
         metadata['settlement_rules']['description'] = 'Regulation only'
-        assert await bot._validate_queued_entry(order) == 'contract_rules_changed'
+        assert await bot._validate_queued_entry(order) is None
+        rules = order['execution_context']['contract_rules']
+        assert rules['reason'] == 'contract_rules_not_enforced'
+        assert rules['review_reason'] == 'contract_rules_changed'
+        assert rules['betfair_compatible'] is False
+        path.write_text(json.dumps(dict(version=1, reviews=[])))
+        assert bot._contract_rules_check(event, 'HOME')['review_reason'] == 'contract_rules_unverified'
+        metadata['settlement_rules']['description'] = 'Full game including overtime'
+        mismatch = review(event, metadata, ticker='HOME')
+        mismatch.update(reviewed_at=time.time() - 1, expires_at=time.time() + 60)
+        mismatch['venue_rules'] = {**mismatch['venue_rules'], 'overtime': 'excluded'}
+        path.write_text(json.dumps(dict(version=1, reviews=[mismatch])))
+        assert await bot._validate_queued_entry(order) is None
+        assert order['execution_context']['contract_rules']['review_reason'] == 'contract_rules_mismatch'
 
 
 class TestRestEntryVerification:

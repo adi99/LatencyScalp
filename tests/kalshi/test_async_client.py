@@ -505,6 +505,24 @@ class TestExchangeApiControls:
         client._handle_market_update(event)
         callback.assert_called_once_with(event)
 
+    def test_lifecycle_events_for_unrelated_markets_are_dropped_first(self):
+        """The lifecycle channel covers every Kalshi market; hourly settlements flood it."""
+        client = make_kalshi_client()
+        callback = Mock()
+        client.market_callbacks = [callback]
+        client.remember_market_shard = Mock()
+        client.market_update_filter = lambda ticker: ticker == "KXEPLGAME-26DEC07ARSCHE-ARS"
+        unrelated = {"type": "market_lifecycle_v2",
+                     "msg": {"event_type": "settled", "market_ticker": "KXBTCD-26DEC0710-T35099.99"}}
+        followed = {"type": "market_lifecycle_v2",
+                    "msg": {"event_type": "deactivated", "market_ticker": "KXEPLGAME-26DEC07ARSCHE-ARS"}}
+        client._handle_market_update(unrelated)
+        callback.assert_not_called()
+        client.remember_market_shard.assert_not_called()
+        assert client.market_updates_ignored == 1
+        client._handle_market_update(followed)
+        callback.assert_called_once_with(followed)
+
     @pytest.mark.asyncio
     async def test_client_market_lifecycle_subscription_requires_connection(self):
         client = make_kalshi_client()

@@ -169,6 +169,12 @@ class KalshiAsyncClient(ShardRouting):
         self.fill_callbacks = []
         self.trade_callbacks = []
         self.market_callbacks = []
+        # Which markets' lifecycle events matter (set by the engine). The
+        # lifecycle channel covers every Kalshi market: at the top of each hour
+        # thousands of hourly crypto/commodity markets settle at once. None
+        # passes every event.
+        self.market_update_filter: Optional[Callable[[str], bool]] = None
+        self.market_updates_ignored = 0
         self.api_error_callbacks = []
         self.auth_error_count = 0
         
@@ -1789,6 +1795,13 @@ class KalshiAsyncClient(ShardRouting):
         """Dispatch market lifecycle updates without mixing in ticker messages."""
         if update.get("type") != "market_lifecycle_v2":
             return
+        relevant = self.market_update_filter
+        if relevant is not None:
+            payload = self._ws_payload(update)
+            ticker = payload.get("market_ticker") or payload.get("ticker")
+            if ticker and not relevant(str(ticker)):
+                self.market_updates_ignored += 1
+                return
         self.remember_market_shard(self._ws_payload(update))
         for callback in self.market_callbacks:
             try:

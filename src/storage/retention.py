@@ -79,7 +79,7 @@ class LedgerRetention:
             self._connection_owner, self.engine = None, ledger.engine
         else:
             from .ledger import TransactionalLedger
-            self._connection_owner = TransactionalLedger(ledger.database_url)
+            self._connection_owner = TransactionalLedger(ledger.database_url, name="retention")
             self.engine = self._connection_owner.engine
         self.reconciliation_days = reconciliation_days
         self.capture_days = capture_days

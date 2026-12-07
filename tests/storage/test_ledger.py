@@ -1090,3 +1090,28 @@ class TestSqliteStorage:
             await migrate_database(url(path))
         with sqlite3.connect(path) as connection:
             assert connection.execute("SELECT * FROM orders").fetchall() == [("original", "retain this")]
+
+
+
+@pytest.mark.asyncio
+async def test_slow_write_lock_is_logged_with_connection_and_statements(tmp_path, monkeypatch, caplog):
+    import logging
+    import src.storage.ledger as ledger_module
+    from src.storage.ledger import TransactionalLedger
+
+    ledger = TransactionalLedger(f"sqlite+aiosqlite:///{(tmp_path / 'l.db').as_posix()}", name="retention")
+    await ledger.initialize()
+    monkeypatch.setattr(ledger_module, "SLOW_WRITE_LOCK_SECONDS", 0.0)
+    with caplog.at_level(logging.WARNING, logger="src.storage.ledger"):
+        async with ledger.engine.begin() as connection:
+            await connection.exec_driver_sql("SELECT 1")
+    messages = [r.getMessage() for r in caplog.records if "Slow SQLite write lock" in r.getMessage()]
+    assert messages and "retention connection" in messages[-1]
+    assert "committed" in messages[-1] and "first: SELECT 1" in messages[-1]
+    monkeypatch.setattr(ledger_module, "SLOW_WRITE_LOCK_SECONDS", 1.0)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.storage.ledger"):
+        async with ledger.engine.begin() as connection:
+            await connection.exec_driver_sql("SELECT 1")
+    assert not [r for r in caplog.records if "Slow SQLite write lock" in r.getMessage()]
+    await ledger.close()

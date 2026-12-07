@@ -481,6 +481,9 @@ class LatencyBot:
         # Readiness counts paused markets only among those the bot follows
         # (or holds); the market lifecycle feed covers every Kalshi market.
         self.executor.followed_market = lambda ticker: ticker in self.market_index.market_metadata
+        # Only lifecycle events for markets the bot follows or holds reach the
+        # lifecycle machine, entry blocks and the settlement monitor.
+        self.kalshi_client.market_update_filter = self._lifecycle_relevant
 
         # Initialize exit monitor for latency arbitrage
         self.exit_monitor = PositionExitMonitor(
@@ -2842,6 +2845,14 @@ class LatencyBot:
         logger.critical(f"KILL SWITCH TRIPPED: {trip.reason} - {trip.details}")
 
         await self.pinnodds_feed.close()
+
+    def _lifecycle_relevant(self, ticker: str) -> bool:
+        """A market the bot follows, holds, or has an order reserved in."""
+        if ticker in self.market_index.market_metadata:
+            return True
+        manager = self.position_manager
+        return any(item.get("ticker") == ticker
+                   for item in (*manager.positions.values(), *manager.pending_orders.values()))
 
     async def _auto_resume_loop(self, interval: float = 2.0) -> None:
         """Turn entries on the first time every readiness check passes.

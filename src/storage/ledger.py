@@ -29,6 +29,14 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from .retention import ANALYTICS_EVENT_TYPES_SQL
 from .sqlite import ledger_read_connection, sqlite_database_path
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+# A write transaction waiting for, or holding, the ledger's write lock this
+# long is logged: SQLite's busy timeout is 5 s, after which another connection
+# fails with "database is locked".
+SLOW_WRITE_LOCK_SECONDS = 1.0
 
 
 metadata = MetaData()
@@ -291,8 +299,9 @@ class TransactionalLedger:
         "reservations", "accounting", "trade", "outbox", "processed",
     )
 
-    def __init__(self, database_url: str, *, echo: bool = False):
+    def __init__(self, database_url: str, *, echo: bool = False, name: str = "ledger"):
         self.database_url = database_url
+        self.name = name
         self.admission_timings = deque(maxlen=1000)
         database = sqlite_database_path(database_url, allow_memory=True)
         self._database = database
@@ -342,7 +351,45 @@ class TransactionalLedger:
             # Serialize short ledger transactions across processes as well as
             # tasks. Acquire the write lock BEFORE checking the lease or a fill
             # ID, preventing stale read-then-write decisions and lock upgrades.
+            asked = time.monotonic()
             connection.exec_driver_sql("BEGIN IMMEDIATE")
+            connection.info["write_lock"] = {
+                "asked": asked, "held_from": time.monotonic(), "statements": 0,
+                "first": None, "last": None,
+            }
+
+        @event.listens_for(self.engine.sync_engine, "before_cursor_execute")
+        def note_statement(connection, _cursor, statement, *_args):
+            lock = connection.info.get("write_lock")
+            if lock is not None and not statement.startswith("BEGIN"):
+                lock["statements"] += 1
+                text = " ".join(statement.split())[:120]
+                lock["first"] = lock["first"] or text
+                lock["last"] = text
+
+        def report_write_lock(connection, outcome):
+            lock = connection.info.pop("write_lock", None)
+            if lock is None:
+                return
+            ended = time.monotonic()
+            waited, held = lock["held_from"] - lock["asked"], ended - lock["held_from"]
+            if waited >= SLOW_WRITE_LOCK_SECONDS or held >= SLOW_WRITE_LOCK_SECONDS:
+                # The ledger uses BEGIN IMMEDIATE for every transaction, so a
+                # long hold blocks every other connection (lease renewal too).
+                logger.warning(
+                    "Slow SQLite write lock on %s connection: waited %.2fs, held %.2fs, "
+                    "%d statements, %s; first: %s; last: %s",
+                    self.name, waited, held, lock["statements"], outcome,
+                    lock["first"], lock["last"],
+                )
+
+        @event.listens_for(self.engine.sync_engine, "commit")
+        def report_commit(connection):
+            report_write_lock(connection, "committed")
+
+        @event.listens_for(self.engine.sync_engine, "rollback")
+        def report_rollback(connection):
+            report_write_lock(connection, "rolled back")
         self.fencing_token: Optional[int] = None
         self.fencing_lease_key: Optional[str] = None
         self.fencing_owner_id: Optional[str] = None
@@ -439,7 +486,7 @@ class TransactionalLedger:
         if self._database == ":memory:":
             return self.engine
         if self._companion is None:
-            self._companion = TransactionalLedger(self.database_url)
+            self._companion = TransactionalLedger(self.database_url, name="lease")
         return self._companion.engine
 
     async def close(self) -> None:

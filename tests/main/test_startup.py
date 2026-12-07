@@ -585,3 +585,15 @@ class TestAutomaticResume:
         await main.LatencyBot._auto_resume_loop(bot, interval=0)
         assert bot._auto_resume_pending is False
         bot._dashboard_resume.assert_not_awaited()
+
+
+
+def test_lifecycle_events_matter_for_followed_or_held_markets():
+    bot = SimpleNamespace(
+        market_index=SimpleNamespace(market_metadata={"FOLLOWED": {}}),
+        position_manager=SimpleNamespace(positions={"HELD:yes": {"ticker": "HELD"}},
+                                         pending_orders={"c1": {"ticker": "ORDERED"}}),
+    )
+    relevant = lambda ticker: main.LatencyBot._lifecycle_relevant(bot, ticker)
+    assert relevant("FOLLOWED") and relevant("HELD") and relevant("ORDERED")
+    assert not relevant("KXBTCD-26DEC0710-T35099.99")

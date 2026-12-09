@@ -310,8 +310,15 @@ def markouts(db, f, tables):
 # Every evaluation records exactly one outcome: a rejection, or "candidate" when the
 # edge passes (later steps then record their own rejection, or the entry is queued).
 FUNNEL_STEPS = (
+    # Recorded once per alert, before any market is evaluated: the game has
+    # no usable Kalshi market (not listed, a duplicate listing, still being
+    # matched, closing, or no two-sided book).
+    ('matching', 'Matched to a quoted Kalshi market', {'market_unmapped', 'duplicate_listing', 'match_pending',
+                                                     'missing_ticker_assignment', 'missing_market_metadata',
+                                                     'stale_close_time', 'market_closing_soon'},
+     ('home_orderbook', 'away_orderbook', 'draw_orderbook')),
     ('market_data', 'Market data available', {'market_not_in_index', 'unsupported_fee_type', 'orderbook_snapshot_missing'}, ()),
-    ('edge', 'Net edge clears the minimum', {'edge_below_threshold', 'devig_sensitive_edge'}, ()),
+    ('edge', 'Net edge clears the minimum', {'edge_below_threshold', 'devig_sensitive_edge', 'unexplained_edge'}, ()),
     ('signal', 'Signal and contract checks', {'yes_only_entries', 'stale_pinnacle_reference', 'pinnacle_limit_missing',
                                               'pinnacle_limit_below_minimum', 'pinnacle_nvp_unmoved'},
      ('contract_rules_', 'urgent_')),
@@ -325,6 +332,8 @@ FUNNEL_STEPS = (
                                                      'orderbook_validation_failed', 'execution_value_insufficient'},
      ('Liquidity check failed', 'Fee check failed')),
     ('scoring', 'Ranked for execution', {'score_below_threshold', 'opportunity_scoring_failed'}, ()),
+    # Queued entries re-checked just before sending (main._flush_selective_opportunities).
+    ('flush', 'Still valid when sent', set(), ('flush_',)),
 )
 NEAR_MISS_CENTS = 2.0
 
@@ -373,13 +382,17 @@ def funnel(db, f, tables):
 
     first_steps = sum(rejected[key][r] for key in ('market_data', 'edge') for r in rejected[key])
     evaluated = candidates + first_steps
-    steps, remaining = [], evaluated
+    # Alerts stopped before evaluation come first, so they never subtract
+    # from evaluations that got further (they used to sit after sizing).
+    steps, remaining = [], evaluated + sum(rejected['matching'].values())
     labels = [(key, label) for key, label, _names, _prefixes in FUNNEL_STEPS]
-    labels.insert(5, ('other', 'Other checks'))
+    labels.append(('other', 'Other checks'))
     for key, label in labels:
         counts = rejected.get(key, {})
         lost = sum(counts.values())
-        if key == 'edge':
+        if key == 'matching':
+            remaining = evaluated
+        elif key == 'edge':
             remaining = candidates  # exact: the edge step records every evaluation that got this far
         else:
             remaining = max(0, remaining - lost)
@@ -415,7 +428,8 @@ def funnel(db, f, tables):
                      'bid_cents': data.get('kalshi_yes_bid_cents'), 'ask_cents': data.get('kalshi_yes_ask_cents'),
                      'net_edge_cents': _cents(data.get('yes_fee_adjusted_edge')),
                      'minimum_edge_cents': _cents(data.get('minimum_edge'))})
-    return {'evaluated': evaluated, 'steps': steps, 'outcomes': outcomes,
+    return {'evaluated': evaluated, 'considered': evaluated + sum(rejected['matching'].values()),
+            'steps': steps, 'outcomes': outcomes,
             'near_miss_cents': NEAR_MISS_CENTS, 'near_miss_count': len(near_rows) if len(near_rows) <= 1000 else '1000+',
             'near_misses': near}
 

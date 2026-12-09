@@ -22,14 +22,14 @@ import math
 import re
 import time
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from src.utils.logger import get_logger
 from .esports_matcher import EsportsResolver, TeamAliases
 from .market_index import KalshiFixture
-from .sports import LOCALLY_MATCHED_SPORTS
+from .sports import LOCALLY_MATCHED_SPORTS, competition_conflict
 from .sportsmeld_client import (
     SportsMeldAuthError,
     SportsMeldClient,
@@ -60,6 +60,16 @@ DOUBLEHEADER_MIN_MARGIN_SECONDS = 1800.0
 # is 12 hours, wide enough to pair a doubleheader's second game with the first
 # while the second is not listed yet.
 MAX_START_DELTA_SECONDS = DOUBLEHEADER_MAX_START_DELTA_SECONDS
+# Without a ticker start time, Kalshi's start is estimated from its expected
+# expiration (kick-off plus about three hours in team sports, measured on
+# KXUCLGAME and KXEPLGAME). Team sports keep their schedules, so a Pinnacle
+# start more than this far from the estimate is another game: a youth side's
+# afternoon fixture is not the senior evening match of the same clubs.
+# Tennis, volleyball and esports start "not before" a time and are left out.
+INEXACT_MAX_START_DELTA_SECONDS = 4 * 3600.0
+SCHEDULED_SPORTS = frozenset({
+    "soccer", "basketball", "ice_hockey", "american_football", "baseball", "rugby",
+})
 # How often the esports alias file is checked for edits while nothing is queued.
 ALIAS_CHECK_SECONDS = 5.0
 
@@ -81,6 +91,9 @@ class EventIdentity:
     home_name: str
     away_name: str
     is_three_way: bool
+    # Pinnacle's league, to tell a youth, reserve or women's game from the
+    # senior men's game of the same clubs. Not part of the game's identity.
+    league: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -134,7 +147,10 @@ NO_KALSHI_FIXTURE = f"no_{KALSHI_SOURCE}_fixture"
 # that it has no Kalshi game, or Kalshi lists no followed game in the sport
 # that day. Pinnacle prices many leagues Kalshi never lists, so these are
 # normal and say nothing about whether matching works.
-NOT_LISTED_REASONS = frozenset({"no_match", NO_KALSHI_FIXTURE})
+# A youth, reserve or women's game matched by name to a senior men's Kalshi
+# game is one of them: Kalshi does not list that competition.
+COMPETITION_MISMATCH = "competition_mismatch"
+NOT_LISTED_REASONS = frozenset({"no_match", NO_KALSHI_FIXTURE, COMPETITION_MISMATCH})
 # Two different Pinnacle games were matched to one venue game. One answer must
 # be wrong and nothing says which, so neither keeps it.
 VENUE_GAME_CONTESTED = "venue_game_contested"
@@ -482,6 +498,7 @@ class SportsMeldMatcher:
             home_name=str(normalized["home_name_original"]),
             away_name=str(normalized["away_name_original"]),
             is_three_way=bool(normalized.get("is_three_way_market", False)),
+            league=str(normalized.get("league") or ""),
         )
 
     def _still_listed(self, resolution: Resolution) -> bool:
@@ -737,6 +754,18 @@ class SportsMeldMatcher:
         if fixture is None:
             self._reject(event, "ambiguous_doubleheader")
             return
+        conflict = competition_conflict(
+            event.sport, event.identity.league,
+            (event.identity.home_name, event.identity.away_name),
+            fixture.series_ticker, fixture.outcome_names,
+        )
+        if conflict is not None:
+            logger.info(
+                f"Not matching {event.identity.home_name} vs {event.identity.away_name} "
+                f"({event.identity.league or 'no league'}) to {fixture.event_ticker}: {conflict}"
+            )
+            self._reject(event, COMPETITION_MISMATCH)
+            return
         if self._start_too_far(event, fixture):
             self._reject(event, START_TIME_MISMATCH)
             return
@@ -813,11 +842,19 @@ class SportsMeldMatcher:
 
     @staticmethod
     def _start_too_far(event: PendingEvent, fixture: KalshiFixture) -> bool:
-        """True when both starts are exact and further apart than any one game's."""
+        """True when the starts are further apart than one game's can be.
+
+        An exact Kalshi start is held to MAX_START_DELTA_SECONDS. An estimated
+        one is held, in scheduled team sports, to the looser
+        INEXACT_MAX_START_DELTA_SECONDS.
+        """
         starts = event.identity.starts_utc
-        if starts is None or not SportsMeldMatcher._exact_start(fixture):
+        if starts is None or fixture.start_time_utc is None:
             return False
-        return abs((fixture.start_time_utc - starts).total_seconds()) > MAX_START_DELTA_SECONDS
+        delta = abs((fixture.start_time_utc - starts).total_seconds())
+        if SportsMeldMatcher._exact_start(fixture):
+            return delta > MAX_START_DELTA_SECONDS
+        return event.sport in SCHEDULED_SPORTS and delta > INEXACT_MAX_START_DELTA_SECONDS
 
     def _revoke(self, resolution: Resolution, reason: str) -> None:
         """Withdraw a published mapping, recording why it may not be served."""

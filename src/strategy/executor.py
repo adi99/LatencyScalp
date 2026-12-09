@@ -587,12 +587,17 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             except Exception as exc:
                 await self.ledger.record_decision(
                     f'{client_order_id}:routing-rejected', 'rejected', 'unknown_exchange_shard',
-                    {'ticker': ticker, 'error': str(exc)},
+                    self._admission_details(risk_context, ticker=ticker, error=str(exc)),
                 )
                 return None
         original_signal = risk_context.get('latency_signal') or {}
         if action == 'buy' and price > original_signal.get('approved_entry_price_cents', price):
             self._record_order_rejection()
+            await self.ledger.record_decision(
+                f'{client_order_id}:limit-rejected', 'rejected', 'original_entry_limit_exceeded',
+                self._admission_details(risk_context, ticker=ticker, price=price, size=size,
+                                        approved_price=original_signal.get('approved_entry_price_cents')),
+            )
             return None
         if action == "buy" and size > 0:
             risk_context.setdefault(
@@ -642,7 +647,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 self._record_order_rejection()
                 await self.ledger.record_decision(
                     f"{client_order_id}:hard-risk-rejected", "rejected", risk_reason,
-                    {"ticker": ticker, "side": side, "action": action, "price": price, "size": size},
+                    self._admission_details(risk_context, ticker=ticker, side=side, action=action,
+                                            price=price, size=size),
                 )
                 logger.warning("Hard risk rejected %s: %s", client_order_id, risk_reason)
                 return None
@@ -725,10 +731,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 f"{size}@{price} (client_order_id: {client_order_id})"
             )
             await self.ledger.record_decision(
-                f"{client_order_id}:risk-rejected", "rejected", "risk_limits", {
-                    "ticker": ticker, "side": side, "action": action,
-                    "requested_size": size, "price": price, "edge": edge,
-                }
+                f"{client_order_id}:risk-rejected", "rejected", "risk_limits",
+                self._admission_details(risk_context, ticker=ticker, side=side, action=action,
+                                        requested_size=size, price=price, edge=edge),
             )
             return None
 
@@ -1232,6 +1237,19 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         if reason and order_request.get("action") == "buy":
             await self._record_entry_skip(order_request, reason)
         return reason
+
+    async def entry_contract_headroom(self) -> Optional[int]:
+        """Contracts the hard per-minute limit still admits, or None without one."""
+        hard_risk = getattr(self, 'hard_risk', None)
+        if hard_risk is None:
+            return None
+        return hard_risk.contract_headroom(await self.position_manager.get_pending_orders())
+
+    def _admission_details(self, risk_context: Dict[str, Any], **details: Any) -> Dict[str, Any]:
+        """Details of an order refused before it was queued, in the shape of
+        submission skips, so Analytics counts them with the entries not sent."""
+        return {"stage": "submission", "sport": (risk_context or {}).get("sport"),
+                "operating_mode": self._config_value("OPERATING_MODE", "unknown"), **details}
 
     async def _record_entry_skip(self, order_request: Dict[str, Any], reason: str) -> None:
         client_order_id = order_request.get("client_order_id")

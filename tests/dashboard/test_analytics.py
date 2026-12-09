@@ -165,13 +165,16 @@ def test_the_funnel_counts_survivors_and_reasons_step_by_step(funnel_reader):
     funnel = _funnel(funnel_reader)
     assert funnel['evaluated'] == 19  # 2 without market data + 7 below the edge + 10 candidates
     steps = {s['key']: s for s in funnel['steps']}
-    assert [s['key'] for s in funnel['steps']] == ['market_data', 'edge', 'signal', 'verification', 'sizing',
-                                                   'other', 'scoring', 'submission']
+    assert [s['key'] for s in funnel['steps']] == ['matching', 'market_data', 'edge', 'signal', 'verification',
+                                                   'sizing', 'scoring', 'flush', 'other', 'submission']
+    # Nothing in this ledger was stopped before evaluation.
+    assert (steps['matching']['passed'], steps['matching']['stopped']) == (19, 0)
     assert (steps['market_data']['passed'], steps['market_data']['stopped']) == (17, 2)
     assert (steps['edge']['passed'], steps['edge']['stopped']) == (10, 7)
     assert (steps['signal']['passed'], steps['verification']['passed'], steps['sizing']['passed']) == (7, 5, 4)
     assert steps['other']['reasons'] == [{'reason': 'something_new', 'count': 1}]
-    assert (steps['scoring']['passed'], steps['submission']['passed']) == (2, 1)
+    assert (steps['scoring']['passed'], steps['flush']['passed'], steps['other']['passed']) == (3, 3, 2)
+    assert steps['submission']['passed'] == 1
     assert steps['submission']['reasons'] == [{'reason': 'stale_pinnacle_signal', 'count': 1}]
     assert funnel['outcomes'] == {'orders_sent': 2, 'orders_filled': 1, 'exit_fills': 2, 'profitable_exit_fills': 1}
 
@@ -217,7 +220,8 @@ async def test_engine_written_events_reach_verification_and_opportunities(tmp_pa
     report = analytics.report(reader, analytics.filters({'start': day, 'end': day, 'mode': 'shadow'}))
     assert [(row['reason'], row['verified'], row['count']) for row in report['verification']] == [
         ('snapshot_confirmed', True, 1)]
-    assert report['funnel']['steps'][1]['reasons'] == [{'reason': 'edge_below_threshold', 'count': 1}]
+    steps = {step['key']: step for step in report['funnel']['steps']}
+    assert steps['edge']['reasons'] == [{'reason': 'edge_below_threshold', 'count': 1}]
     listed = opportunities.listing(reader, analytics.filters({'start': day, 'end': day, 'mode': 'shadow'}))
     assert [(item['ticker'], item['mode'], item['reason']) for item in listed['items']] == [
         ('KXNBAGAME-A', 'shadow', 'edge_below_threshold')]
@@ -472,3 +476,13 @@ def test_the_timeline_puts_pinnacle_stages_quotes_and_milestones_on_one_axis():
 def test_a_signal_without_times_has_an_empty_timeline():
     timeline = build_timeline({}, [], [('Alert received', None)], None, [])
     assert timeline['stages'] == [] and timeline['start'] is None and timeline['fair_cents'] is None
+
+
+def test_unmatched_alerts_are_counted_before_evaluation_not_after_sizing():
+    """Regression: 50,940 unmapped and duplicate alerts once sat after sizing and
+    zeroed the 76 evaluations that had passed every check."""
+    assert analytics.funnel_step('market_unmapped') == 'matching'
+    assert analytics.funnel_step('duplicate_listing') == 'matching'
+    assert analytics.funnel_step('away_orderbook_validation') == 'matching'
+    assert analytics.funnel_step('flush_verified_price_edge_gone') == 'flush'
+    assert analytics.funnel_step('unexplained_edge') == 'edge'

@@ -104,7 +104,8 @@ class TestSportsmeldMatcher:
     async def test_two_way_event_is_rejected_for_a_three_way_kalshi_game(self):
         matcher, _, _, _ = make_matcher({"KXEPLGAME": epl_game()})
         event = normalized(home="Newcastle United", away="Coventry City", sport="soccer",
-                           date="2026-10-12", three_way=False)
+                           date="2026-10-12", three_way=False,
+                           starts=datetime(2026, 10, 12, 19, 0, tzinfo=timezone.utc))
 
         state, _ = await resolve(matcher, event)
 
@@ -261,11 +262,23 @@ class TestSportsmeldMatcher:
             assert state == MATCHED and resolution.event_ticker == self.EARLY
 
         @pytest.mark.asyncio
-        async def test_only_listed_game_with_an_estimated_start_is_not_time_checked(self):
+        async def test_only_listed_game_with_a_near_estimated_start_is_matched(self):
+            # Expected expiration 00:00 UTC: an estimated 21:00 start, five minutes from Pinnacle's.
             matcher, _, _, _ = make_matcher({"KXMLBGAME": mlb_game("KXMLBGAME-26SEP30BOSNYY", "BOS", "NYY",
-                                                                    ("Boston", "New York Y"))})
+                                                                    ("Boston", "New York Y"),
+                                                                    expected_expiration="2026-10-01T00:00:00Z")})
             state, _ = await resolve(matcher, self._event(21))
             assert state == MATCHED
+
+        @pytest.mark.asyncio
+        async def test_only_listed_game_with_a_far_estimated_start_is_rejected(self):
+            # An estimated 21:00 start against a 15:05 Pinnacle start: another game of the same teams.
+            matcher, _, _, _ = make_matcher({"KXMLBGAME": mlb_game("KXMLBGAME-26SEP30BOSNYY", "BOS", "NYY",
+                                                                    ("Boston", "New York Y"),
+                                                                    expected_expiration="2026-10-01T00:00:00Z")})
+            state, _ = await resolve(matcher, self._event(15))
+            assert state == NO_MATCH
+            assert matcher.get_stats()["rejections"] == {START_TIME_MISMATCH: 1}
 
         @pytest.mark.asyncio
         async def test_estimated_kalshi_start_times_are_never_trusted_to_split_games(self):

@@ -67,6 +67,18 @@ class HardRiskController:
             ) / Decimal("100")
         return count, notional
 
+    def contract_headroom(self, pending_orders: Iterable[Dict[str, Any]]) -> int:
+        """Contracts one more entry may buy now under max_contracts_per_minute.
+
+        Entry sizing is capped by this, so a large balance sizes an order down
+        to the limit rather than having the limit refuse the whole order.
+        """
+        now = time.time()
+        self._prune(now)
+        pending = sum(order.get('size', 0) for order in pending_orders if order.get('action') == 'buy')
+        filled = sum(size for ts, _fid, size, _price in self._fills if now - ts <= 60)
+        return max(0, int(self.limits.max_contracts_per_minute - filled - pending))
+
     def reject_reason(
         self, *, size: int, price_cents: int, pending_orders: Iterable[Dict[str, Any]]
     ) -> Optional[str]:

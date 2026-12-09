@@ -9,6 +9,8 @@ export type NearMiss = {
 };
 export type FunnelReport = {
   evaluated: number;
+  /** Evaluations plus alerts stopped before any market was evaluated; absent in older engines. */
+  considered?: number;
   steps: FunnelStep[];
   outcomes: { orders_sent: number | null; orders_filled: number | null; exit_fills: number | null; profitable_exit_fills: number | null };
   near_miss_cents: number;
@@ -35,18 +37,18 @@ export function Funnel({ report }: { report: FunnelReport | null | undefined }) 
       <p>No strategy evaluations recorded for these filters. The funnel needs event capture, which records every evaluation.</p>
     </section>;
   }
-  const total = report.evaluated;
+  const total = report.considered ?? report.evaluated;
   const top = biggestLoss(report.steps);
   const { outcomes } = report;
   return <section className="product-card funnel" aria-label="Opportunity funnel">
     <h2>Opportunity funnel</h2>
     <p>
-      How many market evaluations (one per market per Pinnacle alert) got through each check, in pipeline order. Select a
+      How many Pinnacle alerts and market evaluations (one per market per alert) got through each check, in pipeline order. Select a
       step to see why the others stopped. {top && <>Most are lost at <strong>{top.label.toLowerCase()}</strong> ({count(top.stopped)} of {count(total)}).</>}
     </p>
     <ol className="funnel-steps">
       <li className="funnel-step">
-        <div className="funnel-row static"><span className="funnel-label">Markets evaluated</span>
+        <div className="funnel-row static"><span className="funnel-label">{report.considered == null ? "Markets evaluated" : "Alerts and markets considered"}</span>
           <span className="funnel-bar"><span style={{ width: "100%" }} /></span><span className="funnel-count">{count(total)}</span></div>
       </li>
       {report.steps.map(step => {

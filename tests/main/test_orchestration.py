@@ -302,13 +302,39 @@ class TestMainOrchestration:
         )
         monkeypatch.setattr(main.Config, "MIN_EDGE_THRESHOLD", .05)
 
+        # Pinnacle just moved 40 points, which explains the 40-point gap.
         await bot._evaluate_opportunity(
-            "HOME", .5, 10, 10, "Home", {"id": "e"}, "H",
+            "HOME", .5, 10, 10, "Home", {"id": "e", "_pinnacle_nvp_move": .4}, "H",
             kalshi_yes_bid=9, kalshi_no_bid=9,
         )
 
         assert bot.executor.execute_trade.await_count == 1
         assert bot.executor.execute_trade.await_args.kwargs['side'] == 'yes'
+
+    @pytest.mark.asyncio
+    async def test_gap_not_explained_by_a_pinnacle_move_is_refused(self, monkeypatch):
+        # Regression for the Aston Villa U19 price matched to the senior game:
+        # fair 79% against a 27¢ ask, with Pinnacle barely moving.
+        bot = _bot()
+        bot.orderbook_manager.get_best_bid.return_value = 26
+        bot._capture_strategy_evaluation = AsyncMock()
+        bot._validate_entry_orderbook = Mock(return_value=True)
+        monkeypatch.setattr(
+            "src.utils.liquidity_filter.check_market_liquidity_and_fees",
+            Mock(return_value=(True, "ok")),
+        )
+        monkeypatch.setattr(main.Config, "MIN_EDGE_THRESHOLD", .05)
+
+        await bot._evaluate_opportunity(
+            "AVL", .79, 27, 74, "Aston Villa", {"id": "e", "_pinnacle_nvp_move": .004}, "AVL",
+            kalshi_yes_bid=26, kalshi_no_bid=73,
+        )
+
+        bot.executor.execute_trade.assert_not_awaited()
+        call = bot._capture_strategy_evaluation.await_args_list[0]
+        calculation = call.args[0]
+        assert (call.kwargs["decision"], call.kwargs["reason"]) == ("rejected", "unexplained_edge")
+        assert calculation["unexplained_edge"] > main.Config.MAX_UNEXPLAINED_EDGE
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -364,7 +390,8 @@ class TestMainOrchestration:
         bot.opportunity_scorer = scorer
         # Only YES is profitable, keeping each expected scorer outcome unambiguous.
         await bot._evaluate_opportunity(
-            "HOME", .8, 20, 90, "Home", kalshi_yes_bid=19, kalshi_no_bid=89,
+            "HOME", .8, 20, 90, "Home", {"id": "e", "_pinnacle_nvp_move": .6},
+            kalshi_yes_bid=19, kalshi_no_bid=89,
         )
         if score_mode == "execute":
             bot._queue_selective_opportunity.assert_called_once()
@@ -1140,3 +1167,23 @@ def test_a_pricing_failure_reports_an_empty_board():
 
     bot.live_edges.snapshot = broken
     assert bot._live_edges_status()["markets"] == []
+
+
+@pytest.mark.asyncio
+async def test_queued_entry_dropped_at_flush_is_recorded_with_its_reason():
+    bot = _bot()
+    opportunity = SimpleNamespace(ticker="AVL", side="yes", action="buy", total_score=1, execution={})
+    bot.opportunity_scorer = SimpleNamespace(
+        pop_best_opportunities=Mock(return_value=[opportunity]),
+        should_execute=Mock(return_value=True),
+        get_best_opportunities=Mock(return_value=[]),
+    )
+    bot._revalidate_selective_opportunity = AsyncMock(
+        side_effect=lambda _opportunity: bot._flush_drop("verified_price_edge_gone"))
+    bot._capture_scored_opportunity = AsyncMock()
+
+    await bot._flush_selective_opportunities()
+
+    bot.executor.execute_trade.assert_not_awaited()
+    bot._capture_scored_opportunity.assert_awaited_once_with(
+        opportunity, "rejected", "flush_verified_price_edge_gone")

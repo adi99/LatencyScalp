@@ -103,6 +103,73 @@ HEAD_TO_HEAD_SERIES: Dict[str, str] = {
 }
 
 
+# Kalshi game series that list women's games only, and series that may list
+# women's games alongside men's (international and mixed-tour series). Every
+# other series lists senior men's games, and none lists youth or reserve games.
+WOMEN_SERIES = frozenset({
+    "KXWNBAGAME", "KXWTAMATCH", "KXWTACHALLENGERMATCH", "KXITFWMATCH", "KXNCAAWVMATCH",
+})
+MIXED_SERIES = frozenset({
+    "KXTENNIS", "KXTENNISGAME", "KXUNITEDCUPMATCH", "KXVOLLEYBALLMATCH", "KXIIHFGAME",
+    "KXRUGBY", "KXSIXNATIONSMATCH",
+})
+
+YOUTH = "youth"
+RESERVE = "reserve"
+WOMEN = "women"
+# Words that mark a competition or team as not the senior men's side. Youth
+# and reserve sides carry their senior club's name ("Aston Villa" in the UEFA
+# Youth League), so a name match alone cannot tell them apart.
+_LEVEL_PATTERNS = (
+    (YOUTH, re.compile(
+        r"\bu[-\s]?(?:1[4-9]|2[0-3])\b|\bunder[-\s]?(?:1[4-9]|2[0-3])\b|\byouth\b|\bjuniors?\b"
+        r"|\bacademy\b|\bprimavera\b|\bboys\b|\bgirls\b|\bpremier league 2\b", re.IGNORECASE)),
+    (RESERVE, re.compile(r"\breserves?\b|\bii\b|\bamateurs?\b", re.IGNORECASE)),
+    (WOMEN, re.compile(
+        r"\bwomen'?s?\b|\bladies\b|\bfemenin[oa]?\b|\bf[ée]minine?s?\b|\bfrauen\b|\bdamen\b|\(w\)",
+        re.IGNORECASE)),
+)
+
+
+def competition_levels(*texts: Any) -> frozenset:
+    """Non-senior or women's markers in league or team names: youth, reserve, women."""
+    found = set()
+    for text in texts:
+        if isinstance(text, str) and text:
+            found.update(level for level, pattern in _LEVEL_PATTERNS if pattern.search(text))
+    return frozenset(found)
+
+
+def competition_conflict(
+    sport: Optional[str],
+    league: Any,
+    pinnacle_names: Iterable[Any],
+    series_ticker: Optional[str],
+    kalshi_names: Iterable[Any],
+) -> Optional[str]:
+    """Why a Pinnacle game cannot be this Kalshi game's competition, or None.
+
+    Kalshi lists no youth or reserve games, and women's games only in the
+    women's and mixed series. A Pinnacle team name's markers must also appear
+    in Kalshi's own outcome names ("NAVI Junior" matches "NAVI Junior", but
+    "Chelsea (W)" never matches "Chelsea"). Esports league names follow each
+    title's own conventions, so only team names are compared there.
+    """
+    series = (series_ticker or "").upper()
+    pinnacle_team = competition_levels(*pinnacle_names)
+    kalshi_team = competition_levels(*kalshi_names)
+    if pinnacle_team != kalshi_team:
+        return "team_level_mismatch"
+    if sport in LOCALLY_MATCHED_SPORTS:
+        return None
+    levels = competition_levels(league) | pinnacle_team
+    if levels & {YOUTH, RESERVE} and not kalshi_team & {YOUTH, RESERVE}:
+        return "youth_or_reserve_competition"
+    if WOMEN in levels and series not in WOMEN_SERIES | MIXED_SERIES:
+        return "women_competition"
+    return None
+
+
 def sport_for_series(series_ticker: Optional[str]) -> Optional[str]:
     """Return the sport for a Kalshi game-winner series, if any."""
     return HEAD_TO_HEAD_SERIES.get((series_ticker or "").upper())

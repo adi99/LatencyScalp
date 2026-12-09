@@ -133,6 +133,18 @@ describe("Trading funnel", () => {
   };
 
   describe("opportunity funnel", () => {
+    it("starts from every alert considered when unmatched alerts are counted first", () => {
+      const report: FunnelReport = {
+        ...funnel, considered: 68_762,
+        steps: [{ key: "matching", label: "Matched to a quoted Kalshi market", passed: 17_822, stopped: 50_940,
+                  reasons: [{ reason: "market_unmapped", count: 42_922 }] }, ...funnel.steps],
+      };
+      render(<Funnel report={report} />);
+      const text = screen.getByRole("region", { name: "Opportunity funnel" }).textContent;
+      expect(text).toContain("Alerts and markets considered");
+      expect(text).toContain("Most are lost at matched to a quoted kalshi market (50,940 of 68,762)");
+    });
+
     it("names the step that loses the most", () => {
       expect(biggestLoss(funnel.steps)?.key).toBe("edge");
       render(<Funnel report={funnel} />);

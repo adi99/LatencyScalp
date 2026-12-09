@@ -1352,6 +1352,15 @@ class LatencyBot:
         )
         yes_passes = yes_edge is not None and yes_edge >= Config.MIN_EDGE_THRESHOLD
         reason = None if yes_passes else "edge_below_threshold"
+        unexplained = self._unexplained_edge(yes_settlement_edge, odds_data)
+        if yes_passes and unexplained > Config.MAX_UNEXPLAINED_EDGE:
+            # Kalshi and Pinnacle disagreed before this alert: most likely a
+            # wrong match (another competition of the same clubs), never a lag.
+            yes_passes, reason = False, "unexplained_edge"
+            logger.warning(
+                f"{ticker}: fair {fair_prob:.1%} vs ask {kalshi_yes_ask}¢ is {unexplained:.1%} "
+                f"beyond Pinnacle's latest move; suspected mismatch, not entering"
+            )
         # A three-way edge must survive a second devig method: one that only a
         # particular method produces is an artefact of that choice, not value.
         check_edge = None
@@ -1377,6 +1386,8 @@ class LatencyBot:
                 max(0.0, yes_edge_raw - yes_edge) if yes_edge is not None else None
             ),
             "minimum_edge": Config.MIN_EDGE_THRESHOLD,
+            "unexplained_edge": unexplained,
+            "maximum_unexplained_edge": Config.MAX_UNEXPLAINED_EDGE,
             "allowed_entry_side": "yes",
             "devig_check_fair_probability_yes": check_fair_prob,
             "devig_check_fee_adjusted_edge": check_edge,
@@ -1413,6 +1424,17 @@ class LatencyBot:
                 exit_price=yes_exit_price,
                 **entry,
             )
+
+    @staticmethod
+    def _unexplained_edge(settlement_edge: float, odds_data: Dict[str, Any] | None) -> float:
+        """How far fair value exceeds the ask beyond Pinnacle's latest no-vig move.
+
+        A first alert on a selection has no earlier price, so none of its gap
+        is explained by a move.
+        """
+        move = (odds_data or {}).get("_pinnacle_nvp_move")
+        explained = abs(move) if isinstance(move, (int, float)) and not isinstance(move, bool)             and math.isfinite(move) else 0.0
+        return max(0.0, settlement_edge - explained)
 
     def _fee_adjusted_exit_edge(
         self,
@@ -1576,7 +1598,13 @@ class LatencyBot:
             edge=edge,
             price=ask
         )
-        evaluated = {**calculation, "side": side, "size": size}
+        headroom_fn = getattr(self.executor, 'entry_contract_headroom', None)
+        headroom = await headroom_fn() if headroom_fn is not None else None
+        if isinstance(headroom, int) and not isinstance(headroom, bool) and size > headroom:
+            # Size to the per-minute contract limit; the limit would otherwise
+            # refuse the whole order. Fees are re-checked at this size below.
+            size = headroom
+        evaluated = {**calculation, "side": side, "size": size, "contract_headroom": headroom}
         if size <= 0:
             await self._capture_strategy_evaluation(
                 evaluated, "rejected", "position_sizing_zero",
@@ -2402,6 +2430,20 @@ class LatencyBot:
                        'verified': verified, 'reason': reason, 'source_updated_at': None}
             await recorder.capture('pinnodds_rest_verification', source='pinnodds', payload=payload, normalized=payload)
 
+    async def _record_flush_drop(self, opportunity, reason: str) -> None:
+        """Record a queued entry that was not sent, without ever stopping the flush."""
+        reason = reason if reason.startswith("flush_") else f"flush_{reason}"
+        try:
+            await self._capture_scored_opportunity(opportunity, "rejected", reason)
+        except Exception:
+            logger.debug("Could not record the flush drop of %s (%s)",
+                         getattr(opportunity, "ticker", None), reason, exc_info=True)
+
+    def _flush_drop(self, reason: str) -> None:
+        """Remember why the opportunity being revalidated was dropped; returns None."""
+        self._flush_drop_reason = reason
+        return None
+
     async def _revalidate_selective_opportunity(self, opportunity) -> Optional[Dict[str, Any]]:
         """
         Re-check fresh orderbook, edge, liquidity, and size before executing.
@@ -2411,7 +2453,7 @@ class LatencyBot:
         snapshots.
         """
         if opportunity.side != "yes":
-            return None
+            return self._flush_drop('yes_only_entries')
 
         from src.utils.liquidity_filter import check_market_liquidity_and_fees
 
@@ -2419,30 +2461,30 @@ class LatencyBot:
         side = opportunity.side
         pinnacle_price = await self._resolve_fresh_pinnacle_price(opportunity, side)
         if pinnacle_price is None or pinnacle_price <= 0:
-            return None
+            return self._flush_drop('stale_pinnacle_signal')
 
         market_metadata = self.market_index.get_market_metadata(ticker)
         if not market_metadata:
-            return None
+            return self._flush_drop('missing_market_metadata')
 
         orderbook = self.orderbook_manager.get_orderbook_snapshot(ticker)
         if not orderbook:
-            return None
+            return self._flush_drop('orderbook_snapshot_missing')
 
         bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
         if ask is None:
-            return None
+            return self._flush_drop('no_kalshi_quote')
 
         original_price = opportunity.price
         if ask > original_price:
-            return None
+            return self._flush_drop('original_entry_limit_no_longer_executable')
         ask = original_price
         kalshi_prob = ask / 100.0
         edge_raw, exit_price, edge = self._fee_adjusted_exit_edge(
             pinnacle_price, ask, bid, side, ticker=ticker,
         )
         if edge is None or edge < Config.MIN_EDGE_THRESHOLD:
-            return None
+            return self._flush_drop('verified_price_edge_gone')
 
         size = await self.position_manager.calculate_position_size(
             ticker=ticker,
@@ -2452,11 +2494,11 @@ class LatencyBot:
         size = min(size, opportunity.size)
         size, _sizing = self._cap_size_to_liquidity(ticker, side, ask, size)
         if size <= 0:
-            return None
+            return self._flush_drop('no_executable_liquidity')
 
         edge = self._edge_at_size(edge_raw, ask, size, side, exit_price, ticker=ticker)
         if edge < Config.MIN_EDGE_THRESHOLD:
-            return None
+            return self._flush_drop('edge_below_threshold_at_size')
 
         if not self._validate_entry_orderbook(
             ticker=ticker,
@@ -2465,7 +2507,7 @@ class LatencyBot:
             size=size,
         ):
             self._orderbook_staleness_rejection_count += 1
-            return None
+            return self._flush_drop('orderbook_validation_failed')
 
         market = {
             'ticker': ticker,
@@ -2483,7 +2525,7 @@ class LatencyBot:
             exit_price=exit_price,
         )
         if not should_trade:
-            return None
+            return self._flush_drop('liquidity_or_fee_check_failed')
 
         return {
             'price': ask,
@@ -2513,14 +2555,17 @@ class LatencyBot:
                     f"{opportunity.ticker} {opportunity.side.upper()}: Skipped - "
                     "Opportunity stale or below score threshold at flush"
                 )
+                await self._record_flush_drop(opportunity, "stale")
                 continue
 
+            self._flush_drop_reason = None
             validated = await self._revalidate_selective_opportunity(opportunity)
             if not validated:
+                reason = self._flush_drop_reason or "revalidation_failed"
                 logger.info(
-                    f"{opportunity.ticker} {opportunity.side.upper()}: Skipped - "
-                    "Failed fresh orderbook/edge/liquidity check at flush"
+                    f"{opportunity.ticker} {opportunity.side.upper()}: Skipped at flush - {reason}"
                 )
+                await self._record_flush_drop(opportunity, reason)
                 continue
 
             execution = opportunity.execution or {}
@@ -2542,6 +2587,10 @@ class LatencyBot:
                     ticker=opportunity.ticker, side=opportunity.side,
                 ),
             )
+            if not order_id:
+                # The executor recorded its own reason (hard risk, risk limits,
+                # shutdown); this ties the dropped opportunity to the decision.
+                await self._record_flush_drop(opportunity, "order_not_admitted")
             if order_id:
                 self._observe_betfair_entry(
                     order_id, opportunity.ticker, validated['price'], validated['size'],

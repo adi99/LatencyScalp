@@ -49,6 +49,11 @@ class KillSwitchConfig:
     # many books stale, while a few quiet markets checked on every alert must
     # not stop the engine (10 Dec: 14 checks of 6 quiet ITF books tripped it).
     min_orderbook_stale_books: int = 10
+    # A resync that fails across the feed: this share of all followed books
+    # has had no snapshot on the current connection for this long. A few
+    # books that never resync (a market closing) are left to the entry guard.
+    max_orderbook_resync_share: float = 0.25
+    orderbook_resync_grace_seconds: float = 120.0
     max_latency_ms: float = 1000.0
     min_latency_samples: int = 10
     disconnect_grace_seconds: float = 15.0
@@ -68,6 +73,7 @@ class KillSwitchManager:
         self._api_errors: Deque[float] = deque()
         self._orderbook_checks: Deque[tuple[float, bool, Optional[str]]] = deque()
         self._orderbook_check_sequence = 0
+        self._resync_stalled_since: Optional[float] = None
         self._latencies: Deque[tuple[float, float]] = deque()
         self._disconnect_since: Dict[str, Optional[float]] = {
             "pinnodds": None,
@@ -146,6 +152,26 @@ class KillSwitchManager:
     @staticmethod
     def _is_connected(value: Any) -> bool:
         return bool(value)
+
+    def _check_resync(self, backlog: Any, now: float) -> Optional[KillSwitchTrip]:
+        try:
+            awaiting, total = backlog
+        except (TypeError, ValueError):
+            return None
+        if total < self.config.min_orderbook_stale_books or awaiting / total < self.config.max_orderbook_resync_share:
+            self._resync_stalled_since = None
+            return None
+        if self._resync_stalled_since is None:
+            self._resync_stalled_since = now
+        stalled = now - self._resync_stalled_since
+        if stalled < self.config.orderbook_resync_grace_seconds:
+            return None
+        return KillSwitchTrip(
+            "orderbook_resync_stalled",
+            f"{awaiting}/{total} order books have had no snapshot on the current Kalshi "
+            f"connection for {stalled:.0f}s (limit {self.config.max_orderbook_resync_share:.0%} "
+            f"for {self.config.orderbook_resync_grace_seconds:.0f}s)",
+        )
 
     def _check_disconnect(
         self,
@@ -255,6 +281,7 @@ class KillSwitchManager:
             self._api_errors.clear()
             self._orderbook_checks.clear()
             self._disconnect_since["kalshi"] = None
+            self._resync_stalled_since = None
 
         unmapped_event_count = len(self._unmapped_event_times)
         if unmapped_event_count >= self.config.max_unmapped_events:
@@ -284,6 +311,12 @@ class KillSwitchManager:
                     f"breached {self.config.max_orderbook_stale_rate:.1%}",
                 )
                 return self.tripped
+
+        if not kalshi_maintenance:
+            trip = self._check_resync(state.get("orderbook_resync"), now)
+            if trip:
+                self.tripped = trip
+                return trip
 
         if len(self._latencies) >= self.config.min_latency_samples:
             latencies = sorted(latency for _, latency in self._latencies)

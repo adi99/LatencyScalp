@@ -1316,6 +1316,24 @@ class KalshiOrderbookManager:
         """Whether a usable snapshot arrived on the current connection."""
         return self.is_ready(ticker) and self.book_epoch.get(ticker) == self._epoch
 
+    def resync_backlog(self, tickers=None) -> tuple:
+        """(books awaiting a snapshot on the current connection, books that had one).
+
+        Only books that were ready before count: a market never snapshotted is
+        still starting, not resyncing. ``tickers`` limits the count to books
+        still followed, so markets dropped from the subscription do not stay
+        counted forever.
+        """
+        followed = None if tickers is None else set(tickers)
+        awaiting = total = 0
+        for ticker, epoch in self.book_epoch.items():
+            if followed is not None and ticker not in followed:
+                continue
+            total += 1
+            if epoch != self._epoch or self.pending_resync.get(ticker, False):
+                awaiting += 1
+        return awaiting, total
+
     def has_received_snapshot(self, ticker: str) -> bool:
         """Whether any valid snapshot was applied, including before a gap or reconnect."""
         return ticker in self.book_epoch

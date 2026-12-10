@@ -339,3 +339,45 @@ def test_api_errors_outside_maintenance_still_trip():
     for _ in range(10):
         manager.record_api_error(now=100)
     assert manager.evaluate({**HEALTHY, "kalshi_maintenance": False}, now=100).reason == "too_many_api_errors"
+
+
+
+def test_a_few_books_that_never_resync_do_not_trip():
+    """Regression for 10 Dec 19:32 UTC: 4 of 16 checked books stuck after a reconnect."""
+    manager = KillSwitchManager(KillSwitchConfig())
+    state = {**HEALTHY, "orderbook_resync": (4, 1100)}
+    assert manager.evaluate(state, now=0) is None
+    assert manager.evaluate(state, now=3600) is None
+
+
+def test_resync_stalled_across_the_feed_trips_after_its_grace():
+    manager = KillSwitchManager(KillSwitchConfig(orderbook_resync_grace_seconds=120))
+    state = {**HEALTHY, "orderbook_resync": (600, 1100)}
+    assert manager.evaluate(state, now=0) is None
+    assert manager.evaluate(state, now=119) is None
+    trip = manager.evaluate(state, now=121)
+    assert trip.reason == "orderbook_resync_stalled" and "600/1100" in trip.details
+
+
+def test_resync_recovering_within_the_grace_resets_the_clock():
+    manager = KillSwitchManager(KillSwitchConfig(orderbook_resync_grace_seconds=120))
+    assert manager.evaluate({**HEALTHY, "orderbook_resync": (600, 1100)}, now=0) is None
+    assert manager.evaluate({**HEALTHY, "orderbook_resync": (5, 1100)}, now=60) is None
+    assert manager.evaluate({**HEALTHY, "orderbook_resync": (600, 1100)}, now=100) is None
+    assert manager.evaluate({**HEALTHY, "orderbook_resync": (600, 1100)}, now=219) is None
+
+
+def test_resync_backlog_counts_only_followed_books_that_had_a_snapshot():
+    from src.kalshi.websocket import KalshiOrderbookManager
+    books = KalshiOrderbookManager()
+    for ticker in ("A", "B", "C"):
+        books.handle_snapshot({"type": "orderbook_snapshot", "seq": 1,
+                               "msg": {"market_ticker": ticker, "yes_dollars_fp": [["0.40", "10"]],
+                                       "no_dollars_fp": [["0.45", "10"]]}})
+    assert books.resync_backlog() == (0, 3)
+    books.mark_stream_down()
+    books.handle_snapshot({"type": "orderbook_snapshot", "seq": 1,
+                           "msg": {"market_ticker": "A", "yes_dollars_fp": [["0.40", "10"]],
+                                   "no_dollars_fp": [["0.45", "10"]]}})
+    assert books.resync_backlog() == (2, 3)
+    assert books.resync_backlog({"A", "B"}) == (1, 2)  # C is no longer followed

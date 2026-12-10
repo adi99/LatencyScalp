@@ -1144,8 +1144,10 @@ class LatencyBot:
         if result.snapshot_pending and not self.orderbook_manager.has_received_snapshot(ticker):
             logger.debug("%s: Waiting for the first Kalshi orderbook snapshot", ticker)
             return
-        self.kill_switch.record_orderbook_check(
-            stale=result.stale or result.snapshot_pending, ticker=ticker)
+        # Only data that is too old counts here. A book awaiting its snapshot
+        # after a reconnect is already blocked from entries; a resync failing
+        # across the feed is caught by the orderbook_resync state instead.
+        self.kill_switch.record_orderbook_check(stale=result.stale, ticker=ticker)
         if not result.ok:
             logger.warning(f"{ticker}: Fresh orderbook check failed - {result.reason}")
 
@@ -2820,7 +2822,21 @@ class LatencyBot:
             'pinnodds_connected': pinnodds_connected,
             'pinnodds_last_message_at': pinnodds_last_message_at,
             'kalshi_maintenance': self._kalshi_maintenance(),
+            'orderbook_resync': self._orderbook_resync_backlog(),
         }
+
+    def _orderbook_resync_backlog(self):
+        """(books awaiting a current snapshot, followed books that had one), or None."""
+        backlog = getattr(self.orderbook_manager, "resync_backlog", None)
+        if backlog is None:
+            return None
+        stream = getattr(self.kalshi_client, "stream_ws", None)
+        followed = getattr(stream, "desired_tickers", None)
+        try:
+            return backlog(followed)
+        except Exception:
+            logger.debug("Could not measure the order-book resync backlog", exc_info=True)
+            return None
 
     # Exchange-wide pauses Kalshi itself reports (status or schedule endpoints).
     KALSHI_EXCHANGE_PAUSES = frozenset({"exchange_inactive", "trading_paused", "scheduled_maintenance"})

@@ -62,9 +62,15 @@ class TestMainOrchestration:
         assert validate("HEALTHY")
         assert bot._paper_books_ready()
         assert bot.kill_switch.evaluate(health) is None
+        # A book awaiting its resync snapshot is blocked from entries but is not
+        # stale data: checking it repeatedly no longer stops the engine.
         for _ in range(20):
             assert not validate("RECOVERING")
-        assert bot.kill_switch.evaluate(health).reason == "stale_orderbook_rate_high"
+        assert bot.kill_switch.evaluate(health) is None
+        # A resync stalled across the followed books does, after its grace.
+        stalled = {**health, "orderbook_resync": (8, 10)}
+        assert bot.kill_switch.evaluate(stalled, now=1000) is None
+        assert bot.kill_switch.evaluate(stalled, now=1121).reason == "orderbook_resync_stalled"
 
         snapshot("RECOVERING", 4)
         assert validate("RECOVERING")

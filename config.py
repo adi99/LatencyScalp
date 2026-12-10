@@ -503,6 +503,9 @@ class Config:
     MAX_API_ERRORS = int(os.getenv("MAX_API_ERRORS", "10"))
     MAX_ORDERBOOK_STALE_RATE = float(os.getenv("MAX_ORDERBOOK_STALE_RATE", "0.25"))
     MIN_ORDERBOOK_STALE_SAMPLES = int(os.getenv("MIN_ORDERBOOK_STALE_SAMPLES", "20"))
+    # Distinct books that must have been checked before the stale-rate switch
+    # can trip; each book counts once, by its latest check.
+    MIN_ORDERBOOK_STALE_BOOKS = int(os.getenv("MIN_ORDERBOOK_STALE_BOOKS", "10"))
     MAX_PIPELINE_LATENCY_MS = float(os.getenv("MAX_PIPELINE_LATENCY_MS", "1000"))
     MIN_LATENCY_SAMPLES = int(os.getenv("MIN_LATENCY_SAMPLES", "10"))
     DISCONNECT_GRACE_SECONDS = float(os.getenv("DISCONNECT_GRACE_SECONDS", "15"))
@@ -1171,6 +1174,10 @@ class Config:
                 f"MAX_ORDERBOOK_STALE_RATE must be between 0 and 1, got {cls.MAX_ORDERBOOK_STALE_RATE}"
             )
 
+        if cls.MIN_ORDERBOOK_STALE_BOOKS <= 0:
+            errors.append(
+                f"MIN_ORDERBOOK_STALE_BOOKS must be positive, got {cls.MIN_ORDERBOOK_STALE_BOOKS}"
+            )
         if cls.MIN_ORDERBOOK_STALE_SAMPLES <= 0:
             errors.append(
                 f"MIN_ORDERBOOK_STALE_SAMPLES must be positive, got {cls.MIN_ORDERBOOK_STALE_SAMPLES}"

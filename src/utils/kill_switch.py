@@ -3,7 +3,26 @@
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, time as clock_time, timezone
 from typing import Any, Deque, Dict, Iterable, Optional
+from zoneinfo import ZoneInfo
+
+# Kalshi's weekly maintenance: Thursdays 03:00-05:00 US Eastern. Its REST API
+# fails and its feed goes quiet, so those health signals say nothing about
+# this bot then (10 Dec 2026: three shutdowns, 03:28-04:46 ET). The window is
+# widened by a few minutes on each side for clock skew and recovery.
+KALSHI_MAINTENANCE_ZONE = ZoneInfo("America/New_York")
+KALSHI_MAINTENANCE_WEEKDAY = 3  # Thursday
+KALSHI_MAINTENANCE_START = clock_time(2, 55)
+KALSHI_MAINTENANCE_END = clock_time(5, 15)
+
+
+def in_kalshi_weekly_maintenance(now: Optional[float] = None) -> bool:
+    """Whether ``now`` (epoch seconds) falls in Kalshi's weekly maintenance window."""
+    moment = datetime.fromtimestamp(now if now is not None else time.time(), timezone.utc)
+    local = moment.astimezone(KALSHI_MAINTENANCE_ZONE)
+    return (local.weekday() == KALSHI_MAINTENANCE_WEEKDAY
+            and KALSHI_MAINTENANCE_START <= local.time() < KALSHI_MAINTENANCE_END)
 
 
 @dataclass
@@ -25,6 +44,11 @@ class KillSwitchConfig:
     max_api_errors: int = 10
     max_orderbook_stale_rate: float = 0.25
     min_orderbook_stale_samples: int = 20
+    # Distinct order books that must have been checked in the window. The rate
+    # counts each book once, by its latest check: a feed-wide failure leaves
+    # many books stale, while a few quiet markets checked on every alert must
+    # not stop the engine (10 Dec: 14 checks of 6 quiet ITF books tripped it).
+    min_orderbook_stale_books: int = 10
     max_latency_ms: float = 1000.0
     min_latency_samples: int = 10
     disconnect_grace_seconds: float = 15.0
@@ -42,7 +66,8 @@ class KillSwitchManager:
         self._unmapped_event_times: Dict[str, float] = {}
         self._unmapped_event_sequence = 0
         self._api_errors: Deque[float] = deque()
-        self._orderbook_checks: Deque[tuple[float, bool]] = deque()
+        self._orderbook_checks: Deque[tuple[float, bool, Optional[str]]] = deque()
+        self._orderbook_check_sequence = 0
         self._latencies: Deque[tuple[float, float]] = deque()
         self._disconnect_since: Dict[str, Optional[float]] = {
             "pinnodds": None,
@@ -71,8 +96,21 @@ class KillSwitchManager:
     def record_api_error(self, now: Optional[float] = None) -> None:
         self._api_errors.append(now or time.time())
 
-    def record_orderbook_check(self, stale: bool, now: Optional[float] = None) -> None:
-        self._orderbook_checks.append((now or time.time(), stale))
+    def record_orderbook_check(
+        self, stale: bool, now: Optional[float] = None, ticker: Optional[str] = None,
+    ) -> None:
+        if ticker is None:
+            # Without a ticker every check stands for its own book.
+            ticker = f"unkeyed:{self._orderbook_check_sequence}"
+            self._orderbook_check_sequence += 1
+        self._orderbook_checks.append((now or time.time(), stale, ticker))
+
+    def _orderbook_stale_books(self) -> tuple[int, int]:
+        """(stale books, books checked) in the window, each book by its latest check."""
+        latest: Dict[str, bool] = {}
+        for _timestamp, stale, ticker in self._orderbook_checks:
+            latest[ticker] = stale
+        return sum(latest.values()), len(latest)
 
     def record_latency(self, latency_ms: float, now: Optional[float] = None) -> None:
         self._latencies.append((now or time.time(), float(latency_ms)))
@@ -207,6 +245,17 @@ class KillSwitchManager:
             )
             return self.tripped
 
+        # During Kalshi maintenance its API errors, quiet books and dropped
+        # stream are expected; entries are already paused by the exchange
+        # lifecycle. Evidence gathered then is discarded so it cannot trip
+        # the switch once maintenance ends. Loss, position and Pinnodds checks
+        # still apply.
+        kalshi_maintenance = bool(state.get("kalshi_maintenance"))
+        if kalshi_maintenance:
+            self._api_errors.clear()
+            self._orderbook_checks.clear()
+            self._disconnect_since["kalshi"] = None
+
         unmapped_event_count = len(self._unmapped_event_times)
         if unmapped_event_count >= self.config.max_unmapped_events:
             self.tripped = KillSwitchTrip(
@@ -223,15 +272,16 @@ class KillSwitchManager:
             )
             return self.tripped
 
-        if len(self._orderbook_checks) >= self.config.min_orderbook_stale_samples:
-            stale_count = sum(1 for _, stale in self._orderbook_checks if stale)
-            stale_rate = stale_count / len(self._orderbook_checks)
+        stale_books, checked_books = self._orderbook_stale_books()
+        if (len(self._orderbook_checks) >= self.config.min_orderbook_stale_samples
+                and checked_books >= self.config.min_orderbook_stale_books):
+            stale_rate = stale_books / checked_books
             if stale_rate >= self.config.max_orderbook_stale_rate:
                 self.tripped = KillSwitchTrip(
                     "stale_orderbook_rate_high",
                     f"Orderbook stale rate {stale_rate:.1%} "
-                    f"({stale_count}/{len(self._orderbook_checks)}) breached "
-                    f"{self.config.max_orderbook_stale_rate:.1%}",
+                    f"({stale_books}/{checked_books} books, {len(self._orderbook_checks)} checks) "
+                    f"breached {self.config.max_orderbook_stale_rate:.1%}",
                 )
                 return self.tripped
 
@@ -267,7 +317,7 @@ class KillSwitchManager:
             self.tripped = pinnodds_stale
             return pinnodds_stale
 
-        for name in ("pinnodds", "kalshi"):
+        for name in ("pinnodds",) if kalshi_maintenance else ("pinnodds", "kalshi"):
             trip = self._check_disconnect(
                 name,
                 self._is_connected(state.get(f"{name}_connected")),

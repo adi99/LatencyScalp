@@ -50,7 +50,7 @@ from src.replay import DeterministicEventRecorder, configuration_fingerprint, gi
 from src.utils.logger import get_logger, register_secrets, set_log_context, logging_stats, shutdown_logging
 from src.utils.runtime_timing import EventLoopLag
 from src.utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpenError
-from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager
+from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager, in_kalshi_weekly_maintenance
 from src.utils.orderbook_guard import OrderbookGuard
 from src.utils.health_check import ControlPlaneServer
 
@@ -574,6 +574,7 @@ class LatencyBot:
                 max_api_errors=Config.MAX_API_ERRORS,
                 max_orderbook_stale_rate=Config.MAX_ORDERBOOK_STALE_RATE,
                 min_orderbook_stale_samples=Config.MIN_ORDERBOOK_STALE_SAMPLES,
+                min_orderbook_stale_books=Config.MIN_ORDERBOOK_STALE_BOOKS,
                 max_latency_ms=Config.MAX_PIPELINE_LATENCY_MS,
                 min_latency_samples=Config.MIN_LATENCY_SAMPLES,
                 disconnect_grace_seconds=Config.DISCONNECT_GRACE_SECONDS,
@@ -1143,7 +1144,8 @@ class LatencyBot:
         if result.snapshot_pending and not self.orderbook_manager.has_received_snapshot(ticker):
             logger.debug("%s: Waiting for the first Kalshi orderbook snapshot", ticker)
             return
-        self.kill_switch.record_orderbook_check(stale=result.stale or result.snapshot_pending)
+        self.kill_switch.record_orderbook_check(
+            stale=result.stale or result.snapshot_pending, ticker=ticker)
         if not result.ok:
             logger.warning(f"{ticker}: Fresh orderbook check failed - {result.reason}")
 
@@ -2817,7 +2819,19 @@ class LatencyBot:
             'kalshi_connected': kalshi_connected,
             'pinnodds_connected': pinnodds_connected,
             'pinnodds_last_message_at': pinnodds_last_message_at,
+            'kalshi_maintenance': self._kalshi_maintenance(),
         }
+
+    # Exchange-wide pauses Kalshi itself reports (status or schedule endpoints).
+    KALSHI_EXCHANGE_PAUSES = frozenset({"exchange_inactive", "trading_paused", "scheduled_maintenance"})
+
+    def _kalshi_maintenance(self) -> bool:
+        """Kalshi is in maintenance: its weekly window, or an exchange-wide pause it reports."""
+        if in_kalshi_weekly_maintenance():
+            return True
+        machine = getattr(getattr(self, "exchange_lifecycle", None), "machine", None)
+        reasons = getattr(machine, "pause_reasons", None) or {}
+        return bool(self.KALSHI_EXCHANGE_PAUSES & set(reasons))
 
     async def _wait_for_shutdown(self, poll_seconds: float = 1.0):
         """Keep a standby's background monitoring running until shutdown is requested."""

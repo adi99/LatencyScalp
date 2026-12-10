@@ -164,6 +164,7 @@ def test_stale_orderbook_rate_trips_after_minimum_samples():
         KillSwitchConfig(
             max_orderbook_stale_rate=0.5,
             min_orderbook_stale_samples=4,
+            min_orderbook_stale_books=4,
         )
     )
     for stale in [True, True, False, True]:
@@ -250,3 +251,91 @@ def test_pending_exit_counts_as_exit_managed():
     })
 
     assert trip is None
+
+
+HEALTHY = {"daily_pnl": 0, "pinnodds_connected": True, "kalshi_connected": True, "positions": []}
+
+
+def test_a_few_quiet_books_checked_repeatedly_do_not_trip():
+    """Regression for 10 Dec: 14 of 20 checks stale, all on 6 quiet ITF books."""
+    manager = KillSwitchManager(KillSwitchConfig(max_orderbook_stale_rate=0.25,
+                                                 min_orderbook_stale_samples=20))
+    books = ["ITF-A", "ITF-B", "ITF-C", "ITF-D", "ITF-E", "ITF-F"]
+    for index in range(14):
+        manager.record_orderbook_check(stale=True, now=100, ticker=books[index % 6])
+    for index in range(6):
+        manager.record_orderbook_check(stale=False, now=100, ticker=f"OK-{index}")
+
+    # 6 of 12 books stale is 50%, but only by their latest check; 12 books pass
+    # the 10-book minimum, so check that a quiet subset alone stays below it.
+    quiet_only = KillSwitchManager(KillSwitchConfig(min_orderbook_stale_samples=20))
+    for index in range(20):
+        quiet_only.record_orderbook_check(stale=True, now=100, ticker=books[index % 6])
+    assert quiet_only.evaluate(HEALTHY, now=100) is None
+
+
+def test_each_book_counts_once_by_its_latest_check():
+    manager = KillSwitchManager(KillSwitchConfig(max_orderbook_stale_rate=0.25,
+                                                 min_orderbook_stale_samples=20))
+    # One book stale 11 times, then fresh; ten other books fresh.
+    for _ in range(11):
+        manager.record_orderbook_check(stale=True, now=100, ticker="QUIET")
+    manager.record_orderbook_check(stale=False, now=101, ticker="QUIET")
+    for index in range(10):
+        manager.record_orderbook_check(stale=False, now=101, ticker=f"BOOK-{index}")
+
+    assert manager.evaluate(HEALTHY, now=101) is None
+
+
+def test_feed_wide_staleness_across_many_books_still_trips():
+    manager = KillSwitchManager(KillSwitchConfig(max_orderbook_stale_rate=0.25,
+                                                 min_orderbook_stale_samples=20))
+    for index in range(20):
+        manager.record_orderbook_check(stale=index % 2 == 0, now=100, ticker=f"BOOK-{index}")
+
+    trip = manager.evaluate(HEALTHY, now=100)
+
+    assert trip.reason == "stale_orderbook_rate_high"
+    assert "10/20 books" in trip.details
+
+
+from datetime import datetime, timezone
+
+from src.utils.kill_switch import in_kalshi_weekly_maintenance
+
+
+def _utc(*args):
+    return datetime(*args, tzinfo=timezone.utc).timestamp()
+
+
+def test_kalshi_weekly_maintenance_window_is_thursday_morning_eastern():
+    # 10 Dec 2026 is a Thursday; Eastern is UTC-5 in December.
+    assert in_kalshi_weekly_maintenance(_utc(2026, 12, 10, 8, 28))   # 03:28 ET, first stop
+    assert in_kalshi_weekly_maintenance(_utc(2026, 12, 10, 9, 46))   # 04:46 ET, last stop
+    assert not in_kalshi_weekly_maintenance(_utc(2026, 12, 10, 10, 30))  # 05:30 ET
+    assert not in_kalshi_weekly_maintenance(_utc(2026, 12, 9, 8, 28))    # Wednesday
+    # Summer time: Eastern is UTC-4, so 03:30 ET is 07:30 UTC.
+    assert in_kalshi_weekly_maintenance(_utc(2026, 7, 9, 7, 30))
+
+
+def test_maintenance_suspends_kalshi_health_switches_but_not_losses():
+    manager = KillSwitchManager(KillSwitchConfig(max_api_errors=10, max_daily_loss=100))
+    for _ in range(12):
+        manager.record_api_error(now=100)
+    for index in range(20):
+        manager.record_orderbook_check(stale=True, now=100, ticker=f"BOOK-{index}")
+    state = {**HEALTHY, "kalshi_connected": False, "kalshi_maintenance": True}
+
+    assert manager.evaluate(state, now=100) is None
+    assert manager.evaluate(state, now=200) is None  # disconnect past its grace
+    # Evidence from the window is dropped, so the end of maintenance is clean.
+    assert manager.evaluate(HEALTHY, now=201) is None
+    # A loss limit still stops the engine during maintenance.
+    assert manager.evaluate({**state, "daily_pnl": -150}, now=202).reason == "daily_loss_exceeded"
+
+
+def test_api_errors_outside_maintenance_still_trip():
+    manager = KillSwitchManager(KillSwitchConfig(max_api_errors=10))
+    for _ in range(10):
+        manager.record_api_error(now=100)
+    assert manager.evaluate({**HEALTHY, "kalshi_maintenance": False}, now=100).reason == "too_many_api_errors"

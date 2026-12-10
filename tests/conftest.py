@@ -113,6 +113,15 @@ def _isolate_registered_secrets():
 
 
 @pytest.fixture(autouse=True)
+def _outside_kalshi_weekly_maintenance(monkeypatch):
+    """The engine's kill-switch state reads the wall clock for Kalshi's
+    Thursday-morning maintenance; tests must not depend on when they run.
+    The window itself is tested in tests/test_kill_switch.py."""
+    import main
+    monkeypatch.setattr(main, "in_kalshi_weekly_maintenance", lambda now=None: False)
+
+
+@pytest.fixture(autouse=True)
 def _drain_diagnostic_logging():
     """Write each test's queued log lines before pytest closes its output capture.
 

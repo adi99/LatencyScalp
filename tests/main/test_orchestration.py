@@ -32,7 +32,8 @@ class TestMainOrchestration:
         bot.orderbook_guard = OrderbookGuard(
             max_age_seconds=5, max_spread_dollars=.25, min_depth=1, market_close_buffer_seconds=0,
         )
-        bot.kill_switch = KillSwitchManager(KillSwitchConfig())
+        # One book is enough here; the minimum book count has its own tests.
+        bot.kill_switch = KillSwitchManager(KillSwitchConfig(min_orderbook_stale_books=1))
         health = {"pinnodds_connected": True, "kalshi_connected": True}
 
         def validate(ticker):
@@ -243,9 +244,9 @@ class TestMainOrchestration:
         failed = OrderbookValidation(False, "snapshot stale", stale=True)
         bot.orderbook_guard.validate.return_value = failed
         assert not bot._validate_entry_orderbook(ticker="T", side="yes", price=50, size=1)
-        bot.kill_switch.record_orderbook_check.assert_called_with(stale=True)
+        bot.kill_switch.record_orderbook_check.assert_called_with(stale=True, ticker="T")
         bot._record_orderbook_validation("T", OrderbookValidation(False, "depth"))
-        bot.kill_switch.record_orderbook_check.assert_called_with(stale=False)
+        bot.kill_switch.record_orderbook_check.assert_called_with(stale=False, ticker="T")
         assert bot._resolve_kill_switch_mark_price(entry_price=50, best_bid=40) == 40
         assert bot._resolve_kill_switch_mark_price(entry_price=3, best_bid=None) == 0
 

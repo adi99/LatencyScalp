@@ -58,12 +58,12 @@ export function Funnel({ report }: { report: FunnelReport | null | undefined }) 
             onClick={() => setOpen(expanded ? null : step.key)}>
             <span className="funnel-label">{step.label}</span>
             <span className="funnel-bar" aria-hidden="true"><span style={{ width: total ? `${Math.max(0.5, (step.passed / total) * 100)}%` : "0%" }} /></span>
-            <span className="funnel-count">{count(step.passed)} <small>({pct(step.passed, total)})</small></span>
+            <span className="funnel-count">{count(step.passed)} {step.key !== "submission" && <small>({pct(step.passed, total)})</small>}</span>
             <span className="funnel-lost">{step.stopped ? `−${count(step.stopped)}` : "—"}</span>
           </button>
           {expanded && <div id={`funnel-${step.key}`} className="funnel-detail">
             {step.reasons.length ? <ul>{step.reasons.map(r => <li key={r.reason}><span>{human(r.reason)}</span><strong>{count(r.count)}</strong></li>)}</ul>
-              : <p>Nothing stopped here.</p>}
+              : <p>No rejections recorded at this step.</p>}
             {step.key === "edge" && <NearMisses report={report} />}
           </div>}
         </li>;
@@ -76,7 +76,7 @@ export function Funnel({ report }: { report: FunnelReport | null | undefined }) 
       <div><span>Exit fills in profit</span><strong>{count(outcomes.profitable_exit_fills)}</strong>
         {outcomes.exit_fills ? <small>of {count(outcomes.exit_fills)} accounted exit fills</small> : null}</div>
     </div>
-    <p className="muted">Orders and fills are counted in their own units: one evaluation can send several orders, and an order can fill in parts. Entries still queued, expired or deduplicated after the final check are not shown as a step.</p>
+    <p className="muted">The final check counts one recorded pass per order. Older runs may lack these records. An evaluation can produce several orders, and an order can fill in parts.</p>
   </section>;
 }
 

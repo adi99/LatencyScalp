@@ -1137,7 +1137,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                     # Recheck here as well as at admission: shutdown can begin
                     # after enqueueing but before this worker takes the item.
                     if self._entries_blocked and order_request.get('action') != 'sell':
-                        await self._discard_unsent_order(order_request['client_order_id'])
+                        await self._discard_unsent_order(order_request['client_order_id'], reason="entries_blocked")
                     else:
                         await self._process_order(order_request)
                 except Exception as e:
@@ -1209,7 +1209,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
     async def _run_entry_submission(self, request):
         try:
             if self._entries_blocked and request.get('action') != 'sell':
-                await self._discard_unsent_order(request['client_order_id'])
+                await self._discard_unsent_order(request['client_order_id'], reason="entries_blocked")
             else:
                 # Includes current deadline/risk validation and the final
                 # pre-HTTP guard; admission is not permission to send stale work.
@@ -1234,8 +1234,20 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         the trades that were sent.
         """
         reason = await self._entry_submission_reason(order_request, submitting=submitting)
-        if reason and order_request.get("action") == "buy":
-            await self._record_entry_skip(order_request, reason)
+        if order_request.get("action") == "buy":
+            if reason:
+                await self._record_entry_skip(order_request, reason)
+            elif submitting and self.event_recorder is not None:
+                client_order_id = order_request["client_order_id"]
+                metadata = self.trade_metadata[client_order_id]
+                context = metadata.get("execution_context") or {}
+                self.event_recorder.capture_nowait(
+                    "entry_final_check_passed", source="executor",
+                    event_id=f"entry-final-check:{client_order_id}",
+                    payload={"client_order_id": client_order_id, "ticker": order_request["ticker"],
+                             "sport": context.get("evaluation_sport") or context.get("sport"),
+                             "operating_mode": metadata.get("operating_mode", "unknown")},
+                )
         return reason
 
     async def entry_contract_headroom(self) -> Optional[int]:
@@ -1251,17 +1263,21 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         return {"stage": "submission", "sport": (risk_context or {}).get("sport"),
                 "operating_mode": self._config_value("OPERATING_MODE", "unknown"), **details}
 
-    async def _record_entry_skip(self, order_request: Dict[str, Any], reason: str) -> None:
+    async def _record_entry_skip(
+        self, order_request: Dict[str, Any], reason: str, *, metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
         client_order_id = order_request.get("client_order_id")
         ledger = self.ledger
         if not client_order_id or ledger is None:
             return
-        metadata = self.trade_metadata.get(client_order_id) or {}
+        if metadata is None:
+            metadata = self.trade_metadata.get(client_order_id) or {}
         context = metadata.get("execution_context") or {}
         try:
             await ledger.record_decision(f"{client_order_id}:entry-skipped", "rejected", reason, {
                 "stage": "submission", "ticker": order_request.get("ticker"),
-                "sport": context.get("sport"), "operating_mode": metadata.get("operating_mode", "unknown"),
+                "sport": context.get("evaluation_sport") or context.get("sport"),
+                "operating_mode": metadata.get("operating_mode", "unknown"),
                 "pinnacle_reference_age_seconds": context.get("pinnacle_reference_age_seconds"),
             })
         except Exception:
@@ -1375,10 +1391,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         if (
             self._entries_blocked or self._operator_paused
         ) and order_request.get('action') != 'sell':
-            await self._discard_unsent_order(order_request['client_order_id'])
+            reason = "entries_blocked" if self._entries_blocked else "entries_paused"
+            await self._discard_unsent_order(order_request['client_order_id'], reason=reason)
             return
         if self.read_only:
-            await self._discard_unsent_order(order_request['client_order_id'])
+            await self._discard_unsent_order(order_request['client_order_id'], reason="read_only")
             return
         reason = await self._validate_entry_submission(order_request, submitting=False)
         if reason:
@@ -1449,11 +1466,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                     except Exception as exc:
                         self.block_new_entries("writer_lease_lost")
                         logger.critical("Batch order fenced because writer lease is invalid: %s", exc)
-                        await self._discard_unsent_order(client_order_id)
+                        await self._discard_unsent_order(client_order_id, reason="writer_lease_lost")
                         return
                 result = await self.kalshi_client.queue_order(order_params)
                 if isinstance(result, dict) and result.get('not_submitted'):
-                    await self._discard_unsent_order(client_order_id)
+                    await self._discard_refused_order(client_order_id, result)
                 else:
                     metadata = self.trade_metadata.get(client_order_id)
                     if metadata:
@@ -1474,7 +1491,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 await self.submission_guard()
             except Exception as exc:
                 self.block_new_entries("writer_lease_lost")
-                await self._discard_unsent_order(client_order_id)
+                await self._discard_unsent_order(client_order_id, reason="writer_lease_lost")
                 logger.critical("Submission fenced because writer lease is invalid: %s", exc)
                 return
         try:
@@ -1571,9 +1588,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                     f"(order_id: {order_id}, client_order_id: {client_order_id})"
                 )
             elif isinstance(order_response, dict) and order_response.get('not_submitted'):
-                if metadata:
-                    metadata['submission_started'] = False
-                await self._discard_unsent_order(client_order_id)
+                await self._discard_refused_order(client_order_id, order_response)
             else:
                 logger.error(f"Failed to place order: {order_response}")
                 if metadata:
@@ -1652,7 +1667,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                             result_client_order_id = result.get('_request_client_order_id') or params.get('client_order_id')
                             if result_client_order_id:
                                 if result.get('not_submitted'):
-                                    await self._discard_unsent_order(result_client_order_id)
+                                    await self._discard_refused_order(result_client_order_id, result)
                                 else:
                                     metadata = self.trade_metadata.get(result_client_order_id)
                                     if metadata:
@@ -1889,7 +1904,15 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         })
         return snapshot
 
-    async def _discard_unsent_order(self, client_order_id: str):
+    async def _discard_refused_order(self, client_order_id: str, result: Dict[str, Any]) -> None:
+        metadata = self.trade_metadata.get(client_order_id)
+        if metadata:
+            metadata['submission_started'] = False
+        error = result.get('error')
+        reason = error if isinstance(error, str) and error.isidentifier() else 'submission_refused'
+        await self._discard_unsent_order(client_order_id, reason=reason)
+
+    async def _discard_unsent_order(self, client_order_id: str, *, reason: Optional[str] = None):
         metadata = self.trade_metadata.get(client_order_id)
         if metadata and (
             metadata.get('order_id') or metadata.get('submission_started')
@@ -1898,10 +1921,14 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return
         tracker = self.latency_tracker
         if tracker and metadata:
-            event = tracker.stage(client_order_id, 'entry_rejected', reason='unsent_order_discarded')
+            event = tracker.stage(client_order_id, 'entry_rejected', reason=reason or 'unsent_order_discarded')
             if event:
                 metadata.setdefault('latency_events', []).append(event)
-        await self._drop_order_state(client_order_id)
+        try:
+            await self._drop_order_state(client_order_id)
+        finally:
+            if reason and metadata and metadata.get('action') == 'buy':
+                await self._record_entry_skip(metadata, reason, metadata=metadata)
 
     async def _discard_queued_entries(self):
         discarded, exits = [], []
@@ -1919,8 +1946,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         client = self.kalshi_client
         if client is not None and hasattr(client, 'discard_queued_entries'):
             discarded.extend(await client.discard_queued_entries())
+        reason = self._entry_block_reason or ("entries_paused" if self._operator_paused else "entries_blocked")
         for order in discarded:
-            await self._discard_unsent_order(order['client_order_id'])
+            await self._discard_unsent_order(order['client_order_id'], reason=reason)
         if discarded:
             logger.warning("Shutdown discarded %d unsent entry orders", len(discarded))
 
@@ -2041,7 +2069,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             client_order_id = params['client_order_id']
             metadata = self.trade_metadata.get(client_order_id)
             if params.get('action') != 'sell':
-                await self._discard_unsent_order(client_order_id)
+                await self._discard_unsent_order(client_order_id, reason="engine_stopped")
             elif metadata:
                 # Exit-only _process_order bypasses client batching.
                 await self._process_order({**metadata, 'size': params['count']})

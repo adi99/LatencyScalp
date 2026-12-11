@@ -332,8 +332,7 @@ FUNNEL_STEPS = (
                                                      'orderbook_validation_failed', 'execution_value_insufficient'},
      ('Liquidity check failed', 'Fee check failed')),
     ('scoring', 'Ranked for execution', {'score_below_threshold', 'opportunity_scoring_failed'}, ()),
-    # Queued entries re-checked just before sending (main._flush_selective_opportunities).
-    ('flush', 'Still valid when sent', set(), ('flush_',)),
+    ('flush', 'After recorded queue drops', set(), ('flush_',)),
 )
 NEAR_MISS_CENTS = 2.0
 
@@ -361,7 +360,11 @@ def funnel(db, f, tables):
     where, args = captured_clause(f)
     rows = db.execute(f"SELECT {captured_field('decision')}, {captured_field('reason')}, count(*) "
                       f"FROM captured_events WHERE event_type='strategy_evaluation' AND {where} GROUP BY 1, 2", args).fetchall()
-    if not rows:
+    confirmed = db.execute(
+        f"SELECT count(DISTINCT {captured_field('client_order_id')}) FROM captured_events "
+        f"WHERE event_type='entry_final_check_passed' AND {where}", args,
+    ).fetchone()[0]
+    if not rows and not confirmed:
         return None
     rejected = defaultdict(lambda: defaultdict(int))
     candidates = 0
@@ -398,7 +401,7 @@ def funnel(db, f, tables):
             remaining = max(0, remaining - lost)
         steps.append({'key': key, 'label': label, 'passed': remaining, 'stopped': lost, 'reasons': reasons(counts)})
     lost = sum(submission.values())
-    steps.append({'key': 'submission', 'label': 'Passed the final check before sending', 'passed': max(0, remaining - lost),
+    steps.append({'key': 'submission', 'label': 'Confirmed final entry checks passed', 'passed': confirmed,
                   'stopped': lost, 'reasons': reasons(submission)})
 
     outcomes = {'orders_sent': None, 'orders_filled': None, 'exit_fills': None, 'profitable_exit_fills': None}

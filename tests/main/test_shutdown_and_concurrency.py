@@ -8,6 +8,7 @@ import pytest
 
 import main
 from src.strategy.executor import TradeExecutor
+from src.strategy.opportunity_scorer import Opportunity, OpportunityScorer
 from tests.factories import make_bot, make_executor
 from tests.kalshi.async_client_helpers import client
 from tests.strategy.executor.state_and_shutdown_helpers import _bare_executor
@@ -320,6 +321,7 @@ def ranked_bot(count):
         pop_best_opportunities=Mock(side_effect=pop),
         get_best_opportunities=Mock(side_effect=lambda limit: pending[:limit]),
         should_execute=Mock(return_value=True),
+        expire_opportunities=Mock(),
     )
     bot._revalidate_selective_opportunity = AsyncMock(return_value={
         'price': 30, 'size': 1, 'edge': .2, 'sizing_edge': .2,
@@ -332,6 +334,71 @@ def ranked_bot(count):
 
 
 class TestSubmissionConcurrency:
+    def test_ranked_queue_reports_replacements_evictions_and_shutdown(self):
+        report_drop = Mock()
+        scorer = OpportunityScorer(max_opportunities=1, on_drop=report_drop)
+        first = Opportunity("T", "yes", "buy", 52, 10, .08, edge_score=.5)
+        newer = Opportunity("T", "yes", "buy", 52, 10, .08, edge_score=.6)
+        weaker = Opportunity("U", "yes", "buy", 52, 10, .08, edge_score=.2)
+        for opportunity in (first, newer, weaker):
+            scorer.add_opportunity(opportunity)
+        scorer.discard_opportunities("engine_stopped")
+        assert [call.args for call in report_drop.call_args_list] == [
+            (first, "superseded"), (weaker, "ranking_queue_full"), (newer, "engine_stopped"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_only_a_successful_final_buy_check_records_pass_evidence(self):
+        executor = make_executor()
+        executor.event_recorder = SimpleNamespace(capture_nowait=Mock())
+        executor._entry_submission_reason = AsyncMock(return_value=None)
+        executor._record_entry_skip = AsyncMock()
+        executor.trade_metadata["b1"] = {
+            "operating_mode": "shadow",
+            "execution_context": {"sport": "29", "evaluation_sport": "Soccer"},
+        }
+        request = {"client_order_id": "b1", "ticker": "T", "action": "buy"}
+
+        assert await executor._validate_entry_submission(request, submitting=False) is None
+        executor.event_recorder.capture_nowait.assert_not_called()
+        assert await executor._validate_entry_submission(request) is None
+        executor.event_recorder.capture_nowait.assert_called_once_with(
+            "entry_final_check_passed", source="executor", event_id="entry-final-check:b1",
+            payload={"client_order_id": "b1", "ticker": "T", "sport": "Soccer", "operating_mode": "shadow"},
+        )
+        executor._entry_submission_reason.return_value = "entry_expired"
+        assert await executor._validate_entry_submission(request) == "entry_expired"
+        executor._record_entry_skip.assert_awaited_once_with(request, "entry_expired")
+        assert executor.event_recorder.capture_nowait.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_expired_paused_signal_keeps_its_sport_and_records_no_order(self):
+        bot, _ = ranked_bot(0)
+        bot.event_recorder = SimpleNamespace(capture_nowait=Mock(), capture=AsyncMock())
+        bot.latency_tracker = SimpleNamespace(reject_signal=Mock())
+        scorer = bot.opportunity_scorer = OpportunityScorer(on_drop=bot._capture_ranked_drop)
+        scorer.clock = SimpleNamespace(time=lambda: 106.0)
+        opportunity = Opportunity("T", "yes", "buy", 52, 10, .08, timestamp=100.0)
+        signal = {"signal_id": "test-signal"}
+        token = main._EVALUATION_SPORT.set("Soccer")
+        try:
+            bot._queue_selective_opportunity(
+                opportunity, pinnacle_price=.65, kalshi_price=.52, risk_context={"latency_signal": signal},
+            )
+        finally:
+            main._EVALUATION_SPORT.reset(token)
+        bot.executor.trading_mode = Mock(return_value="paused")
+        bot.executor.entry_admission_capacity.return_value = 0
+
+        assert await bot._flush_selective_opportunities() is False
+        assert await bot._flush_selective_opportunities() is False
+        assert not scorer.opportunities
+        bot.executor.execute_trade.assert_not_awaited()
+        bot.latency_tracker.reject_signal.assert_called_once_with(signal, "flush_expired_while_paused")
+        bot.event_recorder.capture_nowait.assert_called_once()
+        payload = bot.event_recorder.capture_nowait.call_args.kwargs["payload"]
+        assert (payload["sport"], payload["reason"]) == ("Soccer", "flush_expired_while_paused")
+
     @pytest.mark.asyncio
     async def test_two_slots_skip_busy_market_preserve_fifo_and_leave_exit_capacity(self):
         executor = make_executor()

@@ -398,6 +398,12 @@ class LatencyTracker:
             return self._emit(signal_id, stage, client_order_id=client_order_id, **details)
 
     @observational
+    def reject_signal(self, context, reason):
+        signal_id = (context or {}).get('signal_id')
+        if signal_id in self.contexts:
+            self._emit(signal_id, 'entry_rejected', reason=reason)
+
+    @observational
     def refresh(self, context, odds, fair_prob):
         signal_id = (context or {}).get('signal_id')
         if signal_id in self.signals:

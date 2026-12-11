@@ -6,7 +6,7 @@ This module scores opportunities to prioritize the best trades.
 """
 
 import time
-from typing import Dict, List, Optional, Any
+from typing import Callable, Dict, List, Optional, Any
 from dataclasses import dataclass, field
 from datetime import datetime
 from ..utils.logger import get_logger
@@ -85,6 +85,7 @@ class OpportunityScorer:
         max_opportunities: int = 100,
         opportunity_ttl: float = 5.0,
         limit_rank_weight: float = 0.0,
+        on_drop: Optional[Callable[[Opportunity, str], None]] = None,
     ):
         """
         Initialize opportunity scorer.
@@ -103,6 +104,7 @@ class OpportunityScorer:
         self.max_opportunities = max_opportunities
         self.opportunity_ttl = opportunity_ttl
         self.limit_rank_weight = limit_rank_weight
+        self.on_drop = on_drop
         self.clock = time
         
         # Track opportunities
@@ -501,24 +503,26 @@ class OpportunityScorer:
         # Lazy cleanup: only cleanup if enough time has passed
         current_time = self.clock.time()
         if current_time - self._last_cleanup_time >= self._cleanup_interval:
-            self._cleanup_stale_opportunities()
+            self.expire_opportunities()
             self._last_cleanup_time = current_time
         
         # Keep one opportunity per market/side/action. Repeated odds updates
         # for the same game would otherwise queue one buy per update; the
         # newest reflects the latest prices and is revalidated before use.
         key = (opportunity.ticker, opportunity.side, opportunity.action)
-        self.opportunities = [
-            existing for existing in self.opportunities
-            if (existing.ticker, existing.side, existing.action) != key
-        ]
+        self._drop_opportunities(
+            lambda existing: (existing.ticker, existing.side, existing.action) == key,
+            "superseded",
+        )
         self.opportunities.append(opportunity)
         
         self._sort_by_rank()
         
         # Limit to max opportunities
         if len(self.opportunities) > self.max_opportunities:
+            removed = self.opportunities[self.max_opportunities:]
             self.opportunities = self.opportunities[:self.max_opportunities]
+            self._notify_drops(removed, "ranking_queue_full")
         
         logger.debug(f"Tracking {len(self.opportunities)} opportunities")
     
@@ -535,7 +539,7 @@ class OpportunityScorer:
         # Lazy cleanup: only cleanup if enough time has passed
         current_time = self.clock.time()
         if current_time - self._last_cleanup_time >= self._cleanup_interval:
-            self._cleanup_stale_opportunities()
+            self.expire_opportunities()
             self._last_cleanup_time = current_time
         
         # Limits are ranked relative to the current queue, which may have
@@ -586,26 +590,25 @@ class OpportunityScorer:
         max_limit = self._max_queued_limit()
         self.opportunities.sort(key=lambda o: self.rank_score(o, max_limit), reverse=True)
 
-    def _cleanup_stale_opportunities(self):
-        """
-        Remove stale opportunities (optimized with in-place filtering).
-        
-        Uses list comprehension for efficient filtering instead of creating
-        intermediate lists. Only called when cleanup interval has elapsed.
-        """
-        before_count = len(self.opportunities)
-        
-        # In-place filtering (more efficient than creating new list)
-        current_time = self.clock.time()
-        self.opportunities = [
-            opp for opp in self.opportunities
-            if (current_time - opp.timestamp) <= self.opportunity_ttl
-        ]
-        
-        after_count = len(self.opportunities)
-        
-        if before_count > after_count:
-            logger.debug(f"Removed {before_count - after_count} stale opportunities")
+    def expire_opportunities(self, reason: str = "expired") -> None:
+        cutoff = self.clock.time() - self.opportunity_ttl
+        self._drop_opportunities(lambda opportunity: opportunity.timestamp < cutoff, reason)
+
+    def discard_opportunities(self, reason: str) -> None:
+        removed, self.opportunities = self.opportunities, []
+        self._notify_drops(removed, reason)
+
+    def _drop_opportunities(self, matches: Callable[[Opportunity], bool], reason: str) -> None:
+        kept, removed = [], []
+        for opportunity in self.opportunities:
+            (removed if matches(opportunity) else kept).append(opportunity)
+        self.opportunities = kept
+        self._notify_drops(removed, reason)
+
+    def _notify_drops(self, removed: List[Opportunity], reason: str) -> None:
+        if self.on_drop is not None:
+            for opportunity in removed:
+                self.on_drop(opportunity, reason)
     
     def should_execute(self, opportunity: Opportunity) -> bool:
         """

@@ -631,6 +631,7 @@ class LatencyBot:
                 max_opportunities=Config.MAX_TRACKED_OPPORTUNITIES,
                 opportunity_ttl=Config.OPPORTUNITY_TTL_SECONDS,
                 limit_rank_weight=Config.PINNACLE_LIMIT_RANK_WEIGHT,
+                on_drop=self._capture_ranked_drop,
             )
             logger.info("✓ Opportunity scorer enabled for selective execution")
         else:
@@ -1665,6 +1666,8 @@ class LatencyBot:
             odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
         )
         risk_context.update(contract_rules=rules, price_evidence=price_evidence)
+        if evaluation_sport := _EVALUATION_SPORT.get():
+            risk_context["evaluation_sport"] = evaluation_sport
         # Calculate expected value
         expected_value = self.fee_calculator.calculate_profit_after_fees(
             edge=edge_raw,
@@ -1880,7 +1883,12 @@ class LatencyBot:
     async def _capture_scored_opportunity(
         self, opportunity, decision: str, reason: str | None,
     ) -> None:
-        await self._capture_strategy_evaluation({
+        await self._capture_strategy_evaluation(self._scored_opportunity_details(opportunity), decision, reason)
+
+    def _scored_opportunity_details(self, opportunity) -> Dict[str, Any]:
+        execution = opportunity.execution or {}
+        signal = (execution.get("risk_context") or {}).get("latency_signal") or {}
+        return {
             "ticker": opportunity.ticker, "side": opportunity.side,
             "action": opportunity.action, "price": opportunity.price,
             "size": opportunity.size, "edge": opportunity.edge,
@@ -1892,7 +1900,25 @@ class LatencyBot:
             "total_score": opportunity.total_score,
             "minimum_score": self.opportunity_scorer.min_total_score,
             "pinnacle_limit": getattr(opportunity, "pinnacle_limit", None),
-        }, decision, reason)
+            "sport": execution.get("evaluation_sport", _EVALUATION_SPORT.get()),
+            "signal_id": signal.get("signal_id"),
+        }
+
+    def _capture_ranked_drop(self, opportunity, reason: str) -> None:
+        """Report queue removals without waiting for the capture writer."""
+        logger.info("%s %s: Ranked entry dropped: %s", opportunity.ticker, opportunity.side, reason)
+        reason = f"flush_{reason}"
+        self._record_ranked_signal_rejection(opportunity, reason)
+        if self.event_recorder is not None:
+            details = self._scored_opportunity_details(opportunity)
+            details.update(decision="rejected", reason=reason, operating_mode=Config.OPERATING_MODE)
+            self.event_recorder.capture_nowait("strategy_evaluation", source="strategy", payload=details)
+
+    def _record_ranked_signal_rejection(self, opportunity, reason: str) -> None:
+        tracker = getattr(self, "latency_tracker", None)
+        if tracker is not None:
+            context = ((opportunity.execution or {}).get("risk_context") or {}).get("latency_signal")
+            tracker.reject_signal(context, reason)
 
     @staticmethod
     def _static_risk_context(
@@ -2279,6 +2305,7 @@ class LatencyBot:
             'sizing_edge': sizing_edge,
             'risk_context': dict(risk_context or {}),
             'exit_monitor': self.exit_monitor,
+            'evaluation_sport': _EVALUATION_SPORT.get(),
         }
         self.opportunity_scorer.add_opportunity(opportunity)
         # handle_odds_update signals the flush after evaluating every market
@@ -2500,6 +2527,7 @@ class LatencyBot:
         """Record a queued entry that was not sent, without ever stopping the flush."""
         reason = reason if reason.startswith("flush_") else f"flush_{reason}"
         try:
+            self._record_ranked_signal_rejection(opportunity, reason)
             await self._capture_scored_opportunity(opportunity, "rejected", reason)
         except Exception:
             logger.debug("Could not record the flush drop of %s (%s)",
@@ -2610,6 +2638,9 @@ class LatencyBot:
         capacity_fn = getattr(self.executor, 'entry_admission_capacity', None)
         capacity = capacity_fn() if capacity_fn else Config.SELECTIVE_EXECUTION_MAX_PER_FLUSH
         if capacity <= 0:
+            mode = self.executor.trading_mode()
+            reason = "expired_waiting_for_capacity" if mode == "active" else f"expired_while_{mode}"
+            self.opportunity_scorer.expire_opportunities(reason)
             return False
 
         opportunities = self.opportunity_scorer.pop_best_opportunities(
@@ -3697,6 +3728,9 @@ class LatencyBot:
                 pass
         
         await self.pinnodds_feed.close()
+        scorer = getattr(self, "opportunity_scorer", None)
+        if scorer is not None:
+            scorer.discard_opportunities("engine_stopped")
         if Config.INSTANCE_ROLE != "standby":
             await self._resolve_shutdown_exposure()
             await self.exit_monitor.stop()

@@ -174,9 +174,26 @@ def test_the_funnel_counts_survivors_and_reasons_step_by_step(funnel_reader):
     assert (steps['signal']['passed'], steps['verification']['passed'], steps['sizing']['passed']) == (7, 5, 4)
     assert steps['other']['reasons'] == [{'reason': 'something_new', 'count': 1}]
     assert (steps['scoring']['passed'], steps['flush']['passed'], steps['other']['passed']) == (3, 3, 2)
-    assert steps['submission']['passed'] == 1
+    assert steps['submission']['passed'] == 0  # Legacy candidates and order rows do not prove a final pass.
     assert steps['submission']['reasons'] == [{'reason': 'stale_pinnacle_signal', 'count': 1}]
     assert funnel['outcomes'] == {'orders_sent': 2, 'orders_filled': 1, 'exit_fills': 2, 'profitable_exit_fills': 1}
+
+
+@pytest.mark.asyncio
+async def test_final_passes_require_explicit_evidence_and_deduplicate_orders(tmp_path):
+    path = tmp_path / 'final-checks.db'
+    ledger = TransactionalLedger('sqlite+aiosqlite:///' + path.as_posix())
+    await ledger.initialize()
+    rows = [_evaluation(i, 'candidate') for i in range(95)]
+    for i, client_id, sport in ((100, 'b1', 'basketball'), (101, 'b1', 'basketball'), (102, 's1', 'soccer')):
+        rows.append({**_evaluation(i, None, client_order_id=client_id, sport=sport),
+                     'event_type': 'entry_final_check_passed'})
+    await ledger.append_captured_events(rows)
+    await ledger.close()
+    reader = LedgerReader(path)
+    assert _funnel(reader)['steps'][-1]['passed'] == 2
+    assert _funnel(reader, sport='basketball', mode='shadow')['steps'][-1]['passed'] == 1
+    assert _funnel(reader, sport='soccer', mode='shadow')['steps'][-1]['passed'] == 1
 
 
 def test_near_misses_are_edge_rejections_within_two_cents(funnel_reader):

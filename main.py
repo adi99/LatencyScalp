@@ -1356,15 +1356,8 @@ class LatencyBot:
         )
         yes_passes = yes_edge is not None and yes_edge >= Config.MIN_EDGE_THRESHOLD
         reason = None if yes_passes else "edge_below_threshold"
+        # Recorded for analysis only; it never blocks an entry.
         unexplained = self._unexplained_edge(yes_settlement_edge, odds_data)
-        if yes_passes and unexplained > Config.MAX_UNEXPLAINED_EDGE:
-            # Kalshi and Pinnacle disagreed before this alert: most likely a
-            # wrong match (another competition of the same clubs), never a lag.
-            yes_passes, reason = False, "unexplained_edge"
-            logger.warning(
-                f"{ticker}: fair {fair_prob:.1%} vs ask {kalshi_yes_ask}¢ is {unexplained:.1%} "
-                f"beyond Pinnacle's latest move; suspected mismatch, not entering"
-            )
         # A three-way edge must survive a second devig method: one that only a
         # particular method produces is an artefact of that choice, not value.
         check_edge = None
@@ -1391,7 +1384,6 @@ class LatencyBot:
             ),
             "minimum_edge": Config.MIN_EDGE_THRESHOLD,
             "unexplained_edge": unexplained,
-            "maximum_unexplained_edge": Config.MAX_UNEXPLAINED_EDGE,
             "allowed_entry_side": "yes",
             "devig_check_fair_probability_yes": check_fair_prob,
             "devig_check_fee_adjusted_edge": check_edge,
@@ -2041,7 +2033,10 @@ class LatencyBot:
         return result
 
     async def _verified_rest_snapshot(self, event, *, wait=True):
-        """Coalesce bounded REST observations without renewing alert freshness."""
+        """Coalesce bounded REST observations without renewing alert freshness.
+
+        When it returns None, ``_rest_check_failure(event)`` says why.
+        """
         from src.matching.contract_rules import digest, source_identity
         event_id = str(event.get('id') or event.get('event_id') or '')
         key = (event_id, digest(source_identity(event)), str(event.get('source_updated_at')),
@@ -2050,39 +2045,61 @@ class LatencyBot:
         if cache is None:
             cache = self._verified_price_cache = OrderedDict()
             self._verified_price_tasks = {}
-        def fresh(snapshot):
+
+        def mismatch(snapshot):
+            """Why a REST copy cannot confirm this alert, or None when it can."""
             if not isinstance(snapshot, dict):
-                return False
-            if (snapshot.get('source') != 'pinnodds_rest_verification'
-                    or snapshot.get('outcome_count') != event.get('outcome_count')
-                    or snapshot.get('period', 0) != event.get('period', 0)):
-                return False
+                return 'no_rest_copy', {}
+            if snapshot.get('source') != 'pinnodds_rest_verification':
+                return 'not_a_rest_copy', {'source': snapshot.get('source')}
+            if snapshot.get('outcome_count') != event.get('outcome_count'):
+                return 'outcome_count_mismatch', {'rest': snapshot.get('outcome_count'),
+                                                  'alert': event.get('outcome_count')}
+            if snapshot.get('period', 0) != event.get('period', 0):
+                return 'period_mismatch', {'rest': snapshot.get('period', 0), 'alert': event.get('period', 0)}
             stamp, age, duration = (snapshot.get('observation_monotonic'), snapshot.get('board_age_seconds'),
                                     snapshot.get('request_duration_seconds'))
-            return (all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            if not (all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
                         for v in (stamp, age, duration)) and age >= 0 and duration >= 0
-                    and time.monotonic() >= stamp
-                    and 0 <= time.monotonic() - stamp + age + duration <= Config.VERIFIED_PRICE_MAX_AGE_SECONDS)
+                    and time.monotonic() >= stamp):
+                return 'invalid_rest_timing', {'board_age_seconds': age, 'request_seconds': duration}
+            total = time.monotonic() - stamp + age + duration
+            if not 0 <= total <= Config.VERIFIED_PRICE_MAX_AGE_SECONDS:
+                return 'rest_copy_too_old', {'board_age_seconds': age, 'request_seconds': round(duration, 3),
+                                             'total_seconds': round(total, 3),
+                                             'limit_seconds': Config.VERIFIED_PRICE_MAX_AGE_SECONDS}
+            return None
+
         snapshot = cache.get(key)
-        if fresh(snapshot):
+        if snapshot is not None and mismatch(snapshot) is None:
             cache.move_to_end(key)
             return snapshot
         tasks = self._verified_price_tasks
         if key not in tasks:
             if len(tasks) >= 32:
+                self._note_rest_check_failure(event_id, 'too_many_checks_in_flight', in_flight=len(tasks))
                 return None
             async def observe():
                 try:
                     value = await self.pinnodds_feed.verify_rest_event(
                         event, timeout_seconds=Config.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS)
-                    if fresh(value):
+                    if value is None:
+                        failure = (getattr(self.pinnodds_feed, 'verification_failure', lambda _key: None)(event_id)
+                                   or {'reason': 'no_rest_copy', 'evidence': {}})
+                        self._note_rest_check_failure(event_id, failure['reason'], log=False,
+                                                      **failure.get('evidence', {}))
+                        return None
+                    problem = mismatch(value)
+                    if problem is None:
                         cache[key] = value
                         while len(cache) > 5000:
                             cache.popitem(last=False)
                         return value
+                    self._note_rest_check_failure(event_id, problem[0], **problem[1])
                     return None
                 except Exception:
                     logger.warning('Current Pinnodds price observation unavailable for %s', event_id, exc_info=True)
+                    self._note_rest_check_failure(event_id, 'observation_error', log=False)
                     return None
                 finally:
                     tasks.pop(key, None)
@@ -2092,36 +2109,81 @@ class LatencyBot:
             task.add_done_callback(self._reevaluation_tasks.discard)
         return await asyncio.shield(tasks[key]) if wait else None
 
+    def _note_rest_check_failure(self, event_id, reason, *, log=True, **evidence):
+        """Keep (and log) why an entry price check for this event produced no REST copy."""
+        failures = getattr(self, '_rest_check_failures', None)
+        if failures is None:
+            failures = self._rest_check_failures = OrderedDict()
+        failures.pop(str(event_id), None)
+        failures[str(event_id)] = {'reason': reason, 'evidence': evidence}
+        while len(failures) > 1000:
+            failures.popitem(last=False)
+        if log:
+            logger.warning('Entry price check for event %s failed: %s %s', event_id, reason,
+                           json.dumps(evidence, sort_keys=True, default=str))
+
+    def _rest_check_failure(self, event) -> Dict[str, Any]:
+        failures = getattr(self, '_rest_check_failures', None) or {}
+        event_id = str((event or {}).get('id') or (event or {}).get('event_id') or '')
+        return failures.get(event_id) or {'reason': 'unknown', 'evidence': {}}
+
     async def _verified_price(self, event, ticker, fair_prob, *, stage='decision', snapshot=None):
-        """Return fresh Pinnodds-only price evidence."""
-        details = dict(status='recent_alert', verified=False, reason='current_price_unverified')
+        """Return fresh Pinnodds-only price evidence.
+
+        A refusal keeps reason ``current_price_unverified`` and says why in
+        ``failure`` and ``failure_evidence``; every refusal is also logged.
+        """
+        def refused(failure, **evidence):
+            logger.warning('%s: current price unverified (%s) - %s %s', ticker, stage, failure,
+                           json.dumps(evidence, sort_keys=True, default=str))
+            return None, dict(status='recent_alert', verified=False, reason='current_price_unverified',
+                              failure=failure, failure_evidence=evidence)
+
         if not Config.pinnodds_rest_verification_for():
             source = event.get('source_updated_at')
-            if (event.get('source') not in ('pinnodds_sse_drop', 'pinnodds_sse_event')
-                    or type(source) not in (int, float) or not math.isfinite(source)
-                    or type(fair_prob) not in (int, float) or not 0 < fair_prob < 1):
-                return None, details
+            if event.get('source') not in ('pinnodds_sse_drop', 'pinnodds_sse_event'):
+                return refused('not_a_stream_alert', source=event.get('source'))
+            if type(source) not in (int, float) or not math.isfinite(source):
+                return refused('alert_without_source_time')
+            if type(fair_prob) not in (int, float) or not 0 < fair_prob < 1:
+                return refused('invalid_fair_price', fair_probability=fair_prob)
             age = time.time() - source
             if not 0 <= age <= Config.VERIFIED_PRICE_MAX_AGE_SECONDS:
-                return None, details
+                return refused('alert_too_old', alert_age_seconds=round(age, 3),
+                               limit_seconds=Config.VERIFIED_PRICE_MAX_AGE_SECONDS)
             return fair_prob, dict(status='verified_price', verified=True,
                 source='pinnodds_sse', quote_age_seconds=age, fair_probability=fair_prob,
                 valid_until_monotonic=time.monotonic() + Config.VERIFIED_PRICE_MAX_AGE_SECONDS - age)
-        snapshot = snapshot or await self._verified_rest_snapshot(event, wait=stage != 'exit')
+        if snapshot is None:
+            snapshot = await self._verified_rest_snapshot(event, wait=stage != 'exit')
+            if not isinstance(snapshot, dict):
+                failure = self._rest_check_failure(event)
+                return refused(failure['reason'], **failure['evidence'])
         if not isinstance(snapshot, dict):
-            return None, details
+            return refused('no_rest_copy')
         probability = await self._fresh_fair_prob(snapshot, ticker)
+        if (not isinstance(probability, (int, float)) or isinstance(probability, bool)
+                or not math.isfinite(probability) or not 0 < probability < 1):
+            # The REST copy did not normalize, match or price this market.
+            return refused('no_fair_price_from_rest_copy', probability=probability,
+                           league=snapshot.get('league'), sport_id=snapshot.get('sport_id'),
+                           home=snapshot.get('home'), away=snapshot.get('away'), starts=snapshot.get('starts'))
         stamp, age, duration = (snapshot.get('observation_monotonic'), snapshot.get('board_age_seconds'),
                                 snapshot.get('request_duration_seconds'))
-        if (not isinstance(probability, (int, float)) or isinstance(probability, bool)
-                or not math.isfinite(probability) or not 0 < probability < 1
-                or snapshot.get('source') != 'pinnodds_rest_verification'
-                or snapshot.get('outcome_count') != event.get('outcome_count')
-                or snapshot.get('period', 0) != event.get('period', 0)
-                or any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)
-                       for v in (stamp, age, duration)) or age < 0 or duration < 0 or time.monotonic() < stamp
-                or not 0 <= time.monotonic() - stamp + age + duration <= Config.VERIFIED_PRICE_MAX_AGE_SECONDS):
-            return None, details
+        if snapshot.get('source') != 'pinnodds_rest_verification':
+            return refused('not_a_rest_copy', source=snapshot.get('source'))
+        if snapshot.get('outcome_count') != event.get('outcome_count'):
+            return refused('outcome_count_mismatch', rest=snapshot.get('outcome_count'),
+                           alert=event.get('outcome_count'))
+        if snapshot.get('period', 0) != event.get('period', 0):
+            return refused('period_mismatch', rest=snapshot.get('period', 0), alert=event.get('period', 0))
+        if (any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)
+                for v in (stamp, age, duration)) or age < 0 or duration < 0 or time.monotonic() < stamp):
+            return refused('invalid_rest_timing', board_age_seconds=age, request_seconds=duration)
+        total = time.monotonic() - stamp + age + duration
+        if not 0 <= total <= Config.VERIFIED_PRICE_MAX_AGE_SECONDS:
+            return refused('rest_copy_too_old', board_age_seconds=age, request_seconds=round(duration, 3),
+                           total_seconds=round(total, 3), limit_seconds=Config.VERIFIED_PRICE_MAX_AGE_SECONDS)
         return min(fair_prob, probability), dict(status='verified_price', verified=True,
             source='pinnodds_rest', observation_monotonic=stamp, board_age_seconds=age,
             fair_probability=min(fair_prob, probability),

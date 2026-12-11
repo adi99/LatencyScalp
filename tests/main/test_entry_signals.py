@@ -811,3 +811,69 @@ class TestFeeClockConvergence:
     async def test_market_short_of_the_target_has_not_converged(self):
         monitor, position = _convergence_monitor(55, 57)
         assert (await monitor._check_exit_conditions(position)).reason != "convergence"
+
+
+class TestPriceCheckFailureReasons:
+    """Every refused price check names why (11 Dec 2026: 88 of 90 had no reason)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("change, failure", [
+        (dict(outcome_count=3), 'outcome_count_mismatch'),
+        (dict(period=1), 'period_mismatch'),
+        (dict(board_age_seconds=1.0), 'rest_copy_too_old'),
+    ])
+    async def test_a_rest_copy_that_cannot_confirm_says_why(self, monkeypatch, change, failure):
+        bot = real_price_bot(monkeypatch)
+        bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value={**snapshot(), **change})
+        fair, proof = await bot._verified_price(EVENT, 'HOME', .7)
+        assert fair is None and proof['reason'] == 'current_price_unverified'
+        assert proof['failure'] == failure
+
+    @pytest.mark.asyncio
+    async def test_the_pinnodds_reason_is_carried_when_no_rest_copy_arrives(self, monkeypatch):
+        bot = real_price_bot(monkeypatch)
+        bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value=None)
+        bot.pinnodds_feed.verification_failure = Mock(return_value={
+            'reason': 'rest_allowance_used', 'evidence': {'blocked_for_seconds': 12.0}})
+        fair, proof = await bot._verified_price(EVENT, 'HOME', .7)
+        assert fair is None
+        assert proof['failure'] == 'rest_allowance_used'
+        assert proof['failure_evidence'] == {'blocked_for_seconds': 12.0}
+
+    @pytest.mark.asyncio
+    async def test_a_rest_copy_the_pipeline_cannot_price_says_so(self, monkeypatch):
+        bot = real_price_bot(monkeypatch)
+        bot._fresh_fair_prob = AsyncMock(return_value=None)
+        bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value=snapshot())
+        fair, proof = await bot._verified_price(EVENT, 'HOME', .7)
+        assert fair is None and proof['failure'] == 'no_fair_price_from_rest_copy'
+
+    @pytest.mark.asyncio
+    async def test_a_stream_only_check_says_the_alert_was_too_old(self, monkeypatch):
+        bot = real_price_bot(monkeypatch)
+        monkeypatch.setattr(main.Config, 'pinnodds_rest_verification_for', lambda *args: False)
+        fair, proof = await bot._verified_price({**EVENT, 'source_updated_at': time.time() - 30}, 'HOME', .7)
+        assert fair is None and proof['failure'] == 'alert_too_old'
+
+
+class TestPinnoddsCheckFailureReasons:
+    @pytest.mark.asyncio
+    async def test_disconnected_stream_is_named(self, client):
+        client.connected = False
+        assert await client.verify_rest_event({'event_id': '123'}, timeout_seconds=1.0) is None
+        assert client.verification_failure('123')['reason'] == 'stream_not_connected'
+
+    @pytest.mark.asyncio
+    async def test_used_rest_allowance_is_named(self, client):
+        client.rest_budget = SimpleNamespace(try_acquire=lambda **_: False, used=lambda: {'second': 9},
+                                             blocked_for=0.0)
+        assert await client.verify_rest_event({'event_id': '123'}, timeout_seconds=1.0) is None
+        failure = client.verification_failure('123')
+        assert failure['reason'] == 'rest_allowance_used' and failure['evidence']['used'] == {'second': 9}
+
+    @pytest.mark.asyncio
+    async def test_a_stale_board_names_its_age(self, client):
+        client.session.get.return_value = response(**{"X-Data-Age-Ms": "1000"})
+        assert await client.verify_rest_event({'event_id': '123'}, timeout_seconds=1.0) is None
+        assert client.verification_failure('123')['reason'] in ('snapshot_observation_expired',
+                                                                 'snapshot_board_not_fresh')

@@ -319,9 +319,9 @@ class TestMainOrchestration:
         assert bot.executor.execute_trade.await_args.kwargs['side'] == 'yes'
 
     @pytest.mark.asyncio
-    async def test_gap_not_explained_by_a_pinnacle_move_is_refused(self, monkeypatch):
-        # Regression for the Aston Villa U19 price matched to the senior game:
-        # fair 79% against a 27¢ ask, with Pinnacle barely moving.
+    async def test_a_large_gap_without_a_pinnacle_move_is_recorded_not_refused(self, monkeypatch):
+        # The unexplained-edge limit was removed on 11 Dec 2026; the gap is
+        # still recorded with the evaluation for analysis.
         bot = _bot()
         bot.orderbook_manager.get_best_bid.return_value = 26
         bot._capture_strategy_evaluation = AsyncMock()
@@ -337,11 +337,9 @@ class TestMainOrchestration:
             kalshi_yes_bid=26, kalshi_no_bid=73,
         )
 
-        bot.executor.execute_trade.assert_not_awaited()
         call = bot._capture_strategy_evaluation.await_args_list[0]
-        calculation = call.args[0]
-        assert (call.kwargs["decision"], call.kwargs["reason"]) == ("rejected", "unexplained_edge")
-        assert calculation["unexplained_edge"] > main.Config.MAX_UNEXPLAINED_EDGE
+        assert call.kwargs["decision"] == "candidate"
+        assert call.args[0]["unexplained_edge"] > .4
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

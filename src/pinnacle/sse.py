@@ -185,6 +185,10 @@ class PinnoddsSSEClient:
         self.snapshot_failures = 0
         self.snapshot_failure_reasons = Counter()
         self.last_snapshot_failure = None
+        # Entry price checks that ended without a REST copy, by reason, and
+        # the latest reason per event (bounded) for the engine's evidence.
+        self.verification_failures = Counter()
+        self._verification_failure_by_event: Dict[str, Dict[str, Any]] = {}
         # Reconnect backfill from /api/drops (off on the Stream plan).
         self.backfill_enabled = backfill_enabled
         self._disconnected_at: Optional[float] = None
@@ -868,6 +872,27 @@ class PinnoddsSSEClient:
         # arbitrary exception messages/response bodies can contain credentials.
         logger.warning('Pinnodds snapshot rejected for event %s (%s): %s evidence=%s',
                        key, operation, reason, json.dumps(evidence, sort_keys=True))
+        if operation == 'entry_verification':
+            self._remember_verification_failure(key, reason, evidence)
+
+    def _remember_verification_failure(self, key, reason, evidence) -> None:
+        self.verification_failures[reason] += 1
+        failures = self._verification_failure_by_event
+        failures.pop(str(key), None)
+        failures[str(key)] = dict(reason=reason, evidence=dict(evidence), observed_at=time.time())
+        while len(failures) > 1000:
+            failures.pop(next(iter(failures)))
+
+    def _verification_skipped(self, key, reason, **evidence) -> None:
+        """An entry price check that ended before a REST copy was validated; returns None."""
+        self._remember_verification_failure(key, reason, evidence)
+        logger.warning('Pinnodds entry check skipped for event %s: %s evidence=%s',
+                       key, reason, json.dumps(evidence, sort_keys=True, default=str))
+        return None
+
+    def verification_failure(self, key) -> Optional[Dict[str, Any]]:
+        """Why the latest entry price check for this event ended without a REST copy."""
+        return self._verification_failure_by_event.get(str(key))
 
     async def verify_rest_event(self, signal: Dict[str, Any], *, timeout_seconds: float) -> Optional[Dict[str, Any]]:
         """Observe current REST prices without refreshing SSE source-time evidence.
@@ -875,24 +900,36 @@ class PinnoddsSSEClient:
         This explicit entry check remains available when Betfair disables bootstrap.
         No result is cached or dispatched as a new odds alert.
         """
-        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-            return None
-        if self.session is None or not self.running or not self.connected:
-            return None
         key = str(self._first_present(signal, "event_id", "id"))
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            return self._verification_skipped(key, 'invalid_timeout', timeout_seconds=timeout_seconds)
+        if self.session is None or not self.running or not self.connected:
+            return self._verification_skipped(key, 'stream_not_connected', session=self.session is not None,
+                                              running=bool(self.running), connected=bool(self.connected))
         started = time.monotonic()
         try:
             async with asyncio.timeout(timeout_seconds):
                 async with self._snapshot_lock:
-                    if time.monotonic() < self._snapshot_next_request_at:
-                        return None
+                    wait = self._snapshot_next_request_at - time.monotonic()
+                    if wait > 0:
+                        return self._verification_skipped(key, 'request_cooldown', wait_seconds=round(wait, 3))
                     self._snapshot_next_request_at = time.monotonic() + self._snapshot_min_interval_seconds
+                    denied_before = self.rest_budget_denials
                     snapshot = await self._fetch_moneyline_snapshot(key, verification=True)
-            if snapshot is None or not self.running or not self.connected:
-                return None
+            if snapshot is None:
+                if self.rest_budget_denials > denied_before:
+                    budget = self.rest_budget
+                    return self._verification_skipped(
+                        key, 'rest_allowance_used', used=getattr(budget, 'used', lambda: None)(),
+                        blocked_for_seconds=round(getattr(budget, 'blocked_for', 0.0), 1))
+                return self._verification_skipped(key, 'no_snapshot')
+            if not self.running or not self.connected:
+                return self._verification_skipped(key, 'stream_disconnected_during_check')
             elapsed = time.monotonic() - started
             if elapsed > timeout_seconds or snapshot["board_age_seconds"] + elapsed > timeout_seconds:
-                raise SnapshotValidationError('snapshot_observation_expired')
+                raise SnapshotValidationError('snapshot_observation_expired',
+                    board_age_seconds=snapshot["board_age_seconds"], request_seconds=round(elapsed, 3),
+                    limit_seconds=timeout_seconds)
             if self._reject_prematch(snapshot):
                 raise SnapshotValidationError('snapshot_not_live')
             identity = self._game_identity(snapshot)
@@ -1876,12 +1913,16 @@ class PinnoddsSSEClient:
 
         It is carried for its own sake, not as game identity: an esports
         game's title is read from it, and a message without one must not
-        look like a changed game.
+        look like a changed game. Drop alerts name it ``league``; REST events
+        (/kit/v1/details, /kit/v1/markets) name it ``league_name``. Reading only
+        ``league`` left every REST entry check on esports without a title, so
+        the normalizer dropped it and the entry was refused without a log line.
         """
         for source in sources:
-            league = (source or {}).get("league")
-            if isinstance(league, str) and league.strip():
-                return {"league": league}
+            for field in ("league", "league_name"):
+                league = (source or {}).get(field)
+                if isinstance(league, str) and league.strip():
+                    return {"league": league}
         return {}
 
     @classmethod

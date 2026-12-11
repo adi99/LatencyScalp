@@ -320,11 +320,6 @@ class Config:
     # CRITICAL: Set conservatively! Round-trip fees at 50¢ = 8% of cost
     # Recommended: Start at 5-8% minimum edge, adjust based on results
     MIN_EDGE_THRESHOLD = float(os.getenv("MIN_EDGE_THRESHOLD", "0.05"))  # 5% minimum edge
-    # A latency edge exists because Pinnacle just moved and Kalshi has not.
-    # Fair value above the Kalshi ask by more than Pinnacle's latest no-vig
-    # move plus this much was there before the alert: a wrong match or a
-    # different competition, not a lag. Such an entry is refused.
-    MAX_UNEXPLAINED_EDGE = float(os.getenv("MAX_UNEXPLAINED_EDGE", "0.15"))
     ENTRY_SIZING_MODE = os.getenv("ENTRY_SIZING_MODE", "quarter_kelly").strip().lower()
     FIXED_ENTRY_CASH_FRACTION = float(os.getenv("FIXED_ENTRY_CASH_FRACTION", "0.01"))
     MAX_ENTRY_BANKROLL_FRACTION = float(os.getenv("MAX_ENTRY_BANKROLL_FRACTION", "1.0"))
@@ -769,8 +764,6 @@ class Config:
             errors.append("PINNACLE_LIMIT_RANK_WEIGHT must be between 0 and 1")
         if not 0 <= cls.PINNACLE_MIN_NVP_MOVE < 1:
             errors.append("PINNACLE_MIN_NVP_MOVE must be at least 0 and below 1")
-        if not 0 < cls.MAX_UNEXPLAINED_EDGE < 1:
-            errors.append("MAX_UNEXPLAINED_EDGE must be above 0 and below 1")
         return errors
 
     @classmethod

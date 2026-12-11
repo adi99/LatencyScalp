@@ -205,7 +205,11 @@ def esports_title(league: Any) -> Optional[str]:
 
 
 def matching_sport(sport: Optional[str], event: Dict[str, Any]) -> Optional[str]:
-    """The sport a game is matched under: the esports title for esports, else the sport itself."""
+    """The sport a game is matched under: the esports title for esports, else the sport itself.
+
+    Pinnodds drop alerts name the league ``league``; its REST boards and event
+    details name it ``league_name``.
+    """
     if sport == ESPORTS:
-        return esports_title(event.get("league"))
+        return esports_title(event.get("league") or event.get("league_name"))
     return sport

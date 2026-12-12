@@ -39,8 +39,19 @@ export function HealthRow({ snapshot, fresh }: { snapshot: Snapshot | null; fres
         <dl className="health-metrics">
           <div><dt>Rate</dt><dd>{formatRate(stage)}</dd></div>
           <div><dt>Errors</dt><dd><span className={stage.errors.value ? "negative" : ""}>{stage.errors.value == null ? "—" : stage.errors.value}</span><small>{stage.errors.label}</small></dd></div>
-          <div><dt>Latency</dt><dd>{formatLatency(stage.latency.value_ms)}<small>{stage.latency.label}</small></dd></div>
+          <div><dt>{stage.activity ? "Age" : "Latency"}</dt><dd>{formatLatency(stage.latency.value_ms)}<small>{stage.latency.label}</small></dd></div>
         </dl>
+        {stage.activity && <details className="health-activity">
+          <summary>Stream activity</summary>
+          <dl>
+            <div><dt>Last stream traffic</dt><dd>{formatLatency(stage.activity.stream_age_ms)}</dd></div>
+            <div><dt>Last raw odds item</dt><dd>{formatLatency(stage.activity.odds_age_ms)}</dd></div>
+            {stage.activity.counts.map(item => <div key={item.label}>
+              <dt>{item.label}</dt><dd>{item.value == null ? "—" : item.value.toLocaleString("en-US")}</dd>
+            </div>)}
+          </dl>
+          <p>Counts cover roughly the last minute. Normalization and filtering counts can include backfill and are not one-to-one with raw odds items.</p>
+        </details>}
         {i < rows.length - 1 && <span className="health-arrow" aria-hidden="true">→</span>}
       </li>)}</ol>}
   </section>;

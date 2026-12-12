@@ -978,8 +978,12 @@ async def test_health_rows_and_paper_balance_are_shape_checked(reader):
     good = {'key': 'kalshi', 'label': 'Kalshi order books', 'status': 'warn', 'rate': {'value': 12.5, 'unit': 'updates/min'},
             'errors': {'value': 2, 'label': 'sequence gaps (1 min)'}, 'latency': {'value_ms': 3.0, 'label': 'p95'},
             'note': 'x' * 500, 'secret': 'dropped'}
+    pinnodds = {'key': 'pinnodds', 'status': 'ok', 'activity': {
+        'counts': [{'label': 'Raw odds items', 'value': 0, 'secret': 'dropped'}, 'bad'],
+        'stream_age_ms': 1200, 'odds_age_ms': True, 'secret': 'dropped',
+    }}
     status = {'operating_mode': 'shadow', 'paper_account': {'starting_balance': 1000},
-              'health_row': [good, {'status': 'exploded'}, 'nonsense', {**good, 'rate': {'value': True}}]}
+              'health_row': [good, {'status': 'exploded'}, 'nonsense', {**good, 'rate': {'value': True}}, pinnodds]}
     engine = web.Application()
     engine.router.add_get('/status', lambda request: web.json_response(status))
     async with TestServer(engine) as control:
@@ -988,8 +992,10 @@ async def test_health_rows_and_paper_balance_are_shape_checked(reader):
             await login(client, 'test-token')
             data = await (await client.get('/api/snapshot')).json()
     rows = data['health_row']
-    assert len(rows) == 2 and 'secret' not in rows[0] and len(rows[0]['note']) == 200
+    assert len(rows) == 3 and 'secret' not in rows[0] and len(rows[0]['note']) == 200
     assert rows[0]['rate'] == {'value': 12.5, 'unit': 'updates/min'} and rows[1]['rate']['value'] is None
+    assert rows[2]['activity'] == {'counts': [{'label': 'Raw odds items', 'value': 0}],
+                                    'stream_age_ms': 1200, 'odds_age_ms': None}
     assert data['paper_account'] == {'starting_balance': 1000}
 
 

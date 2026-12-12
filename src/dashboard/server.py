@@ -411,11 +411,23 @@ def create_app(reader, admin, *, control_url='http://127.0.0.1:9090', control_to
             if not isinstance(row, dict) or row.get('status') not in ('ok', 'warn', 'down', 'idle'):
                 continue
             rate, errors, latency = (row.get(k) if isinstance(row.get(k), dict) else {} for k in ('rate', 'errors', 'latency'))
-            result.append({'key': str(row.get('key', ''))[:40], 'label': str(row.get('label', ''))[:80], 'status': row['status'],
+            stage = {'key': str(row.get('key', ''))[:40], 'label': str(row.get('label', ''))[:80], 'status': row['status'],
                            'rate': {'value': number(rate.get('value')), 'unit': str(rate.get('unit', ''))[:40]},
                            'errors': {'value': number(errors.get('value')), 'label': str(errors.get('label', ''))[:60]},
                            'latency': {'value_ms': number(latency.get('value_ms')), 'label': str(latency.get('label', ''))[:60]},
-                           'note': str(row['note'])[:200] if row.get('note') else None})
+                           'note': str(row['note'])[:200] if row.get('note') else None}
+            activity = row.get('activity')
+            if stage['key'] == 'pinnodds' and isinstance(activity, dict) and isinstance(activity.get('counts'), list):
+                stage['activity'] = {
+                    'counts': [
+                        {'label': item['label'][:60], 'value': number(item.get('value'))}
+                        for item in activity['counts'][:12]
+                        if isinstance(item, dict) and isinstance(item.get('label'), str)
+                    ],
+                    'stream_age_ms': number(activity.get('stream_age_ms')),
+                    'odds_age_ms': number(activity.get('odds_age_ms')),
+                }
+            result.append(stage)
         return result
 
     def paper_account(report):

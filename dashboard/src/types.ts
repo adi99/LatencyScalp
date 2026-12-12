@@ -158,6 +158,11 @@ export type HealthStage = {
   key: string; label: string; status: "ok" | "warn" | "down" | "idle";
   rate: {value: number | null; unit: string}; errors: {value: number | null; label: string};
   latency: {value_ms: number | null; label: string}; note: string | null;
+  activity?: {
+    counts: {label: string; value: number | null}[];
+    stream_age_ms: number | null;
+    odds_age_ms: number | null;
+  };
 };
 export type RealizedPoint = {day: string; net_realized_pnl: string; cumulative: string};
 

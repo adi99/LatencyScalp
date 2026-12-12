@@ -34,7 +34,8 @@ def test_rates_need_ten_seconds_and_cover_the_last_minute():
 
 def _inputs(**over):
     inputs = dict(
-        pinnodds={'total_events': 0, 'dropped_events': 0, 'connected': True, 'age_seconds': 2.0, 'silent': False, 'degraded': False},
+        pinnodds={'strategy_alerts': 0, 'dropped_events': 0, 'connected': True, 'strategy_age_seconds': 2.0,
+                  'silent': False, 'degraded': False},
         matching={'lookups': 0, 'api_failures': 0, 'consecutive_failures': 0, 'pending': 0, 'decision_p95_ms': 4.0},
         books={'updates': 0, 'sequence_gaps': 0, 'connected': True, 'synchronized': True, 'dispatch_p95_ms': 1.5},
         orders={'sent_last_minute': 2, 'rejected_last_minute': 0, 'ack_p95_ms': 60.0, 'auth_errors': False, 'entries_allowed': True},
@@ -52,7 +53,7 @@ def test_all_stages_are_reported_in_data_flow_order():
     rows = health_row.build(RateWindow(), latency_limit_ms=500, **_inputs())
     assert [r['key'] for r in rows] == ['pinnodds', 'matching', 'kalshi', 'orders']
     assert all(r['status'] == 'ok' for r in rows)
-    assert rows[0]['latency'] == {'value_ms': 2000.0, 'label': 'since last alert'}
+    assert rows[0]['latency'] == {'value_ms': 2000.0, 'label': 'since last strategy alert'}
     assert rows[3]['rate'] == {'value': 2, 'unit': 'sent (1 min)'} and rows[0]['rate']['value'] is None  # still measuring
 
 
@@ -82,3 +83,33 @@ def test_errors_in_the_last_minute_degrade_a_stage():
     rows = _rows(window, books={'sequence_gaps': 2}, pinnodds={'dropped_events': 1})
     assert rows['kalshi']['errors']['value'] == 2 and rows['kalshi']['status'] == 'warn'
     assert rows['pinnodds']['errors']['value'] == 1 and rows['pinnodds']['status'] == 'warn'
+
+
+def test_keepalives_raw_odds_and_strategy_receipt_are_independent():
+    clock = Clock()
+    window = RateWindow(clock)
+    base = {'keepalives': 0, 'controls': 0, 'raw_odds': 0, 'unsupported_markets': 0, 'strategy_age_seconds': None}
+    _rows(window, pinnodds=base)
+
+    clock.now = 60
+    keepalives = {**base, 'keepalives': 6, 'stream_age_seconds': 1}
+    quiet = _rows(window, pinnodds=keepalives)['pinnodds']
+    assert quiet['rate']['value'] == 0
+    assert quiet['latency']['value_ms'] is None
+    assert quiet['activity']['stream_age_ms'] == 1000
+    assert quiet['activity']['odds_age_ms'] is None
+    assert 'No raw odds' in quiet['note']
+
+    clock.now = 120
+    raw = {**keepalives, 'raw_odds': 4, 'unsupported_markets': 4, 'odds_age_seconds': 2}
+    filtered = _rows(window, pinnodds=raw)['pinnodds']
+    assert filtered['rate']['value'] == 0
+    assert filtered['latency']['value_ms'] is None
+    assert filtered['activity']['odds_age_ms'] == 2000
+    assert {'label': 'Unsupported markets', 'value': 4} in filtered['activity']['counts']
+    assert 'No alerts reached the strategy' in filtered['note']
+
+    clock.now = 180
+    received = _rows(window, pinnodds={**raw, 'strategy_alerts': 1, 'strategy_age_seconds': 3})['pinnodds']
+    assert received['rate']['value'] == 1
+    assert received['latency']['value_ms'] == 3000

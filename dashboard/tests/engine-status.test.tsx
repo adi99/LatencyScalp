@@ -217,6 +217,25 @@ describe("Health row", () => {
       render(<HealthRow snapshot={{ engine_online: true, health_row: null } as unknown as Snapshot} fresh />);
       expect(screen.getByText(/does not report stage health/)).toBeTruthy();
     });
+
+    it("shows raw odds separately from keep-alives and strategy alerts", () => {
+      const rows = [stage({
+        rate: { value: 0, unit: "strategy alerts/min" },
+        latency: { value_ms: null, label: "since last strategy alert" },
+        activity: {
+          counts: [{ label: "Raw odds items", value: 0 }, { label: "Keep-alive comments", value: 6 }],
+          stream_age_ms: 1300,
+          odds_age_ms: null,
+        },
+      })];
+      render(<HealthRow snapshot={{ engine_online: true, health_row: rows } as Snapshot} fresh />);
+      expect(screen.getByText("0 strategy alerts/min")).toBeTruthy();
+      const activity = screen.getByText("Stream activity").closest("details")!;
+      expect(within(activity).getByText("Last stream traffic").nextElementSibling?.textContent).toBe("1.3 s");
+      expect(within(activity).getByText("Last raw odds item").nextElementSibling?.textContent).toBe("—");
+      expect(within(activity).getByText("Raw odds items").nextElementSibling?.textContent).toBe("0");
+      expect(within(activity).getByText("Keep-alive comments").nextElementSibling?.textContent).toBe("6");
+    });
   });
 });
 

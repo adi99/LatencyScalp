@@ -216,6 +216,7 @@ class PinnoddsSSEClient:
         # last_message_at only: they prove the connection, not fresh data.
         self.last_data_at: Optional[float] = None
         self.last_odds_message_at: Optional[float] = None
+        self.last_raw_odds_at: Optional[float] = None
 
         self.active_tasks: set[asyncio.Task] = set()
         self.max_concurrent_tasks = max_concurrent_tasks
@@ -225,6 +226,8 @@ class PinnoddsSSEClient:
         self.stale_events_skipped_count = 0
         self.sse_frames_count = 0
         self.control_messages_count = 0
+        self.raw_odds_count = 0
+        self.malformed_payload_count = 0
         self.filtered_sport_count = 0
         self.incomplete_drop_count = 0
         self.unsupported_market_count = 0
@@ -448,6 +451,7 @@ class PinnoddsSSEClient:
         try:
             payload = json.loads(payload_text)
         except json.JSONDecodeError as exc:
+            self.malformed_payload_count += 1
             logger.error("Failed to parse Pinnodds SSE payload: %s", exc)
             return
 
@@ -468,8 +472,12 @@ class PinnoddsSSEClient:
                     self._observe_raw_drop(item, received_at, received_monotonic_ns)
         for item in items:
             if not self._validate_message(item):
+                self.malformed_payload_count += 1
                 logger.warning("Invalid Pinnodds message structure, skipping: %r", item)
                 continue
+            if not self._is_control_message(item):
+                self.raw_odds_count += 1
+                self.last_raw_odds_at = received_at
             await self._process_item(item, received_at, received_monotonic_ns)
 
     def _observe_raw_drop(self, item, received_at, received_monotonic_ns):
@@ -1723,7 +1731,8 @@ class PinnoddsSSEClient:
 
     @staticmethod
     def _is_control_message(data: Dict[str, Any]) -> bool:
-        return data.get("type") in {
+        message_type = data.get("type")
+        return isinstance(message_type, str) and message_type in {
             "connected",
             "welcome",
             "ping",
@@ -2068,6 +2077,9 @@ class PinnoddsSSEClient:
             "pending_snapshots": len(self._snapshot_tasks),
             "sse_frames": self.sse_frames_count,
             "control_messages": self.control_messages_count,
+            "raw_odds_items": self.raw_odds_count,
+            "last_raw_odds_at": self.last_raw_odds_at,
+            "malformed_payloads": self.malformed_payload_count,
             "filtered_sports": self.filtered_sport_count,
             "incomplete_drops": self.incomplete_drop_count,
             "unsupported_markets": self.unsupported_market_count,

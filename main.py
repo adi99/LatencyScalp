@@ -661,6 +661,8 @@ class LatencyBot:
         # Latency and unmapped event tracking
         from collections import deque
         self._pipeline_latencies = deque(maxlen=1000)  # Automatically limits size
+        self._strategy_alert_count = 0
+        self._last_strategy_alert_at: Optional[float] = None
         self._unmapped_event_count = 0
         self._staleness_rejection_count = 0
         self._orderbook_staleness_rejection_count = 0
@@ -862,6 +864,8 @@ class LatencyBot:
 
     async def handle_odds_update(self, odds_data: Dict[str, Any]):
         """Handle a real-time Pinnacle event with home/away moneyline odds."""
+        self._strategy_alert_count += 1
+        self._last_strategy_alert_at = time.time()
         # Capture local books before the first await, retaining the feed's
         # original receipt clocks separately from this handler boundary.
         odds_data = self._annotate_latency_alert(self._observe_nvp_move(odds_data))
@@ -1802,12 +1806,26 @@ class LatencyBot:
             health = self.pinnodds_health.status() if getattr(self, 'pinnodds_health', None) is not None else None
             applied = getattr(self.orderbook_manager, 'applied_updates', None)
             sent = getattr(self.executor, 'order_submission_times', None) or ()
+            last_raw_odds = getattr(feed, 'last_raw_odds_at', None)
+            last_strategy_alert = self._last_strategy_alert_at
             return health_row.build(
                 window,
-                pinnodds={'total_events': getattr(feed, 'total_events_count', None),
+                pinnodds={'strategy_alerts': self._strategy_alert_count,
                           'dropped_events': getattr(feed, 'dropped_events_count', None),
                           'connected': pinnodds_connected,
-                          'age_seconds': stream_age,
+                          'strategy_age_seconds': max(0.0, now - last_strategy_alert) if last_strategy_alert is not None else None,
+                          'stream_age_seconds': stream_age,
+                          'odds_age_seconds': max(0.0, now - last_raw_odds) if type(last_raw_odds) in (int, float) else None,
+                          'raw_odds': getattr(feed, 'raw_odds_count', None),
+                          'keepalives': getattr(feed, 'keepalive_comments', None),
+                          'controls': getattr(feed, 'control_messages_count', None),
+                          'malformed': getattr(feed, 'malformed_payload_count', None),
+                          'normalized': getattr(feed, 'total_events_count', None),
+                          'filtered_sports': getattr(feed, 'filtered_sport_count', None),
+                          'unsupported_markets': getattr(feed, 'unsupported_market_count', None),
+                          'unsupported_periods': getattr(feed, 'unsupported_period_count', None),
+                          'incomplete': getattr(feed, 'incomplete_drop_count', None),
+                          'coalesced': getattr(feed, 'coalesced_events_count', None),
                           'silent': stream_age is not None and stream_age > Config.PINNODDS_STREAM_IDLE_SECONDS,
                           'degraded': bool(health and health.get('degraded'))},
                 matching={'lookups': matcher_stats.get('lookups'), 'api_failures': matcher_stats.get('api_failures'),

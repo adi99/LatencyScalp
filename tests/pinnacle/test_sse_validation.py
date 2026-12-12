@@ -14,7 +14,7 @@ from src.pinnacle.sport_board import PinnoddsSportBoard
 from src.pinnacle.sports import resolve_pinnodds_sports
 from src.pinnacle.sse import PinnoddsSSEClient
 from src.strategy.latency_tracker import alert_context
-from tests.pinnacle.sse_helpers import response, drain
+from tests.pinnacle.sse_helpers import response, drain, drop
 
 
 @pytest.fixture
@@ -71,6 +71,30 @@ class FakeSSEResponse:
 
     def close(self):
         self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_stream_counts_distinguish_heartbeats_and_filtered_odds(ws_client):
+    ws_client.running = True
+    ws_client.response = FakeSSEResponse([
+        b': keep-alive\n', b'data: {"type":"ping"}\n', b'\n',
+    ])
+    callback = Mock()
+    ws_client.on_odds_update(callback)
+    with pytest.raises(ConnectionError, match="stream ended"):
+        await ws_client.listen()
+    stats = ws_client.get_stats()
+    assert stats['keepalive_comments'] == 1 and stats['control_messages'] == 1
+    assert stats['raw_odds_items'] == 0 and stats['last_raw_odds_at'] is None
+
+    await ws_client._process_sse_data('broken JSON')
+    await ws_client._process_sse_data(json.dumps([drop(sect="Spread", nvp=None), drop(period=1, nvp=None), None]))
+    callback.assert_not_called()
+    stats = ws_client.get_stats()
+    assert stats['raw_odds_items'] == 2 and stats['last_raw_odds_at'] is not None
+    assert stats['malformed_payloads'] == 2
+    assert stats['unsupported_markets'] == 1 and stats['unsupported_periods'] == 1
+    assert stats['total_events'] == 0
 
 
 class TestMessageValidation:

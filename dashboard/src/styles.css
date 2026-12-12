@@ -2323,6 +2323,12 @@ tr.alert-active td { background: var(--c-fdf7ec); }
 .health-stage dl.health-metrics dt { margin: 0; color: var(--c-7d877f); font-size: 11px; }
 .health-stage dl.health-metrics dd { margin: 0; min-width: 0; word-break: normal; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--c-2b3a31); }
 .health-stage dl.health-metrics dd small { display: block; font-weight: 400; color: var(--c-7d877f); font-size: 11px; }
+.health-activity { font-size: 11px; color: var(--c-6b7a70); }
+.health-activity summary { cursor: pointer; }
+.health-activity dl { display: grid; gap: 4px; margin: 8px 0; }
+.health-activity dl div { display: flex; justify-content: space-between; gap: 8px; }
+.health-activity dd { margin: 0; font-variant-numeric: tabular-nums; }
+.health-activity p { margin: 0; }
 
 /* Forgot password help on the sign-in card (ForgotPassword.tsx). */
 .forgot-password { margin-top: 14px; font-size: 12px; text-align: center; }

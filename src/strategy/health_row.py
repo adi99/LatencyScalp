@@ -12,6 +12,19 @@ from typing import Any, Deque, Dict, Optional, Tuple
 WINDOW_SECONDS = 60.0
 MIN_SPAN_SECONDS = 10.0
 
+STREAM_COUNTS = (
+    ('raw_odds', 'Raw odds items'),
+    ('keepalives', 'Keep-alive comments'),
+    ('controls', 'Control frames'),
+    ('normalized', 'Normalized alerts'),
+    ('malformed', 'Malformed payloads'),
+    ('filtered_sports', 'Unmonitored sports'),
+    ('unsupported_markets', 'Unsupported markets'),
+    ('unsupported_periods', 'Unsupported periods'),
+    ('incomplete', 'Incomplete odds'),
+    ('coalesced', 'Superseded callbacks'),
+)
+
 
 class RateWindow:
     """Per-minute rates of cumulative counters over roughly the last minute."""
@@ -62,9 +75,10 @@ def build(window: RateWindow, *, pinnodds: Dict[str, Any], matching: Dict[str, A
     """The four stage rows. Each input holds the stage's current counters and state."""
     rows = []
 
-    alerts_rate = window.sample('pinnodds_alerts', pinnodds.get('total_events'))
+    alerts_rate = window.sample('pinnodds_alerts', pinnodds.get('strategy_alerts'))
     dropped = window.delta('pinnodds_dropped', pinnodds.get('dropped_events'))
-    age = pinnodds.get('age_seconds')
+    age = pinnodds.get('strategy_age_seconds')
+    counts = {key: window.delta(f'pinnodds_{key}', pinnodds.get(key)) for key, _ in STREAM_COUNTS}
     if not pinnodds.get('connected'):
         status, note = 'down', 'Not connected to the Pinnodds stream'
     elif pinnodds.get('silent') or pinnodds.get('degraded'):
@@ -73,8 +87,19 @@ def build(window: RateWindow, *, pinnodds: Dict[str, Any], matching: Dict[str, A
         status, note = 'warn', 'Alerts were dropped under load'
     else:
         status, note = 'ok', None
-    rows.append(_stage('pinnodds', 'Pinnodds odds stream', status, alerts_rate, 'alerts/min', dropped, 'dropped (1 min)',
-                       None if age is None else age * 1000, 'since last alert', note))
+        if alerts_rate == 0:
+            if counts['raw_odds']:
+                note = 'Raw odds arrived. No alerts reached the strategy in this window.'
+            elif counts['raw_odds'] == 0 and (counts['keepalives'] or counts['controls']):
+                note = 'Stream traffic received. No raw odds items in this window.'
+    stream = _stage('pinnodds', 'Pinnodds odds stream', status, alerts_rate, 'strategy alerts/min', dropped,
+                    'dropped under load (1 min)', None if age is None else age * 1000, 'since last strategy alert', note)
+    stream['activity'] = {
+        'counts': [{'label': label, 'value': counts[key]} for key, label in STREAM_COUNTS],
+        'stream_age_ms': None if pinnodds.get('stream_age_seconds') is None else pinnodds['stream_age_seconds'] * 1000,
+        'odds_age_ms': None if pinnodds.get('odds_age_seconds') is None else pinnodds['odds_age_seconds'] * 1000,
+    }
+    rows.append(stream)
 
     lookups_rate = window.sample('matching_lookups', matching.get('lookups'))
     failures = window.delta('matching_failures', matching.get('api_failures'))

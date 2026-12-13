@@ -583,7 +583,8 @@ class BetfairOddsVerifier:
             edge=edge, price=ask_cents, size=size, side="yes",
             exit_price=exit_price, ticker=ticker,
         )
-        base["kalshi_round_trip_fee_per_contract"] = edge - net_edge
+        # Net edge is normalized to 12 decimal places by the fee calculator.
+        base["kalshi_round_trip_fee_per_contract"] = round(edge - net_edge, 12)
         edge = net_edge
         base["betfair_odds_edge"] = edge
         # Absolute tolerance only: 1e-12 dollars per contract absorbs binary

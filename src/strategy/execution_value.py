@@ -48,10 +48,10 @@ def estimate(*, ask, bid, fair, size, horizon, fill_probability,
     scenarios, net, fees, exit_price = [], 0.0, 0.0, 0.0
     for name, probability, price in branches:
         gross = (price - ask) / 100 * size
-        # No exit order/fee in the failed-liquidation branch, but the entry
-        # fee was paid. The calculator's zero-price exit has zero taker fee.
+        # Failed liquidation pays the entry fee only, even with a fee floor.
         after_fees = fee_calculator.calculate_profit_after_fees(
-            edge=(price - ask) / 100, price=ask, size=size, side='yes', exit_price=price, ticker=ticker)
+            edge=(price - ask) / 100, price=ask, size=size, side='yes', exit_price=price,
+            ticker=ticker, exit_order=name != 'failed_exit')
         scenarios.append(dict(outcome=name, probability_given_fill=probability,
                               exit_bid_cents=price, net_dollars=after_fees))
         net += probability * after_fees

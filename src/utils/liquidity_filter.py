@@ -13,6 +13,7 @@ from typing import Dict, Any, Optional, Tuple
 from dataclasses import dataclass
 
 from .fee_schedule import FeeLookup, MarketFee, fee_coefficient, lookup_market_fee
+from .fixed_point import spread_in_cents
 from .logger import get_logger
 
 logger = get_logger(__name__)
@@ -44,7 +45,7 @@ class LiquidityFilter:
     
     def __init__(
         self,
-        min_daily_volume: float = 10000,
+        min_daily_volume: float = 9_000,
         min_orderbook_depth: int = 50,
         min_spread_levels: int = 3,
         max_bid_ask_spread: float = 0.05
@@ -246,7 +247,7 @@ class LiquidityFilter:
             return float('inf')  # No spread available
         
         # Spread in cents
-        spread_cents = best_ask - best_bid
+        spread_cents = spread_in_cents(best_bid, best_ask)
         
         # Convert to dollars
         spread_dollars = spread_cents / 100.0
@@ -511,9 +512,11 @@ class FeeCalculator:
         side: str = "yes",
         exit_price: Optional[float] = None,
         ticker: Optional[str] = None,
+        *,
+        exit_order: bool = True,
     ) -> float:
         """
-        Calculate expected profit after round-trip fees.
+        Calculate expected profit after entry and any exit order fees.
 
         Args:
             edge: Expected value per contract before fees (e.g., 0.03 = 3 cents)
@@ -522,14 +525,14 @@ class FeeCalculator:
             side: "yes" or "no"
             exit_price: Expected exit price in cents; defaults to ``price``
             ticker: Market ticker, to apply its own fee structure
+            exit_order: False when liquidation fails and no exit fee is incurred
 
         Returns:
             Expected profit after round-trip fees in dollars
         """
         expected_profit_before_fees = edge * size
-        fees = self.calculate_fees(
-            size, price, side, is_maker=False, exit_price=exit_price, ticker=ticker,
-        )
+        fees = (self.calculate_fees(size, price, side, is_maker=False, exit_price=exit_price, ticker=ticker)
+                if exit_order else self.order_fee(size, price, ticker=ticker))
         return expected_profit_before_fees - fees
 
     def is_profitable(
@@ -603,14 +606,17 @@ class FeeCalculator:
             Net expected value per contract after round-trip fees
         """
         if size is None:
-            return edge - self.marginal_fee_per_contract(price, exit_price, ticker=ticker)
-        if size <= 0:
+            fee_per_contract = self.marginal_fee_per_contract(price, exit_price, ticker=ticker)
+        elif size <= 0:
             return 0
-
-        fees = self.calculate_fees(
-            size, price, side, is_maker=False, exit_price=exit_price, ticker=ticker,
-        )
-        return edge - fees / size
+        else:
+            fees = self.calculate_fees(
+                size, price, side, is_maker=False, exit_price=exit_price, ticker=ticker,
+            )
+            fee_per_contract = fees / size
+        # Strip binary-float noise so an edge exactly at the minimum passes.
+        # This precision is far finer than Kalshi's smallest price or fee tick.
+        return round(edge - fee_per_contract, 12)
 
 
 def check_market_liquidity_and_fees(

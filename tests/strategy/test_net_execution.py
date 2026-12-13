@@ -228,6 +228,12 @@ def test_reversals_and_failed_exits_can_reverse_an_apparently_profitable_fill():
     assert value(reversal_probability=1)['expected_exit_bid_cents'] == 44
 
 
+def test_failed_liquidation_charges_only_the_entry_fee_even_with_a_fee_floor():
+    result = value(failed_exit_probability=1, fee_calculator=FeeCalculator(min_fee=.02))
+    assert result['round_trip_fees_dollars'] == pytest.approx(2)
+    assert result['conditional_net_dollars'] == pytest.approx(-52)
+
+
 def test_observed_losing_fills_cap_the_prior_and_bad_observations_fail_closed():
     assert value(observed_net_per_share=-.03)['conditional_net_dollars'] == -3
     assert value(observed_net_per_share=1)['conditional_net_dollars'] == value()['conditional_net_dollars']

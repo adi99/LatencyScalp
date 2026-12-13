@@ -24,3 +24,8 @@ def cents(value, *, dollars=True):
 
 def contract_sum(*values):
     return float(sum((Decimal(str(value)) for value in values), Decimal(0)).quantize(Decimal('.01')))
+
+
+def spread_in_cents(bid: float, ask: float) -> float:
+    """Subtract Kalshi quotes at their hundredth-of-a-cent precision."""
+    return round(ask - bid, 2)

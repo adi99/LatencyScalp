@@ -1,5 +1,7 @@
 import time
 
+import pytest
+
 from src.utils.orderbook_guard import OrderbookGuard
 
 
@@ -89,6 +91,26 @@ def test_entry_rejects_crossed_book():
 
     assert not result.ok
     assert "Crossed" in result.reason
+
+
+@pytest.mark.parametrize("bid,ask,cap,allowed", [
+    (13.01, 16.01, .03, True),
+    (13.01, 15.51, .025, True),
+    (13.01, 15.52, .025, False),
+])
+def test_spread_guard_preserves_fractional_ticks_and_includes_its_limit(bid, ask, cap, allowed):
+    manager = _OrderbookManager()
+    manager.best[("TEST", "yes")] = (bid, ask)
+    result = _guard(max_spread_dollars=cap).validate(
+        orderbook_manager=manager, ticker="TEST", side="yes", action="buy", require_depth=False,
+    )
+    assert result.ok is allowed
+
+
+@pytest.mark.parametrize("cap", [float("inf"), float("nan")])
+def test_spread_guard_refuses_nonfinite_limits(cap):
+    with pytest.raises(ValueError, match="spread limit"):
+        _guard(max_spread_dollars=cap)
 
 
 def test_entry_requires_depth_at_intended_price():

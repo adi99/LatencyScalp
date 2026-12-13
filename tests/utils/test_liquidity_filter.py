@@ -13,6 +13,27 @@ from src.utils.liquidity_filter import (
 from tests.main.orchestration_helpers import _bot
 
 
+@pytest.mark.parametrize("volume,accepted", [(8999, False), (9000, True)])
+def test_default_market_volume_cutoff(volume, accepted):
+    book = {"yes": [{"price": 50, "size": 100, "type": "bid"},
+                    {"price": 51, "size": 100, "type": "bid"},
+                    {"price": 52, "size": 100, "type": "ask"}]}
+    result = LiquidityFilter().check_liquidity({"volume_24h": volume}, book)
+    assert result.is_liquid is accepted
+
+
+def test_liquidity_accepts_subcent_quotes_at_the_configured_spread():
+    liquidity = LiquidityFilter(max_bid_ask_spread=.03)
+    result = liquidity.check_liquidity(
+        {"ticker": "HOME", "volume_24h": 20_000},
+        {"yes": [{"price": 13, "size": 100, "type": "bid"},
+                 {"price": 13.01, "size": 100, "type": "bid"},
+                 {"price": 16.01, "size": 100, "type": "ask"}]},
+    )
+    assert result.is_liquid
+    assert result.bid_ask_spread == .03
+
+
 class TestFeeProfitMath:
     def test_profitability_subtracts_round_trip_fees_once(self):
         calculator = FeeCalculator(min_profit_after_fees=0.0)
@@ -223,6 +244,20 @@ class TestOrderSizeFees:
         trade = bot.executor.execute_trade.await_args.kwargs
         assert trade["size"] == 100
         assert trade["edge"] == pytest.approx(0.087 - (1.75 + 1.68) / 100)
+
+    @pytest.mark.asyncio
+    async def test_sized_edge_equal_to_the_threshold_is_accepted(self, monkeypatch):
+        # 62c fair, 52c ask, 51c bid: 9c before fees and 5c after both
+        # 2c order fees. The calculated edge must meet the inclusive minimum.
+        bot = _sizing_bot(monkeypatch, size=1)
+
+        await bot._evaluate_opportunity(
+            "HOME", .62, 52, 49, "Home",
+            kalshi_yes_bid=51, kalshi_no_bid=48,
+        )
+
+        bot.executor.execute_trade.assert_awaited_once()
+        assert bot.executor.execute_trade.await_args.kwargs["edge"] == .05
 
     @pytest.mark.asyncio
     async def test_small_order_is_rejected_after_rounded_fees(self, monkeypatch):

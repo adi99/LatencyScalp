@@ -359,7 +359,7 @@ class Config:
     
     # Liquidity Filtering
     # Contracts traded on the market in the last 24 hours (Kalshi's volume_24h_fp)
-    MIN_DAILY_VOLUME = float(os.getenv("MIN_DAILY_VOLUME", "10000"))
+    MIN_DAILY_VOLUME = float(os.getenv("MIN_DAILY_VOLUME", "9000"))
     # How often the rolling 24h volume of indexed markets is re-read from Kalshi
     MARKET_VOLUME_REFRESH_SECONDS = float(os.getenv("MARKET_VOLUME_REFRESH_SECONDS", "300"))
     MIN_ORDERBOOK_DEPTH = int(os.getenv("MIN_ORDERBOOK_DEPTH", "50"))  # Minimum 50 contracts at best price

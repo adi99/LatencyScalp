@@ -40,7 +40,7 @@ to the corresponding project path before removing the old URL setting.
 | `MIN_PROFIT_AFTER_FEES` | `0.01` | Minimum modeled net profit per contract |
 | `MAX_BID_ASK_SPREAD` | `0.03` | Maximum spread for entries |
 | `MIN_ORDERBOOK_DEPTH` | `50` | Minimum book depth |
-| `MIN_DAILY_VOLUME` | `10000` | Minimum 24hr volume |
+| `MIN_DAILY_VOLUME` | `9000` | Minimum contracts traded per market in the last 24 hours |
 | `ORDERBOOK_STALENESS_SECONDS` | `2.0` | Maximum book age |
 
 ## Entry Sizing

@@ -4,6 +4,20 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from src.matching.market_index import StaleCloseTimeError
+from src.utils.fixed_point import spread_in_cents
+
+
+def executable_buy_depth(orderbook_manager, ticker, side, limit_price, best_ask):
+    """Count contracts offered at or below a buy limit on the current book."""
+    opposite = "no" if side == "yes" else "yes"
+    minimum_bid = round(100 - limit_price, 2)
+    if not isinstance(best_ask, (int, float)) or best_ask == limit_price:
+        return orderbook_manager.get_depth(ticker, opposite, minimum_bid)
+    if best_ask > limit_price:
+        return 0
+    book = orderbook_manager.get_orderbook_snapshot(ticker) or {}
+    return sum(level["size"] for level in book.get(opposite, ())
+               if level["type"] == "bid" and level["price"] >= minimum_bid)
 
 
 @dataclass
@@ -13,7 +27,7 @@ class OrderbookValidation:
     ok: bool
     reason: str
     age_seconds: Optional[float] = None
-    spread_cents: Optional[int] = None
+    spread_cents: Optional[float] = None
     depth: int = 0
     best_bid: Optional[int] = None
     best_ask: Optional[int] = None
@@ -34,8 +48,10 @@ class OrderbookGuard:
         market_close_buffer_seconds: float,
         market_index: Optional[Any] = None,
     ):
+        if not 0 <= max_spread_dollars < float("inf"):
+            raise ValueError("Orderbook spread limit must be finite and nonnegative")
         self.max_age_seconds = max_age_seconds
-        self.max_spread_cents = int(round(max_spread_dollars * 100))
+        self.max_spread_dollars = max_spread_dollars
         self.min_depth = min_depth
         self.market_close_buffer_seconds = market_close_buffer_seconds
         self.market_index = market_index
@@ -113,7 +129,7 @@ class OrderbookGuard:
                 best_ask=best_ask,
             )
 
-        spread = best_ask - best_bid
+        spread = spread_in_cents(best_bid, best_ask)
         if spread <= 0:
             return OrderbookValidation(
                 False,
@@ -124,10 +140,10 @@ class OrderbookGuard:
                 best_ask=best_ask,
             )
 
-        if spread > self.max_spread_cents:
+        if spread / 100 > self.max_spread_dollars:
             return OrderbookValidation(
                 False,
-                f"Spread too wide: {spread}c > {self.max_spread_cents}c",
+                f"Spread too wide: {spread:g}c > {self.max_spread_dollars * 100:g}c",
                 age_seconds=age,
                 spread_cents=spread,
                 best_bid=best_bid,
@@ -160,12 +176,13 @@ class OrderbookGuard:
         depth = 0
         if require_depth:
             depth_side, depth_price = self._depth_price(side, action, intended_price)
-            depth = orderbook_manager.get_depth(ticker, depth_side, depth_price)
+            depth = (executable_buy_depth(orderbook_manager, ticker, side, intended_price, best_ask)
+                     if action == "buy" else orderbook_manager.get_depth(ticker, depth_side, depth_price))
             required_depth = max(size, self.min_depth)
             if depth < required_depth:
                 return OrderbookValidation(
                     False,
-                    f"Insufficient depth at intended price: {depth} < {required_depth} "
+                    f"Insufficient depth at the limit: {depth} < {required_depth} "
                     f"on {depth_side} {depth_price}c",
                     age_seconds=age,
                     spread_cents=spread,

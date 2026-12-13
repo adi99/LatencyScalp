@@ -51,7 +51,7 @@ from src.utils.logger import get_logger, register_secrets, set_log_context, logg
 from src.utils.runtime_timing import EventLoopLag
 from src.utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpenError
 from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager, in_kalshi_weekly_maintenance
-from src.utils.orderbook_guard import OrderbookGuard
+from src.utils.orderbook_guard import OrderbookGuard, executable_buy_depth
 from src.utils.health_check import ControlPlaneServer
 
 logger = get_logger(__name__, log_file=Config.LOG_FILE, level=Config.LOG_LEVEL)
@@ -1251,9 +1251,8 @@ class LatencyBot:
     def _cap_size_to_liquidity(self, ticker: str, side: str, ask: int, size: int, *, exclude_client_order_id=None):
         """Shrink a Kelly size to what the book can take in and let out.
 
-        Entry: an IOC buy at the ask can fill at most the contracts offered
-        there, and the entry guard would reject the whole trade for asking
-        more, so the size shrinks to the offered depth instead. The guard's
+        Entry: an IOC buy can fill at most the contracts offered at or below
+        its limit, so the size shrinks to that depth. The guard's
         MIN_ORDERBOOK_DEPTH still applies as a market-quality floor.
 
         Exit: stop-loss and timeout exits sell only the visible bid, so the
@@ -1262,7 +1261,10 @@ class LatencyBot:
         Returns (size, details) where details records the Kelly size, both
         depths and which one bound the size, if any. Size never increases.
         """
-        offered = int(ask_depth(self.orderbook_manager, ticker, side, ask))
+        best_ask = getattr(self.orderbook_manager, 'get_best_ask', None)
+        offered = int(executable_buy_depth(
+            self.orderbook_manager, ticker, side, ask, best_ask(ticker, side) if best_ask else None,
+        ))
         bid = self.orderbook_manager.get_best_bid(ticker, side)
         bid_depth = self.orderbook_manager.get_depth(ticker, side, bid) if bid is not None else 0
         # The buffer covers the whole position, including buys already in flight.

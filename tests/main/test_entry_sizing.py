@@ -275,6 +275,25 @@ class TestLiquiditySizing:
         _book(bot, bid=None)
         assert bot._cap_size_to_liquidity("HOME", "yes", ASK, 10)[0] == 0
 
+    def test_improved_ask_keeps_depth_executable_within_approved_limit(self):
+        from src.kalshi.websocket import KalshiOrderbookManager
+        from src.utils.orderbook_guard import OrderbookGuard
+
+        bot = _bot()
+        books = bot.orderbook_manager = KalshiOrderbookManager()
+        books.handle_snapshot({"msg": {"market_ticker": "HOME",
+                                       "yes_dollars_fp": [["0.48", "100"]],
+                                       "no_dollars_fp": [["0.50", "5"], ["0.51", "7"], ["0.53", "999"]]}})
+        assert books.get_best_ask("HOME", "yes") == 50
+        size, details = bot._cap_size_to_liquidity("HOME", "yes", 52, 20)
+        assert size == details["ask_depth"] == 12
+        assert bot._cap_size_to_liquidity("HOME", "yes", 49, 20)[0] == 0
+        guard = OrderbookGuard(max_age_seconds=2, max_spread_dollars=.03,
+                               min_depth=10, market_close_buffer_seconds=0)
+        check = guard.validate(orderbook_manager=books, ticker="HOME", side="yes",
+                               action="buy", price=52, size=size)
+        assert check.ok and check.depth == 12
+
     def test_size_never_increases(self):
         bot = _bot()
         _book(bot, ask_depth=5000, bid_depth=5000)

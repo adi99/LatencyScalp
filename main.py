@@ -12,6 +12,7 @@ import sys
 import time
 import uuid
 from collections import OrderedDict
+from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, Any, Optional
 from urllib.parse import urlparse
@@ -66,6 +67,7 @@ LATENCY_REPORT_TTL_SECONDS = 5.0
 # Sport of the alert being evaluated, so every strategy evaluation captured
 # while evaluating it can be filtered by sport in the dashboard.
 _EVALUATION_SPORT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar('evaluation_sport', default=None)
+_EVALUATION_ALERT_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar('evaluation_alert_id', default=None)
 
 
 class LatencyBot:
@@ -866,6 +868,8 @@ class LatencyBot:
         """Handle a real-time Pinnacle event with home/away moneyline odds."""
         self._strategy_alert_count += 1
         self._last_strategy_alert_at = time.time()
+        if not odds_data.get('alert_id'):
+            odds_data = {**odds_data, 'alert_id': str(uuid.uuid4())}
         # Capture local books before the first await, retaining the feed's
         # original receipt clocks separately from this handler boundary.
         odds_data = self._annotate_latency_alert(self._observe_nvp_move(odds_data))
@@ -881,9 +885,11 @@ class LatencyBot:
     async def _evaluate_alert(self, odds_data: Dict[str, Any]):
         sport = PINNODDS_SPORTS.get((odds_data or {}).get('sport_id'), 'Unknown')
         token = _EVALUATION_SPORT.set(sport)
+        alert_token = _EVALUATION_ALERT_ID.set(odds_data.get('alert_id'))
         try:
             await self._evaluate_alert_markets(odds_data)
         finally:
+            _EVALUATION_ALERT_ID.reset(alert_token)
             _EVALUATION_SPORT.reset(token)
 
     async def _evaluate_alert_markets(self, odds_data: Dict[str, Any]):
@@ -933,9 +939,9 @@ class LatencyBot:
                     logger.debug(
                         f"Match pending for {home_team} vs {away_team} (event_id: {event_id})"
                     )
-                    await self._capture_rejection(
-                        "match_pending", event_id=event_id,
-                        home_team=home_team, away_team=away_team,
+                    await self._capture_strategy_evaluation(
+                        {"event_id": event_id, "home_team": home_team, "away_team": away_team},
+                        "deferred", "match_pending",
                     )
                     return
 
@@ -1037,6 +1043,8 @@ class LatencyBot:
             if draw is not None:
                 outcomes.append(draw)
             for role, ticker, fair, check_fair, team_code, team_name in outcomes:
+                if fair is None:
+                    continue  # A side-specific Pinnodds alert only prices its own outcome.
                 try:
                     metadata = self.mapping_pipeline.market_index.get_market_metadata(ticker)
                     if not metadata:
@@ -1057,11 +1065,14 @@ class LatencyBot:
                         await self._capture_rejection(
                             "market_closing_soon", event_id=event_id, ticker=ticker, role=role)
                         continue
+                    book_evidence = {}
                     if not all(self._validate_entry_orderbook(
                         ticker=ticker, side=side, price=None, size=1, require_depth=False,
+                        evidence=book_evidence,
                     ) for side in ('yes', 'no')):
                         await self._capture_rejection(
-                            f"{role}_orderbook_validation", event_id=event_id, ticker=ticker)
+                            f"{role}_orderbook_validation", event_id=event_id, ticker=ticker,
+                            **book_evidence)
                         continue
                     yes_bid, yes_ask = self.orderbook_manager.get_best_bid_ask(ticker, 'yes')
                     no_bid, no_ask = self.orderbook_manager.get_best_bid_ask(ticker, 'no')
@@ -1079,9 +1090,12 @@ class LatencyBot:
                     )
                 except Exception:
                     logger.exception("Failed to evaluate %s outcome %s", role, ticker)
+                    await self._capture_rejection('outcome_evaluation_failed', event_id=event_id,
+                                                  ticker=ticker, role=role)
         
         except Exception as e:
             logger.error(f"Error handling odds update: {e}", exc_info=True)
+            await self._capture_rejection('alert_evaluation_failed')
         finally:
             self._signal_selective_flush()
 
@@ -1094,12 +1108,25 @@ class LatencyBot:
         pending[key] = odds_data
         pending.move_to_end(key)
         while len(pending) > MAX_PENDING_ALERTS:
-            pending.popitem(last=False)
+            _, dropped = pending.popitem(last=False)
+            self._record_pending_match_drop(dropped, 'pending_alert_capacity')
 
     def _forget_pending_alerts(self, odds_data: Dict[str, Any]) -> None:
         key = self._pinnacle_event_id_from_odds(odds_data)
         if key is not None:
-            self._pending_alerts.pop(key, None)
+            dropped = self._pending_alerts.pop(key, None)
+            if dropped is not None:
+                self._record_pending_match_drop(dropped, 'newer_alert')
+
+    def _record_pending_match_drop(self, odds_data: Dict[str, Any], reason: str, **details: Any) -> None:
+        recorder = self.event_recorder
+        if recorder is not None:
+            recorder.capture_nowait(
+                'match_pending_dropped', source='strategy',
+                payload={'alert_id': odds_data.get('alert_id'),
+                         'event_id': self._pinnacle_event_id_from_odds(odds_data),
+                         'reason': reason, **details},
+            )
 
     def _on_match_resolved(self, event_id: str) -> None:
         """SportsMeld matched a game: evaluate the alert that found it pending, now.
@@ -1110,7 +1137,10 @@ class LatencyBot:
         value. The usual staleness checks still apply.
         """
         odds_data = self._pending_alerts.pop(str(event_id), None)
-        if odds_data is None or not self.running:
+        if odds_data is None:
+            return
+        if not self.running:
+            self._record_pending_match_drop(odds_data, 'engine_stopped')
             return
         # This alert waited for the match, so its market was matched now.
         odds_data = {**odds_data, '_market_matched_at': time.time()}
@@ -1121,15 +1151,22 @@ class LatencyBot:
 
     def _on_match_rejected(self, event_id: str) -> None:
         """SportsMeld found no usable market for a game: drop the alert held for it."""
-        self._pending_alerts.pop(str(event_id), None)
+        odds_data = self._pending_alerts.pop(str(event_id), None)
+        if odds_data is not None:
+            reason = self.mapping_pipeline.matcher.rejection_reason(event_id)
+            self._record_pending_match_drop(odds_data, 'match_rejected', match_reason=reason)
 
     async def _evaluate_resolved_alert(self, odds_data: Dict[str, Any]) -> None:
         await self.event_recorder.capture(
             "match_resolved_reevaluation", source="sportsmeld",
-            payload={"event_id": self._pinnacle_event_id_from_odds(odds_data)},
-            normalized={},
+            payload={"event_id": self._pinnacle_event_id_from_odds(odds_data),
+                     "alert_id": odds_data.get('alert_id')},
         )
-        await self._evaluate_alert(odds_data)
+        try:
+            await self._evaluate_alert(odds_data)
+        except asyncio.CancelledError:
+            self._record_pending_match_drop(odds_data, 'reevaluation_interrupted')
+            raise
 
     def _signal_selective_flush(self) -> None:
         """Wake the ranking loop once an odds update has queued everything.
@@ -1163,7 +1200,8 @@ class LatencyBot:
         side: str,
         price: int | None,
         size: int,
-        require_depth: bool = True
+        require_depth: bool = True,
+        evidence: Dict[str, Any] | None = None,
     ) -> bool:
         """Require a fresh, sane, sufficiently deep orderbook before any entry."""
         result = self.orderbook_guard.validate(
@@ -1176,6 +1214,8 @@ class LatencyBot:
             require_depth=require_depth,
         )
         self._record_orderbook_validation(ticker, result)
+        if not result.ok and evidence is not None:
+            evidence['orderbook_validation'] = {**asdict(result), 'side': side}
         return result.ok
 
     @staticmethod
@@ -1641,6 +1681,7 @@ class LatencyBot:
             side=side,
             price=ask,
             size=size,
+            evidence=evaluated,
         ):
             self._orderbook_staleness_rejection_count += 1
             await self._capture_strategy_evaluation(
@@ -1672,6 +1713,8 @@ class LatencyBot:
             odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
         )
         risk_context.update(contract_rules=rules, price_evidence=price_evidence)
+        if alert_id := _EVALUATION_ALERT_ID.get():
+            risk_context['alert_id'] = alert_id
         if evaluation_sport := _EVALUATION_SPORT.get():
             risk_context["evaluation_sport"] = evaluation_sport
         # Calculate expected value
@@ -1686,9 +1729,15 @@ class LatencyBot:
 
         execution_value = self._execution_value(ticker, fair_prob, ask,
             self.orderbook_manager.get_best_bid(ticker, side), size, odds_data)
-        if execution_value is None or execution_value['net_per_share'] < Config.MIN_PROFIT_AFTER_FEES:
+        minimum_execution_value = Config.MIN_PROFIT_AFTER_FEES
+        if execution_value is None or execution_value['net_per_share'] < minimum_execution_value:
             await self._capture_strategy_evaluation(
-                {**evaluated, 'execution_value': execution_value}, 'rejected', 'execution_value_insufficient')
+                {**evaluated, 'execution_value': execution_value,
+                 'minimum_execution_value_per_contract': minimum_execution_value,
+                 'execution_value_failure': ('estimate_unavailable' if execution_value is None
+                                             else 'below_minimum')},
+                'rejected', 'execution_value_insufficient',
+            )
             return
         expected_value = execution_value['expected_net_dollars']
         risk_context['execution_value'] = execution_value
@@ -1786,6 +1835,8 @@ class LatencyBot:
         # Mode and sport let the dashboard's filters include evaluations.
         recorded = {"decision": decision, "reason": reason,
                     "operating_mode": Config.OPERATING_MODE, "sport": _EVALUATION_SPORT.get(), **calculations}
+        if alert_id := _EVALUATION_ALERT_ID.get():
+            recorded.setdefault('alert_id', alert_id)
         await recorder.capture(
             "strategy_evaluation", source="strategy", payload=recorded, normalized=recorded,
         )
@@ -1907,7 +1958,8 @@ class LatencyBot:
 
     def _scored_opportunity_details(self, opportunity) -> Dict[str, Any]:
         execution = opportunity.execution or {}
-        signal = (execution.get("risk_context") or {}).get("latency_signal") or {}
+        context = execution.get("risk_context") or {}
+        signal = context.get("latency_signal") or {}
         return {
             "ticker": opportunity.ticker, "side": opportunity.side,
             "action": opportunity.action, "price": opportunity.price,
@@ -1922,6 +1974,8 @@ class LatencyBot:
             "pinnacle_limit": getattr(opportunity, "pinnacle_limit", None),
             "sport": execution.get("evaluation_sport", _EVALUATION_SPORT.get()),
             "signal_id": signal.get("signal_id"),
+            "alert_id": context.get("alert_id") or signal.get("alert_id") or _EVALUATION_ALERT_ID.get(),
+            "orderbook_validation": execution.get("orderbook_validation"),
         }
 
     def _capture_ranked_drop(self, opportunity, reason: str) -> None:
@@ -2207,13 +2261,6 @@ class LatencyBot:
                 return refused(failure['reason'], **failure['evidence'])
         if not isinstance(snapshot, dict):
             return refused('no_rest_copy')
-        probability = await self._fresh_fair_prob(snapshot, ticker)
-        if (not isinstance(probability, (int, float)) or isinstance(probability, bool)
-                or not math.isfinite(probability) or not 0 < probability < 1):
-            # The REST copy did not normalize, match or price this market.
-            return refused('no_fair_price_from_rest_copy', probability=probability,
-                           league=snapshot.get('league'), sport_id=snapshot.get('sport_id'),
-                           home=snapshot.get('home'), away=snapshot.get('away'), starts=snapshot.get('starts'))
         stamp, age, duration = (snapshot.get('observation_monotonic'), snapshot.get('board_age_seconds'),
                                 snapshot.get('request_duration_seconds'))
         if snapshot.get('source') != 'pinnodds_rest_verification':
@@ -2226,14 +2273,27 @@ class LatencyBot:
         if (any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v)
                 for v in (stamp, age, duration)) or age < 0 or duration < 0 or time.monotonic() < stamp):
             return refused('invalid_rest_timing', board_age_seconds=age, request_seconds=duration)
-        total = time.monotonic() - stamp + age + duration
-        if not 0 <= total <= Config.VERIFIED_PRICE_MAX_AGE_SECONDS:
+        def expired_rest_copy():
+            total = time.monotonic() - stamp + age + duration
             return refused('rest_copy_too_old', board_age_seconds=age, request_seconds=round(duration, 3),
                            total_seconds=round(total, 3), limit_seconds=Config.VERIFIED_PRICE_MAX_AGE_SECONDS)
+
+        deadline = stamp + Config.VERIFIED_PRICE_MAX_AGE_SECONDS - age - duration
+        if time.monotonic() > deadline:
+            return expired_rest_copy()
+        probability = await self._fresh_fair_prob(snapshot, ticker)
+        if time.monotonic() > deadline:
+            return expired_rest_copy()
+        if (not isinstance(probability, (int, float)) or isinstance(probability, bool)
+                or not math.isfinite(probability) or not 0 < probability < 1):
+            # The REST copy did not normalize, match or price this market.
+            return refused('no_fair_price_from_rest_copy', probability=probability,
+                           league=snapshot.get('league'), sport_id=snapshot.get('sport_id'),
+                           home=snapshot.get('home'), away=snapshot.get('away'), starts=snapshot.get('starts'))
         return min(fair_prob, probability), dict(status='verified_price', verified=True,
             source='pinnodds_rest', observation_monotonic=stamp, board_age_seconds=age,
             fair_probability=min(fair_prob, probability),
-            valid_until_monotonic=stamp + Config.VERIFIED_PRICE_MAX_AGE_SECONDS - age - duration)
+            valid_until_monotonic=deadline)
 
     def _execution_value(self, ticker, fair, ask, bid, size, odds_data):
         from src.strategy.execution_value import estimate
@@ -2459,7 +2519,10 @@ class LatencyBot:
         _bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
         if ask is None or ask > price:
             return 'original_entry_limit_no_longer_executable'
-        if not self._validate_entry_orderbook(ticker=ticker, side=side, price=price, size=size):
+        context.pop('orderbook_validation', None)
+        if not self._validate_entry_orderbook(
+            ticker=ticker, side=side, price=price, size=size, evidence=context,
+        ):
             return "orderbook_validation_failed"
         capacity, _ = self._cap_size_to_liquidity(ticker, side, price, size,
             exclude_client_order_id=metadata.get('client_order_id'))
@@ -2571,6 +2634,7 @@ class LatencyBot:
 
         from src.utils.liquidity_filter import check_market_liquidity_and_fees
 
+        opportunity.execution.pop('orderbook_validation', None)
         ticker = opportunity.ticker
         side = opportunity.side
         pinnacle_price = await self._resolve_fresh_pinnacle_price(opportunity, side)
@@ -2606,6 +2670,8 @@ class LatencyBot:
             price=ask,
         )
         size = min(size, opportunity.size)
+        if size <= 0:
+            return self._flush_drop('position_sizing_zero')
         size, _sizing = self._cap_size_to_liquidity(ticker, side, ask, size)
         if size <= 0:
             return self._flush_drop('no_executable_liquidity')
@@ -2619,6 +2685,7 @@ class LatencyBot:
             side=side,
             price=ask,
             size=size,
+            evidence=opportunity.execution,
         ):
             self._orderbook_staleness_rejection_count += 1
             return self._flush_drop('orderbook_validation_failed')
@@ -3736,6 +3803,9 @@ class LatencyBot:
         if getattr(self, "market_warmup", None):
             await self.market_warmup.stop()
         reevaluations = list(self._reevaluation_tasks)
+        for odds_data in self._pending_alerts.values():
+            self._record_pending_match_drop(odds_data, 'engine_stopped')
+        self._pending_alerts.clear()
         for task in reevaluations:
             task.cancel()
         await asyncio.gather(*reevaluations, return_exceptions=True)

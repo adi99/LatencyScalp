@@ -140,6 +140,7 @@ def skips(db, f, tables):
         counts += [('evaluation', r[0], r[1]) for r in db.execute(
             f"SELECT {captured_field('reason')}, count(*) FROM captured_events "
             f"WHERE event_type='strategy_evaluation' AND {captured_field('decision')}='rejected' "
+            f"AND {captured_field('reason')} IS NOT 'match_pending' "
             f"AND {where} GROUP BY 1", args)]
     return [{'stage': stage, 'reason': reason or 'unknown', 'count': count}
             for stage, reason, count in sorted(counts, key=lambda c: (-c[2], c[0], c[1] or ''))]
@@ -371,7 +372,7 @@ def funnel(db, f, tables):
     for decision, reason, count in rows:
         if decision == 'candidate':
             candidates += count
-        elif decision == 'rejected':
+        elif decision == 'rejected' or (decision == 'deferred' and reason == 'match_pending'):
             rejected[funnel_step(reason)][reason or 'unknown'] += count
     submission = defaultdict(int)
     if 'strategy_decisions' in tables:

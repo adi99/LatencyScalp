@@ -241,6 +241,13 @@ def test_observed_losing_fills_cap_the_prior_and_bad_observations_fail_closed():
     assert value(reversal_probability=.9, failed_exit_probability=.2) is None
 
 
+def test_execution_value_preserves_exact_one_cent_floor():
+    result = value(fair=.90, size=29, observed_net_per_share=.01)
+    assert result['net_per_share'] == .01
+    below_floor = value(fair=.90, size=29, observed_net_per_share=.00999)
+    assert below_floor['net_per_share'] < .01
+
+
 @pytest.mark.parametrize('changes', [dict(horizon=None), dict(horizon=float('nan')),
     dict(size=0), dict(bid=None), dict(ask=True), dict(fill_probability=2)])
 def test_missing_or_invalid_inputs_fail_closed(changes):

@@ -1042,8 +1042,9 @@ and across requests both copies would map to the same venue game."""
         assert matcher.duplicate_of("9") == "1"
 
         clock.advance(101)  # the holder's mapping expires; its listing has stopped updating
-        await matcher.resolve_pending_once()
 
+        # A duplicate alert can be the first activity since expiry. It must
+        # wake the matcher even if no background pass has pruned the holder.
         assert matcher.duplicate_of("9") is None
         assert matcher.lookup(COPY)[0] == PENDING
         await matcher.resolve_pending_once()
@@ -1302,7 +1303,7 @@ class TestMatchingRefreshAndRejections:
 
 # --- the engine remembers pending alerts and evaluates them on the answer ---------------
 
-ALERT = {"id": "e1", "home": "Home", "away": "Away"}
+ALERT = {"id": "e1", "alert_id": "original-alert", "home": "Home", "away": "Away"}
 
 
 def _engine():
@@ -1381,15 +1382,23 @@ class TestMatchResolutionReevaluation:
         assert isinstance(matched_at, float) and evaluated.args[0] == ALERT
         assert not bot._pending_alerts and not bot._reevaluation_tasks
         capture = bot.event_recorder.capture.await_args
-        assert capture.args[0] == "match_resolved_reevaluation" and capture.kwargs["payload"]["event_id"] == "e1"
+        assert capture.args[0] == "match_resolved_reevaluation"
+        assert capture.kwargs["payload"] == {"event_id": "e1", "alert_id": "original-alert"}
 
     def test_a_rejected_game_releases_its_pending_alert(self):
         bot = _engine()
+        bot.mapping_pipeline.matcher = Mock()
+        bot.mapping_pipeline.matcher.rejection_reason.return_value = 'no_match'
         bot._remember_pending_alert(ALERT)
         bot._remember_pending_alert({"id": "e2"})
         bot._on_match_rejected("e1")
         bot._on_match_rejected("unknown")
         assert list(bot._pending_alerts) == ["e2"]
+        bot.event_recorder.capture_nowait.assert_called_once_with(
+            'match_pending_dropped', source='strategy',
+            payload={'alert_id': 'original-alert', 'event_id': 'e1',
+                     'reason': 'match_rejected', 'match_reason': 'no_match'},
+        )
 
     def test_answers_with_nothing_pending_or_after_shutdown_do_nothing(self):
         bot = _engine()

@@ -394,11 +394,7 @@ class SportsMeldMatcher:
 
         resolution = self._resolved.get(identity.event_id)
         if resolution is not None:
-            if (
-                resolution.identity == identity
-                and now - resolution.resolved_at < self._mapping_ttl
-                and self._still_listed(resolution)
-            ):
+            if resolution.identity == identity and self._mapping_usable(resolution, now):
                 counted("hits")
                 return MATCHED, resolution
             # Rescheduled, roles changed, expired, or the market closed.
@@ -466,7 +462,10 @@ class SportsMeldMatcher:
     def _holder_still_holds(self, rejection: Rejection) -> bool:
         """A duplicate stays rejected only while the listing it defers to is matched or queued."""
         holder = rejection.held_by
-        return holder is None or holder in self._resolved or holder in self._pending
+        if holder is None or holder in self._pending:
+            return True
+        resolution = self._resolved.get(holder)
+        return resolution is not None and self._mapping_usable(resolution, self._clock())
 
     def _notify_resolved(self, event_id: str) -> None:
         self._notify(self._resolution_listeners, event_id, "resolution")
@@ -500,6 +499,9 @@ class SportsMeldMatcher:
             is_three_way=bool(normalized.get("is_three_way_market", False)),
             league=str(normalized.get("league") or ""),
         )
+
+    def _mapping_usable(self, resolution: Resolution, now: float) -> bool:
+        return now - resolution.resolved_at < self._mapping_ttl and self._still_listed(resolution)
 
     def _still_listed(self, resolution: Resolution) -> bool:
         """A mapping is only usable while all of its markets are in the index."""
@@ -1212,7 +1214,7 @@ class SportsMeldMatcher:
         """Forget mappings that can no longer be served and day-old verdicts."""
         now = self._clock()
         for event_id, resolution in list(self._resolved.items()):
-            if now - resolution.resolved_at >= self._mapping_ttl:
+            if not self._mapping_usable(resolution, now):
                 del self._resolved[event_id]
         for event_id, rejection in list(self._no_match.items()):
             if now - rejection.rejected_at >= self._rejection_ttl:

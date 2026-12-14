@@ -216,6 +216,26 @@ def test_filters_apply_and_no_evaluations_means_no_funnel(funnel_reader):
 
 
 @pytest.mark.asyncio
+async def test_pending_matches_are_visible_in_funnel_but_not_entry_skips(tmp_path):
+    path = tmp_path / 'pending-matches.db'
+    ledger = TransactionalLedger('sqlite+aiosqlite:///' + path.as_posix())
+    await ledger.initialize()
+    await ledger.append_captured_events([
+        _evaluation(1, 'rejected', 'match_pending'),  # legacy recording
+        _evaluation(2, 'deferred', 'match_pending'),
+        _evaluation(3, 'rejected', 'duplicate_listing'),
+    ])
+    await ledger.close()
+    reader = LedgerReader(path)
+    matching = _funnel(reader)['steps'][0]
+    assert matching['reasons'] == [{'reason': 'match_pending', 'count': 2},
+                                   {'reason': 'duplicate_listing', 'count': 1}]
+    with sqlite3.connect(path) as db:
+        assert analytics.skips(db, analytics.filters({}), {'captured_events'}) == [
+            {'stage': 'evaluation', 'reason': 'duplicate_listing', 'count': 1}]
+
+
+@pytest.mark.asyncio
 async def test_engine_written_events_reach_verification_and_opportunities(tmp_path):
     """The engine stores normalized as {} when it equals payload; every view still reads it."""
     from src.dashboard import opportunities
@@ -228,6 +248,9 @@ async def test_engine_written_events_reach_verification_and_opportunities(tmp_pa
         _evaluation(1, 'rejected', 'edge_below_threshold', ticker='KXNBAGAME-A'),
         dict(_evaluation(2, 'rejected'), event_type='pinnodds_rest_verification', source='pinnodds',
              payload=check, normalized=check),
+        _evaluation(3, 'rejected', 'current_price_unverified', ticker='KXNBAGAME-B',
+                    price_evidence={'verified': False, 'failure': 'alert_too_old',
+                                    'failure_evidence': {'alert_age_seconds': 1.25, 'limit_seconds': 1}}),
     ])
     await ledger.close()
     with sqlite3.connect(path) as db:
@@ -240,10 +263,12 @@ async def test_engine_written_events_reach_verification_and_opportunities(tmp_pa
     steps = {step['key']: step for step in report['funnel']['steps']}
     assert steps['edge']['reasons'] == [{'reason': 'edge_below_threshold', 'count': 1}]
     listed = opportunities.listing(reader, analytics.filters({'start': day, 'end': day, 'mode': 'shadow'}))
-    assert [(item['ticker'], item['mode'], item['reason']) for item in listed['items']] == [
-        ('KXNBAGAME-A', 'shadow', 'edge_below_threshold')]
-    evaluation = opportunities.detail(reader, listed['items'][0]['id'])
-    assert evaluation is not None
+    assert {(item['ticker'], item['mode'], item['reason']) for item in listed['items']} == {
+        ('KXNBAGAME-A', 'shadow', 'edge_below_threshold'),
+        ('KXNBAGAME-B', 'shadow', 'current_price_unverified')}
+    rejected = next(item for item in listed['items'] if item['ticker'] == 'KXNBAGAME-B')
+    evaluation = opportunities.detail(reader, rejected['id'])
+    assert evaluation['price_verification_failure'] == 'alert_too_old'
 
 
 # Dashboard competition
@@ -400,6 +425,20 @@ def test_explicit_links_only_and_missing_stages(evidence):
     assert 'stale_pinnacle_signal' in result['reasons']
     assert 'DO-NOT-EXPOSE' not in json.dumps(result)
     assert evidence.path.read_bytes() == before
+
+
+def test_linked_submission_displays_the_specific_orderbook_failure(evidence):
+    guard_reason = 'Insufficient depth at the limit: 12 < 50'
+    with sqlite3.connect(evidence.path) as db:
+        db.execute('ALTER TABLE strategy_decisions ADD COLUMN details TEXT')
+        db.execute('UPDATE strategy_decisions SET reason=?, details=? WHERE decision_id=?', (
+            'orderbook_validation_failed',
+            json.dumps({'orderbook_validation': {'reason': guard_reason}, 'private': 'DO-NOT-EXPOSE'}),
+            'buy1:entry-skipped',
+        ))
+    result = detail(evidence, 'signal:s1')
+    assert result['reasons'] == ['orderbook_validation_failed', guard_reason]
+    assert 'DO-NOT-EXPOSE' not in json.dumps(result)
 
 
 def test_captured_rejections_prices_and_filters(evidence):

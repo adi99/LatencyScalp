@@ -320,6 +320,25 @@ class TestLiquiditySizing:
         assert len(rejected) == 1
         assert rejected[0]["kelly_size"] == 86 and rejected[0]["size_limited_by"] == "bid_depth"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('estimate', 'failure'), [
+        ({'net_per_share': .004}, 'below_minimum'),
+        (None, 'estimate_unavailable'),
+    ])
+    async def test_execution_value_rejection_records_its_own_floor(self, monkeypatch, estimate, failure):
+        monkeypatch.setattr(main.Config, 'MIN_PROFIT_AFTER_FEES', .01)
+        bot = _bot()
+        _book(bot)
+        bot._execution_value = Mock(return_value=estimate)
+
+        [rejection] = await _enter(bot, monkeypatch)
+
+        assert rejection['reason'] == 'execution_value_insufficient'
+        assert rejection['execution_value'] == estimate
+        assert rejection['execution_value_failure'] == failure
+        assert rejection['minimum_execution_value_per_contract'] == .01
+        bot.executor.execute_trade.assert_not_awaited()
+
     @pytest.mark.parametrize("name,value,message", [
         ("MAX_ENTRY_TO_BID_DEPTH_RATIO", 0.0,
          "MAX_ENTRY_TO_BID_DEPTH_RATIO must be finite and positive, got 0.0"),

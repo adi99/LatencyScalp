@@ -4,16 +4,18 @@ import { apiFetch } from "./session";
 import { SignalTimeline, type Timeline } from "./SignalTimeline";
 type Item = {id: string; kind: string; time: string; market: string; mode: string; decision: string; reason?: string};
 type Fill = {id: string; order_id: string; action: string; time: string; quantity: string; price: string; fees: string; net_pnl: string | null; position_closed?: boolean};
-type Detail = {id: string; ticker?: string; kind: string; stages: {label: string; time: number | string | null; note?: string | null}[];
+type Detail = {id: string; ticker?: string; kind: string; alert_id?: string | null; stages: {label: string; time: number | string | null; note?: string | null}[];
   source_age_ms: number | null; source_age_note: string; fair_probability: number | null; decision_book: {bid?: number; ask?: number};
-  execution_values: {order_id?: string; expected_net_dollars?: number; conditional_net_dollars?: number; calibration?: string}[];
-  reasons: string[];
+  execution_values: {order_id?: string; expected_net_dollars?: number; conditional_net_dollars?: number; net_per_share?: number | null; calibration?: string}[];
+  minimum_execution_value_per_contract?: number | null; execution_value_failure?: string | null;
+  reasons: string[]; orderbook_validation_reason?: string | null; price_verification_failure?: string | null;
   orders: {id: string; action: string; status: string; quantity: string; filled_quantity: string; price: string}[];
   fills: Fill[]; timing: Record<string, {p50: number | null; samples: number}> | null;
   outcomes: {client_order_id: string; outcome: string; fills: {fill_id: string; local_outcome: string}[]}[];
   incomplete: boolean; realized_pnl: string | null; exit_link_note: string; timeline?: Timeline | null};
 const stamp = (value: number | string | null) => value == null ? "Not recorded" : new Date(typeof value === "number" ? value * 1000 : value).toLocaleString();
 const dollars = (value: number | string | null | undefined) => value == null ? "Unavailable" : `$${Number(value).toFixed(2)}`;
+const centsPerContract = (value: number) => `${(value * 100).toFixed(3)}¢ per contract`;
 const millis = (value: number | null | undefined) => value == null ? "Unavailable" : `${value.toFixed(1)} ms`;
 const anchor = (id: string) => `evidence-${encodeURIComponent(id)}`;
 export function Opportunities() {
@@ -70,6 +72,7 @@ export function Opportunities() {
       {detailError && <p role="alert">{detailError}</p>}
       {!detail && !detailError && <p>Loading signal details…</p>}
       {detail && <>
+        {detail.alert_id && <p className="evidence-id">Pinnodds alert {detail.alert_id}</p>}
         <ol className="signal-stages">{detail.stages.map(stage => <li key={stage.label} className={stage.time == null ? "missing-stage" : "recorded-stage"}><strong>{stage.label}</strong><span>{stage.time == null && stage.note ? stage.note : stamp(stage.time)}</span></li>)}</ol>
         {detail.kind === "signal" && <>
           <h3>Timeline</h3>
@@ -80,8 +83,14 @@ export function Opportunities() {
         <div className="evidence-grid">
           <div><h3>Source age at receipt</h3><p>{millis(detail.source_age_ms)}</p><small>{detail.source_age_note}</small></div>
           <div><h3>Decision prices</h3><p>Fair probability: {detail.fair_probability == null ? "Unavailable" : `${(detail.fair_probability * 100).toFixed(2)}%`}</p><p>Bid / ask: {detail.decision_book.bid ?? "Unavailable"}¢ / {detail.decision_book.ask ?? "Unavailable"}¢</p></div>
-          <div><h3>Expected profit after costs</h3>{!detail.execution_values.length && <p>Not recorded</p>}{detail.execution_values.map((v, i) => <p key={i}>Expected: {dollars(v.expected_net_dollars)} · Conditional on filling: {dollars(v.conditional_net_dollars)}<br /><small>{v.calibration || "Configured model assumptions"}{v.order_id && <> · <a href={`#${anchor(v.order_id)}`}>Linked order</a></>}</small></p>)}</div>
-          <div><h3>Decision / rejection reasons</h3>{detail.reasons.length ? detail.reasons.map((r, i) => <p key={i}>{r}</p>) : <p>No reason recorded; absence is not evidence of acceptance.</p>}</div>
+          <div><h3>Expected profit after costs</h3>
+            {!detail.execution_values.length && <p>{detail.execution_value_failure === 'estimate_unavailable' ? 'Execution value could not be calculated.' : 'Not recorded'}</p>}
+            {detail.execution_values.map((v, i) => <p key={i}>Expected: {dollars(v.expected_net_dollars)} · Conditional on filling: {dollars(v.conditional_net_dollars)}
+              {v.net_per_share != null && <><br />Modeled net if filled: {centsPerContract(v.net_per_share)}</>}
+              <br /><small>{v.calibration || "Configured model assumptions"}{v.order_id && <> · <a href={`#${anchor(v.order_id)}`}>Linked order</a></>}</small></p>)}
+            {detail.minimum_execution_value_per_contract != null && <p>Minimum modeled net if filled: {centsPerContract(detail.minimum_execution_value_per_contract)}</p>}
+          </div>
+          <div><h3>Decision / rejection reasons</h3>{detail.reasons.length ? detail.reasons.map((r, i) => <p key={i}>{r}</p>) : <p>No reason recorded; absence is not evidence of acceptance.</p>}{detail.orderbook_validation_reason && <p>{detail.orderbook_validation_reason}</p>}{detail.price_verification_failure && <p>{detail.price_verification_failure.replaceAll('_', ' ')}</p>}</div>
           <div><h3>Gap and fill timing</h3><p>Alert → gap closed: {millis(detail.timing?.alert_to_gap_closed?.p50)}</p><p>Alert → first fill: {millis(detail.timing?.alert_to_first_fill?.p50)}</p><small>Local monotonic evidence. Across multiple orders, displayed durations are medians. Missing gap closure does not mean the gap stayed open.</small>{detail.outcomes.map(o => <p key={o.client_order_id}><a href={`#${anchor(o.client_order_id)}`}>{o.client_order_id}</a>: {o.outcome}</p>)}</div>
           <div><h3>Linked realized result</h3><p>{dollars(detail.realized_pnl)}</p><small>{detail.exit_link_note}</small></div>
         </div>

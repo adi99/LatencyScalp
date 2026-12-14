@@ -170,7 +170,16 @@ def detail(reader, identity):
             rejected.append(context['reason'])
         if ids and 'strategy_decisions' in available:
             decision_ids = [f'{order_id}:entry-skipped' for order_id in ids]
-            rejected.extend(r[0] for r in db.execute('SELECT reason FROM strategy_decisions WHERE decision_id IN (' + ','.join('?' for _ in ids) + ") AND decision='rejected'", decision_ids) if r[0])
+            for decision in db.execute(
+                'SELECT * FROM strategy_decisions WHERE decision_id IN ('
+                + ','.join('?' for _ in ids) + ") AND decision='rejected'", decision_ids,
+            ):
+                if decision['reason']:
+                    rejected.append(decision['reason'])
+                details = decision['details'] if 'details' in decision.keys() else None
+                book_reason = obj(obj(details).get('orderbook_validation')).get('reason')
+                if book_reason:
+                    rejected.append(book_reason)
         source = context.get('alert_source_updated_at')
         if source is None:
             source = context.get('source_updated_at')
@@ -179,7 +188,14 @@ def detail(reader, identity):
         sell_fills = [f for f in fills if f['action'] == 'sell']
         known = [f for f in sell_fills if f['net_pnl'] is not None]
         ticker = context.get('ticker')
+        book_validation = context.get('orderbook_validation') or {}
+        price_evidence = obj(context.get('price_evidence'))
         return {'id': identity, 'kind': kind, 'ticker': ticker,
+                'alert_id': context.get('alert_id'),
+                'orderbook_validation_reason': book_validation.get('reason') if isinstance(book_validation, dict) else None,
+                'price_verification_failure': price_evidence.get('failure'),
+                'minimum_execution_value_per_contract': context.get('minimum_execution_value_per_contract'),
+                'execution_value_failure': context.get('execution_value_failure'),
                 'stages': [{'label': label, 'time': at, 'note': notes.get(label)} for label, at in stage_times],
                 'source_age_ms': age if age is not None and age >= 0 else None,
                 'source_age_note': 'Cross-clock source-to-receipt measurement; includes clock offset and source rounding.' if age is None or age >= 0 else 'Clock skew: source timestamp is later than local receipt.',

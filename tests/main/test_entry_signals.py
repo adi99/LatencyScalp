@@ -849,6 +849,19 @@ class TestPriceCheckFailureReasons:
         assert fair is None and proof['failure'] == 'no_fair_price_from_rest_copy'
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('change, failure', [
+        (dict(period=1), 'period_mismatch'),
+        (dict(board_age_seconds=2), 'rest_copy_too_old'),
+    ])
+    async def test_unusable_submission_snapshot_cannot_touch_matcher(self, monkeypatch, change, failure):
+        bot = real_price_bot(monkeypatch)
+        fair, proof = await bot._verified_price(
+            EVENT, 'HOME', .7, stage='submission', snapshot={**snapshot(), **change},
+        )
+        assert fair is None and proof['failure'] == failure
+        bot._fresh_fair_prob.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_a_stream_only_check_says_the_alert_was_too_old(self, monkeypatch):
         bot = real_price_bot(monkeypatch)
         monkeypatch.setattr(main.Config, 'pinnodds_rest_verification_for', lambda *args: False)

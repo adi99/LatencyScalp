@@ -64,11 +64,13 @@ def estimate(*, ask, bid, fair, size, horizon, fill_probability,
         net = min(net, size * observed_net_per_share)
     if not math.isfinite(net):
         return None
+    # Match the fee-adjusted edge precision at the admission boundary.
+    net_per_share = round(net / size, 12)
     return dict(model="conditional_scenarios_v2", calibration="observed_cap" if observed_net_per_share is not None else "configured_assumptions",
                 size=size, horizon_seconds=horizon, fill_probability=fill_probability,
                 convergence_probability=survival, expected_exit_bid_cents=exit_price,
                 scenarios=scenarios, observed_net_per_share=observed_net_per_share,
                 round_trip_fees_dollars=fees,
                 risk_buffer_dollars=size * buffer_cents / 100,
-                conditional_net_dollars=net, net_per_share=net / size,
+                conditional_net_dollars=net, net_per_share=net_per_share,
                 expected_net_dollars=fill_probability * net)

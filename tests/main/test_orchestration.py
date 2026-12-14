@@ -12,6 +12,7 @@ import main
 from main import LatencyBot
 from src.betfair_odds import covers_sport
 from src.matching.market_index import StaleCloseTimeError
+from src.strategy.opportunity_scorer import Opportunity
 from src.utils.circuit_breaker import CircuitBreakerOpenError
 from src.utils.kill_switch import KillSwitchConfig, KillSwitchManager
 from src.utils.orderbook_guard import OrderbookGuard, OrderbookValidation
@@ -95,7 +96,10 @@ class TestMainOrchestration:
             bot.mapping_pipeline.get_fresh_fair_prob_for_ticker.return_value = None
             expected = "mapping_invalidated"
         elif failure == "book":
-            bot._validate_entry_orderbook.return_value = False
+            del bot._validate_entry_orderbook
+            bot.orderbook_guard.validate.return_value = OrderbookValidation(
+                False, 'Insufficient depth at the limit: 12 < 50', depth=12,
+            )
             expected = "orderbook_validation_failed"
         elif failure == "edge":
             bot._fee_adjusted_exit_edge.return_value = (0, 40, -0.1)
@@ -104,6 +108,10 @@ class TestMainOrchestration:
             bot.pinnodds_feed.get_latest_pipeline_event.side_effect = [{"id": "event"}, None]
             expected = "pinnacle_signal_changed"
         assert await bot._validate_queued_entry(metadata) == expected
+        if failure == 'book':
+            evidence = metadata['execution_context']['orderbook_validation']
+            assert evidence['reason'] == 'Insufficient depth at the limit: 12 < 50'
+            assert evidence['depth'] == 12
         if failure is None:
             fair, price, bid, side = bot._fee_adjusted_exit_edge.call_args.args
             assert fair == pytest.approx(.7)
@@ -223,11 +231,16 @@ class TestMainOrchestration:
             bot.circuit_breaker.call.side_effect = ValueError("unexpected")
 
         await bot.handle_odds_update({"id": "e", "home": "Home", "away": "Away"})
-        if mode != "exception":
+        if mode not in {"exception", "pending"}:
             bot._capture_rejection.assert_awaited()
         if mode == "pending":
-            # An event SportsMeld has not answered yet is not an unmapped event.
-            assert bot._capture_rejection.await_args.args[0] == "match_pending"
+            bot._capture_rejection.assert_not_awaited()
+            capture = bot.event_recorder.capture.await_args
+            assert capture.args == ("strategy_evaluation",)
+            assert capture.kwargs["payload"]["decision"] == "deferred"
+            assert capture.kwargs["payload"]["reason"] == "match_pending"
+            original_alert = bot.event_recorder.capture.await_args_list[0].kwargs["payload"]
+            assert original_alert["alert_id"] == capture.kwargs["payload"]["alert_id"]
             assert bot._unmapped_event_count == 0
             bot.kill_switch.record_unmapped_event.assert_not_called()
         elif mode == "duplicate":
@@ -255,6 +268,54 @@ class TestMainOrchestration:
         bot.kill_switch.record_orderbook_check.assert_called_with(stale=False, ticker="T")
         assert bot._resolve_kill_switch_mark_price(entry_price=50, best_bid=40) == 40
         assert bot._resolve_kill_switch_mark_price(entry_price=3, best_bid=None) == 0
+
+    @pytest.mark.asyncio
+    async def test_away_book_rejection_captures_the_guard_failure(self):
+        bot = _bot()
+        bot.circuit_breaker.call.return_value = _assignment()
+        good = OrderbookValidation(True, 'fresh orderbook')
+        wide = OrderbookValidation(False, 'Spread too wide: 5c > 3c',
+                                   spread_cents=5, best_bid=42, best_ask=47)
+        bot.orderbook_guard.validate.side_effect = [good, good, good, wide]
+        bot._evaluate_opportunity = AsyncMock()
+        await bot.handle_odds_update({'id': 'fixture', 'alert_id': 'original-alert'})
+
+        payload = bot.event_recorder.capture.await_args.kwargs['payload']
+        assert payload['reason'] == 'away_orderbook_validation'
+        assert payload['alert_id'] == 'original-alert'
+        assert payload['orderbook_validation']['reason'] == wide.reason
+        assert payload['orderbook_validation']['side'] == 'no'
+        assert payload['orderbook_validation']['spread_cents'] == 5
+        assert bot._evaluate_opportunity.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('priced_role', ['home', 'draw'])
+    async def test_side_specific_alert_checks_only_its_priced_contract(self, priced_role):
+        bot = _bot()
+        assignment = _assignment()
+        outcomes = assignment['team_assignments']
+        outcomes['TIE'] = {'ticker': 'TIE', 'pinnacle_role': 'draw'}
+        for outcome in outcomes.values():
+            outcome['fair_prob'] = .4 if outcome['pinnacle_role'] == priced_role else None
+        bot.circuit_breaker.call.return_value = assignment
+        bot.orderbook_guard.validate.side_effect = lambda **kw: (
+            OrderbookValidation(False, 'Spread too wide: 4c > 3c') if kw['ticker'] == 'TIE'
+            else OrderbookValidation(True, 'fresh orderbook')
+        )
+        bot._evaluate_opportunity = AsyncMock()
+        await bot.handle_odds_update({'id': 'fixture', 'alert_id': 'original-alert'})
+
+        reasons = [call.kwargs['payload']['reason'] for call in bot.event_recorder.capture.await_args_list
+                   if call.args[0] == 'strategy_evaluation']
+        validated = {call.kwargs['ticker'] for call in bot.orderbook_guard.validate.call_args_list}
+        if priced_role == 'draw':
+            assert validated == {'TIE'}
+            assert reasons == ['draw_orderbook_validation']
+            bot._evaluate_opportunity.assert_not_awaited()
+        else:
+            assert validated == {'HOME'}
+            assert reasons == []
+            bot._evaluate_opportunity.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_capture_queue_and_fresh_price_helpers(self):
@@ -442,7 +503,7 @@ class TestMainOrchestration:
     )
     async def test_revalidate_selective_opportunity_paths(self, monkeypatch, mode):
         bot = _bot()
-        opportunity = SimpleNamespace(ticker="HOME", side="yes", execution={}, price=45, size=2)
+        opportunity = Opportunity(ticker="HOME", side="yes", action="buy", price=45, size=2, edge=.1)
         bot._resolve_fresh_pinnacle_price = AsyncMock(return_value=.8)
         bot._validate_entry_orderbook = Mock(return_value=True)
         liquidity = Mock(return_value=(True, "ok"))
@@ -459,10 +520,20 @@ class TestMainOrchestration:
             bot.fee_calculator.adjust_edge_for_fees.return_value = 0
         elif mode == "size": bot.position_manager.calculate_position_size.return_value = 0
         elif mode == "sized_edge": bot._edge_at_size = Mock(return_value=0)
-        elif mode == "guard": bot._validate_entry_orderbook.return_value = False
+        elif mode == "guard":
+            del bot._validate_entry_orderbook
+            bot.orderbook_guard.validate.return_value = OrderbookValidation(False, 'book aged out', stale=True)
+            bot.opportunity_scorer = main.OpportunityScorer()
         elif mode == "liquidity": liquidity.return_value = (False, "thin")
         result = await bot._revalidate_selective_opportunity(opportunity)
         assert (result is not None) is (mode == "success")
+        if mode == "size":
+            assert bot._flush_drop_reason == "position_sizing_zero"
+        if mode == 'guard':
+            await bot._record_flush_drop(opportunity, bot._flush_drop_reason)
+            payload = bot.event_recorder.capture.await_args.kwargs['payload']
+            assert payload['reason'] == 'flush_orderbook_validation_failed'
+            assert payload['orderbook_validation']['reason'] == 'book aged out'
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

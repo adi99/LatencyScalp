@@ -30,7 +30,8 @@ def _bot():
     bot.opportunity_execution_task = None
     bot.cache_cleanup_task = None
     bot.kill_switch_task = None
-    bot.event_recorder = SimpleNamespace(capture=AsyncMock(), record_session=AsyncMock(), drain=AsyncMock())
+    bot.event_recorder = SimpleNamespace(capture=AsyncMock(), capture_nowait=Mock(),
+                                         record_session=AsyncMock(), drain=AsyncMock())
     bot.kill_switch = SimpleNamespace(
         record_latency=Mock(), record_unmapped_event=Mock(),
         record_orderbook_check=Mock(), evaluate=Mock(return_value=None),

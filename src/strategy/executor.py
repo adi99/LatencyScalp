@@ -560,12 +560,14 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         if client_order_id is None:
             client_order_id = self._new_client_order_id()
 
+        risk_context = dict(execution_context or {})
         if side != "yes":
             self._record_order_rejection()
             await self.ledger.record_decision(
                 f'{client_order_id}:yes-only', 'rejected',
                 'yes_only_entries' if action == 'buy' else 'yes_only_orders',
-                {'ticker': ticker, 'side': side, 'action': action},
+                {'ticker': ticker, 'side': side, 'action': action,
+                 'alert_id': self._original_alert_id(risk_context)},
             )
             return None
         if action == "buy" and sizing_edge is None:
@@ -577,7 +579,6 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # with the order and later copied onto fills/positions. The entry fee
         # is passed per contract so the fee budget sizes the order it actually
         # approves, not the requested size that other limits may reduce.
-        risk_context = dict(execution_context or {})
         resolver = getattr(self.kalshi_client, 'resolve_exchange_index', None)
         if resolver is not None:
             try:
@@ -624,7 +625,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             self._record_order_rejection()
             await self.ledger.record_decision(
                 f"{client_order_id}:shutdown-rejected", "rejected", "shutdown_barrier",
-                {"ticker": ticker, "side": side, "action": action, "price": price, "size": size},
+                {"ticker": ticker, "side": side, "action": action, "price": price, "size": size,
+                 "alert_id": self._original_alert_id(risk_context)},
             )
             return None
 
@@ -634,7 +636,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             self._record_order_rejection()
             await self.ledger.record_decision(
                 f"{client_order_id}:market-blocked", "rejected", market_block,
-                {"ticker": ticker, "side": side, "action": action, "price": price, "size": size},
+                {"ticker": ticker, "side": side, "action": action, "price": price, "size": size,
+                 "alert_id": self._original_alert_id(risk_context)},
             )
             return None
 
@@ -662,7 +665,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 if tracked.get('terminal_status') and not tracked.get('terminal_reconciled'):
                     logger.warning("Cannot reuse unreconciled terminal order ID %s", client_order_id)
                     await self.ledger.record_decision(
-                        f"{client_order_id}:terminal-rejected", "rejected", "unreconciled_terminal_order", tracked
+                        f"{client_order_id}:terminal-rejected", "rejected", "unreconciled_terminal_order",
+                        {**tracked, 'alert_id': self._original_alert_id(risk_context)}
                     )
                     return None
                 timestamp, retry_count = self.pending_client_order_ids[client_order_id]
@@ -676,7 +680,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                         f"Skipping order to prevent duplicate fill."
                     )
                     await self.ledger.record_decision(
-                        f"{client_order_id}:duplicate-rejected", "rejected", "duplicate_client_order_id", tracked
+                        f"{client_order_id}:duplicate-rejected", "rejected", "duplicate_client_order_id",
+                        {**tracked, 'alert_id': self._original_alert_id(risk_context)}
                     )
                     return None
                 else:
@@ -806,7 +811,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             # will never be submitted; undo its reservation and any saved row.
             logger.error(f"Cannot track new order safely: {exc}")
             await self._abandon_admitted_order(
-                client_order_id, "metadata-rejected", "order_tracking_failed", {"error": str(exc)},
+                client_order_id, "metadata-rejected", "order_tracking_failed",
+                {"error": str(exc), "alert_id": self._original_alert_id(risk_context)},
             )
             return None
         
@@ -849,7 +855,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                 f"This indicates the bot is overwhelmed with opportunities."
             )
             await self._abandon_admitted_order(
-                client_order_id, "queue-rejected", "order_queue_full", order_request,
+                client_order_id, "queue-rejected", "order_queue_full",
+                {**order_request, 'alert_id': self._original_alert_id(risk_context)},
             )
             return None
 
@@ -1245,6 +1252,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
                     "entry_final_check_passed", source="executor",
                     event_id=f"entry-final-check:{client_order_id}",
                     payload={"client_order_id": client_order_id, "ticker": order_request["ticker"],
+                             "alert_id": self._original_alert_id(context),
                              "sport": context.get("evaluation_sport") or context.get("sport"),
                              "operating_mode": metadata.get("operating_mode", "unknown")},
                 )
@@ -1257,10 +1265,15 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return None
         return hard_risk.contract_headroom(await self.position_manager.get_pending_orders())
 
+    @staticmethod
+    def _original_alert_id(context: Dict[str, Any]) -> Optional[str]:
+        return context.get('alert_id') or (context.get('latency_signal') or {}).get('alert_id')
+
     def _admission_details(self, risk_context: Dict[str, Any], **details: Any) -> Dict[str, Any]:
         """Details of an order refused before it was queued, in the shape of
         submission skips, so Analytics counts them with the entries not sent."""
         return {"stage": "submission", "sport": (risk_context or {}).get("sport"),
+                "alert_id": self._original_alert_id(risk_context),
                 "operating_mode": self._config_value("OPERATING_MODE", "unknown"), **details}
 
     async def _record_entry_skip(
@@ -1272,13 +1285,16 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             return
         if metadata is None:
             metadata = self.trade_metadata.get(client_order_id) or {}
-        context = metadata.get("execution_context") or {}
+        context = metadata.get("execution_context") or order_request.get("execution_context") or {}
         try:
             await ledger.record_decision(f"{client_order_id}:entry-skipped", "rejected", reason, {
                 "stage": "submission", "ticker": order_request.get("ticker"),
+                "alert_id": self._original_alert_id(context),
                 "sport": context.get("evaluation_sport") or context.get("sport"),
                 "operating_mode": metadata.get("operating_mode", "unknown"),
                 "pinnacle_reference_age_seconds": context.get("pinnacle_reference_age_seconds"),
+                **({'orderbook_validation': context['orderbook_validation']}
+                   if reason == 'orderbook_validation_failed' and 'orderbook_validation' in context else {}),
             })
         except Exception:
             # Bookkeeping only: never let it change the order's outcome.

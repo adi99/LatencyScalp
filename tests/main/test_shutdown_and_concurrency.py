@@ -352,10 +352,10 @@ class TestSubmissionConcurrency:
         executor = make_executor()
         executor.event_recorder = SimpleNamespace(capture_nowait=Mock())
         executor._entry_submission_reason = AsyncMock(return_value=None)
-        executor._record_entry_skip = AsyncMock()
+        executor.ledger.record_decision = AsyncMock()
         executor.trade_metadata["b1"] = {
             "operating_mode": "shadow",
-            "execution_context": {"sport": "29", "evaluation_sport": "Soccer"},
+            "execution_context": {"sport": "29", "evaluation_sport": "Soccer", "alert_id": "original-alert"},
         }
         request = {"client_order_id": "b1", "ticker": "T", "action": "buy"}
 
@@ -364,11 +364,17 @@ class TestSubmissionConcurrency:
         assert await executor._validate_entry_submission(request) is None
         executor.event_recorder.capture_nowait.assert_called_once_with(
             "entry_final_check_passed", source="executor", event_id="entry-final-check:b1",
-            payload={"client_order_id": "b1", "ticker": "T", "sport": "Soccer", "operating_mode": "shadow"},
+            payload={"client_order_id": "b1", "ticker": "T", "alert_id": "original-alert",
+                     "sport": "Soccer", "operating_mode": "shadow"},
         )
-        executor._entry_submission_reason.return_value = "entry_expired"
-        assert await executor._validate_entry_submission(request) == "entry_expired"
-        executor._record_entry_skip.assert_awaited_once_with(request, "entry_expired")
+        book_failure = {'reason': 'Insufficient depth at the limit: 12 < 50', 'depth': 12}
+        executor.trade_metadata['b1']['execution_context']['orderbook_validation'] = book_failure
+        executor._entry_submission_reason.return_value = "orderbook_validation_failed"
+        assert await executor._validate_entry_submission(request) == "orderbook_validation_failed"
+        decision = executor.ledger.record_decision.await_args
+        assert decision.args[:3] == ("b1:entry-skipped", "rejected", "orderbook_validation_failed")
+        assert decision.args[3]["alert_id"] == "original-alert"
+        assert decision.args[3]['orderbook_validation'] == book_failure
         assert executor.event_recorder.capture_nowait.call_count == 1
 
     @pytest.mark.asyncio

@@ -1,5 +1,6 @@
 """Dashboard routes for process operations, audit history and historical analytics."""
 import asyncio
+import logging
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from . import analytics, feed_latency
 from .operations import validate_command
@@ -240,6 +241,7 @@ def register_release(app, journal, *, supervisor_url, token, preferences=None,
         except web.HTTPException:
             raise
         except Exception:
+            logging.getLogger(__name__).exception('Historical analytics failed')
             raise web.HTTPServiceUnavailable(text='Historical analytics unavailable; no results were fabricated') from None
 
     async def observer_report(request):

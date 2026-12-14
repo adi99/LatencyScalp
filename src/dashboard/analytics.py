@@ -122,6 +122,20 @@ def exits(db, f):
     return result
 
 
+def count_rows(db, sql, args):
+    """How many rows share each value of the selected columns, counted while streaming.
+
+    SQLite sorts every row into a temporary file for an unindexed GROUP BY or
+    DISTINCT. On the hosted engine /tmp is a small in-memory filesystem, and
+    weeks of captured evaluations outgrow it ("database or disk is full").
+    The groups are few, so counting here needs no temporary storage at all.
+    """
+    counts = defaultdict(int)
+    for row in db.execute(sql, args):
+        counts[tuple(row)] += 1
+    return counts
+
+
 def skips(db, f, tables):
     """Entries skipped, by stage and reason, most frequent first.
 
@@ -132,16 +146,16 @@ def skips(db, f, tables):
     if 'strategy_decisions' in tables:
         where, args = clause(f, 'created_at', "json_extract(details,'$.operating_mode')",
                              "json_extract(details,'$.sport')")
-        counts += [('submission', r[0], r[1]) for r in db.execute(
-            f"SELECT reason, count(*) FROM strategy_decisions WHERE decision='rejected' "
-            f"AND json_extract(details,'$.stage')='submission' AND {where} GROUP BY reason", args)]
+        counts += [('submission', key[0], count) for key, count in count_rows(db,
+            f"SELECT reason FROM strategy_decisions WHERE decision='rejected' "
+            f"AND json_extract(details,'$.stage')='submission' AND {where}", args).items()]
     if 'captured_events' in tables:
         where, args = captured_clause(f)
-        counts += [('evaluation', r[0], r[1]) for r in db.execute(
-            f"SELECT {captured_field('reason')}, count(*) FROM captured_events "
+        counts += [('evaluation', key[0], count) for key, count in count_rows(db,
+            f"SELECT {captured_field('reason')} FROM captured_events "
             f"WHERE event_type='strategy_evaluation' AND {captured_field('decision')}='rejected' "
             f"AND {captured_field('reason')} IS NOT 'match_pending' "
-            f"AND {where} GROUP BY 1", args)]
+            f"AND {where}", args).items()]
     return [{'stage': stage, 'reason': reason or 'unknown', 'count': count}
             for stage, reason, count in sorted(counts, key=lambda c: (-c[2], c[0], c[1] or ''))]
 
@@ -359,12 +373,13 @@ def funnel(db, f, tables):
     if 'captured_events' not in tables:
         return None
     where, args = captured_clause(f)
-    rows = db.execute(f"SELECT {captured_field('decision')}, {captured_field('reason')}, count(*) "
-                      f"FROM captured_events WHERE event_type='strategy_evaluation' AND {where} GROUP BY 1, 2", args).fetchall()
-    confirmed = db.execute(
-        f"SELECT count(DISTINCT {captured_field('client_order_id')}) FROM captured_events "
-        f"WHERE event_type='entry_final_check_passed' AND {where}", args,
-    ).fetchone()[0]
+    rows = [(*key, count) for key, count in count_rows(
+        db, f"SELECT {captured_field('decision')}, {captured_field('reason')} "
+            f"FROM captured_events WHERE event_type='strategy_evaluation' AND {where}", args).items()]
+    # count(DISTINCT ...) ignores NULL, and so does this.
+    confirmed = sum(1 for key in count_rows(
+        db, f"SELECT {captured_field('client_order_id')} FROM captured_events "
+            f"WHERE event_type='entry_final_check_passed' AND {where}", args) if key[0] is not None)
     if not rows and not confirmed:
         return None
     rejected = defaultdict(lambda: defaultdict(int))
@@ -377,8 +392,8 @@ def funnel(db, f, tables):
     submission = defaultdict(int)
     if 'strategy_decisions' in tables:
         where, args = clause(f, 'created_at', "json_extract(details,'$.operating_mode')", "json_extract(details,'$.sport')")
-        for reason, count in db.execute(f"SELECT reason, count(*) FROM strategy_decisions WHERE decision='rejected' "
-                                        f"AND json_extract(details,'$.stage')='submission' AND {where} GROUP BY reason", args):
+        for (reason,), count in count_rows(db, f"SELECT reason FROM strategy_decisions WHERE decision='rejected' "
+                                                f"AND json_extract(details,'$.stage')='submission' AND {where}", args).items():
             submission[reason or 'unknown'] += count
 
     def reasons(counts):

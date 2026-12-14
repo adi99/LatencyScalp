@@ -179,6 +179,26 @@ def test_the_funnel_counts_survivors_and_reasons_step_by_step(funnel_reader):
     assert funnel['outcomes'] == {'orders_sent': 2, 'orders_filled': 1, 'exit_fills': 2, 'profitable_exit_fills': 1}
 
 
+def test_evaluation_counts_need_no_sqlite_temporary_storage(funnel_reader, monkeypatch):
+    """The hosted /tmp is a 128 MB tmpfs. A GROUP BY or DISTINCT over weeks of
+    captured evaluations sorts them into a temporary file there and failed with
+    "database or disk is full", so these counts are made while streaming."""
+    statements = []
+    connect = funnel_reader.connect
+
+    def traced():
+        db = connect()
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(funnel_reader, 'connect', traced)
+    day = datetime.now(timezone.utc).date().isoformat()
+    analytics.report(funnel_reader, analytics.filters({'start': day, 'end': day}))
+    scans = [q for q in statements if 'captured_events' in q or 'strategy_decisions' in q]
+    assert scans
+    assert not [q for q in scans if 'GROUP BY' in q.upper() or 'DISTINCT' in q.upper()]
+
+
 @pytest.mark.asyncio
 async def test_final_passes_require_explicit_evidence_and_deduplicate_orders(tmp_path):
     path = tmp_path / 'final-checks.db'

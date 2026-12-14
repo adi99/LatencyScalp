@@ -1,40 +1,30 @@
-# Execution Value Model
+# Execution Value Model (removed)
 
-Each entry is ranked by estimated net profit at its sized quantity. This is a stress model with conservative assumptions, not a calibrated forecast.
+Until 14 Dec 2026 every entry also had to pass an execution value check: a
+scenario model (Kalshi catches up / does not move / reverses / exit fails)
+estimated the expected profit per contract after fees, and refused the entry
+below `MIN_PROFIT_AFTER_FEES` (`execution_value_insufficient`, and again before
+sending as `execution_value_expired`).
 
-## Model Outcomes
+Its probabilities were configured guesses (`EXECUTION_FILL_PROBABILITY`,
+`EXECUTION_CONVERGENCE_PROBABILITY`, `EXECUTION_DECAY_PER_SECOND`,
+`EXECUTION_REVERSAL_PROBABILITY`, `EXECUTION_REVERSAL_LOSS_CENTS`,
+`EXECUTION_FAILED_EXIT_PROBABILITY`, `EXECUTION_RISK_BUFFER_CENTS`,
+`EXECUTION_REQUEST_TAIL_SECONDS`) that were never measured from fills. With
+them the model gave about a 32% chance of a winning outcome and refused every
+gap the strategy found; a 15c gap at 59/60c came out at -2.4c per contract.
 
-Four scenarios after a fill:
+The model and all of those settings were removed, in paper trading and
+production alike. Setting any of them in the environment has no effect. An
+entry is now decided by the net edge minimum (`MIN_EDGE_THRESHOLD`, after the
+spread and both fees), the current-price check, sizing against cash, bid
+depth and 24-hour volume, fees at the order's size, order-book checks and the
+hard risk limits.
 
-```text
-survival = convergence_probability * exp(-decay_per_second * execution_horizon)
-ordinary = 1 - reversal_probability - failed_exit_probability
-
-1. Convergence (ordinary * survival):  bid + max(0, fair_price - entry_ask)
-2. Unchanged (ordinary * (1-survival)): current_bid
-3. Reversal (reversal_probability):     max(0.01, bid - reversal_loss)
-4. Failed exit (failed_exit_probability): total loss
-
-expected_net = fill_probability * sum(probability * net_after_fees) - risk_buffer
-```
-
-**Default assumptions (conservative):**
-- Fill probability: 0.5
-- Convergence: 0.5
-- Decay: 0.1/second
-- Risk buffer: 0.5¢/share
-- Reversal: 25% with 5¢ drop
-- Failed exit: 2%
-
-Change `EXECUTION_*` settings only after measuring actual fills. Maker fee savings are never credited.
-
-## Evidence-Based Caps
-
-After 20 fully closed positions with known fees:
-- Estimate capped at observed net return per share minus 1.96 standard errors
-- Evidence can only lower the estimate, never raise it
-
-The engine also calculates a cap from comparable positions based on sport, price age, spread, depth ratio, and horizon. While evidence accumulates, the configured execution model remains in use. Available adverse evidence can reduce or block entries, including before 20 observations.
+Each entry still records its execution cohort (sport, Pinnacle price age,
+spread, size to bid depth, delay since the alert) under
+`risk_context.execution_value`, so closed positions can be grouped by the
+conditions known before submission.
 
 ## Comparing Hosts
 

@@ -197,7 +197,6 @@ def _sizing_bot(monkeypatch, size):
     # These tests are about per-order fee rounding at the edge check. The
     # execution-value gate that follows (with its own convergence and decay
     # assumptions) is covered by its own tests, so it passes here.
-    bot._execution_value = Mock(return_value={"net_per_share": 1.0, "expected_net_dollars": 1.0})
     return bot
 
 

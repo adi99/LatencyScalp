@@ -321,23 +321,19 @@ class TestLiquiditySizing:
         assert rejected[0]["kelly_size"] == 86 and rejected[0]["size_limited_by"] == "bid_depth"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(('estimate', 'failure'), [
-        ({'net_per_share': .004}, 'below_minimum'),
-        (None, 'estimate_unavailable'),
-    ])
-    async def test_execution_value_rejection_records_its_own_floor(self, monkeypatch, estimate, failure):
+    async def test_no_value_estimate_is_made_or_required_for_an_entry(self, monkeypatch):
+        # The execution value model was removed on 14 Dec 2026: an entry that
+        # passes the edge, price, sizing and book checks is sent.
         monkeypatch.setattr(main.Config, 'MIN_PROFIT_AFTER_FEES', .01)
         bot = _bot()
         _book(bot)
-        bot._execution_value = Mock(return_value=estimate)
 
-        [rejection] = await _enter(bot, monkeypatch)
+        payloads = await _enter(bot, monkeypatch)
 
-        assert rejection['reason'] == 'execution_value_insufficient'
-        assert rejection['execution_value'] == estimate
-        assert rejection['execution_value_failure'] == failure
-        assert rejection['minimum_execution_value_per_contract'] == .01
-        bot.executor.execute_trade.assert_not_awaited()
+        assert not [p for p in payloads if str(p.get('reason', '')).startswith('execution_value')]
+        bot.executor.execute_trade.assert_awaited_once()
+        recorded = bot.executor.execute_trade.await_args.kwargs['execution_context'].get('execution_value') or {}
+        assert 'net_per_share' not in recorded and 'expected_net_dollars' not in recorded
 
     @pytest.mark.parametrize("name,value,message", [
         ("MAX_ENTRY_TO_BID_DEPTH_RATIO", 0.0,
@@ -463,9 +459,12 @@ class TestEntryRiskContext:
         )
 
         context = bot.executor.execute_trade.await_args.kwargs["execution_context"]
-        assert context.pop('execution_value')['model'] == 'conditional_scenarios_v2'
+        assert 'execution_cohort' in context.pop('execution_value')
         assert context.pop('contract_rules')['verified']
         assert context.pop('price_evidence')['status'] == 'verified_price'
+        assert context.pop('sizing_mode') == main.Config.ENTRY_SIZING_MODE
+        assert 'kelly_sizes' in context
+        context.pop('kelly_sizes')
         assert context == {**_static(), "spread_cents": 1, "book_depth_dollars": pytest.approx(51.0)}
 
     @pytest.mark.asyncio
@@ -499,7 +498,6 @@ class TestEntryRiskContext:
     @pytest.mark.asyncio
     async def test_handle_odds_update_passes_outcome_count(self):
         bot = _bot()
-        bot._execution_value = Mock(return_value={'net_per_share': .02, 'expected_net_dollars': 1})
         bot._evaluate_opportunity = AsyncMock()
         bot._validate_entry_orderbook = Mock(return_value=True)
         bot.mapping_pipeline.process = AsyncMock(return_value={
@@ -637,3 +635,62 @@ class TestMirroredExposure:
         )
 
         assert bot.executor.orders == []
+
+
+class TestKellyModes:
+    """Full, half and quarter Kelly, selectable and recorded side by side."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('divisor', [1, 2, 4])
+    async def test_each_mode_bets_its_share_of_the_kelly_stake(self, divisor):
+        # Wide exposure limits, so only the Kelly stake decides the size.
+        pm = PositionManager(100000, 100000, bankroll=1000, kelly_divisor=divisor)
+        p = PRICE / 100
+        expected = math.floor(EDGE / (1 - p) / divisor * 1000 / p + 1e-9)
+        assert await pm.calculate_position_size(TICKER, EDGE, PRICE) == expected
+
+    @pytest.mark.asyncio
+    async def test_all_three_sizes_are_computed_whichever_mode_trades(self):
+        pm = PositionManager(100000, 100000, bankroll=1000)  # trades quarter Kelly
+        sizes = await pm.kelly_sizes(TICKER, EDGE, PRICE)
+        assert sizes['quarter_kelly'] == await pm.calculate_position_size(TICKER, EDGE, PRICE)
+        assert sizes['full_kelly'] >= 2 * sizes['half_kelly'] - 1
+        assert sizes['half_kelly'] >= 2 * sizes['quarter_kelly'] - 1
+
+    @pytest.mark.asyncio
+    async def test_the_same_caps_apply_to_all_three(self):
+        pm = _manager()  # $300 same-game limit caps full Kelly
+        sizes = await pm.kelly_sizes(TICKER, EDGE, PRICE)
+        assert sizes['full_kelly'] * PRICE / 100 <= 300
+
+    @pytest.mark.asyncio
+    async def test_fixed_cash_mode_still_records_kelly_sizes(self):
+        pm = PositionManager(100000, 100000, bankroll=1000, fixed_entry_cash_fraction=.01)
+        sizes = await pm.kelly_sizes(TICKER, EDGE, PRICE)
+        assert sizes['full_kelly'] > sizes['half_kelly'] > sizes['quarter_kelly'] > 0
+
+    @pytest.mark.parametrize('divisor', [0, 3, True, 1.5])
+    def test_only_full_half_and_quarter_are_allowed(self, divisor):
+        with pytest.raises(ValueError, match='Kelly divisor'):
+            PositionManager(1000, 300, kelly_divisor=divisor)
+
+    @pytest.mark.parametrize('mode,divisor', [('full_kelly', 1), ('half_kelly', 2), ('quarter_kelly', 4)])
+    def test_the_setting_selects_the_mode(self, monkeypatch, mode, divisor):
+        monkeypatch.setattr(main.Config, 'ENTRY_SIZING_MODE', mode)
+        assert not [e for e in main.Config.validate() if 'ENTRY_SIZING_MODE' in e]
+        assert main.Config.KELLY_SIZING_MODES[mode] == divisor
+
+    def test_an_unknown_mode_fails_validation(self, monkeypatch):
+        monkeypatch.setattr(main.Config, 'ENTRY_SIZING_MODE', 'double_kelly')
+        assert [e for e in main.Config.validate() if 'ENTRY_SIZING_MODE' in e]
+
+    @pytest.mark.asyncio
+    async def test_each_entry_records_all_three_sizes(self, monkeypatch):
+        bot = _bot()
+        _book(bot)
+        bot.position_manager.kelly_sizes = AsyncMock(return_value={
+            'full_kelly': 400, 'half_kelly': 200, 'quarter_kelly': 100})
+        await _enter(bot, monkeypatch)
+        context = bot.executor.execute_trade.await_args.kwargs['execution_context']
+        assert context['kelly_sizes'] == {'full_kelly': 400, 'half_kelly': 200, 'quarter_kelly': 100}
+        assert context['sizing_mode'] == main.Config.ENTRY_SIZING_MODE

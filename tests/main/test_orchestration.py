@@ -176,7 +176,6 @@ class TestMainOrchestration:
     @pytest.mark.asyncio
     async def test_handle_odds_update_happy_path_evaluates_both_teams(self):
         bot = _bot()
-        bot._execution_value = Mock(return_value={'net_per_share': .02, 'expected_net_dollars': 1})
         bot.circuit_breaker.call.return_value = _assignment()
         bot._validate_entry_orderbook = Mock(return_value=True)
         bot._evaluate_opportunity = AsyncMock()

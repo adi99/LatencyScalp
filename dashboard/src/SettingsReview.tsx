@@ -1,9 +1,13 @@
 export type RestartEvidence = {positions: number | null; orders: number | null; uncertain_orders: number | null; trading_mode: string};
 export type ConfigHistory = {time: string; revision: string; previous_revision: string; changes: {key: string; before: unknown; after: unknown; reset: boolean}[]; credentials_changed: boolean; sensitive_settings_changed?: boolean};
 type Fields = Record<string, {label: string; percent?: boolean}>;
+const SIZING_LABELS: Record<string, string> = {
+  quarter_kelly: "Quarter-Kelly", half_kelly: "Half-Kelly", full_kelly: "Full Kelly",
+  fixed_cash_percent: "Fixed cash percentage",
+};
 export function settingValue(key: string, value: unknown, fields: Fields) {
   if (value == null) return "Unavailable";
-  if (key === "ENTRY_SIZING_MODE") return value === "fixed_cash_percent" ? "Fixed cash percentage" : "Quarter-Kelly";
+  if (key === "ENTRY_SIZING_MODE") return SIZING_LABELS[String(value)] ?? String(value);
   if (/ADDRESS|GROUP_ID|SUBACCOUNT/.test(key)) return "Account value excluded";
   if (Array.isArray(value)) return value.join(", ");
   if (fields[key]?.percent) return `${Number((Number(value) * 100).toFixed(4))}%`;

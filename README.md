@@ -19,7 +19,7 @@ Pinnacle odds drop → Match to Kalshi market → Calculate edge → Buy at ask 
 **Strategy:**
 - Buys YES when net edge ≥ 5¢ per contract (after spread and fees)
 - Exits on: stop loss (5¢), timeout (60s), convergence, or break-even
-- Quarter-Kelly position sizing with multiple safety limits
+- Full, half or quarter Kelly position sizing (all three recorded per entry) with multiple safety limits
 
 **Safety Features:**
 - Validates odds and cross-checks prices before entry

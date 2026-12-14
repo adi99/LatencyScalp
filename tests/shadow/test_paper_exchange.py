@@ -350,11 +350,12 @@ class TestExecutorPaperDrill:
         assert json.loads((tmp_path / 'paper-metrics.json').read_text())['open_trades'] == {}
 
 
-class TestExecutionRiskAssumptions:
-    @pytest.mark.parametrize('field,value', [
-        ('EXECUTION_REVERSAL_PROBABILITY', -.1), ('EXECUTION_FAILED_EXIT_PROBABILITY', float('nan')),
-        ('EXECUTION_REVERSAL_LOSS_CENTS', -1),
+class TestRemovedExecutionValueSettings:
+    @pytest.mark.parametrize('field', [
+        'EXECUTION_FILL_PROBABILITY', 'KALSHI_EXECUTION_FILL_PROBABILITY', 'EXECUTION_CONVERGENCE_PROBABILITY',
+        'EXECUTION_DECAY_PER_SECOND', 'EXECUTION_RISK_BUFFER_CENTS', 'EXECUTION_REQUEST_TAIL_SECONDS',
+        'EXECUTION_REVERSAL_PROBABILITY', 'EXECUTION_REVERSAL_LOSS_CENTS', 'EXECUTION_FAILED_EXIT_PROBABILITY',
     ])
-    def test_invalid_risk_assumptions_fail_config_validation(self, field, value):
-        cls = type('TestConfig', (Config,), {field: value})
-        assert any(field in message for message in cls.validate())
+    def test_the_execution_value_settings_no_longer_exist(self, field):
+        # Removed on 14 Dec 2026 with the model that used them; see docs/EXECUTION_VALUE.md.
+        assert not hasattr(Config, field)

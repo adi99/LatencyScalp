@@ -43,8 +43,12 @@ Choose a mode under **Setup → Settings → Strategy settings → Entry sizing*
 
 | Mode | How it sizes a buy |
 | --- | --- |
-| **Quarter-Kelly** (default) | Uses the estimated edge, contract price, and available cash to calculate the starting size. **Max bankroll per entry (%)** sets an additional spending cap. |
+| **Quarter-Kelly** (default) | Bets a quarter of the Kelly stake: `edge ÷ (1 − price) ÷ 4` of available cash. **Max bankroll per entry (%)** sets an additional spending cap. |
+| **Half-Kelly** | The same, with half the Kelly stake (`÷ 2`). |
+| **Full Kelly** | The whole Kelly stake (`÷ 1`): four times quarter-Kelly before caps, with the largest swings. |
 | **Fixed cash percentage** | Uses **Cash per entry (%)** of available cash as the budget for one buy, including its entry fee. |
+
+Whichever mode trades, every entry records the size full, half and quarter Kelly would have bought under the same exposure, cash and per-minute caps (`kelly_sizes` in the entry's risk context, next to `sizing_mode`). A run can then be compared across the three: each trade's per-contract result times each size. Liquidity caps (half the bid depth) are applied only to the traded size, so a recorded size can exceed what the book allowed.
 
 For example, with **$600 available cash** and **$400 in open contracts**, a **3%** fixed setting budgets **$18** for one buy, including the fee. The engine rounds down to whole contracts. Market depth, cash in the relevant Kalshi exchange shard, and exposure limits may reduce the order or leave too little room for one contract. The entry checks above apply in both modes.
 

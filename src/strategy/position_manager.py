@@ -39,6 +39,7 @@ class PositionManager:
         *,
         max_entry_bankroll_fraction: float = 1.0,
         fixed_entry_cash_fraction: Optional[float] = None,
+        kelly_divisor: int = 4,
     ):
         """
         Initialize position manager.
@@ -50,8 +51,9 @@ class PositionManager:
             fee_coefficient: Kalshi taker fee coefficient (fee = c x P x (1 - P)
                 per contract), used to keep an order and its entry fee within
                 the account's cash
-            max_entry_bankroll_fraction: Fee-inclusive cap for quarter-Kelly buys
-            fixed_entry_cash_fraction: Fee-inclusive share of cash to use instead of quarter-Kelly
+            max_entry_bankroll_fraction: Fee-inclusive cap for Kelly buys
+            fixed_entry_cash_fraction: Fee-inclusive share of cash to use instead of Kelly
+            kelly_divisor: Share of the Kelly stake to bet: 1 full, 2 half, 4 quarter
         """
         self.max_total_exposure = max_total_exposure
         self.max_correlated_exposure = max_correlated_exposure
@@ -62,9 +64,13 @@ class PositionManager:
             isinstance(fixed_entry_cash_fraction, bool) or not 0.0001 <= fixed_entry_cash_fraction <= 1.0
         ):
             raise ValueError('Invalid fixed cash fraction per entry')
-        self.use_quarter_kelly = fixed_entry_cash_fraction is None
+        if kelly_divisor not in (1, 2, 4) or isinstance(kelly_divisor, bool):
+            raise ValueError('Kelly divisor must be 1 (full), 2 (half) or 4 (quarter)')
+        self.kelly_divisor = kelly_divisor
+        self.use_kelly = fixed_entry_cash_fraction is None
+        self.max_entry_bankroll_fraction = Decimal(str(max_entry_bankroll_fraction))
         self.entry_cash_fraction = Decimal(str(
-            max_entry_bankroll_fraction if self.use_quarter_kelly else fixed_entry_cash_fraction
+            max_entry_bankroll_fraction if self.use_kelly else fixed_entry_cash_fraction
         ))
         if not math.isfinite(max_urgent_exit_exposure) or max_urgent_exit_exposure <= 0:
             raise ValueError('Invalid urgent exit exposure cap')
@@ -324,7 +330,8 @@ class PositionManager:
         ticker: str,
         edge: float,
         price: int,
-        requested_size: Optional[int] = None
+        requested_size: Optional[int] = None,
+        kelly_divisor: Optional[int] = None,
     ) -> int:
         if edge <= 0 or not 0 < price < 100:
             return 0
@@ -359,18 +366,21 @@ class PositionManager:
         # injury can gap the price through the stop. Combined with
         # quarter Kelly this sizing is a heuristic bound, not a derived
         # optimum. The cash balance sets the sizing base; exposure caps the result.
+        divisor = self.kelly_divisor if kelly_divisor is None else kelly_divisor
+        kelly_sizing = self.use_kelly or kelly_divisor is not None
+        cash_fraction = self.entry_cash_fraction if kelly_divisor is None else self.max_entry_bankroll_fraction
         venue = self._venue(ticker)
         account_cash = self._venue_cash_available_unlocked(venue)
         bankroll = self.bankroll if account_cash is None else account_cash
         size = int(available_capital / cost_per_contract)
-        if self.use_quarter_kelly:
-            kelly = (edge / (1.0 - cost_per_contract)) / 4
+        if kelly_sizing:
+            kelly = (edge / (1.0 - cost_per_contract)) / divisor
             size = min(size, self._whole(kelly * bankroll / cost_per_contract))
         if requested_size is not None:
             size = min(size, requested_size)
 
         # Apply the single-order budget and cash cap to the same fee-inclusive cost.
-        budget = Decimal(str(bankroll)) * self.entry_cash_fraction
+        budget = Decimal(str(bankroll)) * cash_fraction
         bucket = self._cash_bucket(ticker)
         if bucket != venue:
             budget = min(budget, Decimal(str(self._venue_cash_available_unlocked(bucket))))
@@ -471,6 +481,21 @@ class PositionManager:
                 )
                 size = min(size, decision.approved_size)
             return size
+
+    async def kelly_sizes(self, ticker: str, edge: float, price: int) -> Dict[str, int]:
+        """What full, half and quarter Kelly would buy now, under the same caps.
+
+        Recorded with every entry, whichever mode trades, so a run can be
+        compared across the three: each trade's per-contract result times
+        each size. Exposure, cash and the per-entry bankroll cap apply; the
+        later liquidity and per-minute caps are applied by the caller.
+        """
+        async with self._global_lock:
+            return {
+                name: self._calculate_position_size_unlocked(
+                    ticker=ticker, edge=edge, price=price, kelly_divisor=divisor)
+                for name, divisor in (("full_kelly", 1), ("half_kelly", 2), ("quarter_kelly", 4))
+            }
 
     async def reserve_pending_order(
         self,

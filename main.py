@@ -402,6 +402,7 @@ class LatencyBot:
             max_entry_bankroll_fraction=Config.MAX_ENTRY_BANKROLL_FRACTION,
             fixed_entry_cash_fraction=(Config.FIXED_ENTRY_CASH_FRACTION
                                        if Config.ENTRY_SIZING_MODE == 'fixed_cash_percent' else None),
+            kelly_divisor=Config.KELLY_SIZING_MODES.get(Config.ENTRY_SIZING_MODE, 4),
         )
         
         # Initialize liquidity filter and fee calculator
@@ -1647,7 +1648,9 @@ class LatencyBot:
             # Size to the per-minute contract limit; the limit would otherwise
             # refuse the whole order. Fees are re-checked at this size below.
             size = headroom
-        evaluated = {**calculation, "side": side, "size": size, "contract_headroom": headroom}
+        kelly_sizes = await self._kelly_sizes(ticker, edge, ask, headroom)
+        evaluated = {**calculation, "side": side, "size": size, "contract_headroom": headroom,
+                     "sizing_mode": Config.ENTRY_SIZING_MODE, "kelly_sizes": kelly_sizes}
         if size <= 0:
             await self._capture_strategy_evaluation(
                 evaluated, "rejected", "position_sizing_zero",
@@ -1713,6 +1716,9 @@ class LatencyBot:
             odds_data=odds_data, team_code=team_code, outcome_count=outcome_count,
         )
         risk_context.update(contract_rules=rules, price_evidence=price_evidence)
+        # Every entry carries all three Kelly sizes, so fills can be compared
+        # across full, half and quarter Kelly from one run.
+        risk_context.update(sizing_mode=Config.ENTRY_SIZING_MODE, kelly_sizes=kelly_sizes)
         if alert_id := _EVALUATION_ALERT_ID.get():
             risk_context['alert_id'] = alert_id
         if evaluation_sport := _EVALUATION_SPORT.get():
@@ -1727,20 +1733,13 @@ class LatencyBot:
             ticker=ticker,
         )
 
-        execution_value = self._execution_value(ticker, fair_prob, ask,
+        # Conditions known before submission, kept so fills can be grouped.
+        # (The execution value model that refused entries was removed on
+        # 14 Dec 2026: its configured odds rejected every 6-15c gap.)
+        execution_value = self._execution_context(ticker, ask,
             self.orderbook_manager.get_best_bid(ticker, side), size, odds_data)
-        minimum_execution_value = Config.MIN_PROFIT_AFTER_FEES
-        if execution_value is None or execution_value['net_per_share'] < minimum_execution_value:
-            await self._capture_strategy_evaluation(
-                {**evaluated, 'execution_value': execution_value,
-                 'minimum_execution_value_per_contract': minimum_execution_value,
-                 'execution_value_failure': ('estimate_unavailable' if execution_value is None
-                                             else 'below_minimum')},
-                'rejected', 'execution_value_insufficient',
-            )
-            return
-        expected_value = execution_value['expected_net_dollars']
-        risk_context['execution_value'] = execution_value
+        if execution_value is not None:
+            risk_context['execution_value'] = execution_value
 
         tracker = self.latency_tracker
         if tracker:
@@ -2295,52 +2294,42 @@ class LatencyBot:
             fair_probability=min(fair_prob, probability),
             valid_until_monotonic=deadline)
 
-    def _execution_value(self, ticker, fair, ask, bid, size, odds_data):
-        from src.strategy.execution_value import estimate
-        # The bid is read after awaits, so the book may have lost it since
-        # sizing; with nothing to exit into there is no execution value.
+    async def _kelly_sizes(self, ticker, edge, ask, headroom):
+        """Full, half and quarter Kelly sizes for this entry, before liquidity caps.
+
+        The per-minute contract headroom is applied as for the traded size.
+        Recording never blocks an entry: on any error it records nothing.
+        """
+        try:
+            sizes = await self.position_manager.kelly_sizes(ticker, edge, ask)
+        except Exception:
+            logger.debug("Could not record Kelly sizes for %s", ticker, exc_info=True)
+            return None
+        if not isinstance(sizes, dict):
+            return None
+        if isinstance(headroom, int) and not isinstance(headroom, bool):
+            sizes = {name: min(size, headroom) for name, size in sizes.items()}
+        return sizes
+
+    def _execution_context(self, ticker, ask, bid, size, odds_data):
+        """The entry's execution cohort (sport, price age, spread, depth, delay).
+
+        Recorded with the entry so closed positions can be grouped by the
+        conditions known before submission. It never refuses an entry.
+        """
         if (isinstance(bid, bool) or not isinstance(bid, (int, float)) or not math.isfinite(bid)
                 or isinstance(ask, bool) or not isinstance(ask, (int, float)) or not 0 < bid < ask):
             return None
+        from src.strategy.net_execution import execution_cohort
         elapsed = 0.0
         stamp = (odds_data or {}).get('alert_received_monotonic_ns')
         if isinstance(stamp, int):
             elapsed = max(0.0, (time.monotonic_ns() - stamp) / 1e9)
-        horizon = elapsed + Config.EXECUTION_REQUEST_TAIL_SECONDS
-        quality = getattr(self.executor, 'execution_quality', None)
-        summary = quality.net_execution_summary() if quality is not None else {}
-        observed = summary.get('kalshi', {}) if isinstance(summary, dict) else {}
-        from src.strategy.net_execution import observed_cap, execution_cohort, cohort_evidence, summarize_exits
-        bound = observed_cap(observed) if isinstance(observed, dict) else None
         depth = self.orderbook_manager.get_depth(ticker, 'yes', bid)
         cohort = execution_cohort((odds_data or {}).get('sport_id'),
             self._pinnacle_reference_age(odds_data or {}), ask - bid,
-            size / depth if isinstance(depth, (int, float)) and depth > 0 else None, horizon)
-        rows = getattr(quality, 'realized_exits', ()) if quality is not None else ()
-        evidence_provider = getattr(quality, 'admission_execution_evidence', None)
-        if callable(evidence_provider):
-            rows = evidence_provider()
-            historical_bound = observed_cap(summarize_exits(rows)['kalshi'])
-            if historical_bound is not None:
-                bound = historical_bound if bound is None else min(bound, historical_bound)
-        evidence = cohort_evidence(rows, 'kalshi', cohort)
-        cohort_bound = observed_cap(evidence)
-        if cohort_bound is not None:
-            bound = cohort_bound if bound is None else min(bound, cohort_bound)
-        result = estimate(ask=ask, bid=bid, fair=fair, size=size, horizon=horizon,
-            fill_probability=Config.KALSHI_EXECUTION_FILL_PROBABILITY,
-            convergence_probability=Config.EXECUTION_CONVERGENCE_PROBABILITY,
-            decay_per_second=Config.EXECUTION_DECAY_PER_SECOND,
-            reversal_probability=Config.EXECUTION_REVERSAL_PROBABILITY,
-            reversal_loss_cents=Config.EXECUTION_REVERSAL_LOSS_CENTS,
-            failed_exit_probability=Config.EXECUTION_FAILED_EXIT_PROBABILITY,
-            observed_net_per_share=bound,
-            buffer_cents=Config.EXECUTION_RISK_BUFFER_CENTS,
-            fee_calculator=self.fee_calculator, ticker=ticker)
-        if result is not None:
-            result.update(execution_cohort=cohort, cohort_samples=evidence['closed_positions'],
-                          cohort_qualified=evidence['qualified'])
-        return result
+            size / depth if isinstance(depth, (int, float)) and depth > 0 else None, elapsed)
+        return dict(execution_cohort=cohort, horizon_seconds=elapsed)
 
     async def _live_fair_value(self, ticker: str, side: str) -> Optional[float]:
         """Only a currently verified price may move a held position's target."""
@@ -2544,11 +2533,10 @@ class LatencyBot:
             if check_edge is None or check_edge < Config.MIN_EDGE_THRESHOLD:
                 return "devig_sensitive_edge"
         original_receipt = (signal.get('received') or {}).get('monotonic_ns')
-        value = self._execution_value(ticker, fair_prob, price, bid, size,
+        value = self._execution_context(ticker, price, bid, size,
             {**event, **({'alert_received_monotonic_ns': original_receipt} if original_receipt else {})})
-        if value is None or value['net_per_share'] < Config.MIN_PROFIT_AFTER_FEES:
-            return 'execution_value_expired'
-        context['execution_value'] = value
+        if value is not None:
+            context['execution_value'] = value
         if self.pinnodds_feed.get_latest_pipeline_event(
                 str(event_id), max_age_seconds=Config.entry_reference_max_age()) != event:
             return 'pinnacle_signal_changed'

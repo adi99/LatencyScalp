@@ -412,7 +412,7 @@ class TestMainLatencyIntegration:
         recorded = bot.latency_tracker.begin.call_args.args[0]
         assert recorded['event_id'] == alert['event_id']
         assert recorded['receipt_books'] is alert['receipt_books']
-        assert recorded['execution_value']['calibration'] == 'configured_assumptions'
+        assert 'execution_cohort' in recorded['execution_value']
         assert 'execution_value' not in alert  # Per-outcome evidence must not mutate the shared feed alert.
         assert kwargs["receipt_book"] is receipt and kwargs["price"] == 45
         context = bot.executor.execute_trade.await_args.kwargs["execution_context"]

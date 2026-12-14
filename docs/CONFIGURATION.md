@@ -49,9 +49,9 @@ Set **Entry sizing** under **Setup → Settings → Strategy settings** and choo
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `ENTRY_SIZING_MODE` | `quarter_kelly` | **Quarter-Kelly** (`quarter_kelly`) or **Fixed cash percentage** (`fixed_cash_percent`). |
+| `ENTRY_SIZING_MODE` | `quarter_kelly` | **Quarter-Kelly** (`quarter_kelly`), **Half-Kelly** (`half_kelly`), **Full Kelly** (`full_kelly`) or **Fixed cash percentage** (`fixed_cash_percent`). Every entry records all three Kelly sizes for comparison. |
 | `FIXED_ENTRY_CASH_FRACTION` | `0.01` (1%) | **Cash per entry (%)** budgets this share of available cash per buy in fixed mode, including the entry fee. |
-| `MAX_ENTRY_BANKROLL_FRACTION` | `1.0` (100%) | **Max bankroll per entry (%)** caps the fee-inclusive buy budget in quarter-Kelly mode. |
+| `MAX_ENTRY_BANKROLL_FRACTION` | `1.0` (100%) | **Max bankroll per entry (%)** caps the fee-inclusive buy budget in the Kelly modes. |
 
 Enter a percentage from **0.01% to 100%** in the dashboard. In `.env`, use a fraction from `0.0001` to `1`. For example, enter `3` in the dashboard or set `FIXED_ENTRY_CASH_FRACTION=0.03` in `.env` for 3%. See [how the bot sizes entries and how to read the cash figures](STRATEGY.md#entry-sizing).
 

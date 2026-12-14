@@ -321,6 +321,10 @@ class Config:
     # Recommended: Start at 5-8% minimum edge, adjust based on results
     MIN_EDGE_THRESHOLD = float(os.getenv("MIN_EDGE_THRESHOLD", "0.05"))  # 5% minimum edge
     ENTRY_SIZING_MODE = os.getenv("ENTRY_SIZING_MODE", "quarter_kelly").strip().lower()
+    # Kelly sizing modes and the share of the Kelly stake each bets. Every
+    # entry records the size of all three, whichever mode trades, so one run
+    # can be compared across them.
+    KELLY_SIZING_MODES = {"full_kelly": 1, "half_kelly": 2, "quarter_kelly": 4}
     FIXED_ENTRY_CASH_FRACTION = float(os.getenv("FIXED_ENTRY_CASH_FRACTION", "0.01"))
     MAX_ENTRY_BANKROLL_FRACTION = float(os.getenv("MAX_ENTRY_BANKROLL_FRACTION", "1.0"))
     # Largest entry relative to the contracts resting at the current bid, so
@@ -436,17 +440,6 @@ class Config:
     # $0.01 for most accounts, $0.0001 for direct members.
     KALSHI_FEE_PRECISION_DOLLARS = float(os.getenv("KALSHI_FEE_PRECISION_DOLLARS", "0.01"))
     MIN_PROFIT_AFTER_FEES = float(os.getenv("MIN_PROFIT_AFTER_FEES", "0.01"))  # Minimum $0.01 profit per contract
-    EXECUTION_FILL_PROBABILITY = float(os.getenv("EXECUTION_FILL_PROBABILITY", "0.5"))
-    KALSHI_EXECUTION_FILL_PROBABILITY = float(os.getenv("KALSHI_EXECUTION_FILL_PROBABILITY", str(EXECUTION_FILL_PROBABILITY)))
-    EXECUTION_CONVERGENCE_PROBABILITY = float(os.getenv("EXECUTION_CONVERGENCE_PROBABILITY", "0.5"))
-    EXECUTION_DECAY_PER_SECOND = float(os.getenv("EXECUTION_DECAY_PER_SECOND", "0.1"))
-    EXECUTION_RISK_BUFFER_CENTS = float(os.getenv("EXECUTION_RISK_BUFFER_CENTS", "0.5"))
-    EXECUTION_REQUEST_TAIL_SECONDS = float(os.getenv("EXECUTION_REQUEST_TAIL_SECONDS", "1.0"))
-    # Conditional on a fill: adverse price move and inability to liquidate.
-    # Explicit cold-start assumptions, tightened by observed net fill outcomes.
-    EXECUTION_REVERSAL_PROBABILITY = float(os.getenv('EXECUTION_REVERSAL_PROBABILITY', '0.25'))
-    EXECUTION_REVERSAL_LOSS_CENTS = float(os.getenv('EXECUTION_REVERSAL_LOSS_CENTS', '5'))
-    EXECUTION_FAILED_EXIT_PROBABILITY = float(os.getenv('EXECUTION_FAILED_EXIT_PROBABILITY', '0.02'))
     # Fixed in code (not read from the environment); edit here to change it.
     CONTRACT_RULES_FILE = 'data/contract-rules.json'
     # Groups of esports team names that are the same team on Pinnacle and
@@ -919,8 +912,8 @@ class Config:
         
         # Position sizes (must be positive)
         
-        if cls.ENTRY_SIZING_MODE not in {"quarter_kelly", "fixed_cash_percent"}:
-            errors.append("ENTRY_SIZING_MODE must be quarter_kelly or fixed_cash_percent")
+        if cls.ENTRY_SIZING_MODE not in {*cls.KELLY_SIZING_MODES, "fixed_cash_percent"}:
+            errors.append("ENTRY_SIZING_MODE must be full_kelly, half_kelly, quarter_kelly or fixed_cash_percent")
         if not 0.0001 <= cls.FIXED_ENTRY_CASH_FRACTION <= 1.0:
             errors.append("FIXED_ENTRY_CASH_FRACTION must be between 0.0001 and 1 (0.01% to 100%)")
         if not 0.0001 <= cls.MAX_ENTRY_BANKROLL_FRACTION <= 1.0:
@@ -1053,21 +1046,7 @@ class Config:
         
         if cls.MIN_PROFIT_AFTER_FEES < 0:
             errors.append(f"MIN_PROFIT_AFTER_FEES must be non-negative, got {cls.MIN_PROFIT_AFTER_FEES}")
-        for name in ("EXECUTION_FILL_PROBABILITY", "KALSHI_EXECUTION_FILL_PROBABILITY",
-                     "EXECUTION_CONVERGENCE_PROBABILITY",
-                     "EXECUTION_DECAY_PER_SECOND", "EXECUTION_RISK_BUFFER_CENTS", "EXECUTION_REQUEST_TAIL_SECONDS"):
-            value = getattr(cls, name)
-            if not math.isfinite(value) or value < 0 or (
-                name.endswith("PROBABILITY") and not 0 < value <= 1
-            ):
-                errors.append(f"{name} must be finite and nonnegative (probabilities in (0, 1])")
-        for name in ('EXECUTION_REVERSAL_PROBABILITY', 'EXECUTION_FAILED_EXIT_PROBABILITY'):
-            value = getattr(cls, name)
-            if not math.isfinite(value) or not 0 <= value <= 1:
-                errors.append(f'{name} must be between 0 and 1')
-        if cls.EXECUTION_REVERSAL_PROBABILITY + cls.EXECUTION_FAILED_EXIT_PROBABILITY > 1:
-            errors.append('Execution reversal and failed-exit probabilities must sum to at most 1')
-        for name in ('EXECUTION_REVERSAL_LOSS_CENTS', 'VERIFIED_PRICE_MAX_AGE_SECONDS'):
+        for name in ('VERIFIED_PRICE_MAX_AGE_SECONDS',):
             value = getattr(cls, name)
             if not math.isfinite(value) or value < 0:
                 errors.append(f'{name} must be finite and nonnegative')

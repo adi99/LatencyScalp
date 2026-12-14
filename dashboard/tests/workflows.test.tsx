@@ -385,6 +385,20 @@ describe("unsaved settings navigation", () => {
     expect(settings.values.ENTRY_SIZING_MODE).toBe("fixed_cash_percent");
     expect(settings.values.FIXED_ENTRY_CASH_FRACTION).toBe(.03);
   });
+  it("offers full, half and quarter Kelly and saves half-Kelly", async () => {
+    settings.values.ENTRY_SIZING_MODE = "quarter_kelly";
+    settings.choices.ENTRY_SIZING_MODE = { label: "Entry sizing", options: ["quarter_kelly", "half_kelly", "full_kelly", "fixed_cash_percent"] };
+    await edit();
+    const sizing = screen.getByLabelText(/^Entry sizing/) as HTMLSelectElement;
+    expect([...sizing.options].map(o => o.text)).toEqual(["Quarter-Kelly", "Half-Kelly", "Full Kelly", "Fixed cash percentage"]);
+    // Kelly modes keep the per-entry bankroll cap and hide the fixed cash share.
+    fireEvent.change(sizing, { target: { value: "half_kelly" } });
+    expect(screen.queryByLabelText(/^Cash per entry/)).toBeNull();
+    expect(screen.getByText(/Quarter-Kelly → Half-Kelly/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save for next restart" }));
+    await flush();
+    expect(settings.values.ENTRY_SIZING_MODE).toBe("half_kelly");
+  });
 });
 
 describe("four-section navigation", () => {

@@ -159,7 +159,6 @@ class TestCurrentPriceEvidence:
         bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value=snapshot())
         bot._validate_entry_orderbook = Mock(return_value=True)
         bot._fee_adjusted_exit_edge = Mock(return_value=(.2, 60, .2))
-        bot._execution_value = Mock(return_value={'net_per_share': 1})
         bot.orderbook_manager.get_best_bid_ask = Mock(return_value=(40, 45))
         bot.orderbook_manager.get_best_bid = Mock(return_value=40)
         order = dict(ticker='HOME', side='yes', price=45, quantity=2,
@@ -321,7 +320,6 @@ class TestOutcomeValidation:
         bot = _bot()
         ticker = "HOME"
         bot._validate_entry_orderbook = Mock(return_value=True)
-        bot._execution_value = Mock(return_value={"net_per_share": 1})
         bot.mapping_pipeline.process = AsyncMock(return_value={"team_assignments": {
             "H": {"ticker": ticker, "fair_prob": .7, "check_fair_prob": check},
         }})
@@ -346,7 +344,6 @@ class TestOutcomeValidation:
         monkeypatch.setattr(main.Config, "OPERATING_MODE", "shadow")
         bot = _bot()
         bot._validate_entry_orderbook = Mock(return_value=True)
-        bot._execution_value = Mock(return_value={"net_per_share": 1})
         checks = [.52, .65] if failed_source == "signal" else [.65, .52]
         bot.mapping_pipeline.process = AsyncMock(side_effect=[
             {"team_assignments": {"H": {"ticker": "HOME", "fair_prob": .7, "check_fair_prob": check}}}
@@ -365,7 +362,6 @@ class TestOutcomeValidation:
         monkeypatch.setattr(main.Config, "BETFAIR_ODDS_VERIFICATION_MODE", "off")
         bot = _bot()
         bot._validate_entry_orderbook = Mock(return_value=True)
-        bot._execution_value = Mock(return_value={"net_per_share": 1})
         bot.mapping_pipeline.process = AsyncMock(side_effect=[
             {"team_assignments": {"H": {"ticker": "HOME", "fair_prob": .7, "check_fair_prob": check}}}
             for check in [.65, .52]
@@ -448,7 +444,6 @@ class TestDevigRobustness:
     ])
     async def test_three_way_edges_must_clear_the_threshold_under_both_methods(self, monkeypatch, check_fair, passes):
         bot, _liquidity = _evaluating_bot(monkeypatch)
-        bot._execution_value = Mock(return_value={"net_per_share": 1.0, "expected_net_dollars": 1.0})
         await bot._evaluate_opportunity(
             "HOME", .60, 52, 49, "Home", kalshi_yes_bid=51, kalshi_no_bid=44, check_fair_prob=check_fair,
         )
@@ -469,7 +464,6 @@ class TestDevigRobustness:
         bot = _bot()
         bot._evaluate_opportunity = AsyncMock()
         bot._validate_entry_orderbook = Mock(return_value=True)
-        bot._execution_value = Mock(return_value={"net_per_share": 1.0, "expected_net_dollars": 1.0})
         bot.mapping_pipeline.process = AsyncMock(return_value={"team_assignments": {
             "H": {"pinnacle_role": "home", "ticker": "HOME", "fair_prob": .6, "check_fair_prob": .58},
             "A": {"pinnacle_role": "away", "ticker": "AWAY", "fair_prob": .3, "check_fair_prob": .31},
@@ -579,7 +573,6 @@ class TestExitAdjustedEdge:
         bot.orderbook_manager.get_best_bid = Mock(side_effect=lambda t, s: books[(t, s)][0])
         # Venue routing's execution-value gate is covered by its own tests; here
         # every outcome passes it so the bids handed to evaluation can be checked.
-        bot._execution_value = Mock(return_value={"net_per_share": 1.0, "expected_net_dollars": 1.0})
 
         await bot.handle_odds_update({"id": "e", "home": "H", "away": "A"})
 

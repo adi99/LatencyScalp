@@ -72,7 +72,8 @@ SETTING_CONNECTION_FIELDS = {'SPORTSMELD_PLAN', *SPORTSMELD_CUSTOM_FIELDS}
 # Kalshi keys are RSA key files.
 KEY_FILE_FIELDS = {'KALSHI_PROD_PRIVATE_KEY'}
 CHOICES = {
-    'ENTRY_SIZING_MODE': ('Entry sizing', 'quarter_kelly', ['quarter_kelly', 'fixed_cash_percent']),
+    'ENTRY_SIZING_MODE': ('Entry sizing', 'quarter_kelly',
+                          ['quarter_kelly', 'half_kelly', 'full_kelly', 'fixed_cash_percent']),
     'SECRET_PROVIDER': ('Credential provider (production requires file or keyring)', 'environment', ['environment', 'file', 'keyring']),
     'BETFAIR_ODDS_VERIFICATION_MODE': ('Betfair timing observer', 'observe', ['off', 'observe']),
     'PINNODDS_REST_VERIFICATION_ENABLED': ('Pinnodds REST verification', '', ['', 'true', 'false']),

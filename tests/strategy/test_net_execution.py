@@ -8,7 +8,6 @@ import time
 import pytest
 
 from src.deployment.latency_gates import LatencyBudgets
-from src.strategy.execution_value import estimate
 from src.strategy.net_execution import (
     summarize_exits,
     profitability_failures,
@@ -128,28 +127,15 @@ class TestReviewRegressions:
             await monitor.stop()
         assert not monitor._maker_cancel_tasks
 
-    def test_live_execution_model_can_collect_evidence_and_keeps_loss_cap(self):
+    def test_each_entry_records_its_execution_cohort(self):
         import main
-        from src.strategy.execution_quality import ExecutionQualityEngine
-        quality = ExecutionQualityEngine()
         bot = main.LatencyBot.__new__(main.LatencyBot)
-        bot.executor = SimpleNamespace(execution_quality=quality)
         bot.orderbook_manager = SimpleNamespace(get_depth=lambda *a: 1000)
-        bot.fee_calculator = SimpleNamespace(calculate_profit_after_fees=lambda **k: k['edge'] * k['size'])
         bot._pinnacle_reference_age = lambda event: .5
-        value = bot._execution_value('TEST', .95, 50, 49, 10, {'sport_id': 4})
-        assert value['net_per_share'] > 0
-        cohort = value['execution_cohort']
-        assert not value['cohort_qualified']
-        for i in range(20):
-            quality.record_realized_exit(exit_row(str(i), execution_cohort=cohort))
-        assert bot._execution_value('TEST', .95, 50, 49, 10, {'sport_id': 4})['cohort_qualified']
-        assert not bot._execution_value('TEST', .95, 50, 49, 10, {'sport_id': 5})['cohort_qualified']
-        quality.realized_exits.clear()
-        for i in range(20):
-            quality.record_realized_exit(exit_row(str(i), net_pnl_dollars=-1, execution_cohort=cohort))
-        quality.record_realized_exit(exit_row('partial', quantity=1, position_closed=False))
-        assert bot._execution_value('TEST', .95, 50, 49, 10, {'sport_id': 4})['net_per_share'] <= -.1
+        context = bot._execution_context('TEST', 50, 49, 10, {'sport_id': 4})
+        assert context['execution_cohort'] == execution_cohort(4, .5, 1, .01, context['horizon_seconds'])
+        # No expected-value estimate is made (the model was removed on 14 Dec 2026).
+        assert set(context) == {'execution_cohort', 'horizon_seconds'}
 
     def test_restored_evidence_expires_and_does_not_qualify_current_run(self):
         from src.strategy.execution_quality import ExecutionQualityEngine
@@ -193,68 +179,7 @@ class TestReviewRegressions:
         assert position['risk_context']['execution_value']['execution_cohort'] is None
 
 
-# Execution value
-
-def value(**changes):
-    # Kalshi taker fees: ceil(0.07 x C x P x (1 - P)) to the cent, each way.
-    args = dict(ask=50, bid=49, fair=.55, size=100, horizon=0, fill_probability=1,
-                convergence_probability=1, decay_per_second=.1, buffer_cents=0,
-                fee_calculator=FeeCalculator(fee_coefficient=.07), ticker='KX-test',
-                reversal_probability=0, failed_exit_probability=0)
-    return estimate(**{**args, **changes})
-
-
-def test_round_trip_fees_and_spread_counted_once():
-    result = value()
-    assert result['expected_exit_bid_cents'] == pytest.approx(54)
-    assert result['round_trip_fees_dollars'] == pytest.approx(3.49)
-    assert result['conditional_net_dollars'] == pytest.approx(.51)
-
-
-def test_delay_fill_and_adverse_selection_reduce_expected_value():
-    base = value()
-    assert value(fill_probability=.2)['expected_net_dollars'] == pytest.approx(base['expected_net_dollars']*.2)
-    assert value(horizon=5)['expected_net_dollars'] < base['expected_net_dollars']
-    assert value(convergence_probability=.2)['net_per_share'] < 0
-    assert value(buffer_cents=2)['net_per_share'] < 0
-
-
-def test_reversals_and_failed_exits_can_reverse_an_apparently_profitable_fill():
-    assert value()['conditional_net_dollars'] > 0
-    result = value(reversal_probability=.25, failed_exit_probability=.02)
-    assert result['conditional_net_dollars'] < 0
-    assert sum(s['probability_given_fill'] for s in result['scenarios']) == pytest.approx(1)
-    assert value(failed_exit_probability=1)['conditional_net_dollars'] == pytest.approx(-51.75)
-    assert value(reversal_probability=1)['expected_exit_bid_cents'] == 44
-
-
-def test_failed_liquidation_charges_only_the_entry_fee_even_with_a_fee_floor():
-    result = value(failed_exit_probability=1, fee_calculator=FeeCalculator(min_fee=.02))
-    assert result['round_trip_fees_dollars'] == pytest.approx(2)
-    assert result['conditional_net_dollars'] == pytest.approx(-52)
-
-
-def test_observed_losing_fills_cap_the_prior_and_bad_observations_fail_closed():
-    assert value(observed_net_per_share=-.03)['conditional_net_dollars'] == -3
-    assert value(observed_net_per_share=1)['conditional_net_dollars'] == value()['conditional_net_dollars']
-    assert value(observed_net_per_share=float('nan')) is None
-    assert value(reversal_probability=.9, failed_exit_probability=.2) is None
-
-
-def test_execution_value_preserves_exact_one_cent_floor():
-    result = value(fair=.90, size=29, observed_net_per_share=.01)
-    assert result['net_per_share'] == .01
-    below_floor = value(fair=.90, size=29, observed_net_per_share=.00999)
-    assert below_floor['net_per_share'] < .01
-
-
-@pytest.mark.parametrize('changes', [dict(horizon=None), dict(horizon=float('nan')),
-    dict(size=0), dict(bid=None), dict(ask=True), dict(fill_probability=2)])
-def test_missing_or_invalid_inputs_fail_closed(changes):
-    assert value(**changes) is None
-
-
-def test_execution_value_ranks_above_old_liquidity_weights():
+def test_ranking_uses_score_not_a_removed_expected_value_estimate():
     from src.strategy.opportunity_scorer import Opportunity, OpportunityScorer
     scorer = OpportunityScorer()
     def opportunity(ticker, ev, score):
@@ -264,7 +189,7 @@ def test_execution_value_ranks_above_old_liquidity_weights():
         return result
     scorer.add_opportunity(opportunity('cheap', 2, .6))
     scorer.add_opportunity(opportunity('expensive', 1, 1))
-    assert scorer.get_best_opportunities(1)[0].ticker == 'cheap'
+    assert scorer.get_best_opportunities(1)[0].ticker == 'expensive'
 
 
 @pytest.mark.parametrize('clock,expected', [('session', 20), ('other-process', None)])
@@ -315,8 +240,8 @@ def test_pinnodds_price_evidence_counts_as_a_price_cohort(source):
 
 
 @pytest.mark.parametrize("bid", [None, 0, 52, 60, True, float("nan")])
-def test_bot_execution_value_rejects_a_missing_or_unusable_bid(bid):
-    # The bid is re-read after awaits; a vanished bid is a rejection, not a TypeError.
+def test_execution_context_is_skipped_without_a_usable_bid(bid):
+    # The bid is re-read after awaits; a vanished bid records no cohort, not a TypeError.
     from types import SimpleNamespace
     from main import LatencyBot
-    assert LatencyBot._execution_value(SimpleNamespace(), 'TEST', .65, 52, bid, 10, {}) is None
+    assert LatencyBot._execution_context(SimpleNamespace(), 'TEST', 52, bid, 10, {}) is None

@@ -27,6 +27,7 @@ SPORTSMELD_CUSTOM_FIELDS = {
 FIELDS = {
     'KALSHI_SUBACCOUNT': ('Kalshi subaccount (0 = primary; 1–63 requires group ID)', 0, 0, 63, True),
     'MIN_EDGE_THRESHOLD': ('Minimum net edge (%)', .05, 0, 1, False),
+    'MIN_OPPORTUNITY_SCORE': ('Minimum ranking score (0-1)', .3, 0, 1, False),
     'MAX_ENTRY_BANKROLL_FRACTION': ('Max bankroll per entry (%)', 1.0, .0001, 1, False),
     'FIXED_ENTRY_CASH_FRACTION': ('Cash per entry (%)', .01, .0001, 1, False),
     'MAX_TOTAL_EXPOSURE': ('Paper trading starting balance ($)', 1000, 1, 1000000, True),

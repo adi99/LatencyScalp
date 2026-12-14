@@ -4,6 +4,7 @@ from .preferences import FIELDS, CHOICES, SPORTS, validate
 SAFE_FIELDS = (set(FIELDS) - {'KALSHI_SUBACCOUNT'}) | set(CHOICES) | {'SPORTS_TO_MONITOR'}
 DESCRIPTIONS = {
     'MIN_EDGE_THRESHOLD': 'Minimum estimated net advantage required before entering a trade.',
+    'MIN_OPPORTUNITY_SCORE': 'Minimum ranking score (edge, liquidity, size and urgency) a queued entry needs to be sent. A 2c entry in a normal market scores about 0.4.',
     'MAX_ENTRY_BANKROLL_FRACTION': 'Caps a Kelly buy (full, half or quarter) at this share of available cash, including the entry fee.',
     'FIXED_ENTRY_CASH_FRACTION': 'The share of available cash to use for one buy, including the entry fee. Cash, liquidity and exposure limits can reduce the order.',
     'MAX_TOTAL_EXPOSURE': 'Starting balance for paper trading; paper equity adds its realized P&L. Funded accounts use reported equity.',

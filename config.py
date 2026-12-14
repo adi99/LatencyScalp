@@ -352,7 +352,7 @@ class Config:
     MAX_PINNACLE_OVERROUND = float(os.getenv("MAX_PINNACLE_OVERROUND", "1.10"))
     
     # Opportunity Scoring (selective execution due to rate limits)
-    MIN_OPPORTUNITY_SCORE = float(os.getenv("MIN_OPPORTUNITY_SCORE", "0.6"))  # Minimum score to execute (0-1)
+    MIN_OPPORTUNITY_SCORE = float(os.getenv("MIN_OPPORTUNITY_SCORE", "0.3"))  # Minimum score to execute (0-1)
     MAX_TRACKED_OPPORTUNITIES = int(os.getenv("MAX_TRACKED_OPPORTUNITIES", "100"))  # Max opportunities to track
     OPPORTUNITY_TTL_SECONDS = float(os.getenv("OPPORTUNITY_TTL_SECONDS", "5.0"))  # Opportunity time-to-live
     SELECTIVE_EXECUTION = os.getenv("SELECTIVE_EXECUTION", "true").lower() == "true"  # Only execute best opportunities

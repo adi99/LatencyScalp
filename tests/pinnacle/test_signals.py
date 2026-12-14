@@ -308,7 +308,8 @@ async def test_a_refused_entry_is_recorded_once_with_its_reason(monkeypatch):
     from src.strategy.executor import TradeExecutor
     executor = make_executor()
     executor.trade_metadata = {"c1": {"operating_mode": "shadow", "execution_context": {
-        "sport": "basketball", "pinnacle_reference_age_seconds": 6.2}}}
+        "sport": "basketball", "pinnacle_reference_age_seconds": 6.2,
+        "latency_signal": {"alert_id": "original-alert"}}}}
     executor.ledger = SimpleNamespace(record_decision=AsyncMock())
     executor._entry_submission_reason = AsyncMock(return_value="stale_pinnacle_signal")
     order = {"client_order_id": "c1", "ticker": "HOME", "side": "yes", "action": "buy"}
@@ -317,7 +318,8 @@ async def test_a_refused_entry_is_recorded_once_with_its_reason(monkeypatch):
     decision_id, decision, reason, details = executor.ledger.record_decision.await_args.args
     assert (decision_id, decision, reason) == ("c1:entry-skipped", "rejected", "stale_pinnacle_signal")
     assert details == {"stage": "submission", "ticker": "HOME", "sport": "basketball",
-                       "operating_mode": "shadow", "pinnacle_reference_age_seconds": 6.2}
+                       "operating_mode": "shadow", "pinnacle_reference_age_seconds": 6.2,
+                       "alert_id": "original-alert"}
 
     # Bookkeeping never changes the outcome; sells and accepted entries record nothing.
     executor.ledger.record_decision = AsyncMock(side_effect=RuntimeError("db down"))

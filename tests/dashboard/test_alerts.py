@@ -313,11 +313,17 @@ async def test_telegram_refusals_carry_telegrams_reason(monkeypatch):
 # Alert catalog
 
 def test_every_engine_alert_code_has_a_runbook():
+    import ast
     import inspect
     import main
-    source = inspect.getsource(main.LatencyBot)
-    raised = set(__import__('re').findall(r'"([a-z_]+)"\s*,\s*[^)]*\)\s*$|alert\([^,]+,\s*[\'"]([a-z_]+)[\'"]', source, flags=0))
-    codes = {code for pair in raised for code in pair if code}
+
+    source = ast.parse(inspect.getsource(main.LatencyBot))
+    codes = set()
+    for node in ast.walk(source):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'alert':
+            code = node.args[1]
+            assert isinstance(code, ast.Constant) and isinstance(code.value, str)
+            codes.add(code.value)
     assert codes and codes <= set(alert_catalog.CATALOG), codes - set(alert_catalog.CATALOG)
     for code, (title, severity, runbook) in alert_catalog.CATALOG.items():
         assert title and severity in alert_catalog.SEVERITIES and len(runbook) > 40

@@ -7,9 +7,14 @@ Three-way evidence always takes precedence over that compatibility rule.
 import math
 
 
-# Pinnodds tennis, esports, volleyball. A priced draw (a best-of-two esports
-# match) still makes the game three-way, which no Kalshi esports market is.
-NO_DRAW_MATCH_WINNER_SPORTS = frozenset({2, 11, 14})
+# Pinnodds tennis, basketball, ice hockey, American football, baseball,
+# esports and volleyball: the full-match moneyline is two-way, overtime,
+# extra innings and shootouts included, as are Kalshi's game-winner markets.
+# Their snapshots carry an empty (null) draw slot, which is not a missing
+# price. A priced draw (a best-of-two esports match, a hockey regulation
+# market) still makes the game three-way. Rugby (7) and others stay
+# ambiguous: real draws happen there, so two-way needs explicit evidence.
+NO_DRAW_MATCH_WINNER_SPORTS = frozenset({2, 3, 4, 5, 6, 11, 14})
 
 
 class SnapshotValidationError(ValueError):

@@ -856,7 +856,22 @@ def test_non_null_invalid_draw_is_never_treated_as_unused(feed, bad):
     assert feed._event_object_to_pipeline_message(snapshot) is None
 
 
-@pytest.mark.parametrize('sport', [3, 4, 5, 6, 7, 15])
+@pytest.mark.parametrize('sport', [3, 4, 5, 6])
+def test_two_way_us_sports_accept_an_empty_draw_slot(feed, sport):
+    # Basketball, ice hockey, American football, baseball: moneyline includes overtime.
+    snapshot = saved_tennis_snapshot() | {'sport_id': sport}
+    assert snapshot['periods']['num_0']['money_line']['draw'] is None
+    assert feed._event_object_to_pipeline_message(snapshot, strict=True)['outcome_count'] == 2
+
+
+@pytest.mark.parametrize('sport', [3, 4])
+def test_a_priced_draw_still_makes_a_us_sport_three_way(feed, sport):
+    snapshot = saved_tennis_snapshot() | {'sport_id': sport}
+    snapshot['periods']['num_0']['money_line']['draw'] = 4.5
+    assert feed._event_object_to_pipeline_message(snapshot, strict=True)['outcome_count'] == 3
+
+
+@pytest.mark.parametrize('sport', [7, 15])
 def test_ambiguous_sports_still_require_two_way_evidence(feed, sport):
     snapshot = saved_tennis_snapshot() | {'sport_id': sport}
     with pytest.raises(SnapshotValidationError, match='snapshot_null_draw_structure_unknown'):
@@ -866,7 +881,7 @@ def test_ambiguous_sports_still_require_two_way_evidence(feed, sport):
 
 
 def test_cached_same_game_two_way_structure_is_usable_but_not_reused_across_identity_changes(feed):
-    snapshot = saved_tennis_snapshot() | {'sport_id': 3}
+    snapshot = saved_tennis_snapshot() | {'sport_id': 7}  # rugby: two-way needs evidence
     initial = deepcopy(snapshot)
     initial['periods']['num_0']['money_line'].pop('draw')
     feed._replace_event_book(feed._event_object_to_pipeline_message(initial))
@@ -877,7 +892,7 @@ def test_cached_same_game_two_way_structure_is_usable_but_not_reused_across_iden
 
 @pytest.mark.parametrize('count,accepted', [(2, True), (3, False), (None, False), (True, False)])
 def test_ambiguous_sport_can_use_existing_verified_structure_cache(feed, count, accepted):
-    snapshot = saved_tennis_snapshot() | {'sport_id': 3}
+    snapshot = saved_tennis_snapshot() | {'sport_id': 7}  # rugby
     feed._outcome_count_provider = lambda _: count
     assert (feed._event_object_to_pipeline_message(snapshot) is not None) is accepted
 

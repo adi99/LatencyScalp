@@ -391,10 +391,14 @@ async def reader(tmp_path):
                 decision_id=f"c{i}:entry-skipped", decision="rejected", reason=reason, created_at=now,
                 details={"stage": "submission", "ticker": "KXNBA-A", "sport": "basketball",
                          "operating_mode": "live"}))
-        # Rejections from other stages (e.g. YES-only) are not entry skips.
+        # The executor refusing an entry (older builds recorded no stage) is
+        # an entry not sent; refusing an exit is not.
         await connection.execute(insert(strategy_decisions).values(
             decision_id="c9:yes-only", decision="rejected", reason="yes_only_entries", created_at=now,
             details={"ticker": "KXNBA-A"}))
+        await connection.execute(insert(strategy_decisions).values(
+            decision_id="c10:yes-only", decision="rejected", reason="yes_only_orders", created_at=now,
+            details={"ticker": "KXNBA-A", "action": "sell"}))
     await ledger.close()
     return LedgerReader(path)
 
@@ -410,6 +414,7 @@ async def test_analytics_groups_exit_pnl_by_price_age_and_counts_skips(reader):
     assert result["skips"] == [
         {"stage": "submission", "reason": "stale_pinnacle_signal", "count": 2},
         {"stage": "submission", "reason": "entry_edge_expired", "count": 1},
+        {"stage": "submission", "reason": "yes_only_entries", "count": 1},
     ]
     csv = analytics.export(reader, analytics.filters({"start": day, "end": day}))
     assert csv.splitlines()[0].endswith(",reference_age_seconds") and ",6.0" in csv

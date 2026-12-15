@@ -136,6 +136,15 @@ def count_rows(db, sql, args):
     return counts
 
 
+# Entry refusals by the executor. Older builds recorded the admission refusals
+# (hard risk, market blocked, shutdown) without a stage; exits never count.
+SUBMISSION_REFUSAL = ("decision='rejected' AND COALESCE(json_extract(details,'$.stage'),'submission')='submission' "
+                      "AND COALESCE(json_extract(details,'$.action'),'buy')='buy'")
+# The flush records an executor refusal as this; the executor's own record,
+# counted at the final step under its real reason, is the same entry.
+EXECUTOR_REFUSAL = 'flush_order_not_admitted'
+
+
 def skips(db, f, tables):
     """Entries skipped, by stage and reason, most frequent first.
 
@@ -147,8 +156,7 @@ def skips(db, f, tables):
         where, args = clause(f, 'created_at', "json_extract(details,'$.operating_mode')",
                              "json_extract(details,'$.sport')")
         counts += [('submission', key[0], count) for key, count in count_rows(db,
-            f"SELECT reason FROM strategy_decisions WHERE decision='rejected' "
-            f"AND json_extract(details,'$.stage')='submission' AND {where}", args).items()]
+            f"SELECT reason FROM strategy_decisions WHERE {SUBMISSION_REFUSAL} AND {where}", args).items()]
     if 'captured_events' in tables:
         where, args = captured_clause(f)
         counts += [('evaluation', key[0], count) for key, count in count_rows(db,
@@ -387,13 +395,15 @@ def funnel(db, f, tables):
     for decision, reason, count in rows:
         if decision == 'candidate':
             candidates += count
+        elif reason == EXECUTOR_REFUSAL:
+            continue
         elif decision == 'rejected' or (decision == 'deferred' and reason == 'match_pending'):
             rejected[funnel_step(reason)][reason or 'unknown'] += count
     submission = defaultdict(int)
     if 'strategy_decisions' in tables:
         where, args = clause(f, 'created_at', "json_extract(details,'$.operating_mode')", "json_extract(details,'$.sport')")
-        for (reason,), count in count_rows(db, f"SELECT reason FROM strategy_decisions WHERE decision='rejected' "
-                                                f"AND json_extract(details,'$.stage')='submission' AND {where}", args).items():
+        for (reason,), count in count_rows(db, f"SELECT reason FROM strategy_decisions WHERE {SUBMISSION_REFUSAL} "
+                                                f"AND {where}", args).items():
             submission[reason or 'unknown'] += count
 
     def reasons(counts):

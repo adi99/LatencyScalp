@@ -179,6 +179,35 @@ def test_the_funnel_counts_survivors_and_reasons_step_by_step(funnel_reader):
     assert funnel['outcomes'] == {'orders_sent': 2, 'orders_filled': 1, 'exit_fills': 2, 'profitable_exit_fills': 1}
 
 
+@pytest.mark.asyncio
+async def test_executor_refusals_are_counted_once_at_the_final_step(tmp_path):
+    """Hard-risk refusals from older builds carry no stage and still count;
+    exit refusals never count; the flush's own record of the same refused
+    entry (flush_order_not_admitted) is not counted a second time."""
+    path = tmp_path / 'refusals.db'
+    ledger = TransactionalLedger('sqlite+aiosqlite:///' + path.as_posix())
+    await ledger.initialize()
+    now = datetime.now(timezone.utc)
+    rows = [_evaluation(i, 'candidate') for i in range(4)]
+    rows += [_evaluation(10 + i, 'rejected', 'flush_order_not_admitted') for i in range(2)]
+    await ledger.append_captured_events(rows)
+    async with ledger.engine.begin() as connection:
+        for decision_id, reason, details in (
+                ('a:hard-risk-rejected', 'max_contracts_per_minute', {'ticker': 'T'}),  # older build: no stage
+                ('b:hard-risk-rejected', 'max_contracts_per_minute', {'stage': 'submission', 'action': 'buy',
+                                                                      'operating_mode': 'shadow'}),
+                ('c:shutdown-rejected', 'shutdown_barrier', {'action': 'sell'})):  # an exit, not an entry
+            await connection.execute(insert(strategy_decisions).values(
+                decision_id=decision_id, decision='rejected', reason=reason, created_at=now, details=details))
+    await ledger.close()
+    funnel = _funnel(LedgerReader(path))
+    steps = {s['key']: s for s in funnel['steps']}
+    assert steps['flush']['stopped'] == 0
+    assert steps['other']['passed'] == 4
+    assert steps['submission']['stopped'] == 2
+    assert steps['submission']['reasons'] == [{'reason': 'max_contracts_per_minute', 'count': 2}]
+
+
 def test_evaluation_counts_need_no_sqlite_temporary_storage(funnel_reader, monkeypatch):
     """The hosted /tmp is a 128 MB tmpfs. A GROUP BY or DISTINCT over weeks of
     captured evaluations sorts them into a temporary file there and failed with

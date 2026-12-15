@@ -566,8 +566,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             await self.ledger.record_decision(
                 f'{client_order_id}:yes-only', 'rejected',
                 'yes_only_entries' if action == 'buy' else 'yes_only_orders',
-                {'ticker': ticker, 'side': side, 'action': action,
-                 'alert_id': self._original_alert_id(risk_context)},
+                self._admission_details(risk_context, ticker=ticker, side=side, action=action),
             )
             return None
         if action == "buy" and sizing_edge is None:
@@ -625,8 +624,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             self._record_order_rejection()
             await self.ledger.record_decision(
                 f"{client_order_id}:shutdown-rejected", "rejected", "shutdown_barrier",
-                {"ticker": ticker, "side": side, "action": action, "price": price, "size": size,
-                 "alert_id": self._original_alert_id(risk_context)},
+                self._admission_details(risk_context, ticker=ticker, side=side, action=action,
+                                        price=price, size=size),
             )
             return None
 
@@ -636,8 +635,8 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
             self._record_order_rejection()
             await self.ledger.record_decision(
                 f"{client_order_id}:market-blocked", "rejected", market_block,
-                {"ticker": ticker, "side": side, "action": action, "price": price, "size": size,
-                 "alert_id": self._original_alert_id(risk_context)},
+                self._admission_details(risk_context, ticker=ticker, side=side, action=action,
+                                        price=price, size=size),
             )
             return None
 

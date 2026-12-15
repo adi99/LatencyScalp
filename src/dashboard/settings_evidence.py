@@ -11,7 +11,7 @@ DESCRIPTIONS = {
     'MAX_DAILY_LOSS': 'Stops new entries when the daily loss limit is reached.',
     'MAX_EVENT_EXPOSURE': 'Caps capital exposed to one event across the portfolio.',
     'MAX_SPORT_EXPOSURE': 'Caps capital exposed to one sport.',
-    'MAX_HOLD_TIME_SECONDS': 'Time held before the exit policy attempts to close the position; liquidity can delay fills.',
+    'MAX_HOLD_TIME_SECONDS': "After this, a position is sold unless Pinnacle's live price still shows an edge over the Kalshi bid; then it is held up to 5 minutes. Liquidity can delay fills.",
     'MAX_LOSS_CENTS': 'Adverse price movement that triggers the stop-loss exit policy.',
     'PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS': 'How long a REST verification request may wait.',
     'PINNODDS_ENTRY_MAX_AGE_SECONDS': 'Rejects entry decisions based on older Pinnacle prices.',

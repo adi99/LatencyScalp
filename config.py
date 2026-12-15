@@ -384,7 +384,9 @@ class Config:
     STALE_EXIT_BID_MAX_AGE_SECONDS = float(os.getenv("STALE_EXIT_BID_MAX_AGE_SECONDS", "30.0"))
     # An empty bid side on a live book breaches the stop-loss only after it has
     # stayed empty this long, so a momentary quote pull does not latch a sale.
-    EMPTY_BID_STOP_GRACE_SECONDS = float(os.getenv("EMPTY_BID_STOP_GRACE_SECONDS", "2.0"))
+    # Thin books (esports) briefly show no bids; a stop on an empty bid side
+    # latches a full-size sale, so it waits this long first.
+    EMPTY_BID_STOP_GRACE_SECONDS = float(os.getenv("EMPTY_BID_STOP_GRACE_SECONDS", "5.0"))
 
     # Exit Conditions
     # Target: Exit when Kalshi price converges to within X cents of Pinnacle fair value

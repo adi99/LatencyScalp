@@ -503,6 +503,7 @@ class LatencyBot:
         # Which Pinnacle outcome (home/away/draw) each ticker pays out on.
         self._ticker_pinnacle_role: Dict[str, str] = {}
         self.exit_monitor.set_fair_value_provider(self._live_fair_value)
+        self.exit_monitor.set_hold_fair_value_provider(self._streamed_fair_value)
         self.mapping_pipeline.on_index_rebuilt = self._subscribe_new_orderbooks
         # The client's book-maintenance callback is registered first, so exit
         # checks see the applied snapshot/delta rather than the previous book.
@@ -2330,6 +2331,27 @@ class LatencyBot:
             self._pinnacle_reference_age(odds_data or {}), ask - bid,
             size / depth if isinstance(depth, (int, float)) and depth > 0 else None, elapsed)
         return dict(execution_cohort=cohort, horizon_seconds=elapsed)
+
+    async def _streamed_fair_value(self, ticker: str, side: str) -> Optional[float]:
+        """Pinnacle's fair value from the stream, at most PINNODDS_ENTRY_MAX_AGE_SECONDS
+        old, without a REST copy. Used only to keep holding past the hold time;
+        targets and profit exits still need the verified price."""
+        if side != 'yes':
+            return None
+        event_id = self._ticker_pinnacle_event.get(ticker)
+        if not event_id:
+            return None
+        event = self.pinnodds_feed.get_latest_pipeline_event(
+            event_id, max_age_seconds=Config.PINNODDS_ENTRY_MAX_AGE_SECONDS,
+        )
+        if not event:
+            return None
+        fair_prob = await self._fresh_fair_prob(event, ticker)
+        if fair_prob is None or not 0 < fair_prob < 1:
+            return None
+        if not self._contract_rules_check(event, ticker)['verified']:
+            return None
+        return fair_prob
 
     async def _live_fair_value(self, ticker: str, side: str) -> Optional[float]:
         """Only a currently verified price may move a held position's target."""

@@ -20,6 +20,14 @@ from .executor_reconciliation import ReconciliationMixin
 logger = get_logger(__name__)
 
 
+def entry_game(ticker: str) -> str:
+    """The Kalshi event (game) a market belongs to: the ticker without its
+    outcome, so both teams' contracts in one match share it."""
+    series, _, rest = str(ticker).partition('-')
+    event, dash, _outcome = rest.rpartition('-')
+    return f"{series}-{event}" if dash and event else str(ticker)
+
+
 class _WakeableOrderQueue(asyncio.Queue):
     """Wake the dispatcher even when callers enqueue directly."""
 
@@ -94,6 +102,11 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
     # Timeout for pending client_order_ids (60 seconds)
     PENDING_ORDER_TIMEOUT_SECONDS = 60
     ORDER_FILL_TIMEOUT_SECONDS = 60
+    # One entry per game: after an entry, no further buy on either side of the
+    # same game for this long, and none while a position or buy in it is open.
+    # Repeated Pinnacle alerts on one move otherwise stacked several entries
+    # (one CS2 game took four buys in 21 seconds). Fixed, not a setting.
+    ENTRY_COOLDOWN_SECONDS = 120.0
     LATENCY_TIME_IN_FORCE = "immediate_or_cancel"
     TERMINAL_ORDER_STATUSES = frozenset({"canceled", "cancelled", "rejected", "expired", "executed", "filled"})
     
@@ -187,6 +200,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self._entry_block_reason: Optional[str] = None
         # Markets closed, settled, or paused by Kalshi: no new entries there.
         self._blocked_markets: Dict[str, str] = {}
+        # Game -> monotonic time of its last admitted entry; games being admitted.
+        self._game_entry_times: Dict[str, float] = {}
+        self._games_in_admission: set = set()
         # Whether the strategy follows a market (set by the engine from its
         # Kalshi market index). None counts every blocked market.
         self.followed_market: Optional[Callable[[str], bool]] = None
@@ -501,7 +517,51 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
 
         logger.info("Trade executor started")
 
-    async def execute_trade(
+    def _entry_cooldown_reason(self, game: str) -> Optional[str]:
+        """Why a new buy in this game must wait, or None."""
+        if game in self._games_in_admission:
+            return 'entry_cooldown'
+        last = self._game_entry_times.get(game)
+        if last is not None and time.monotonic() - last < self.ENTRY_COOLDOWN_SECONDS:
+            return 'entry_cooldown'
+        manager = self.position_manager
+        held = list(getattr(manager, 'positions', {}).values())
+        pending = [order for order in getattr(manager, 'pending_orders', {}).values()
+                   if order.get('action', 'buy') == 'buy']
+        if any(entry_game(item.get('ticker', '')) == game and (item.get('size') or 0) > 0
+               for item in held + pending):
+            return 'game_position_open'
+        return None
+
+    async def execute_trade(self, ticker: str, side: str, action: str, *args: Any, **kwargs: Any) -> Optional[str]:
+        """Admit an order; buys are held to one entry per game (ENTRY_COOLDOWN_SECONDS)."""
+        if action != 'buy' or self.ENTRY_COOLDOWN_SECONDS <= 0:
+            return await self._admit_trade(ticker, side, action, *args, **kwargs)
+        game = entry_game(ticker)
+        reason = self._entry_cooldown_reason(game)
+        if reason:
+            # A policy skip, not an exchange rejection: kept out of the
+            # rejection rate the kill switch watches.
+            context = kwargs.get('execution_context') or {}
+            client_order_id = kwargs.get('client_order_id') or self._new_client_order_id()
+            await self.ledger.record_decision(
+                f'{client_order_id}:entry-cooldown', 'rejected', reason,
+                self._admission_details(context, ticker=ticker, side=side, action=action, game=game,
+                                        cooldown_seconds=self.ENTRY_COOLDOWN_SECONDS),
+            )
+            logger.info('Entry on %s refused: %s (game %s)', ticker, reason, game)
+            return None
+        # Reserved before the first await, so a concurrent buy in the same game waits.
+        self._games_in_admission.add(game)
+        try:
+            order_id = await self._admit_trade(ticker, side, action, *args, **kwargs)
+        finally:
+            self._games_in_admission.discard(game)
+        if order_id:
+            self._game_entry_times[game] = time.monotonic()
+        return order_id
+
+    async def _admit_trade(
         self,
         ticker: str,
         side: str,

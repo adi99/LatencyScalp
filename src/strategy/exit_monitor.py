@@ -59,7 +59,12 @@ class PositionExitMonitor:
     Uses WebSocket orderbook updates for real-time price monitoring.
     Wakes on orderbook updates, with periodic checks for timeouts and recovery.
     """
-    
+
+    # Past MAX_HOLD_TIME_SECONDS a position is kept only while Pinnacle's live
+    # price still shows an edge over the bid, and never longer than this.
+    # A real edge in CS2 took about 3 minutes to close; 60 s sold it first.
+    EDGE_HOLD_MAX_SECONDS = 300.0
+
     def __init__(
         self,
         position_manager,
@@ -136,6 +141,14 @@ class PositionExitMonitor:
     ) -> None:
         """Supply live Pinnacle fair values so targets follow the market."""
         self.fair_value_provider = provider
+
+    def set_hold_fair_value_provider(
+        self, provider: Callable[[str, str], Awaitable[Optional[float]]]
+    ) -> None:
+        """Supply the streamed Pinnacle fair value used only to decide whether
+        to keep holding past the hold time. The verified provider needs a REST
+        copy at most ~1 s old, which live esports rarely has (boards 2+ s old)."""
+        self.hold_fair_value_provider = provider
 
     async def _refresh_target(
         self, ticker: str, side: str, target_info: Dict[str, Any]
@@ -859,15 +872,17 @@ class PositionExitMonitor:
             )
         return ExitCondition(True, bid, reason, details)
 
-    async def _require_exit(self, position, reason, size):
+    async def _require_exit(self, position, reason, size, timeout_seconds=None):
         """Latch intent before looking for liquidity; a recovered bid cannot undo it."""
+        if timeout_seconds is None:
+            timeout_seconds = self.config.MAX_HOLD_TIME_SECONDS
         from .urgent_exit import requirement
         # Use the production executor's serialized durable write. Simple test
         # doubles can still exercise the monitor without a ledger.
         persist = getattr(type(self.executor), 'persist_exit_requirement', None)
         if persist is not None:
             state = await persist(self.executor, position['ticker'], position['side'], reason, size,
-                                  timeout_seconds=self.config.MAX_HOLD_TIME_SECONDS)
+                                  timeout_seconds=timeout_seconds)
         else:
             state = requirement(position.get('urgent_exit'), reason, size, position['size'])
             self._persist_exit_state(position['ticker'], position['side'], urgent_exit=state)
@@ -894,7 +909,8 @@ class PositionExitMonitor:
         Exit Triggers (in priority order):
         0. OPERATOR: Individual or emergency exit requested from the control plane
         1. STOP LOSS: Bid fell MAX_LOSS_CENTS below the entry bid (no minimum hold)
-        2. TIMEOUT: Lots held MAX_HOLD_TIME_SECONDS, even when entry-quality filters fail
+        2. TIMEOUT: Lots held MAX_HOLD_TIME_SECONDS, unless Pinnacle's live price
+           still shows an edge over the bid; never past EDGE_HOLD_MAX_SECONDS
         3. CONVERGENCE: Fresh, sufficiently deep book whose mid is near the Pinnacle target
         4. BREAK EVEN: Small profit after both fees, after the minimum hold
         5. EDGE GONE: Live Pinnacle fair value leaves no upside over the bid;
@@ -930,6 +946,14 @@ class PositionExitMonitor:
         now = datetime.now(timezone.utc)
         hold_time = (now - entry_time).total_seconds()
         expired_size = self._expired_size(position, now)
+        hold_limit = self.config.MAX_HOLD_TIME_SECONDS
+        if expired_size > 0 and not emergency and not position.get('urgent_exit'):
+            # Past the hold time, a lot is kept only while the edge it was
+            # bought for is still there, and never past the hard limit.
+            cap = self._edge_hold_limit()
+            capped = self._expired_size(position, now, cap)
+            if capped < expired_size and await self._edge_still_open(ticker, side, target_info):
+                expired_size, hold_limit = capped, cap
         timed_out = expired_size > 0
 
         state = position.get('urgent_exit') or {}
@@ -943,11 +967,18 @@ class PositionExitMonitor:
             reason = 'timeout'
         elif breach:
             reason = 'stop_loss'
+        if reason and reason != state.get('reason'):
+            # The exit's later "Persistent ..." lines no longer say what started it.
+            trigger = breach if reason == 'stop_loss' else (
+                f"{expired_size} contracts held past {hold_limit:.0f}s" if reason == 'timeout' else reason)
+            logger.warning("%s %s: %s exit triggered: %s (entry=%s¢, size=%s)",
+                           ticker, side, reason, trigger, entry_price, size)
         if reason:
             required = size if reason in ('stop_loss', 'operator_exit', 'operator_emergency') else (
                 expired_size if timed_out else state.get('remaining', 0))
             try:
-                state = await self._require_exit(position, reason, required)
+                state = await self._require_exit(position, reason, required,
+                                                 hold_limit if reason == 'timeout' else None)
                 if not state:
                     return ExitCondition(False, None, 'position_closed', 'Required quantity has already closed')
             except Exception:
@@ -1137,17 +1168,53 @@ class PositionExitMonitor:
             # Exception text must not accidentally activate the stale fallback.
             return OrderbookValidation(False, "Exit orderbook unavailable")
 
-    def _expired_size(self, position: Dict[str, Any], now: datetime) -> int:
-        """Contracts whose own entry lot has reached MAX_HOLD_TIME_SECONDS."""
+    def _expired_size(self, position: Dict[str, Any], now: datetime, limit: Optional[float] = None) -> int:
+        """Contracts whose own entry lot has been held for the limit (MAX_HOLD_TIME_SECONDS)."""
+        if limit is None:
+            limit = self.config.MAX_HOLD_TIME_SECONDS
         lots = position.get('lots') or [
             {'size': position['size'], 'entry_time': position['entry_time']}
         ]
         expired = sum(
             lot['size'] for lot in lots
-            if (now - lot['entry_time']).total_seconds()
-            >= self.config.MAX_HOLD_TIME_SECONDS
+            if (now - lot['entry_time']).total_seconds() >= limit
         )
         return min(expired, position['size'])
+
+    def _edge_hold_limit(self) -> float:
+        """The hard limit on holding for an edge: never shorter than the hold time."""
+        return max(self.config.MAX_HOLD_TIME_SECONDS, self.EDGE_HOLD_MAX_SECONDS)
+
+    async def _edge_still_open(self, ticker: str, side: str, target_info: Dict[str, Any]) -> bool:
+        """Whether Pinnacle's live fair value still beats the Kalshi bid (the
+        edge-gone test, inverted). An unknown fair value or book counts as no
+        edge, so the position is sold at the hold time as before."""
+        provider = getattr(self, 'hold_fair_value_provider', None)
+        if provider is None:
+            live_fair = await self._refresh_target(ticker, side, target_info)
+        else:
+            try:
+                fair_prob = await provider(ticker, side)
+            except Exception:
+                logger.warning("Could not read the streamed fair value for %s %s", ticker, side, exc_info=True)
+                fair_prob = None
+            valid = (isinstance(fair_prob, (int, float)) and not isinstance(fair_prob, bool)
+                     and 0 < fair_prob < 1)
+            live_fair = fair_prob * 100 if valid else None
+        if live_fair is None:
+            return False
+        try:
+            bid, ask = self.orderbook_manager.get_best_bid_ask(ticker, side)
+        except Exception:
+            return False
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 100 for v in (bid, ask)):
+            return False
+        upside = live_fair - (ask - bid) - bid
+        held = upside > getattr(self.config, "EDGE_GONE_EXIT_CENTS", 0.0)
+        if held:
+            logger.info("%s %s: held past %.0fs, edge remains: fair=%.1f¢ bid=%s¢ ask=%s¢ (%.1f¢ upside)",
+                        ticker, side, self.config.MAX_HOLD_TIME_SECONDS, live_fair, bid, ask, upside)
+        return held
 
     def _emergency_exit_at_bid(
         self, position: Dict[str, Any], bid: int, reason: str, details: str,
@@ -1221,7 +1288,7 @@ class PositionExitMonitor:
             now = time.monotonic()
             since = self._empty_bid_since.setdefault(key, now)
             empty_for = now - since
-            if empty_for < getattr(self.config, 'EMPTY_BID_STOP_GRACE_SECONDS', 2.0):
+            if empty_for < getattr(self.config, 'EMPTY_BID_STOP_GRACE_SECONDS', 5.0):
                 return None
             return f"no bid in the book for {empty_for:.1f}s"
         self._empty_bid_since.pop(key, None)

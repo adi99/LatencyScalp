@@ -59,7 +59,7 @@ Enter a percentage from **0.01% to 100%** in the dashboard. In `.env`, use a fra
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `MAX_HOLD_TIME_SECONDS` | `60.0` | Timeout exit |
+| `MAX_HOLD_TIME_SECONDS` | `60.0` | Timeout exit, unless Pinnacle's live price still shows an edge over the bid; then held up to 5 minutes |
 | `MAX_LOSS_CENTS` | `5` | Stop loss distance |
 | `BREAK_EVEN_MIN_HOLD_SECONDS` | `5.0` | Minimum hold before break-even exit |
 | `MAKER_EXITS_ENABLED` | `false` | Try post-only sells first |

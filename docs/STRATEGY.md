@@ -36,6 +36,7 @@ Before buying, the bot checks:
 - Price age <5s (`PINNODDS_ENTRY_MAX_AGE_SECONDS`)
 - Sufficient depth and volume
 - Exposure room within limits
+- One entry per game: no buy on either side of a game within 120 s of the last entry, or while it has an open position or buy (fixed, not a setting)
 
 ## Entry Sizing
 
@@ -63,8 +64,8 @@ Choose **Save for next restart** to store the change. The new settings apply whe
 ## Exit Triggers
 
 Positions sell when (in order):
-1. **Stop loss:** Bid drops 5¢ below entry
-2. **Timeout:** Held 60 seconds
+1. **Stop loss:** Bid drops 5¢ below the bid at entry, or the book shows no bid for 5 seconds (`EMPTY_BID_STOP_GRACE_SECONDS`). The trigger is logged.
+2. **Timeout:** Held 60 seconds (`MAX_HOLD_TIME_SECONDS`), unless Pinnacle's streamed price (at most `PINNODDS_ENTRY_MAX_AGE_SECONDS` old) still shows an edge over the bid after the spread; then held until the edge is gone, never past 5 minutes
 3. **Convergence:** Kalshi reaches Pinnacle target with profit
 4. **Break-even:** Small profit after 5s hold
 5. **Edge gone:** Fair value no longer beats the bid

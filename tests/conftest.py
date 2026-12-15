@@ -113,6 +113,14 @@ def _isolate_registered_secrets():
 
 
 @pytest.fixture(autouse=True)
+def _no_entry_cooldown(monkeypatch):
+    """Most tests buy the same test market several times in a row; the
+    one-entry-per-game cooldown is tested in tests/strategy/test_entry_cooldown.py."""
+    from src.strategy.executor import TradeExecutor
+    monkeypatch.setattr(TradeExecutor, "ENTRY_COOLDOWN_SECONDS", 0)
+
+
+@pytest.fixture(autouse=True)
 def _outside_kalshi_weekly_maintenance(monkeypatch):
     """The engine's kill-switch state reads the wall clock for Kalshi's
     Thursday-morning maintenance; tests must not depend on when they run.

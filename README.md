@@ -197,7 +197,7 @@ python main.py     # Start bot (logs: logs/bot.log)
 | `MAX_BID_ASK_SPREAD` | 0.03 | Maximum spread to enter |
 | `MAX_TOTAL_EXPOSURE` | 1000 | Paper trading starting balance |
 | `MAX_DAILY_LOSS` | 500 | Daily loss limit |
-| `MAX_HOLD_TIME_SECONDS` | 60 | Position timeout |
+| `MAX_HOLD_TIME_SECONDS` | 60 | Position timeout while no edge remains (hard limit 5 minutes) |
 | `MAX_LOSS_CENTS` | 5 | Stop loss per contract |
 
 See [CONFIGURATION.md](docs/CONFIGURATION.md) for all settings.

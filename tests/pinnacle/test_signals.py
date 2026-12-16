@@ -588,3 +588,39 @@ async def test_sport_override_replaces_the_global_minimum(monkeypatch):
     high_bar, _ = await _evaluate_with_limit(_odds(600, sport_id=SOCCER), monkeypatch,
                                   minimum=100.0, by_sport="soccer:2000")
     high_bar.executor.execute_trade.assert_not_awaited()
+
+
+# --- Pinnacle market reopening (a break between maps, a suspension) -------
+
+def test_a_game_alerting_after_five_silent_minutes_has_reopened():
+    bot = _bot()
+    gap, block = main.LatencyBot.PINNACLE_REOPEN_GAP_SECONDS, main.LatencyBot.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS
+    bot._note_pinnacle_activity(_alert(2.0, "a1"), now=1000.0)
+    assert bot._pinnacle_reopen_block(_alert(2.0, "a1"), now=1000.0) is None  # first sight is no reopen
+    bot._note_pinnacle_activity(_alert(2.0, "a2"), now=1000.0 + gap - 1)
+    assert bot._pinnacle_reopen_block(_alert(2.0, "a2"), now=1000.0 + gap) is None  # never silent long enough
+    reopened_at = 1000.0 + 2 * gap
+    bot._note_pinnacle_activity(_alert(2.0, "a3"), now=reopened_at)
+    evidence = bot._pinnacle_reopen_block(_alert(2.0, "a3"), now=reopened_at + 10)
+    assert evidence["seconds_since_reopen"] == 10 and evidence["silent_seconds_before_reopen"] == gap + 1
+    assert bot._pinnacle_reopen_block(_alert(2.0, "x", event="OTHER"), now=reopened_at + 10) is None
+    assert bot._pinnacle_reopen_block(_alert(2.0, "a4"), now=reopened_at + block) is None
+
+
+@pytest.mark.asyncio
+async def test_no_entry_in_a_game_whose_pinnacle_market_just_reopened(monkeypatch):
+    bot, reasons = await _evaluate(_alert(1.6, "a2"), monkeypatch, min_move=0.0)
+    bot.executor.execute_trade.assert_awaited_once()  # the same entry, without a reopen, trades
+    monkeypatch.setattr(main.time, "monotonic", lambda: 5000.0)
+    blocked = _bot()
+    blocked._note_pinnacle_activity(_alert(1.6, "a0"), now=5000.0 - 600)
+    blocked._note_pinnacle_activity(_alert(1.6, "a1"), now=4990.0)
+    monkeypatch.setattr("tests.pinnacle.test_signals._bot", lambda: blocked)
+    bot, reasons = await _evaluate(_alert(1.6, "a2"), monkeypatch, min_move=0.0)
+    bot.executor.execute_trade.assert_not_awaited()
+    assert "pinnacle_reopened_recently" in reasons
+
+
+def test_the_reopen_refusal_is_a_signal_check_in_the_funnel():
+    from src.dashboard.analytics import funnel_step
+    assert funnel_step("pinnacle_reopened_recently") == "signal"

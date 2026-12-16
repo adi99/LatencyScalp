@@ -72,6 +72,14 @@ _EVALUATION_ALERT_ID: contextvars.ContextVar[Optional[str]] = contextvars.Contex
 
 class LatencyBot:
     """Main bot orchestrator."""
+
+    # A Pinnacle game silent this long, then alerting again, has reopened
+    # (a break between maps, a suspension). Its first prices can still carry
+    # the view from before the break while Kalshi has moved on: one CS2 entry
+    # 10 s into a new map bought at a fair value 18c above Kalshi and lost
+    # that map. Entries in the game wait REOPEN_ENTRY_BLOCK_SECONDS. Fixed.
+    PINNACLE_REOPEN_GAP_SECONDS = 300.0
+    PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS = 120.0
     
     def __init__(self):
         """Initialize bot components."""
@@ -879,6 +887,7 @@ class LatencyBot:
             "pinnodds_update", source="pinnodds", payload=odds_data,
             normalized=odds_data,
         )
+        self._note_pinnacle_activity(odds_data)
         # A newer alert supersedes one waiting for its SportsMeld match; if the
         # game is still pending, this alert takes its place.
         self._forget_pending_alerts(odds_data)
@@ -1566,6 +1575,15 @@ class LatencyBot:
             await self._capture_strategy_evaluation(calculation, 'rejected', block)
             return
 
+        reopen = self._pinnacle_reopen_block(odds_data)
+        if reopen:
+            await self._capture_strategy_evaluation(
+                {**calculation, **reopen, 'side': side}, 'rejected', 'pinnacle_reopened_recently')
+            logger.info("%s %s: Skipped - Pinnacle market reopened %.0fs ago after %.0fs without alerts",
+                        ticker, side.upper(), reopen['seconds_since_reopen'],
+                        reopen['silent_seconds_before_reopen'])
+            return
+
         rules = self._contract_rules_check(odds_data, ticker)
         if not rules['verified']:
             await self._capture_strategy_evaluation(
@@ -2063,6 +2081,43 @@ class LatencyBot:
         if isinstance(depth, (int, float)) and not isinstance(depth, bool) and depth > 0:
             context["book_depth_dollars"] = depth * bid / 100.0
         return context
+
+    def _note_pinnacle_activity(self, odds_data: Dict[str, Any] | None, now: float | None = None) -> None:
+        """Remember when each Pinnacle game last alerted, and when it reopened
+        after a silence of PINNACLE_REOPEN_GAP_SECONDS or more. The first alert
+        seen for a game is not a reopen: there is no earlier silence to judge."""
+        event_id = self._pinnacle_event_id_from_odds(odds_data)
+        if event_id is None:
+            return
+        now = time.monotonic() if now is None else now
+        last_seen = self.__dict__.setdefault('_pinnacle_last_alert_at', {})
+        reopened = self.__dict__.setdefault('_pinnacle_reopened', {})
+        previous = last_seen.get(event_id)
+        if previous is not None and now - previous >= self.PINNACLE_REOPEN_GAP_SECONDS:
+            reopened[event_id] = (now, now - previous)
+            logger.info("Pinnacle event %s reopened after %.0fs without alerts; entries wait %.0fs",
+                        event_id, now - previous, self.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS)
+        last_seen[event_id] = now
+        if len(last_seen) > 20000:  # games long finished
+            cutoff = now - 6 * 3600
+            for key in [k for k, t in last_seen.items() if t < cutoff]:
+                last_seen.pop(key, None)
+                reopened.pop(key, None)
+
+    def _pinnacle_reopen_block(self, odds_data: Dict[str, Any] | None,
+                               now: float | None = None) -> Dict[str, Any] | None:
+        """Evidence that this game's Pinnacle market reopened too recently to enter, or None."""
+        event_id = self._pinnacle_event_id_from_odds(odds_data)
+        state = self.__dict__.get('_pinnacle_reopened', {}).get(event_id) if event_id else None
+        if state is None:
+            return None
+        now = time.monotonic() if now is None else now
+        since = now - state[0]
+        if since >= self.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS:
+            return None
+        return {'pinnacle_event_id': event_id, 'seconds_since_reopen': round(since, 1),
+                'silent_seconds_before_reopen': round(state[1], 1),
+                'reopen_block_seconds': self.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS}
 
     @staticmethod
     def _pinnacle_event_id_from_odds(odds_data: Dict[str, Any] | None) -> str | None:

@@ -37,6 +37,7 @@ Before buying, the bot checks:
 - Sufficient depth and volume
 - Exposure room within limits
 - One entry per game: no buy on either side of a game within 120 s of the last entry, or while it has an open position or buy (fixed, not a setting)
+- No entry for 120 s after a game's Pinnacle market reopens: an alert after 5 minutes with none for that game (a break between maps, a suspension), since its first prices can still carry the view from before the break (fixed)
 
 ## Entry Sizing
 

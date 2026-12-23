@@ -142,13 +142,28 @@ class PositionExitMonitor:
         """Supply live Pinnacle fair values so targets follow the market."""
         self.fair_value_provider = provider
 
-    def set_hold_fair_value_provider(
+    def set_recent_fair_value_provider(
         self, provider: Callable[[str, str], Awaitable[Optional[float]]]
     ) -> None:
-        """Supply the streamed Pinnacle fair value used only to decide whether
-        to keep holding past the hold time. The verified provider needs a REST
-        copy at most ~1 s old, which live esports rarely has (boards 2+ s old)."""
-        self.hold_fair_value_provider = provider
+        """Supply the newest Pinnacle fair value, up to a few seconds old, for
+        exit decisions when the verified one is unavailable. The verified
+        provider needs a price at most ~1 s old, which live esports rarely has
+        (boards 2+ s old). It never moves the stored target."""
+        self.recent_fair_value_provider = provider
+
+    async def _recent_fair(self, ticker: str, side: str) -> Optional[float]:
+        """The recent (not verified) Pinnacle fair value in cents, or None."""
+        provider = getattr(self, 'recent_fair_value_provider', None)
+        if provider is None:
+            return None
+        try:
+            fair_prob = await provider(ticker, side)
+        except Exception:
+            logger.warning("Could not read the recent fair value for %s %s", ticker, side, exc_info=True)
+            return None
+        valid = (isinstance(fair_prob, (int, float)) and not isinstance(fair_prob, bool)
+                 and 0 < fair_prob < 1)
+        return fair_prob * 100 if valid else None
 
     async def _refresh_target(
         self, ticker: str, side: str, target_info: Dict[str, Any]
@@ -912,7 +927,8 @@ class PositionExitMonitor:
         2. TIMEOUT: Lots held MAX_HOLD_TIME_SECONDS, unless Pinnacle's live price
            still shows an edge over the bid; never past EDGE_HOLD_MAX_SECONDS
         3. CONVERGENCE: Fresh, sufficiently deep book whose mid is near the Pinnacle target
-        4. BREAK EVEN: Small profit after both fees, after the minimum hold
+        4. BREAK EVEN: Small profit after both fees, after the minimum hold,
+           when Pinnacle shows no more edge or its price is unavailable
         5. EDGE GONE: Live Pinnacle fair value leaves no upside over the bid;
            evaluated before convergence but yields to convergence and break even
         
@@ -1039,6 +1055,11 @@ class PositionExitMonitor:
         # Stop/timeout/operator exits never wait for pricing or rule evidence.
         live_fair = await self._refresh_target(ticker, side, target_info)
         target_price = target_info['target_price']
+        if live_fair is None:
+            # Judged on for this check only; the stored target stays verified.
+            live_fair = await self._recent_fair(ticker, side)
+            if live_fair is not None:
+                target_price = live_fair
         distance_from_target = target_price - market_price
 
         # EDGE GONE: the trade was entered expecting Kalshi to reprice toward
@@ -1049,9 +1070,11 @@ class PositionExitMonitor:
         # It is risk-reducing, so it skips the minimum hold and the full-size
         # depth guard, but it yields to a convergence or break-even exit.
         edge_gone = None
+        edge_open = False
         if live_fair is not None and not stale_price_fallback and current_ask is not None:
             upside = live_fair - (current_ask - current_bid) - current_bid
-            if upside <= getattr(self.config, "EDGE_GONE_EXIT_CENTS", 0.0):
+            edge_open = upside > getattr(self.config, "EDGE_GONE_EXIT_CENTS", 0.0)
+            if not edge_open:
                 edge_gone = self._emergency_exit_at_bid(
                     position, current_price, "edge_gone",
                     f"Edge gone: fair={live_fair:.1f}¢ bid={current_bid}¢ ask={current_ask}¢ "
@@ -1098,9 +1121,12 @@ class PositionExitMonitor:
                 f"Hold time {hold_time:.1f}s < minimum {self.config.MIN_HOLD_TIME_SECONDS}s"
             )
 
-        # BREAK EVEN: Small profit after reasonable hold time
+        # BREAK EVEN: Small profit after reasonable hold time. Only without a
+        # known edge: while Pinnacle still shows one, selling here would cut
+        # the winners short and leave the stop loss to take the losers in full.
         break_even_hold = getattr(self.config, "BREAK_EVEN_MIN_HOLD_SECONDS", 5.0)
-        if not stale_price_fallback and hold_time >= break_even_hold and price_change >= 1:
+        if (not edge_open and not stale_price_fallback and hold_time >= break_even_hold
+                and price_change >= 1):
             break_even = self._profit_exit(
                 position, target_info, current_bid, current_ask, "break_even",
                 lambda net_profit: (
@@ -1189,18 +1215,10 @@ class PositionExitMonitor:
         """Whether Pinnacle's live fair value still beats the Kalshi bid (the
         edge-gone test, inverted). An unknown fair value or book counts as no
         edge, so the position is sold at the hold time as before."""
-        provider = getattr(self, 'hold_fair_value_provider', None)
-        if provider is None:
+        if getattr(self, 'recent_fair_value_provider', None) is None:
             live_fair = await self._refresh_target(ticker, side, target_info)
         else:
-            try:
-                fair_prob = await provider(ticker, side)
-            except Exception:
-                logger.warning("Could not read the streamed fair value for %s %s", ticker, side, exc_info=True)
-                fair_prob = None
-            valid = (isinstance(fair_prob, (int, float)) and not isinstance(fair_prob, bool)
-                     and 0 < fair_prob < 1)
-            live_fair = fair_prob * 100 if valid else None
+            live_fair = await self._recent_fair(ticker, side)
         if live_fair is None:
             return False
         try:
@@ -1211,7 +1229,9 @@ class PositionExitMonitor:
             return False
         upside = live_fair - (ask - bid) - bid
         held = upside > getattr(self.config, "EDGE_GONE_EXIT_CENTS", 0.0)
-        if held:
+        now = time.monotonic()
+        if held and now - target_info.get('hold_logged_at', -math.inf) >= 10.0:  # checked on every book update
+            target_info['hold_logged_at'] = now
             logger.info("%s %s: held past %.0fs, edge remains: fair=%.1f¢ bid=%s¢ ask=%s¢ (%.1f¢ upside)",
                         ticker, side, self.config.MAX_HOLD_TIME_SECONDS, live_fair, bid, ask, upside)
         return held

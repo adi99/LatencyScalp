@@ -14,7 +14,7 @@ DESCRIPTIONS = {
     'MAX_HOLD_TIME_SECONDS': "After this, a position is sold unless Pinnacle's live price still shows an edge over the Kalshi bid; then it is held up to 5 minutes. Liquidity can delay fills.",
     'MAX_LOSS_CENTS': 'Adverse price movement that triggers the stop-loss exit policy.',
     'PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS': 'How long a REST verification request may wait.',
-    'PINNODDS_ENTRY_MAX_AGE_SECONDS': 'Rejects entry decisions based on older Pinnacle prices.',
+    'PINNODDS_ENTRY_MAX_AGE_SECONDS': 'Rejects entry decisions based on older Pinnacle prices. Exits of held positions also ignore older ones.',
     'KALSHI_MARKET_HORIZON_HOURS': 'Follows Kalshi order books only for games starting within this many hours; 0 follows every open game. Fewer books keep the price feed current.',
     'KALSHI_SUBACCOUNT': 'Account routing identifier. Changing accounts requires resolving existing exposure.',
 }

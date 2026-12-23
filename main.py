@@ -80,6 +80,9 @@ class LatencyBot:
     # that map. Entries in the game wait REOPEN_ENTRY_BLOCK_SECONDS. Fixed.
     PINNACLE_REOPEN_GAP_SECONDS = 300.0
     PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS = 120.0
+    # How often a held game's Pinnacle price is re-read over REST. Every exit
+    # check shares that copy, so book updates never multiply the requests.
+    HELD_PRICE_REFRESH_SECONDS = 1.0
     
     def __init__(self):
         """Initialize bot components."""
@@ -511,7 +514,7 @@ class LatencyBot:
         # Which Pinnacle outcome (home/away/draw) each ticker pays out on.
         self._ticker_pinnacle_role: Dict[str, str] = {}
         self.exit_monitor.set_fair_value_provider(self._live_fair_value)
-        self.exit_monitor.set_hold_fair_value_provider(self._streamed_fair_value)
+        self.exit_monitor.set_recent_fair_value_provider(self._recent_fair_value)
         self.mapping_pipeline.on_index_rebuilt = self._subscribe_new_orderbooks
         # The client's book-maintenance callback is registered first, so exit
         # checks see the applied snapshot/delta rather than the previous book.
@@ -2187,7 +2190,7 @@ class LatencyBot:
                     'review_reason': result['reason'], 'betfair_compatible': False}
         return result
 
-    async def _verified_rest_snapshot(self, event, *, wait=True):
+    async def _verified_rest_snapshot(self, event):
         """Coalesce bounded REST observations without renewing alert freshness.
 
         When it returns None, ``_rest_check_failure(event)`` says why.
@@ -2262,7 +2265,85 @@ class LatencyBot:
             tasks[key] = task
             self._reevaluation_tasks.add(task)
             task.add_done_callback(self._reevaluation_tasks.discard)
-        return await asyncio.shield(tasks[key]) if wait else None
+        return await asyncio.shield(tasks[key])
+
+    def _log_due(self, key, seconds: float) -> bool:
+        """Whether a repeating log line for ``key`` may be written again."""
+        logged, now = self.__dict__.setdefault('_repeating_logs', {}), time.monotonic()
+        if now - logged.get(key, -math.inf) < seconds:
+            return False
+        if len(logged) > 1000:
+            logged.clear()
+        logged[key] = now
+        return True
+
+    def _held_rest_copy(self, event):
+        """The latest REST copy of a held game's Pinnacle prices, or None.
+
+        Never waits: it returns the copy in hand and, at most once per
+        HELD_PRICE_REFRESH_SECONDS, starts a background refresh. A copy may be
+        up to PINNODDS_ENTRY_MAX_AGE_SECONDS old when it arrives and ages from
+        there, so callers judge its age themselves (``_rest_copy_age``).
+        """
+        from src.matching.contract_rules import digest, source_identity
+        event_id = str(event.get('id') or event.get('event_id') or '')
+        copies = self.__dict__.setdefault('_held_rest_copies', OrderedDict())
+        key = (event_id, digest(source_identity(event)))
+        held = copies.setdefault(key, {'copy': None, 'requested_at': -math.inf, 'task': None})
+        copies.move_to_end(key)
+        while len(copies) > 256:
+            copies.popitem(last=False)
+        now = time.monotonic()
+        if held['task'] is None and now - held['requested_at'] >= self.HELD_PRICE_REFRESH_SECONDS:
+            held['requested_at'] = now
+
+            async def refresh():
+                try:
+                    copy = await self.pinnodds_feed.verify_rest_event(
+                        event, timeout_seconds=Config.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS,
+                        max_age_seconds=Config.PINNODDS_ENTRY_MAX_AGE_SECONDS)
+                    if copy is not None:
+                        held['copy'] = copy
+                        return
+                    failure = (getattr(self.pinnodds_feed, 'verification_failure', lambda _key: None)(event_id)
+                               or {'reason': 'no_rest_copy', 'evidence': {}})
+                    self._note_rest_check_failure(event_id, failure['reason'], log=False,
+                                                  **failure.get('evidence', {}))
+                except Exception:
+                    logger.warning('Held Pinnodds price unavailable for %s', event_id, exc_info=True)
+                    self._note_rest_check_failure(event_id, 'observation_error', log=False)
+                finally:
+                    held['task'] = None
+
+            task = held['task'] = asyncio.create_task(refresh())
+            self._reevaluation_tasks.add(task)
+            task.add_done_callback(self._reevaluation_tasks.discard)
+        return held['copy']
+
+    @staticmethod
+    def _rest_copy_age(copy, event) -> Optional[float]:
+        """Seconds since Pinnacle's board behind a REST copy, or None when the
+        copy cannot price the same contract as ``event``."""
+        if (not isinstance(copy, dict) or copy.get('source') != 'pinnodds_rest_verification'
+                or copy.get('outcome_count') != event.get('outcome_count')
+                or copy.get('period', 0) != event.get('period', 0)):
+            return None
+        stamp, age, duration = (copy.get('observation_monotonic'), copy.get('board_age_seconds'),
+                                copy.get('request_duration_seconds'))
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                   for v in (stamp, age, duration)):
+            return None
+        since = time.monotonic() - stamp
+        return since + age + duration if min(since, age, duration) >= 0 else None
+
+    @staticmethod
+    def _board_after_alert(age: float, event) -> bool:
+        """Whether a board ``age`` seconds old was read after ``event`` arrived.
+
+        An earlier board may not show the alert's move yet; using it would look
+        like the edge vanishing right after an entry.
+        """
+        return time.time() - age > (event.get('received_at') or 0.0)
 
     def _note_rest_check_failure(self, event_id, reason, *, log=True, **evidence):
         """Keep (and log) why an entry price check for this event produced no REST copy."""
@@ -2289,8 +2370,10 @@ class LatencyBot:
         ``failure`` and ``failure_evidence``; every refusal is also logged.
         """
         def refused(failure, **evidence):
-            logger.warning('%s: current price unverified (%s) - %s %s', ticker, stage, failure,
-                           json.dumps(evidence, sort_keys=True, default=str))
+            # Exits re-check on every book update; log one refusal per period.
+            if stage != 'exit' or self._log_due(('exit_price', ticker, failure), 10.0):
+                logger.warning('%s: current price unverified (%s) - %s %s', ticker, stage, failure,
+                               json.dumps(evidence, sort_keys=True, default=str))
             return None, dict(status='recent_alert', verified=False, reason='current_price_unverified',
                               failure=failure, failure_evidence=evidence)
 
@@ -2310,7 +2393,13 @@ class LatencyBot:
                 source='pinnodds_sse', quote_age_seconds=age, fair_probability=fair_prob,
                 valid_until_monotonic=time.monotonic() + Config.VERIFIED_PRICE_MAX_AGE_SECONDS - age)
         if snapshot is None:
-            snapshot = await self._verified_rest_snapshot(event, wait=stage != 'exit')
+            if stage == 'exit':
+                snapshot = self._held_rest_copy(event)
+                age = self._rest_copy_age(snapshot, event)
+                if age is not None and not self._board_after_alert(age, event):
+                    return refused('board_older_than_alert', board_age_seconds=round(age, 3))
+            else:
+                snapshot = await self._verified_rest_snapshot(event)
             if not isinstance(snapshot, dict):
                 failure = self._rest_check_failure(event)
                 return refused(failure['reason'], **failure['evidence'])
@@ -2387,26 +2476,55 @@ class LatencyBot:
             size / depth if isinstance(depth, (int, float)) and depth > 0 else None, elapsed)
         return dict(execution_cohort=cohort, horizon_seconds=elapsed)
 
-    async def _streamed_fair_value(self, ticker: str, side: str) -> Optional[float]:
-        """Pinnacle's fair value from the stream, at most PINNODDS_ENTRY_MAX_AGE_SECONDS
-        old, without a REST copy. Used only to keep holding past the hold time;
-        targets and profit exits still need the verified price."""
+    async def _recent_fair_value(self, ticker: str, side: str) -> Optional[float]:
+        """The newest Pinnacle fair value of a held market, at most
+        PINNODDS_ENTRY_MAX_AGE_SECONDS old, or None.
+
+        The stream carries price drops only, so a held game is often silent for
+        longer than that; the shared REST copy (``_held_rest_copy``) fills the
+        gaps. The alert wins until a board read after it is in
+        (``_board_after_alert``).
+        """
         if side != 'yes':
             return None
         event_id = self._ticker_pinnacle_event.get(ticker)
         if not event_id:
             return None
-        event = self.pinnodds_feed.get_latest_pipeline_event(
-            event_id, max_age_seconds=Config.PINNODDS_ENTRY_MAX_AGE_SECONDS,
-        )
+        limit = Config.PINNODDS_ENTRY_MAX_AGE_SECONDS
+        # The latest alert identifies the game to REST long after its own
+        # prices are too old to use.
+        known = self.__dict__.setdefault('_held_pinnacle_events', OrderedDict())
+        latest = self.pinnodds_feed.get_latest_pipeline_event(
+            event_id, max_age_seconds=Config.PINNODDS_STALENESS_SECONDS)
+        if latest:
+            known[event_id] = latest
+            known.move_to_end(event_id)
+            while len(known) > 256:
+                known.popitem(last=False)
+        event = known.get(event_id)
         if not event:
             return None
-        fair_prob = await self._fresh_fair_prob(event, ticker)
-        if fair_prob is None or not 0 < fair_prob < 1:
-            return None
-        if not self._contract_rules_check(event, ticker)['verified']:
-            return None
-        return fair_prob
+        now = time.time()
+        copy = self._held_rest_copy(event) if Config.pinnodds_rest_verification_for() else None
+        age = self._rest_copy_age(copy, event)
+        if age is not None and age <= limit and self._board_after_alert(age, event):
+            source, priced_at = copy, now - age
+        else:
+            source = self.pinnodds_feed.get_latest_pipeline_event(event_id, max_age_seconds=limit)
+            priced_at = (source or {}).get('source_updated_at') or now - limit
+        recent = self.__dict__.setdefault('_held_fair_values', {})
+        if source and self._contract_rules_check(event, ticker)['verified']:
+            fair_prob = await self._fresh_fair_prob(source, ticker)
+            if (isinstance(fair_prob, (int, float)) and not isinstance(fair_prob, bool)
+                    and 0 < fair_prob < 1):
+                if len(recent) > 256:
+                    recent.clear()
+                recent[ticker] = (fair_prob, priced_at)
+                return fair_prob
+        # Between an alert and the next board neither may price the market for
+        # a moment; the last value stands until it is too old itself.
+        fair_prob, priced_at = recent.get(ticker, (None, 0.0))
+        return fair_prob if now - priced_at <= limit else None
 
     async def _live_fair_value(self, ticker: str, side: str) -> Optional[float]:
         """Only a currently verified price may move a held position's target."""

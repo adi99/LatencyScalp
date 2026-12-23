@@ -902,8 +902,12 @@ class PinnoddsSSEClient:
         """Why the latest entry price check for this event ended without a REST copy."""
         return self._verification_failure_by_event.get(str(key))
 
-    async def verify_rest_event(self, signal: Dict[str, Any], *, timeout_seconds: float) -> Optional[Dict[str, Any]]:
+    async def verify_rest_event(self, signal: Dict[str, Any], *, timeout_seconds: float,
+                                max_age_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """Observe current REST prices without refreshing SSE source-time evidence.
+
+        ``max_age_seconds`` is the oldest board accepted, request time included;
+        it defaults to ``timeout_seconds``, which bounds the request itself.
 
         This explicit entry check remains available when Betfair disables bootstrap.
         No result is cached or dispatched as a new odds alert.
@@ -915,6 +919,7 @@ class PinnoddsSSEClient:
             return self._verification_skipped(key, 'stream_not_connected', session=self.session is not None,
                                               running=bool(self.running), connected=bool(self.connected))
         started = time.monotonic()
+        max_age = timeout_seconds if max_age_seconds is None else max_age_seconds
         try:
             async with asyncio.timeout(timeout_seconds):
                 async with self._snapshot_lock:
@@ -934,10 +939,10 @@ class PinnoddsSSEClient:
             if not self.running or not self.connected:
                 return self._verification_skipped(key, 'stream_disconnected_during_check')
             elapsed = time.monotonic() - started
-            if elapsed > timeout_seconds or snapshot["board_age_seconds"] + elapsed > timeout_seconds:
+            if elapsed > timeout_seconds or snapshot["board_age_seconds"] + elapsed > max_age:
                 raise SnapshotValidationError('snapshot_observation_expired',
                     board_age_seconds=snapshot["board_age_seconds"], request_seconds=round(elapsed, 3),
-                    limit_seconds=timeout_seconds)
+                    limit_seconds=max_age)
             if self._reject_prematch(snapshot):
                 raise SnapshotValidationError('snapshot_not_live')
             identity = self._game_identity(snapshot)

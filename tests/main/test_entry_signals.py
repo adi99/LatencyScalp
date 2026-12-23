@@ -48,6 +48,116 @@ def snapshot():
             'observation_received_at': time.time(), 'request_duration_seconds': .01}
 
 
+class TestHeldPrice:
+    """Exits price a held market from the newest of the alert stream and one
+    shared REST copy, at most PINNODDS_ENTRY_MAX_AGE_SECONDS old."""
+
+    def _held_bot(self, monkeypatch, *, alert_age, board_age=2.0):
+        """An alert priced .7 and a REST board priced .6, of the given ages."""
+        bot = real_price_bot(monkeypatch)
+        now = time.time()
+        alert = {**EVENT, 'source_updated_at': now - alert_age, 'received_at': now - alert_age}
+        bot._ticker_pinnacle_event['HOME'] = '1'
+        bot.pinnodds_feed.get_latest_pipeline_event = Mock(
+            side_effect=lambda _id, max_age_seconds: alert if alert_age <= max_age_seconds else None)
+        bot.pinnodds_feed.verify_rest_event = AsyncMock(
+            side_effect=lambda *a, **k: {**snapshot(), 'board_age_seconds': board_age})
+        bot._fresh_fair_prob = AsyncMock(
+            side_effect=lambda event, ticker: .6 if event['source'] == 'pinnodds_rest_verification' else .7)
+        return bot
+
+    async def _settled(self, bot):
+        await asyncio.gather(*bot._reevaluation_tasks)
+        return await bot._recent_fair_value('HOME', 'yes')
+
+    @pytest.mark.asyncio
+    async def test_a_silent_stream_is_filled_by_a_rest_copy_two_seconds_old(self, monkeypatch):
+        bot = self._held_bot(monkeypatch, alert_age=10)
+        assert await bot._recent_fair_value('HOME', 'yes') is None  # never waits for REST
+        assert await self._settled(bot) == .6
+        assert await bot._live_fair_value('HOME', 'yes') is None  # but it is not a verified price
+        limits = bot.pinnodds_feed.verify_rest_event.await_args.kwargs
+        assert limits['max_age_seconds'] == Config.PINNODDS_ENTRY_MAX_AGE_SECONDS
+        assert limits['timeout_seconds'] == Config.PINNODDS_REST_VERIFICATION_TIMEOUT_SECONDS
+
+    @pytest.mark.asyncio
+    async def test_a_board_older_than_the_latest_alert_does_not_undo_its_move(self, monkeypatch):
+        bot = self._held_bot(monkeypatch, alert_age=1, board_age=2.0)
+        await bot._recent_fair_value('HOME', 'yes')
+        assert await self._settled(bot) == .7
+
+    @pytest.mark.asyncio
+    async def test_a_fresh_board_older_than_the_alert_is_not_a_verified_price(self, monkeypatch):
+        # Within the 1 s limit, but read just before the alert: not its move.
+        bot = self._held_bot(monkeypatch, alert_age=.1, board_age=.5)
+        await bot._live_fair_value('HOME', 'yes')
+        await asyncio.gather(*bot._reevaluation_tasks)
+        bot.exit_monitor.position_targets['HOME:yes'] = {}
+        assert await bot._live_fair_value('HOME', 'yes') is None
+        evidence = bot.exit_monitor.position_targets['HOME:yes']['price_evidence']
+        assert evidence['failure'] == 'board_older_than_alert'
+        assert await bot._recent_fair_value('HOME', 'yes') == .7
+
+    @pytest.mark.asyncio
+    async def test_a_board_read_after_the_alert_replaces_it(self, monkeypatch):
+        bot = self._held_bot(monkeypatch, alert_age=3, board_age=.5)
+        assert await bot._recent_fair_value('HOME', 'yes') == .7
+        assert await self._settled(bot) == .6
+
+    @pytest.mark.asyncio
+    async def test_a_price_older_than_the_limit_is_no_price(self, monkeypatch):
+        bot = self._held_bot(monkeypatch, alert_age=10, board_age=Config.PINNODDS_ENTRY_MAX_AGE_SECONDS + .1)
+        await bot._recent_fair_value('HOME', 'yes')
+        assert await self._settled(bot) is None
+
+    @pytest.mark.asyncio
+    async def test_the_last_price_covers_a_gap_only_until_it_is_too_old(self, monkeypatch):
+        bot = self._held_bot(monkeypatch, alert_age=1)
+        assert await bot._recent_fair_value('HOME', 'yes') == .7
+        bot.pinnodds_feed.get_latest_pipeline_event = Mock(return_value=None)
+        bot.pinnodds_feed.verify_rest_event = AsyncMock(return_value=None)
+        assert await self._settled(bot) == .7
+        fair, _ = bot._held_fair_values['HOME']
+        bot._held_fair_values['HOME'] = (fair, time.time() - Config.PINNODDS_ENTRY_MAX_AGE_SECONDS - .1)
+        assert await bot._recent_fair_value('HOME', 'yes') is None
+
+    @pytest.mark.asyncio
+    async def test_many_exit_checks_share_one_request_a_second(self, monkeypatch):
+        bot = self._held_bot(monkeypatch, alert_age=10)
+        for _ in range(50):
+            await bot._recent_fair_value('HOME', 'yes')
+            await bot._live_fair_value('HOME', 'yes')
+            await asyncio.sleep(0)
+        assert bot.pinnodds_feed.verify_rest_event.await_count == 1
+        held = next(iter(bot._held_rest_copies.values()))
+        held['requested_at'] -= bot.HELD_PRICE_REFRESH_SECONDS
+        await bot._recent_fair_value('HOME', 'yes')
+        await asyncio.gather(*bot._reevaluation_tasks)
+        assert bot.pinnodds_feed.verify_rest_event.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_game_silent_for_minutes_is_still_priced(self, monkeypatch):
+        bot = self._held_bot(monkeypatch, alert_age=10)
+        await bot._recent_fair_value('HOME', 'yes')
+        bot.pinnodds_feed.get_latest_pipeline_event = Mock(return_value=None)  # the alert left the feed
+        assert await self._settled(bot) == .6
+
+    @pytest.mark.asyncio
+    async def test_no_rest_request_when_the_plan_or_settings_exclude_it(self, monkeypatch):
+        bot = self._held_bot(monkeypatch, alert_age=1)
+        monkeypatch.setattr(main.Config, 'pinnodds_rest_verification_for', lambda *args: False)
+        assert await bot._recent_fair_value('HOME', 'yes') == .7
+        bot.pinnodds_feed.verify_rest_event.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('change', [dict(outcome_count=3), dict(period=1), dict(source='pinnodds_sse_drop')])
+    async def test_a_copy_of_another_contract_is_never_used(self, monkeypatch, change):
+        bot = self._held_bot(monkeypatch, alert_age=10)
+        bot.pinnodds_feed.verify_rest_event = AsyncMock(side_effect=lambda *a, **k: {**snapshot(), **change})
+        await bot._recent_fair_value('HOME', 'yes')
+        assert await self._settled(bot) is None
+
+
 class TestCurrentPriceEvidence:
     @pytest.mark.asyncio
     async def test_stale_pinnodds_alert_cannot_be_rescued_by_betfair(self, monkeypatch):
@@ -203,6 +313,18 @@ class TestRestEntryVerification:
         assert result['moneyline'] == signal['moneyline']
         assert client._event_books == before
         assert client.session.get.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_held_price_check_accepts_an_older_board_than_an_entry(self, client):
+        signal = client._event_object_to_pipeline_message(event())
+        result = response()
+        result.headers['X-Data-Age-Ms'] = '2000'
+        client.session.get.return_value = result
+        assert await client.verify_rest_event(signal, timeout_seconds=1) is None
+        assert client.verification_failure(signal['id'])['reason'] == 'snapshot_observation_expired'
+        copy = await client.verify_rest_event(signal, timeout_seconds=1, max_age_seconds=5)
+        assert copy['board_age_seconds'] == 2 and copy['moneyline'] == signal['moneyline']
+        assert await client.verify_rest_event(signal, timeout_seconds=1, max_age_seconds=1.5) is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('kind', ['stale', 'board', 'age', 'missing', 'identity', 'prematch', 'draw', 'http', 'slow'])

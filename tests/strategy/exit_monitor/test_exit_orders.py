@@ -143,7 +143,8 @@ class TestEmergencyExits:
         if profit_reason == "break_even":
             monitor.position_targets[f"TEST:{side}"]["target_price"] = 80
         # Convergence now requires a fresh fair value, not only a cached target.
-        monitor.set_fair_value_provider(AsyncMock(return_value=.80 if profit_reason == 'break_even' else .65))
+        # Break-even sells only without a known edge, so there it has no live price.
+        monitor.set_fair_value_provider(AsyncMock(return_value=None if profit_reason == 'break_even' else .65))
         # Isolate discretionary profit filters from the independent risk-reducing exit.
         monitor.config.EDGE_GONE_EXIT_CENTS = -100
         if failure == "depth":

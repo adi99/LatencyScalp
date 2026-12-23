@@ -66,10 +66,12 @@ Choose **Save for next restart** to store the change. The new settings apply whe
 
 Positions sell when (in order):
 1. **Stop loss:** Bid drops 5¢ below the bid at entry, or the book shows no bid for 5 seconds (`EMPTY_BID_STOP_GRACE_SECONDS`). The trigger is logged.
-2. **Timeout:** Held 60 seconds (`MAX_HOLD_TIME_SECONDS`), unless Pinnacle's streamed price (at most `PINNODDS_ENTRY_MAX_AGE_SECONDS` old) still shows an edge over the bid after the spread; then held until the edge is gone, never past 5 minutes
+2. **Timeout:** Held 60 seconds (`MAX_HOLD_TIME_SECONDS`), unless Pinnacle still shows an edge over the bid after the spread; then held until the edge is gone, never past 5 minutes
 3. **Convergence:** Kalshi reaches Pinnacle target with profit
-4. **Break-even:** Small profit after 5s hold
+4. **Break-even:** Small profit after 5s hold, only when Pinnacle shows no more edge or has no price
 5. **Edge gone:** Fair value no longer beats the bid
+
+**Pinnacle's price while holding:** exits use the verified price (at most 1s old) or else the newest one at most `PINNODDS_ENTRY_MAX_AGE_SECONDS` old, from the alert stream or a REST copy of the held game. The stream carries price drops only, so the REST copy is refreshed in the background once a second per held game and shared by every exit check. A board read before the latest alert never overrides that alert.
 
 **Urgent exits** (stop/timeout/manual) survive restarts and retry until filled.
 

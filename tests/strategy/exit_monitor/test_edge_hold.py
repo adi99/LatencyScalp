@@ -65,7 +65,7 @@ async def test_the_hold_reads_the_streamed_price_when_the_checked_one_is_unavail
     # Live esports: the 1-second REST copy fails (boards 2+ s old), the stream has a price.
     monitor, position, book, _ = setup(reason="timeout", size=8, depth=100)
     monitor.fair_value_provider = _fair(None)
-    monitor.set_hold_fair_value_provider(_fair(0.65))
+    monitor.set_recent_fair_value_provider(_fair(0.65))
     result = await monitor._check_exit_conditions(_held(monitor, position, 120))
     assert result.reason != "timeout" and not result.should_exit
 
@@ -74,7 +74,7 @@ async def test_the_hold_reads_the_streamed_price_when_the_checked_one_is_unavail
 async def test_without_a_streamed_price_the_hold_time_sells():
     monitor, position, book, _ = setup(reason="timeout", size=8, depth=100)
     monitor.fair_value_provider = _fair(0.65)
-    monitor.set_hold_fair_value_provider(_fair(None))
+    monitor.set_recent_fair_value_provider(_fair(None))
     result = await monitor._check_exit_conditions(_held(monitor, position, 61))
     assert result.should_exit and result.reason == "timeout"
 
@@ -96,3 +96,56 @@ async def test_the_reason_a_stop_loss_fires_is_logged(caplog):
 def test_an_empty_bid_side_waits_five_seconds_before_a_stop():
     import config
     assert config.Config.EMPTY_BID_STOP_GRACE_SECONDS == 5.0
+
+
+# --- Winners are held, and reversals sold, on the recent Pinnacle price ------
+
+def _fire(bid, *, checked, recent, held):
+    """33 bought at 87 (bid 86), as in the Fire Flux trade; 1c spread."""
+    monitor, position, book, _ = setup(reason="timeout", size=33, depth=200)
+    monitor.config.MIN_NET_PROFIT_DOLLARS = 0.25
+    book.bid, book.ask = 86, 87
+    monitor.position_targets.clear()
+    monitor.register_position("TEST", "yes", 87, 92, "entry-1")
+    monitor.fair_value_provider = _fair(checked)
+    monitor.set_recent_fair_value_provider(_fair(recent))
+    position.update(entry_price=87)
+    book.bid, book.ask = bid, bid + 1
+    return monitor, _held(monitor, position, held)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checked", [0.943, None], ids=["checked", "recent_only"])
+@pytest.mark.parametrize("held", [20, 90])
+@pytest.mark.parametrize("bid,expected", [(90, "holding"), (91, "holding"), (92, "convergence"), (93, "convergence")])
+async def test_a_winner_is_held_until_kalshi_reaches_pinnacle(bid, expected, held, checked):
+    monitor, position = _fire(bid, checked=checked, recent=0.943, held=held)
+    result = await monitor._check_exit_conditions(position)
+    assert result.reason == expected and result.should_exit is (expected == "convergence")
+
+
+@pytest.mark.asyncio
+async def test_a_small_profit_is_taken_when_pinnacle_has_no_price():
+    monitor, position = _fire(90, checked=None, recent=None, held=20)
+    result = await monitor._check_exit_conditions(position)
+    assert result.should_exit and result.reason == "break_even"
+
+
+@pytest.mark.asyncio
+async def test_a_pinnacle_reversal_sells_on_the_recent_price_alone():
+    monitor, position = _fire(85, checked=None, recent=0.80, held=20)
+    result = await monitor._check_exit_conditions(position)
+    assert result.should_exit and result.reason == "edge_gone"
+    # Judged for this check only: the stored target remains the verified one.
+    target = monitor.position_targets["TEST:yes"]
+    assert target["target_price"] == 92 and target["fair_value_status"] == "unverified"
+
+
+@pytest.mark.asyncio
+async def test_a_failing_recent_price_is_no_price():
+    monitor, position = _fire(85, checked=None, recent=None, held=20)
+
+    async def broken(ticker, side):
+        raise RuntimeError("feed")
+    monitor.set_recent_fair_value_provider(broken)
+    assert not (await monitor._check_exit_conditions(position)).should_exit

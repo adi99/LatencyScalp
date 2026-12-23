@@ -402,6 +402,7 @@ breached stop without an executable bid is reported as an urgent exit."""
     @pytest.mark.asyncio
     async def test_break_even_sells_what_a_thin_bid_holds(self):
         monitor, position, _book = _converged(depth=12, bid=56, ask=58)
+        monitor.fair_value_provider = AsyncMock(return_value=None)  # no known edge to hold for
         position["entry_time"] = datetime.now(timezone.utc) - timedelta(seconds=20)  # past MIN_HOLD (10s)
 
         condition = await monitor._check_exit_conditions(position)

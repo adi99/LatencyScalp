@@ -33,7 +33,7 @@ from src.pinnacle.sse import PinnoddsSSEClient
 from src.pinnacle.ws_observer import PinnoddsWSObserver
 from src.betfair_odds import BetfairOddsFeed, BetfairOddsVerifier
 from src.betfair_odds.observer import BetfairTimingObserver
-from src.matching.sports import PINNODDS_SPORTS
+from src.matching.sports import ESPORTS_SPORT_ID, PINNODDS_SPORTS
 from src.matching.pipeline import MarketMappingPipeline, PipelineConfig
 from src.matching.market_index import StaleCloseTimeError
 from src.strategy.position_manager import PositionManager
@@ -73,13 +73,19 @@ _EVALUATION_ALERT_ID: contextvars.ContextVar[Optional[str]] = contextvars.Contex
 class LatencyBot:
     """Main bot orchestrator."""
 
-    # A Pinnacle game silent this long, then alerting again, has reopened
-    # (a break between maps, a suspension). Its first prices can still carry
-    # the view from before the break while Kalshi has moved on: one CS2 entry
-    # 10 s into a new map bought at a fair value 18c above Kalshi and lost
-    # that map. Entries in the game wait REOPEN_ENTRY_BLOCK_SECONDS. Fixed.
+    # Esports only. A Pinnacle game silent for GAP seconds, then alerting again,
+    # has reopened (a break between maps, a suspension). Its first prices can
+    # still carry the view from before the break while Kalshi has moved on: one
+    # CS2 entry 10 s into a new map bought at a fair value 18c above Kalshi and
+    # lost that map. Entries wait until alerts have flowed for BLOCK seconds
+    # without a pause of STEADY seconds: a lone alert during the break must not
+    # use the wait up before the map starts. MAX seconds bounds the whole wait.
+    # Other sports have no maps, and there the first alert after a quiet spell
+    # is a tradeable move. All fixed.
     PINNACLE_REOPEN_GAP_SECONDS = 300.0
     PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS = 120.0
+    PINNACLE_REOPEN_STEADY_SECONDS = 60.0
+    PINNACLE_REOPEN_MAX_SECONDS = 1200.0
     # How often a held game's Pinnacle price is re-read over REST. Every exit
     # check shares that copy, so book updates never multiply the requests.
     HELD_PRICE_REFRESH_SECONDS = 1.0
@@ -261,6 +267,8 @@ class LatencyBot:
             backfill_enabled=not boards_only,
             bootstrap_max_age_seconds=Config.entry_reference_max_age(),
         )
+        self.pinnodds_feed.drop_activity = (
+            lambda event_id, sport_id: self._note_pinnacle_activity({'id': event_id, 'sport_id': sport_id}))
         # The drop stream has no freshness signal of its own; Pinnodds /health
         # says whether the live feed behind it is current
         # (https://pinnodds.com/docs#staleness). Disabled for replay and Stream.
@@ -2086,21 +2094,37 @@ class LatencyBot:
         return context
 
     def _note_pinnacle_activity(self, odds_data: Dict[str, Any] | None, now: float | None = None) -> None:
-        """Remember when each Pinnacle game last alerted, and when it reopened
-        after a silence of PINNACLE_REOPEN_GAP_SECONDS or more. The first alert
-        seen for a game is not a reopen: there is no earlier silence to judge."""
+        """Track silence and reopening per Pinnacle esports game (see PINNACLE_REOPEN_*).
+
+        Called for every drop received and again when one is dispatched. Only
+        silence on a connected stream counts: while this client was away it
+        cannot tell whether Pinnacle was quiet. The first alert seen for a game
+        is not a reopen, because there is no earlier silence to judge.
+        """
         event_id = self._pinnacle_event_id_from_odds(odds_data)
-        if event_id is None:
+        if event_id is None or odds_data.get('sport_id') != ESPORTS_SPORT_ID:
             return
         now = time.monotonic() if now is None else now
         last_seen = self.__dict__.setdefault('_pinnacle_last_alert_at', {})
         reopened = self.__dict__.setdefault('_pinnacle_reopened', {})
         previous = last_seen.get(event_id)
-        if previous is not None and now - previous >= self.PINNACLE_REOPEN_GAP_SECONDS:
-            reopened[event_id] = (now, now - previous)
-            logger.info("Pinnacle event %s reopened after %.0fs without alerts; entries wait %.0fs",
-                        event_id, now - previous, self.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS)
         last_seen[event_id] = now
+        if previous is None:
+            return
+        connected = getattr(getattr(self, 'pinnodds_feed', None), 'connected_monotonic', None)
+        listening = connected if isinstance(connected, (int, float)) and not isinstance(connected, bool) else previous
+        silence = now - max(previous, listening)
+        state = reopened.get(event_id)
+        if state and (previous - state['steady_since'] >= self.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS
+                      or now - state['reopened_at'] >= self.PINNACLE_REOPEN_MAX_SECONDS):
+            reopened.pop(event_id)  # settled: later pauses are ordinary ones
+            state = None
+        if silence >= self.PINNACLE_REOPEN_GAP_SECONDS and state is None:
+            reopened[event_id] = {'reopened_at': now, 'steady_since': now, 'silence': silence}
+            logger.info("Pinnacle event %s reopened after %.0fs without alerts; entries wait for %.0fs of steady alerts",
+                        event_id, silence, self.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS)
+        elif state and silence >= self.PINNACLE_REOPEN_STEADY_SECONDS:
+            state['steady_since'] = now
         if len(last_seen) > 20000:  # games long finished
             cutoff = now - 6 * 3600
             for key in [k for k, t in last_seen.items() if t < cutoff]:
@@ -2115,11 +2139,11 @@ class LatencyBot:
         if state is None:
             return None
         now = time.monotonic() if now is None else now
-        since = now - state[0]
-        if since >= self.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS:
+        steady, since = now - state['steady_since'], now - state['reopened_at']
+        if steady >= self.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS or since >= self.PINNACLE_REOPEN_MAX_SECONDS:
             return None
         return {'pinnacle_event_id': event_id, 'seconds_since_reopen': round(since, 1),
-                'silent_seconds_before_reopen': round(state[1], 1),
+                'steady_seconds': round(steady, 1), 'silent_seconds_before_reopen': round(state['silence'], 1),
                 'reopen_block_seconds': self.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS}
 
     @staticmethod

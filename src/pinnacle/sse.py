@@ -158,6 +158,11 @@ class PinnoddsSSEClient:
         self.limit_present_count = 0
         self.limit_missing_count = 0
         self.raw_drop_observer = None
+        # Called with (event_id, sport_id) for every live drop received, also
+        # those that later fail their REST snapshot and are never dispatched.
+        self.drop_activity: Optional[Callable[[str, Any], None]] = None
+        # Monotonic time the current stream connection was opened.
+        self.connected_monotonic: Optional[float] = None
         self.alert_receipt_observer = None
         self._source_max_age_seconds = source_max_age_seconds
         self.stale_source_count = 0
@@ -360,6 +365,7 @@ class PinnoddsSSEClient:
                     )
 
                 self.connected = True
+                self.connected_monotonic = time.monotonic()
                 self.running = True
                 self.last_message_at = time.time()
                 self.errors.clear("stream")
@@ -506,6 +512,13 @@ class PinnoddsSSEClient:
             else:
                 self.limit_missing_count += 1
         self._remember_drop(item, received_at)
+        if self.drop_activity is not None and not item.get("pinnodds_backfill"):
+            event_id = self._first_present(item, "event_id", "id")
+            if event_id is not None:
+                try:
+                    self.drop_activity(str(event_id), self._sport_id(item))
+                except Exception:
+                    logger.exception("Could not record Pinnodds activity for event %s", event_id)
 
         # Stamp before bootstrap queues REST work; all alerts in one SSE
         # frame share its receipt clocks but have distinct identities.

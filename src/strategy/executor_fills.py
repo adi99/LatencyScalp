@@ -768,6 +768,7 @@ class FillProcessingMixin:
 
         if action == "buy":
             if not state.get('position_applied'):
+                self._note_entry_fill(ticker)
                 await self.position_manager.add_position(
                     ticker=ticker,
                     side=side,

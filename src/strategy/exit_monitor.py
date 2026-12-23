@@ -64,6 +64,10 @@ class PositionExitMonitor:
     # price still shows an edge over the bid, and never longer than this.
     # A real edge in CS2 took about 3 minutes to close; 60 s sold it first.
     EDGE_HOLD_MAX_SECONDS = 300.0
+    # A Kalshi book that stays stale or unready this long shows no edge to hold
+    # for. Shorter gaps (a resync, a feed hiccup) do not force a sale, which a
+    # recovered book could not undo.
+    BOOK_LOSS_GRACE_SECONDS = 5.0
 
     def __init__(
         self,
@@ -116,6 +120,8 @@ class PositionExitMonitor:
         self.operator_exit_positions = set()
         # Monotonic time each position's book was first seen with no bid.
         self._empty_bid_since: Dict[str, float] = {}
+        # Position key -> monotonic time its Kalshi book was first seen unusable.
+        self._book_lost_since: Dict[str, float] = {}
         self.emergency_requested = False
         # (position_key, client_order_id) pairs already warned about.
         self._stale_pending_exit_warned: set = set()
@@ -465,6 +471,7 @@ class PositionExitMonitor:
             self.maker_exit_orders.pop(key, None)
             self.operator_exit_positions.discard(key)
             self._empty_bid_since.pop(key, None)
+            self._book_lost_since.pop(key, None)
         logger.debug(f"Unregistered position: {ticker}")
 
     def clear_pending_exit(
@@ -1064,7 +1071,7 @@ class PositionExitMonitor:
 
         # EDGE GONE: the trade was entered expecting Kalshi to reprice toward
         # Pinnacle, after which the bid would sit at fair value minus the
-        # spread (the entry edge model). Once the live fair value leaves no
+        # spread (the entry edge model; see _upside). Once the live fair value leaves no
         # more upside than selling at the current bid, holding only carries
         # risk, whether Pinnacle reversed or Kalshi has already caught up.
         # It is risk-reducing, so it skips the minimum hold and the full-size
@@ -1072,7 +1079,7 @@ class PositionExitMonitor:
         edge_gone = None
         edge_open = False
         if live_fair is not None and not stale_price_fallback and current_ask is not None:
-            upside = live_fair - (current_ask - current_bid) - current_bid
+            upside = self._upside(live_fair, current_bid, current_ask)
             edge_open = upside > getattr(self.config, "EDGE_GONE_EXIT_CENTS", 0.0)
             if not edge_open:
                 edge_gone = self._emergency_exit_at_bid(
@@ -1211,10 +1218,40 @@ class PositionExitMonitor:
         """The hard limit on holding for an edge: never shorter than the hold time."""
         return max(self.config.MAX_HOLD_TIME_SECONDS, self.EDGE_HOLD_MAX_SECONDS)
 
+    def _upside(self, fair: float, bid: float, ask: float) -> float:
+        """Cents still to gain over selling at the bid, if Kalshi reprices to ``fair``.
+
+        A repriced market keeps its spread, so the bid would then sit at fair
+        value minus the spread. The spread counts up to MAX_BID_ASK_SPREAD, the
+        widest an entry accepts: when sellers pull their quotes the ask jumps,
+        which says nothing about the bid or about Pinnacle, and must not read
+        as the edge vanishing.
+        """
+        widest = getattr(self.config, "MAX_BID_ASK_SPREAD", 0.05) * 100
+        return fair - min(ask - bid, widest) - bid
+
+    def _book_lost(self, ticker: str, side: str) -> bool:
+        """Whether the Kalshi book has been stale or unready for BOOK_LOSS_GRACE_SECONDS."""
+        key = self._position_key(ticker, side)
+        try:
+            ready = self.orderbook_manager.is_ready(ticker)
+            age = self.orderbook_manager.get_age_seconds(ticker)
+        except Exception:
+            ready, age = False, None
+        known = isinstance(age, (int, float)) and not isinstance(age, bool)
+        if ready and known and age <= getattr(self.config, "ORDERBOOK_STALENESS_SECONDS", 2.0):
+            self._book_lost_since.pop(key, None)
+            return False
+        now = time.monotonic()
+        lost_for = now - self._book_lost_since.setdefault(key, now)
+        return max(lost_for, age if known else 0.0) >= self.BOOK_LOSS_GRACE_SECONDS
+
     async def _edge_still_open(self, ticker: str, side: str, target_info: Dict[str, Any]) -> bool:
         """Whether Pinnacle's live fair value still beats the Kalshi bid (the
-        edge-gone test, inverted). An unknown fair value or book counts as no
-        edge, so the position is sold at the hold time as before."""
+        edge-gone test, inverted). An unknown fair value or a lost book counts
+        as no edge, so the position is sold at the hold time as before."""
+        if self._book_lost(ticker, side):
+            return False
         if getattr(self, 'recent_fair_value_provider', None) is None:
             live_fair = await self._refresh_target(ticker, side, target_info)
         else:
@@ -1227,7 +1264,7 @@ class PositionExitMonitor:
             return False
         if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 100 for v in (bid, ask)):
             return False
-        upside = live_fair - (ask - bid) - bid
+        upside = self._upside(live_fair, bid, ask)
         held = upside > getattr(self.config, "EDGE_GONE_EXIT_CENTS", 0.0)
         now = time.monotonic()
         if held and now - target_info.get('hold_logged_at', -math.inf) >= 10.0:  # checked on every book update

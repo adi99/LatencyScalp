@@ -856,9 +856,9 @@ def test_non_null_invalid_draw_is_never_treated_as_unused(feed, bad):
     assert feed._event_object_to_pipeline_message(snapshot) is None
 
 
-@pytest.mark.parametrize('sport', [3, 4, 5, 6])
+@pytest.mark.parametrize('sport', [3, 5, 6])
 def test_two_way_us_sports_accept_an_empty_draw_slot(feed, sport):
-    # Basketball, ice hockey, American football, baseball: moneyline includes overtime.
+    # Basketball, American football, baseball: moneyline includes overtime.
     snapshot = saved_tennis_snapshot() | {'sport_id': sport}
     assert snapshot['periods']['num_0']['money_line']['draw'] is None
     assert feed._event_object_to_pipeline_message(snapshot, strict=True)['outcome_count'] == 2
@@ -871,7 +871,9 @@ def test_a_priced_draw_still_makes_a_us_sport_three_way(feed, sport):
     assert feed._event_object_to_pipeline_message(snapshot, strict=True)['outcome_count'] == 3
 
 
-@pytest.mark.parametrize('sport', [7, 15])
+# Ice hockey (4) is also priced three-way on regulation time, so an empty draw may
+# be a missing price; unproven until real Pinnodds hockey snapshots are checked.
+@pytest.mark.parametrize('sport', [4, 7, 15])
 def test_ambiguous_sports_still_require_two_way_evidence(feed, sport):
     snapshot = saved_tennis_snapshot() | {'sport_id': sport}
     with pytest.raises(SnapshotValidationError, match='snapshot_null_draw_structure_unknown'):
@@ -964,3 +966,18 @@ def test_missing_opponent_cannot_be_bootstrapped_from_sport(feed):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.asyncio
+async def test_a_received_drop_counts_as_activity_even_when_it_is_never_dispatched(feed):
+    snapshot = saved_tennis_snapshot()
+    seen = []
+    feed.drop_activity = lambda event_id, sport_id: seen.append((event_id, sport_id))
+    feed.session.get.return_value = response({'events': [snapshot]}, **{'X-Data-Status': 'stale'})
+    await feed._process_sse_data(json.dumps(alert(snapshot)))
+    await drain(feed)
+    key = str(alert(snapshot).get('event_id') or snapshot.get('event_id'))
+    assert seen == [(key, 2)]
+    await feed._process_sse_data(json.dumps(alert(snapshot, pinnodds_backfill=True)))
+    await drain(feed)
+    assert len(seen) == 1  # replayed after a disconnect: not live activity

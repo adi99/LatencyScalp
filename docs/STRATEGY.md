@@ -36,8 +36,8 @@ Before buying, the bot checks:
 - Price age <5s (`PINNODDS_ENTRY_MAX_AGE_SECONDS`)
 - Sufficient depth and volume
 - Exposure room within limits
-- One entry per game: no buy on either side of a game within 120 s of the last entry, or while it has an open position or buy (fixed, not a setting)
-- No entry for 120 s after a game's Pinnacle market reopens: an alert after 5 minutes with none for that game (a break between maps, a suspension), since its first prices can still carry the view from before the break (fixed)
+- One entry per game: no buy on either side of a game within 120 s of the last buy fill, or while it has an open position or buy (fixed, not a setting). A buy that ends unfilled leaves the game free
+- Esports only: no entry after a game's Pinnacle market reopens (an alert after 5 minutes with none, such as a break between maps) until alerts have flowed for 120 s without a 60 s pause, at most 20 minutes, since its first prices can still carry the view from before the break (fixed). Time this bot was disconnected does not count as silence
 
 ## Entry Sizing
 
@@ -66,10 +66,10 @@ Choose **Save for next restart** to store the change. The new settings apply whe
 
 Positions sell when (in order):
 1. **Stop loss:** Bid drops 5¢ below the bid at entry, or the book shows no bid for 5 seconds (`EMPTY_BID_STOP_GRACE_SECONDS`). The trigger is logged.
-2. **Timeout:** Held 60 seconds (`MAX_HOLD_TIME_SECONDS`), unless Pinnacle still shows an edge over the bid after the spread; then held until the edge is gone, never past 5 minutes
+2. **Timeout:** Held 60 seconds (`MAX_HOLD_TIME_SECONDS`), unless Pinnacle still shows an edge over the bid after the spread; then held until the edge is gone or the Kalshi book has been unusable for 5 seconds, never past 5 minutes
 3. **Convergence:** Kalshi reaches Pinnacle target with profit
 4. **Break-even:** Small profit after 5s hold, only when Pinnacle shows no more edge or has no price
-5. **Edge gone:** Fair value no longer beats the bid
+5. **Edge gone:** Fair value no longer beats the bid after the spread. The spread counts up to `MAX_BID_ASK_SPREAD`, so sellers pulling their quotes do not trigger it
 
 **Pinnacle's price while holding:** exits use the verified price (at most 1s old) or else the newest one at most `PINNODDS_ENTRY_MAX_AGE_SECONDS` old, from the alert stream or a REST copy of the held game. The stream carries price drops only, so the REST copy is refreshed in the background once a second per held game and shared by every exit check. A board read before the latest alert never overrides that alert.
 

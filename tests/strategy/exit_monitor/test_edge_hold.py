@@ -149,3 +149,55 @@ async def test_a_failing_recent_price_is_no_price():
         raise RuntimeError("feed")
     monitor.set_recent_fair_value_provider(broken)
     assert not (await monitor._check_exit_conditions(position)).should_exit
+
+
+# --- A lost Kalshi book, and sellers pulling their quotes --------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recent", [0.65, None], ids=["edge_on_frozen_book", "no_price"])
+async def test_a_frozen_kalshi_book_does_not_extend_the_hold(recent):
+    monitor, position, book, _ = setup(reason="timeout", size=8, depth=100)
+    monitor.set_recent_fair_value_provider(_fair(recent))
+    book.age = 25
+    result = await monitor._check_exit_conditions(_held(monitor, position, 90))
+    assert result.should_exit and result.reason == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_a_brief_book_gap_keeps_the_hold_and_a_long_one_ends_it(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("src.strategy.exit_monitor.time.monotonic", lambda: clock[0])
+    monitor, position, book, _ = setup(reason="timeout", size=8, depth=100)
+    monitor.set_recent_fair_value_provider(_fair(0.65))
+    book.ready = False  # a resync
+    for _ in range(2):
+        await monitor._check_exit_conditions(_held(monitor, position, 90))
+        assert not position.get("urgent_exit")
+        clock[0] += 4
+        book.ready = True  # back in time: the next gap starts afresh
+        await monitor._check_exit_conditions(_held(monitor, position, 90))
+        assert not position.get("urgent_exit")
+        book.ready = False
+    await monitor._check_exit_conditions(_held(monitor, position, 90))
+    clock[0] += 5
+    await monitor._check_exit_conditions(_held(monitor, position, 90))
+    assert position["urgent_exit"]["reason"] == "timeout"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [20, 90])
+async def test_sellers_pulling_their_quotes_do_not_sell_the_position(held):
+    # Bid and Pinnacle unchanged; the ask jumps from 87 to 93 (or away to 99).
+    for ask in (93, 99):
+        monitor, position = _fire(86, checked=None, recent=0.92, held=held)
+        monitor.orderbook_manager.ask = ask
+        result = await monitor._check_exit_conditions(position)
+        assert not result.should_exit and not position.get("urgent_exit")
+
+
+@pytest.mark.asyncio
+async def test_a_reversal_still_sells_through_a_wide_spread():
+    monitor, position = _fire(86, checked=None, recent=0.80, held=20)
+    monitor.orderbook_manager.ask = 93
+    result = await monitor._check_exit_conditions(position)
+    assert result.should_exit and result.reason == "edge_gone" and result.exit_price == 86

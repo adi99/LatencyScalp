@@ -102,8 +102,9 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
     # Timeout for pending client_order_ids (60 seconds)
     PENDING_ORDER_TIMEOUT_SECONDS = 60
     ORDER_FILL_TIMEOUT_SECONDS = 60
-    # One entry per game: after an entry, no further buy on either side of the
-    # same game for this long, and none while a position or buy in it is open.
+    # One entry per game: after a buy fills, no further buy on either side of
+    # the same game for this long, and none while a position or buy in it is
+    # open. A buy that ends with nothing filled leaves the game free.
     # Repeated Pinnacle alerts on one move otherwise stacked several entries
     # (one CS2 game took four buys in 21 seconds). Fixed, not a setting.
     ENTRY_COOLDOWN_SECONDS = 120.0
@@ -200,7 +201,7 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         self._entry_block_reason: Optional[str] = None
         # Markets closed, settled, or paused by Kalshi: no new entries there.
         self._blocked_markets: Dict[str, str] = {}
-        # Game -> monotonic time of its last admitted entry; games being admitted.
+        # Game -> monotonic time of its last buy fill; games being admitted.
         self._game_entry_times: Dict[str, float] = {}
         self._games_in_admission: set = set()
         # Whether the strategy follows a market (set by the engine from its
@@ -554,12 +555,15 @@ class TradeExecutor(FillProcessingMixin, ReconciliationMixin, ExchangePayloadMix
         # Reserved before the first await, so a concurrent buy in the same game waits.
         self._games_in_admission.add(game)
         try:
-            order_id = await self._admit_trade(ticker, side, action, *args, **kwargs)
+            # Once admitted, the order's own reservation blocks the game until
+            # it fills (which starts the cooldown) or ends unfilled.
+            return await self._admit_trade(ticker, side, action, *args, **kwargs)
         finally:
             self._games_in_admission.discard(game)
-        if order_id:
-            self._game_entry_times[game] = time.monotonic()
-        return order_id
+
+    def _note_entry_fill(self, ticker: str) -> None:
+        """Start the game's entry cooldown: a buy in it has filled."""
+        self.__dict__.setdefault('_game_entry_times', {})[entry_game(ticker)] = time.monotonic()
 
     async def _admit_trade(
         self,

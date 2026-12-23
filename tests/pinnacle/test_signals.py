@@ -592,31 +592,83 @@ async def test_sport_override_replaces_the_global_minimum(monkeypatch):
 
 # --- Pinnacle market reopening (a break between maps, a suspension) -------
 
+def _cs2(alert_id, *, event="E1", sport=11):
+    return {**_alert(1.6, alert_id, event=event), "sport_id": sport}
+
+
+def _alerts(bot, *times, **kwargs):
+    for at in times:
+        bot._note_pinnacle_activity(_cs2("a", **kwargs), now=at)
+
+
+def _blocked(bot, at, **kwargs):
+    return bot._pinnacle_reopen_block(_cs2("a", **kwargs), now=at) is not None
+
+
 def test_a_game_alerting_after_five_silent_minutes_has_reopened():
     bot = _bot()
-    gap, block = main.LatencyBot.PINNACLE_REOPEN_GAP_SECONDS, main.LatencyBot.PINNACLE_REOPEN_ENTRY_BLOCK_SECONDS
-    bot._note_pinnacle_activity(_alert(2.0, "a1"), now=1000.0)
-    assert bot._pinnacle_reopen_block(_alert(2.0, "a1"), now=1000.0) is None  # first sight is no reopen
-    bot._note_pinnacle_activity(_alert(2.0, "a2"), now=1000.0 + gap - 1)
-    assert bot._pinnacle_reopen_block(_alert(2.0, "a2"), now=1000.0 + gap) is None  # never silent long enough
-    reopened_at = 1000.0 + 2 * gap
-    bot._note_pinnacle_activity(_alert(2.0, "a3"), now=reopened_at)
-    evidence = bot._pinnacle_reopen_block(_alert(2.0, "a3"), now=reopened_at + 10)
-    assert evidence["seconds_since_reopen"] == 10 and evidence["silent_seconds_before_reopen"] == gap + 1
-    assert bot._pinnacle_reopen_block(_alert(2.0, "x", event="OTHER"), now=reopened_at + 10) is None
-    assert bot._pinnacle_reopen_block(_alert(2.0, "a4"), now=reopened_at + block) is None
+    _alerts(bot, 1000)
+    assert not _blocked(bot, 1000)  # first sight is no reopen
+    _alerts(bot, 1299)
+    assert not _blocked(bot, 1299)  # never silent long enough
+    _alerts(bot, 1600)
+    evidence = bot._pinnacle_reopen_block(_cs2("a"), now=1610)
+    assert evidence["seconds_since_reopen"] == 10 and evidence["silent_seconds_before_reopen"] == 301
+    assert not _blocked(bot, 1610, event="OTHER")
+    _alerts(bot, *range(1630, 1721, 30))
+    assert _blocked(bot, 1719) and not _blocked(bot, 1720)  # 120 s of steady alerts
+
+
+def test_a_lone_alert_during_the_break_does_not_use_the_wait_up():
+    # The map starts 150 s after a stray alert; the wait restarts with it.
+    bot = _bot()
+    _alerts(bot, 0, 400, 550)
+    assert _blocked(bot, 560)
+    _alerts(bot, 580, 610, 640, 669)
+    assert _blocked(bot, 669) and not _blocked(bot, 670)
+
+
+def test_a_settled_game_is_not_blocked_again_by_an_ordinary_pause():
+    bot = _bot()
+    _alerts(bot, 0, 400, *range(430, 551, 30))
+    _alerts(bot, 640)  # 90 s pause in the running map
+    assert not _blocked(bot, 640)
+
+
+def test_a_sparse_game_is_released_after_twenty_minutes():
+    bot = _bot()
+    times = range(400, 1700, 90)  # never 120 s without a pause
+    for at in times:
+        _alerts(bot, *( [0, at] if at == 400 else [at]))
+        assert _blocked(bot, at) is (at - 400 < main.LatencyBot.PINNACLE_REOPEN_MAX_SECONDS)
+
+
+@pytest.mark.parametrize("sport", [1, 2, 3, 6])
+def test_a_quiet_game_in_other_sports_is_never_blocked(sport):
+    bot = _bot()
+    _alerts(bot, 0, 360, sport=sport)
+    assert not _blocked(bot, 360, sport=sport)
+
+
+def test_time_disconnected_is_not_silence():
+    bot = _bot()
+    _alerts(bot, 0)
+    bot.pinnodds_feed.connected_monotonic = 390.0  # back after an outage
+    _alerts(bot, 400)
+    assert not _blocked(bot, 400)
+    _alerts(bot, 750)  # silent for 350 s on the new connection
+    assert _blocked(bot, 750)
 
 
 @pytest.mark.asyncio
 async def test_no_entry_in_a_game_whose_pinnacle_market_just_reopened(monkeypatch):
-    bot, reasons = await _evaluate(_alert(1.6, "a2"), monkeypatch, min_move=0.0)
+    bot, reasons = await _evaluate(_cs2("a2"), monkeypatch, min_move=0.0)
     bot.executor.execute_trade.assert_awaited_once()  # the same entry, without a reopen, trades
     monkeypatch.setattr(main.time, "monotonic", lambda: 5000.0)
     blocked = _bot()
-    blocked._note_pinnacle_activity(_alert(1.6, "a0"), now=5000.0 - 600)
-    blocked._note_pinnacle_activity(_alert(1.6, "a1"), now=4990.0)
+    _alerts(blocked, 4390, 4990)
     monkeypatch.setattr("tests.pinnacle.test_signals._bot", lambda: blocked)
-    bot, reasons = await _evaluate(_alert(1.6, "a2"), monkeypatch, min_move=0.0)
+    bot, reasons = await _evaluate(_cs2("a2"), monkeypatch, min_move=0.0)
     bot.executor.execute_trade.assert_not_awaited()
     assert "pinnacle_reopened_recently" in reasons
 
